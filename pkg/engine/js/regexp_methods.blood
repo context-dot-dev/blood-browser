@@ -1,0 +1,244 @@
+/// The string protocol is deliberately generic. Read properties and call exec
+/// through the runtime: species constructors and overrides are observable.
+namespace js
+
+priv fn rx_string(mut rt: Runtime, id: u32, o: Value, x: Value, y: Value) -> Value fails { Throw } {
+    if o.is_nullish() { fail rt.type_error("String method called on null or undefined") }
+    let key = match id {
+        20 => js.sym.AT_MATCH, 21 => js.sym.AT_MATCH_ALL, 22 => js.sym.AT_SEARCH,
+        24 => js.sym.AT_SPLIT, _ => js.sym.AT_REPLACE,
+    }
+    if !x.is_nullish() {
+        if (id == 21 || id == 25) && rt.is_regexp(x)? {
+            let f = rt.get(x, js.sym.FLAGS)?
+            if f.is_nullish() || !rx_has(mut rt, rt.to_string(f)?, 'g') {
+                fail rt.type_error("Expected a global regular expression")
+            }
+        }
+        let method = rt.get_method(x, key)?
+        if !method.is_nullish() {
+            if id < 23 { return rt.call(method, x, [o])? }
+            return rt.call(method, x, [o, y])?
+        }
+    }
+    let text = rt.to_string(o)?
+    if id <= 22 {
+        let flags = if id == 21 { rt.str_unit('g') } else { UNDEFINED }
+        let re = rt.new_regexp(x, flags)?
+        return rt.invoke(re, key, [text])?
+    }
+    if id == 24 { return rx_plain_split(mut rt, text, x, y)? }
+    let needle = rt.to_string(x)?
+    rx_plain_replace(mut rt, text, needle, y, id == 25)?
+}
+
+priv fn rx_unicode(mut rt: Runtime, flags: Value) -> bool {
+    rx_has(mut rt, flags, 'u') || rx_has(mut rt, flags, 'v')
+}
+
+priv fn rx_symbol(mut rt: Runtime, id: u32, o: Value, text: Value, arg: Value) -> Value fails { Throw } {
+    if id == 12 {
+        let old = rt.get(o, js.sym.LAST_INDEX)?
+        if !rt.same_value(old, Value.int(0)) { rt.set(o, js.sym.LAST_INDEX, Value.int(0))? }
+        let m = rx_exec(mut rt, o, text)?
+        let now = rt.get(o, js.sym.LAST_INDEX)?
+        if !rt.same_value(now, old) { rt.set(o, js.sym.LAST_INDEX, old)? }
+        return if m.is_null() { Value.int(-1) } else { rt.get(m, js.sym.INDEX)? }
+    }
+    let ctor = if id == 11 || id == 14 { rx_species(mut rt, o)? } else { UNDEFINED }
+    let replacement = if id == 13 && !rt.is_callable(arg) { rt.to_string(arg)? } else { arg }
+    let flags = rt.to_string(rt.get(o, js.sym.FLAGS)?)?
+    let global = rx_has(mut rt, flags, 'g')
+    let unicode = rx_unicode(mut rt, flags)
+    if id == 11 {
+        let matcher = rt.construct(ctor, [o, flags])?
+        let index = rt.to_length(rt.get(o, js.sym.LAST_INDEX)?)?
+        rt.set(matcher, js.sym.LAST_INDEX, Value.uint(index))?
+        return rt.new_state_object(rt.proto(P_REGEXP_STRING_ITERATOR), STATE_REGEXP_ITERATOR,
+            [matcher, text, Value.bool(global), Value.bool(unicode), FALSE])
+    }
+    if id == 14 {
+        let f = if rx_has(mut rt, flags, 'y') { flags } else { rt.concat(flags, rt.str_unit('y'))? }
+        let splitter = rt.construct(ctor, [o, f])?
+        return rx_split(mut rt, splitter, text, unicode, rx_limit(mut rt, arg)?)?
+    }
+    if id == 10 && !global { return rx_exec(mut rt, o, text)? }
+    if global { rt.set(o, js.sym.LAST_INDEX, Value.int(0))? }
+    let results: Vec<Value> = []
+    loop {
+        rx_poll(mut rt, results.len())?
+        let m = rx_exec(mut rt, o, text)?
+        if m.is_null() { break }
+        if id == 13 { results.push(m) }
+        if !global { break }
+        let matched = rt.to_string(rt.get(m, Key.index(0))?)?
+        if id == 10 { results.push(matched) }
+        if rt.str_len(matched) == 0 { rx_bump(mut rt, o, text, unicode)? }
+    }
+    if id == 13 { return rx_replace(mut rt, text, results, replacement)? }
+    if results.is_empty() { NULL } else { rt.new_array(results) }
+}
+
+/// Reentrant user exec can report success forever without advancing.
+priv fn rx_poll(mut rt: Runtime, count: u64) fails { Throw } {
+    if (count & 255) == 0 {
+        rt.poll()?
+        if count >= 4_194_304 { fail rt.range_error("Too many regular expression results") }
+    }
+}
+
+priv fn rx_species(mut rt: Runtime, o: Value) -> Value fails { Throw } {
+    let c = rt.get(o, js.sym.CONSTRUCTOR)?
+    if c.is_undefined() { return rt.proto(F_REGEXP) }
+    if !c.is_object() { fail rt.type_error("Invalid RegExp constructor") }
+    let species = rt.get(c, js.sym.AT_SPECIES)?
+    if species.is_nullish() { return rt.proto(F_REGEXP) }
+    if !rt.is_constructor(species) { fail rt.type_error("RegExp species is not a constructor") }
+    species
+}
+
+priv fn rx_advance(rt: Runtime, c: Chars, i: u64, unicode: bool) -> u64 {
+    if unicode && i + 1 < c.len {
+        let a = rt.unit(c, i.to_u32())
+        let b = rt.unit(c, i.to_u32() + 1)
+        if a >= 0xD800 && a < 0xDC00 && b >= 0xDC00 && b < 0xE000 { return i + 2 }
+    }
+    i + 1
+}
+
+priv fn rx_bump(mut rt: Runtime, o: Value, text: Value, unicode: bool) fails { Throw } {
+    let index = rt.to_length(rt.get(o, js.sym.LAST_INDEX)?)?
+    let c = rt.chars(text)
+    rt.set(o, js.sym.LAST_INDEX, Value.uint(rx_advance(rt, c, index, unicode)))?
+}
+
+priv fn rx_next(mut rt: Runtime, o: Value) -> Value fails { Throw } {
+    if !rt.is_state(o, STATE_REGEXP_ITERATOR) { fail rt.type_error("Invalid RegExp String Iterator") }
+    let value = UNDEFINED
+    if rt.hidden(o, 5) != TRUE {
+        let matcher = rt.hidden(o, 1)
+        let text = rt.hidden(o, 2)
+        let m = rx_exec(mut rt, matcher, text)?
+        if m.is_null() {
+            rt.set_hidden(o, 5, TRUE)
+        } else {
+            value = m
+            if rt.hidden(o, 3) != TRUE {
+                rt.set_hidden(o, 5, TRUE)
+            } else {
+                let matched = rt.to_string(rt.get(m, Key.index(0))?)?
+                if rt.str_len(matched) == 0 { rx_bump(mut rt, matcher, text, rt.hidden(o, 4) == TRUE)? }
+            }
+        }
+    }
+    rt.iter_result(value, value.is_undefined())
+}
+
+priv fn rx_limit(mut rt: Runtime, v: Value) -> u32 fails { Throw } {
+    if v.is_undefined() { std.u32.MAX } else { rt.to_uint32(v)? }
+}
+
+priv fn rx_split(mut rt: Runtime, o: Value, text: Value, unicode: bool, limit: u32) -> Value fails { Throw } {
+    let items: Vec<Value> = []
+    if limit == 0 { return rt.new_array([]) }
+    let c = rt.chars(text)
+    if c.len == 0 {
+        let m = rx_exec(mut rt, o, text)?
+        return if m.is_null() { rt.new_array([text]) } else { rt.new_array([]) }
+    }
+    let p: u32 = 0
+    let q: u32 = 0
+    let steps: u64 = 0
+    while q < c.len {
+        rx_poll(mut rt, steps)?
+        steps += 1
+        rt.set(o, js.sym.LAST_INDEX, Value.uint(q.to_u64()))?
+        let m = rx_exec(mut rt, o, text)?
+        if !m.is_null() {
+            let last = rt.to_length(rt.get(o, js.sym.LAST_INDEX)?)?
+            let end = std.num.min(last, c.len.to_u64()).to_u32()
+            if end != p {
+                items.push(rt.substring(text, p, q))
+                if items.len() >= limit { return rt.new_array(items) }
+                p = end
+                let n = rt.length_of(m)?
+                let i: u64 = 1
+                while i < n {
+                    rx_poll(mut rt, items.len())?
+                    items.push(rt.get(m, rt.key_at(i))?)
+                    if items.len() >= limit { return rt.new_array(items) }
+                    i += 1
+                }
+                q = p
+                continue
+            }
+        }
+        q = rx_advance(rt, c, q.to_u64(), unicode).to_u32()
+    }
+    items.push(rt.substring(text, p, c.len))
+    rt.new_array(items)
+}
+
+/// Where String split and replace find their text without a symbol hook. After too many near misses with a prefix function.
+priv fn rx_positions(mut rt: Runtime, text: Chars, needle: Chars, limit: u32) -> Vec<u32> fails { Throw } {
+    let out: Vec<u32> = []
+    if limit == 0 || needle.len > text.len { return out }
+    if needle.len == 0 {
+        for i in 0u32..=text.len {
+            rx_poll(mut rt, out.len())?
+            out.push(i)
+            if out.len() == limit { break }
+        }
+        return out
+    }
+    let (places, rest) = find_places(rt, text, needle, limit)
+    out = move places
+    rx_poll(mut rt, 0)?
+    let .Some(from) = rest else { return out }
+    let prefix: Vec<u32> = [0]
+    let k: u32 = 0
+    for i in 1u32..needle.len {
+        let u = rt.unit(needle, i)
+        while k > 0 && u != rt.unit(needle, k) { k = prefix[k - 1] }
+        if u == rt.unit(needle, k) { k += 1 }
+        prefix.push(k)
+    }
+    k = 0
+    for i in from..text.len {
+        let u = rt.unit(text, i)
+        while k > 0 && u != rt.unit(needle, k) { k = prefix[k - 1] }
+        if u == rt.unit(needle, k) { k += 1 }
+        if k == needle.len {
+            rx_poll(mut rt, out.len())?
+            out.push(i + 1 - k)
+            if out.len() == limit { break }
+            k = 0
+        }
+    }
+    out
+}
+
+priv fn rx_plain_split(mut rt: Runtime, text: Value, sep: Value, arg: Value) -> Value fails { Throw } {
+    let limit = rx_limit(mut rt, arg)?
+    let s = rt.to_string(sep)?
+    if limit == 0 { return rt.new_array([]) }
+    if sep.is_undefined() { return rt.new_array([text]) }
+    let c = rt.chars(text)
+    let needle = rt.chars(s)
+    let items: Vec<Value> = []
+    if needle.len == 0 {
+        for i in 0u32..std.num.min(c.len, limit) {
+            rx_poll(mut rt, items.len())?
+            items.push(rt.str_unit(rt.unit(c, i)))
+        }
+    } else {
+        let from: u32 = 0
+        let positions = rx_positions(mut rt, c, needle, limit)?
+        for pos in positions {
+            items.push(rt.substring(text, from, pos))
+            from = pos + needle.len
+        }
+        if items.len() < limit { items.push(rt.substring(text, from, c.len)) }
+    }
+    rt.new_array(items)
+}

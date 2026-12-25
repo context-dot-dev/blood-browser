@@ -1,0 +1,111 @@
+namespace web
+
+priv fn input_page(content: str) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, width: 800.0, height: 640.0 })
+    let _ = p.set_content("<style>#x{position:absolute;left:10px;top:10px;width:100px;height:40px;margin:0;padding:0;border:0}</style>$content", "https://events.test/")
+    move p
+}
+
+priv fn input_log(mut p: Page) fails { ScriptError } {
+    let _ = p.evaluate("""
+    var log='',el=document.elementFromPoint(60,30);
+    for(let k of 'pointerover pointerenter mouseover mouseenter pointermove mousemove pointerdown mousedown focus focusin pointerup mouseup click dblclick input change keydown keypress beforeinput keyup blur focusout'.split(' ')){
+      el.addEventListener(k,e=>{log+=e.type+' ';});
+    }
+    """)?
+}
+
+test "input: Chrome pointer order, focus, double click, trusted payloads" {
+    let p = input_page("<button id=x>OK</button>")?
+    defer p.close()
+    input_log(mut p)?
+    let _ = p.evaluate("""
+    var info='';
+    el.onclick=e=>{info+=[e.clientX,e.clientY,e.detail,e.buttons,e.pointerId,e.pointerType,e.isTrusted,document.activeElement===el].join(':')+' '};
+    """)?
+    p.double_click("#x")?
+    let log = p.evaluate("log")?
+    assert log == "\"pointerover pointerenter mouseover mouseenter pointermove mousemove pointerdown mousedown focus focusin pointerup mouseup click pointerdown mousedown pointerup mouseup click dblclick \""
+    assert p.evaluate("info")? == "\"60:30:1:0:1:mouse:true:true 60:30:2:0:1:mouse:true:true \""
+}
+
+test "input: preactivation runs before capture, canceled clicks roll back" {
+    let p = input_page("<input type=checkbox id=x>")?
+    defer p.close()
+    input_log(mut p)?
+    let _ = p.evaluate("""
+    var saw=false;
+    el.indeterminate=true;
+    document.addEventListener('click',e=>{saw=el.checked&&!el.indeterminate;e.preventDefault()},{capture:true,once:true});
+    """)?
+    p.click_at(60.0, 30.0)?
+    assert p.evaluate("saw&&!el.checked&&el.indeterminate")? == "true"
+    p.set_checked("#x", true)?
+    assert p.evaluate("el.checked&&!el.indeterminate")? == "true"
+    assert p.evaluate("log")? == "\"pointerover pointerenter mouseover mouseenter pointermove mousemove pointerdown mousedown focus focusin pointerup mouseup click pointerdown mousedown pointerup mouseup click input change \""
+    assert p.evaluate("el.click();el.checked")? == "false"
+}
+
+test "input: label forwards activation, summary toggles and hash links navigate" {
+    let p = input_page("<label id=x for=box>Accept</label><input id=box type=checkbox>")?
+    defer p.close()
+    p.click_timed("#x", 500)?
+    assert p.evaluate("document.activeElement.checked")? == "true"
+    let _ = p.set_content("<details><summary style='display:block;width:130px;height:44px'>Text</summary></details>", "https://events.test/")
+    p.click_timed("summary", 500)?
+    assert p.host.doc.has_attr(p.find("details")?, base.atom.OPEN)
+    let _ = p.set_content("<a href='#frag' style='display:block;width:130px;height:44px'>Link</a>", "https://events.test/")
+    p.click_timed("a", 500)?
+    assert p.host.doc.url == "https://events.test/#frag"
+}
+
+test "input: drag data store permits writes at dragstart and reads on drop" {
+    let p = input_page("<div id=x draggable=true>source</div><div id=y style='position:absolute;left:200px;top:10px;width:90px;height:40px'>target</div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var log='', x=document.querySelector('#x'), y=document.querySelector('#y');
+    x.ondragstart=e=>{e.dataTransfer.setData('text','payload'); log+='start:'};
+    y.ondragover=e=>{log+=e.dataTransfer.getData('text');e.preventDefault()};
+    y.ondrop=e=>log+=e.dataTransfer.getData('text/plain');
+    x.ondragend=()=>log+=':end'
+    """)?
+    p.drag("#x", "#y")?
+    assert p.evaluate("log")? == "\"start:payload:end\""
+}
+test "input: wheel may be canceled, passive listeners cannot cancel" {
+    let p = input_page("<div id=x>top</div><div style='height:2000px'></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var n=0, x=document.querySelector('#x');
+    x.addEventListener('wheel',e=>{n+=e.deltaY;e.preventDefault()},{once:true});
+    document.addEventListener('wheel',e=>e.preventDefault(),{passive:true})
+    """)?
+    p.scroll_at(60.0, 30.0, 0.0, 50.0)?
+    assert p.host.view.scroll.y == 0.0
+    p.scroll_at(60.0, 30.0, 0.0, 50.0)?
+    assert p.evaluate("n")? == "50"
+    assert p.host.view.scroll.y == 50.0
+}
+test "input: clipboard and drag items retain file identity" {
+    let p = input_page("<input type=file>")?
+    defer p.close()
+    let result = p.evaluate("""
+    var store=new DataTransfer(), file=new File(['a'],'file.txt');
+    store.items.add(file);store.setData('text','t');
+    document.querySelector('input').files=store.files;
+    var clip=new ClipboardEvent('paste',{clipboardData:store});
+    var ok=clip.clipboardData===store&&store.files[0]===file&&store.items[0].getAsFile()===file;
+    store.clearData();ok&&store.items.length===1&&store.types[0]==='Files'
+    """)?
+    assert result == "true"
+}
+
+test "input: drag item getAsString delivers a snapshot on a later task" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+    var s=new DataTransfer(), result='';
+    s.setData('text','old');s.items[0].getAsString(v=>result=v);s.setData('text','new');result
+    """)? == "\"\""
+    p.wait_for_function("result==='old'", 500)?
+}

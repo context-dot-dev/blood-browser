@@ -1,0 +1,82 @@
+namespace web
+
+test "borrowed listener methods use same-origin frame targets and preserve callback identity" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=document.querySelector('iframe').contentWindow;
+        var add=EventTarget.prototype.addEventListener, remove=EventTarget.prototype.removeEventListener;
+        var seen=0;
+        for (const target of [w,w.document,w.document.createElement('button')]) {
+          function receive(e){if (this===target && e.currentTarget===target) seen++}
+          add.call(target,'check',receive,true);
+          target.dispatchEvent(new w.Event('check'));
+          remove.call(target,'check',receive,true);
+          target.dispatchEvent(new w.Event('check'));
+        }
+        seen
+        """)? == "3"
+}
+
+test "borrowing EventTarget does not unwrap script proxies or cross an opaque frame" {
+    let p = input_page("<iframe sandbox></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var add=EventTarget.prototype.addEventListener, sum=0;
+        try {add.call(new Proxy(document.body,{}),'check',()=>{})} catch(e){if(e.name==='TypeError')sum++}
+        try {add.call(document.querySelector('iframe').contentWindow,'check',()=>{})}
+        catch(e){if(e.name==='SecurityError')sum++}
+        sum
+        """)? == "2"
+}
+
+test "same-origin borrowed Document, Element and Node methods address the receiver's arena" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=document.querySelector('iframe').contentWindow;
+        var make=w.Document.prototype.createElement, parentNode=make.call(document,'input');
+        var childNode=Document.prototype.createElement.call(w.document,'p');
+        parentNode.ownerDocument===document && childNode.ownerDocument===w.document
+        """)? == "true"
+    assert p.evaluate("""
+        parentNode.setAttribute('title','example');
+        w.Element.prototype.getAttribute.call(parentNode,'title')==='example' &&
+        w.Node.prototype.appendChild.call(document.body,parentNode)===parentNode &&
+        parentNode.parentNode===document.body
+        """)? == "true"
+    assert p.evaluate("""
+        var error='';
+        try { Document.prototype.createElement.call(new Proxy(document,{}),'a') }
+        catch(e) { error=e.name }
+        error==='TypeError'
+        """)? == "true"
+}
+
+test "a frame's method that answers a promise works on the page's objects, as fetch must for scripts that want it untouched" {
+    let p = input_page("<iframe></iframe><iframe sandbox></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        (async()=>{
+          const out=[], w=frames[0], f=w.Blob.prototype.text, one=f.call(new Blob(['one']));
+          out.push(one instanceof Promise, await one);
+          out.push(await f.call(new w.Blob(['two'])), await Blob.prototype.text.call(new w.Blob(['three'])));
+          // A promise that is rejected, not an error that is thrown.
+          for (const t of [document,{}]) { const q=f.call(t); out.push(await q.then(()=>'?',e=>e.name)); }
+          const g=w.fetch.call(window,'data:text/plain,x'); g.catch(()=>{}); out.push(g instanceof Promise);
+          return out.join()
+        })()
+        """)? == "\"true,one,two,three,TypeError,TypeError,true\""
+}
+
+test "recursion through natives ends in a RangeError that can be caught, also across frames" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    // Two heaps that call each other share one stack, so they share the count.
+    assert p.evaluate("""
+        var w=frames[0], most=0; w.eval('var dive=(f,n)=>[1].forEach(()=>f(n+1))');
+        var deep=n=>{most=Math.max(most,n);w.dive(deep,n)}, kind='';
+        try{deep(0)}catch(e){kind=e.name}
+        [kind,most>3&&most<92,(()=>{let d=0;const g=()=>{d++;[1].forEach(g)};try{g()}catch(e){return d>30&&e instanceof RangeError}})()].join()
+        """)? == "\"RangeError,true,true\""
+}

@@ -1,0 +1,147 @@
+namespace web
+
+test "frames: a picture of a page with frames, web fonts and document.fonts asks each realm's own faces" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, width: 400.0, height: 300.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <style>@font-face { font-family: One; src: url(https://events.test/one.woff2) } p { font-family: One }</style>
+        <p>text</p><iframe srcdoc="<style>@font-face { font-family: Two; src: url(https://events.test/two.woff2) } p { font-family: Two }</style><p>inner</p>"></iframe>
+        """, "https://events.test/")
+    let _ = p.evaluate("""
+        var w = document.querySelector('iframe').contentWindow, sets = [document.fonts, w.document.fonts];
+        for (let i = 0; i < 9; i++) new FontFace('Unused' + i, 'url(https://events.test/unused.woff2)');
+        var mine = new FontFace('Mine', 'url(https://events.test/mine.woff2)'); document.fonts.add(mine); mine.load().catch(() => {});
+        w.eval("var mine = new FontFace('Theirs', 'url(https://events.test/theirs.woff2)'); document.fonts.add(mine); mine.load().catch(() => {})")
+        """)?
+    // Between tasks the page's host has no slots at all: asking it about fonts trapped on www.python.org.
+    p.finish_for_export(deadline_in(500))
+    let _ = p.screenshot(ShotOptions {})?
+    assert p.evaluate("[document.fonts.size, w.document.fonts.size, mine.family, w.eval('mine.family')].join()")? == "\"2,2,Mine,Theirs\""
+    for doc in 0..p.host.documents() {
+        p.host.enter(doc)
+        p.finish_for_export(deadline_in(200))
+    }
+    p.host.enter(0)
+}
+
+/// Everything that keeps handles in `Host.cssom`, in one document.
+priv const EVERY_WATCHER: str = """
+    var seen = {}, note = n => seen[n] = (seen[n] || 0) + 1;
+    var box = document.querySelector('div'), sheet = new CSSStyleSheet();
+    sheet.replaceSync('.wide { width: 60px }'); document.adoptedStyleSheets = [sheet];
+    new ResizeObserver(() => note('resize')).observe(box);
+    new IntersectionObserver(() => note('intersection')).observe(box);
+    new MutationObserver(() => note('mutation')).observe(box, { attributes: true });
+    var query = matchMedia('(min-width: 1px)'); query.onchange = () => note('query');
+    box.addEventListener('animationend', () => note('animationend'));
+    box.addEventListener('transitionend', () => note('transitionend'));
+    box.animate([{ opacity: 0 }, { opacity: 1 }], 20).onfinish = () => note('finish');
+    document.fonts.ready.then(() => note('fonts'));
+    box.getBoundingClientRect(); box.className = 'wide moves';
+    """
+
+test "frames: every observer reports in its own document, pictures between included" {
+    let inner = "<style>@keyframes k { from { left: 0 } } .moves { animation: k 20ms } div { width: 20px; height: 20px; color: red; transition: color 20ms } .wide { color: blue }</style><div></div>"
+    let p = input_page("$inner<iframe srcdoc='$inner'></iframe><iframe srcdoc='$inner'></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("var w = [...document.querySelectorAll('iframe')].map(f => f.contentWindow), code = `$EVERY_WATCHER`; for (const x of w) x.eval(code); window.eval(code)")?
+    p.finish_for_export(deadline_in(500))
+    let _ = p.screenshot(ShotOptions {})?
+    p.wait(.Function("[window, ...w].every(x => ['resize', 'intersection', 'mutation', 'animationend', 'transitionend', 'finish', 'fonts'].every(n => x.seen[n]))"), 3000) catch { _ => {} }
+    assert p.evaluate("[window, ...w].map(x => Object.keys(x.seen).sort().join()).join('|')")? == "\"animationend,finish,fonts,intersection,mutation,resize,transitionend|animationend,finish,fonts,intersection,mutation,resize,transitionend|animationend,finish,fonts,intersection,mutation,resize,transitionend\""
+}
+
+test "frames: what waits in a frame without scripts doesn't keep its parent busy" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, "var x = a.animate([{ opacity: 0 }], 10); x.finish(); 1") == "1"
+    let mine = rt.host.cssom.anims[0].doc
+    run_frame(mut rt, [], 16.0)
+    run_frame(mut rt, [], 32.0)
+    assert motion_due(rt) is .None
+    rt.host.cssom.anims[0].doc = mine + 1
+    rt.host.cssom.notes.push(.Ready(0))
+    assert motion_due(rt) is .None
+}
+
+/// How long after `from` the engine's own next frame is due, 0 without one.
+priv fn next_frame(h: Host, from: u64) -> u64 {
+    for a in h.scheduler.alarms { if a.kind is .Animation && a.handle == FRAME_ONLY { return a.at - from } }
+    0
+}
+
+test "frames: after a costly frame of the engine's own the next one waits, the page's callbacks don't" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let ended = now()
+    h.scheduler.frames.insert(h.at, (ended, 2_000_000))
+    h.request_frame(0.0)
+    assert next_frame(h, ended) < 100_000_000
+    h.scheduler.alarms.clear()
+    h.scheduler.frames.insert(h.at, (ended, 40_000_000))
+    h.request_frame(0.0)
+    assert next_frame(h, ended) >= 160_000_000 && next_frame(h, ended) < 200_000_000
+    // Never longer than a quarter of a second.
+    h.scheduler.alarms.clear()
+    h.scheduler.frames.insert(h.at, (ended, 900_000_000))
+    h.request_frame(0.0)
+    assert next_frame(h, ended) >= 250_000_000 && next_frame(h, ended) < 300_000_000
+    // Another document of the page has its own.
+    h.scheduler.frames.clear()
+    h.scheduler.frames.insert(h.at + 1, (ended, 900_000_000))
+    h.scheduler.alarms.clear()
+    h.request_frame(0.0)
+    assert next_frame(h, ended) < 100_000_000
+    // `requestAnimationFrame` has an alarm of its own, for the next frame.
+    h.scheduler.alarms.clear()
+    h.scheduler.frames.insert(h.at, (ended, 40_000_000))
+    h.schedule(.Animation, 7, 0, false)
+    for a in h.scheduler.alarms { assert a.handle == 7 && a.at < ended + 100_000_000 }
+}
+
+test "frames: observing a fade doesn't keep the settle clock awake" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, """
+        var calls = 0;
+        new ResizeObserver(() => ++calls).observe(a);
+        new IntersectionObserver(() => ++calls).observe(a);
+        var fade = a.animate({opacity:[0,1]}, {duration:1000, iterations:Infinity});
+        1
+        """) == "1"
+    run_frame(mut rt, [], 16.0)
+    assert run(mut rt, "calls") == "2"
+    assert !frame_due(rt)
+    assert motion_due(rt) is .None
+    assert run(mut rt, "fade.effect.setKeyframes({width:['5px','100px']}); 1") == "1"
+    assert motion_due(rt) is .Some(_)
+}
+
+test "frames: pending playback on a null timeline has no clock to wake" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, "var x = new Animation(new KeyframeEffect(a, [], 1000), null); x.play(); x.pending") == "true"
+    run_frame(mut rt, [], 16.0)
+    assert motion_due(rt) is .None
+    assert run(mut rt, "x.timeline = document.timeline; x.pending") == "true"
+    assert motion_due(rt) is .Some(_)
+}
+
+test "frames: wait_for_data drains observer callbacks without polling a decorative animation" {
+    let p = input_page("<div id=x></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var count = 0, box = document.querySelector('#x');
+        new IntersectionObserver(() => { count++; box.textContent = 'ready' }).observe(box);
+        box.animate({ opacity:[0,1] }, { duration:5000, iterations:Infinity });
+        void 0
+        """)?
+    p.wait(.Settled, 2000)?
+    assert !p.host.unsettled
+    assert !hydration_task(p.host, now())
+    assert p.evaluate("count + box.textContent")? == "\"1ready\""
+}

@@ -1,0 +1,66 @@
+namespace app
+
+test "Chrome's command line is understood, and unknown flags are let through" {
+    let c = cdp_config(["--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--window-size=640,480", "--user-agent=X/1", "--ignore-certificate-errors", "--some-new-flag=1", "about:blank"], "")?
+    assert c.port == 0 && c.page.width == 640 && c.page.height == 480 && c.page.user_agent == "X/1" && c.page.insecure && c.first_page
+    let p = cdp_config(["--remote-debugging-pipe", "--no-startup-window"], "")?
+    assert p.pipe && !p.first_page
+    assert cdp_config(["serve", "--cdp", "--port", "9333"], "")?.port == 9333
+    // Chrome's flags start one browser, which speaks BiDi as well. A pipe is for DevTools only.
+    assert c.bidi && !p.bidi && !cdp_config(["serve", "--cdp", "--port", "9333"], "")?.bidi
+    assert (try cdp_config(["--remote-debugging-port=70000"], "")).is_err()
+    assert (try cdp_config(["--remote-debugging-address=0.0.0.0"], "")).is_err()
+    let far = cdp_config(["serve", "--cdp", "--host", "0.0.0.0", "--token", "s3cret"], "")?
+    assert far.host == "0.0.0.0" && far.token == "s3cret" && far.private_clients && !far.page.files && !far.page.private_networks
+    assert cdp_config(["serve", "--cdp", "--host=::1"], "")?.host == "::1" && !cdp_config(["serve", "--cdp", "--shared"], "")?.private_clients
+    assert cdp_config(["serve", "--cdp"], "from-env")?.token == "from-env" && (try cdp_config(["serve", "--cdp", "--prot=1"], "")).is_err()
+    assert wants_cdp(["serve", "--cdp"]) && wants_cdp(["--remote-debugging-pipe"]) && !wants_cdp(["serve"]) && !wants_cdp(["screenshot", "http://x/"])
+}
+
+test "frames between the processes survive arriving in pieces" {
+    let all = std.bytes.Bytes.new()
+    push_frame(mut all, FRAME_CDP, 77_000, "{\"id\":1}")
+    push_frame(mut all, FRAME_CTL, 0, "")
+    let rx = std.bytes.Bytes.new()
+    let got: Vec<str> = []
+    for i in 0..all.len() {
+        rx.push_bytes(all.view_range(i, i + 1))
+        if take_frame(mut rx) is .Some(f) { got.push("${f.kind.to_u32()} ${f.session} ${std.text.from_utf8_lossy(f.body)}") }
+    }
+    assert got == ["1 77000 {\"id\":1}", "2 0 "] && rx.len() == 0
+}
+
+test "interception patterns match as Chrome's do" {
+    assert glob("*", "http://a/") && glob("*.png", "http://a/b.png") && !glob("*.png", "http://a/b.png?x")
+    assert glob("http://a/?.js", "http://a/x.js") && !glob("http://a/?.js", "http://a/xy.js")
+    assert glob("*a*b*c", "xxaxxbxxc") && !glob("*a*b*c", "xxaxxbxx") && glob("a\\*b", "a*b") && !glob("a\\*b", "axb")
+    assert glob("", "") && !glob("", "a") && glob("**", "")
+}
+
+test "cookies keep their meaning through DevTools JSON" {
+    let c = cookie_of(std.json.Value.parse("{\"name\":\"a\",\"value\":\"1\",\"url\":\"https://shop.test/cart/x\"}")?)?
+    assert c.domain == "shop.test" && c.host_only && c.secure && c.path == "/cart"
+    let d = cookie_of(std.json.Value.parse("{\"name\":\"b\",\"value\":\"2\",\"domain\":\".shop.test\",\"path\":\"/\",\"expires\":2000000000,\"httpOnly\":true,\"sameSite\":\"Lax\"}")?)?
+    let back = cookie_of(std.json.Value.parse(cookie_json(d))?)?
+    assert !back.host_only && back.domain == "shop.test" && back.http_only && back.same_site == "Lax" && back.expires == .Some(2_000_000_000)
+    assert cookie_applies(d, "http://www.shop.test/any") && !cookie_applies(c, "https://www.shop.test/cart") && !cookie_applies(c, "https://shop.test/cartoon")
+    assert cookie_applies(c, "https://shop.test/cart/y") && !cookie_applies(c, "http://shop.test/cart/y")
+    let all: Vec<net.Cookie> = [c.clone(), d.clone()]
+    put_cookie(mut all, net.Cookie { expires: .Some(1), ..d.clone() }, 100)
+    assert all.len() == 1 && all[0].name == "a"
+    assert (try cookie_of(std.json.Value.parse("{\"name\":\"a\",\"value\":\"1\"}")?)).is_err()
+}
+
+test "stack lines become call frames" {
+    assert call_frame("    at f (http://a/x.js:3:7)") == "{\"functionName\":\"f\",\"scriptId\":\"0\",\"url\":\"http://a/x.js\",\"lineNumber\":2,\"columnNumber\":6}"
+    assert call_frame("    at http://a:80/x.js:12:1") == "{\"functionName\":\"\",\"scriptId\":\"0\",\"url\":\"http://a:80/x.js\",\"lineNumber\":11,\"columnNumber\":0}"
+    assert call_frame("Error: no") == "" && call_frames("Error: at last\n    at g (y.js:1:1)").contains("\"g\"")
+}
+
+test "numbers for JSON" {
+    assert num(1.0) == "1" && num(-3.0) == "-3" && num(1.5) == "1.5" && num(0.0 / 0.0) == "0"
+}
+
+test "tokens in a query and the address a client used" {
+    assert query_token("a=1&token=x%2By") == "x+y" && query_token("") == "" && query_token("tokenx=1") == ""
+}

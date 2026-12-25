@@ -1,0 +1,68 @@
+namespace net
+
+priv fn test_dns(conf: str, hosts: str) -> Dns {
+    let d = Dns { hosts: Map.new(), cache: std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])) }
+    dns_read_conf(mut d, conf)
+    dns_read_hosts(mut d, hosts)
+    d
+}
+
+test "resolv.conf, hosts and names known without asking" {
+    let d = test_dns("# x\nnameserver 10.0.0.2\nnameserver fe80::1%eth0\nsearch corp.example lan\noptions ndots:2 edns0\n", "127.0.0.1 localhost\n10.1.1.1  Box.lan box # me\n::5 box\n")
+    assert d.servers.len() == 2
+    assert d.search == ["corp.example", "lan"]
+    assert d.ndots == 2
+    assert d.answer("box", 0) is .Known(v) && v.len() == 2
+    assert d.answer("box.lan", 0) is .Known(_)
+    assert d.answer("a.localhost", 0) is .Known(_)
+    assert d.answer("1.2.3.4", 0) is .Known(_)
+    assert d.answer("example.com", 0) is .Ask
+    let l = Lookup.new(d, "a.b", 0, [1, 2])
+    assert l.names == ["a.b", "a.b.lan", "a.b.corp.example"]
+}
+
+test "an answer with a compressed name and a CNAME" {
+    let d = test_dns("", "")
+    let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
+    let .Some((_, a, _b)) = l.ask(d, 0) else { fail std.NotFound {} }
+    let m = a.clone()
+    m[2] = 0x81
+    m[3] = 0x80
+    m[7] = 2
+    m[11] = 0
+    m.truncate(m.len() - 11)
+    m.push_bytes(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x02\xc0\x0c")
+    m.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    assert l.take(m, 0) is .Waiting
+    assert l.addrs().len() == 1
+    assert l.ttl() == 60
+    m[1] = 0x35
+    assert l.take(m, 0) is .Done
+    // Anything cut short is taken without a trap.
+    for n in 0..m.len() {
+        l.got = [false, false]
+        let _ = l.take(m.view_of()[0..n], 0)
+    }
+}
+
+test "literal addresses need no files, first DNS connection reads resolver state once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.write_text("/etc/hosts", "10.1.2.3 site.test\n")?
+        let d = blank_dns(std.crypto.SipKey.from_bytes([0; 16]))
+        assert d.servers.is_empty() && d.answer("127.0.0.1",0) is .Known(_)
+        d.prepare()
+        assert d.answer("site.test",0) is .Known(_)
+        std.sys.write_text("/etc/hosts", "")?
+        d.prepare()
+        assert d.answer("site.test",0) is .Known(_)
+    }
+}
+
+test "host rules send names elsewhere, the first that fits, and leave out what they exclude" {
+    let rules = "MAP *.test 127.0.0.1, MAP a.example other.example:8080,MAP six.example [::1]:99, EXCLUDE no.test"
+    assert mapped_host(rules, "Deep.One.test") == .Some(("127.0.0.1", 0))
+    assert mapped_host(rules, "a.example") == .Some(("other.example", 8080))
+    assert mapped_host(rules, "six.example") == .Some(("[::1]", 99))
+    assert mapped_host(rules, "no.test") is .None && mapped_host(rules, "b.example") is .None
+}

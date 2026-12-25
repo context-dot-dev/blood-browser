@@ -1,0 +1,35 @@
+#!/bin/sh
+# Makes the files of a release from built programs:
+#   packaging/release.sh OUT_DIR linux-x64=PROGRAM [linux-arm64=PROGRAM] [macos-arm64=PROGRAM]
+#   packaging/release.sh PROGRAM OUT_DIR                        (Linux x86-64 only, as before)
+# Then, by hand:  gh release create vX.Y.Z OUT_DIR/*
+set -eu
+usage() { sed -n '2,5p' "$0" >&2; exit 2; }
+test $# -ge 2 || usage
+case $1 in
+    *=*) usage ;;
+esac
+case $2 in
+    *=*) out=$1; shift ;;
+    *) test $# -eq 2 || usage; out=$2; set -- "linux-x64=$1" ;;
+esac
+here=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$out"
+names=
+for pair; do
+    system=${pair%%=*} program=${pair#*=}
+    case $system in linux-x64|linux-arm64|macos-arm64) ;; *) echo "unknown system $system" >&2; exit 2 ;; esac
+    gzip -9nc "$program" >"$out/blood-browser-$system.gz"
+    names="$names blood-browser-$system.gz"
+done
+{
+    cat "$here/LICENSE" "$here/THIRD-PARTY.md"
+    for file in UNICODE-LICENSE.txt pkg/fonts/OFL.txt pkg/avif/NOTICE pkg/webcrypto/LICENSE packaging/blood-notices.md; do
+        printf '\n\n======== %s ========\n\n' "$file"
+        cat "$here/$file"
+    done
+} >"$out/NOTICES.txt"
+cp "$here/install.sh" "$out/install.sh"
+if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi
+# shellcheck disable=SC2086
+(cd "$out" && $sum $names NOTICES.txt install.sh >SHA256SUMS && cat SHA256SUMS)

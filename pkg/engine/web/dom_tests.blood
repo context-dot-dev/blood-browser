@@ -1,0 +1,161 @@
+namespace web
+
+/// `J(a, b)` joins its arguments with commas.
+priv const HELPERS: str = "function J(...a) { let s = ''; for (let i = 0; i < a.length; i++) s += (i ? ',' : '') + (a[i] === null || a[i] === undefined ? '' : a[i]); return s }"
+
+/// Run `source` in a page whose document is `<body>` with `markup` in it, and give the result as text.
+/// Exceptions give their message.
+priv fn in_page(markup: str, source: str) -> str fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc = html.parse_text("<!DOCTYPE html><html><head></head><body>$markup</body></html>", html.Options {})
+    rt.host.doc.url = "https://example.test/dir/page"
+    install_bindings(mut rt, false)
+    let doc = wrap_node(mut rt, dom.PAGE)
+    let k = rt.key("doc")
+    rt.define(rt.global(), k, doc)
+    rt.set_deadline(std.perf.now_ns() + 5_000_000_000)
+    try {
+        let _ = rt.eval_script(HELPERS, "helpers.js")?
+        let v = rt.eval_script(source, "test.js")?
+        let result = rt.root(v)
+        defer rt.unroot(result)
+        rt.run_jobs()?
+        let g = rt.global()
+        let out = rt.get_str(g, "out")?
+        rt.to_text(if out.is_undefined() { v } else { out })?
+    } catch { js.Throw { v } => rt.format_uncaught(v) }
+}
+
+priv fn verify_page(markup: str, source: str, expected: str) fails { std.sys.IoError } {
+    let got = in_page(markup, source)?
+    if got != expected { let _ = dbg("$source\n   got $got") }
+    assert got == expected
+}
+
+test "DOM: create, append, move and remove" {
+    verify_page("", "let u = doc.createElement('UL'); for (let i = 0; i < 3; i++) { let l = doc.createElement('li'); l.textContent = 'n' + i; u.appendChild(l) } doc.body.appendChild(u); u.insertBefore(u.lastChild, u.firstChild); u.outerHTML", "<ul><li>n2</li><li>n0</li><li>n1</li></ul>")?
+    verify_page("<p id=a>x</p>", "let p = doc.getElementById('a'); p.remove(); p.parentNode === null && doc.getElementById('a') === null", "true")?
+    verify_page("<p id=a></p>", "let e; try { let p = doc.getElementById('a'); p.appendChild(doc.body) } catch (x) { e = x.name + x.code } e", "HierarchyRequestError3")?
+    verify_page("<b></b><i></i>", "doc.body.replaceChild(doc.createTextNode('t'), doc.body.firstChild); doc.body.append('u', doc.createElement('q')); doc.body.innerHTML", "t<i></i>u<q></q>")?
+}
+
+test "DOM: attributes, classList and nodes of attributes" {
+    verify_page("<p></p>", "let p = doc.body.firstChild; p.setAttribute('Data-X', 1); p.className = 'a b'; p.classList.add('c', 'a'); p.classList.toggle('b'); p.id = 'z'; p.outerHTML + p.getAttribute('data-x')", "<p data-x=\"1\" class=\"a c\" id=\"z\"></p>1")?
+    verify_page("<p title=t></p>", "let p = doc.body.firstChild; let a = p.getAttributeNode('title'); a.value = 'u'; let same = a === p.attributes[0] && a === p.attributes.title; p.removeAttribute('title'); J(same, a.value, a.ownerElement, p.attributes.length)", "true,u,,0")?
+    verify_page("", "let e = doc.createElementNS('urn:x', 'p:q'); e.setAttributeNS('urn:y', 'r:s', 'v'); J(e.namespaceURI, e.prefix, e.localName, e.tagName, e.getAttributeNS('urn:y', 's'), e.getAttribute('r:s'), e.attributes[0].namespaceURI)", "urn:x,p,q,p:q,v,v,urn:y")?
+}
+
+test "DOM: queries" {
+    let m = "<div id=a class='x y'><p class=x><b id=c>1</b></p><p>2</p></div>"
+    verify_page(m, "J(doc.querySelector('#c').textContent, doc.querySelectorAll('.x').length, doc.querySelector('div > p + p').textContent, doc.getElementById('c').closest('.y').id, doc.querySelector('p').matches('div p'))", "1,2,2,a,true")?
+    verify_page(m, "let l = doc.getElementsByTagName('p'); let n = l.length; doc.getElementById('a').appendChild(doc.createElement('p')); n + ',' + l.length + ',' + doc.getElementsByClassName('y x').length + ',' + doc.getElementsByClassName('x')[1].tagName", "2,3,1,P")?
+    verify_page("", "let e; try { doc.querySelector('p[') } catch (x) { e = x.name } e", "SyntaxError")?
+}
+
+test "DOM: markup" {
+    verify_page("<div></div>", "let d = doc.body.firstChild; d.innerHTML = '<p>a<b>b</b>'; d.insertAdjacentHTML('beforeend', '<i>c</i>'); d.firstChild.outerHTML = 'q'; d.innerHTML + d.childNodes.length", "q<i>c</i>2")?
+    verify_page("", "let d = new DOMParser().parseFromString('<title> A  b </title><p>x', 'text/html'); J(d.title, d.body.innerHTML, d.contentType, d.body.ownerDocument === d, doc.body.appendChild(d.body.firstChild).ownerDocument === doc)", "A b,<p>x</p>,text/html,true,true")?
+    verify_page("", "let d = new DOMParser().parseFromString('<a xmlns=\"urn:x\"><B c=\"d\"/></a>', 'text/xml'); d.documentElement.firstChild.tagName + new XMLSerializer().serializeToString(d)", "B<a xmlns=\"urn:x\"><B c=\"d\"/></a>")?
+    verify_page("<template><p>x</p></template>", "let t = doc.body.firstChild; let c = t.content.cloneNode(true); c.firstChild.textContent = 'y'; doc.body.appendChild(c); doc.body.innerHTML", "<template><p>x</p></template><p>y</p>")?
+}
+
+test "DOM: mutation observers" {
+    verify_page("<p></p>", "var out = ''; let p = doc.body.firstChild; let o = new MutationObserver((l, me) => { out += l.length + ':'; for (let i = 0; i < l.length; i++) { let r = l[i]; out += J(r.type, r.attributeName, r.oldValue, r.addedNodes.length, r.removedNodes.length) + ' ' } out += me === o }); o.observe(doc.body, {childList: true, subtree: true, attributeOldValue: true, characterData: true}); p.id = 'a'; p.id = 'b'; p.append('t'); p.firstChild.data = 'u'; p.remove()", "5:attributes,id,,0,0 attributes,id,a,0,0 childList,,,1,0 characterData,,,0,0 childList,,,0,1 true")?
+}
+
+test "DOM: text in UTF-16 units" {
+    verify_page("", "let t = doc.createTextNode('a\u{1F600}bc'); t.deleteData(3, 1); t.insertData(1, 'x'); t.length + t.data + t.substringData(4, 9)", "5ax\u{1F600}cc")?
+    verify_page("<p>abc</p>", "let t = doc.querySelector('p').firstChild; let r = t.splitText(1); doc.querySelector('p').normalize(); t.data + r.data + doc.querySelector('p').childNodes.length", "abcbc1")?
+}
+
+test "DOM: ranges" {
+    let m = "<p>one<b>two</b></p><p>three</p>"
+    verify_page(m, "let r = doc.createRange(); let [p, q] = doc.querySelectorAll('p'); r.setStart(p.firstChild, 1); r.setEnd(q.firstChild, 2); let t = r.toString(); let f = r.cloneContents(); let d = doc.createElement('div'); d.appendChild(f); let c = d.innerHTML; r.deleteContents(); J(t, c, doc.body.innerHTML, r.startContainer.tagName, r.startOffset, r.collapsed)", "netwoth,<p>ne<b>two</b></p><p>th</p>,<p>o</p><p>ree</p>,BODY,1,true")?
+    verify_page(m, "let r = doc.createRange(); let t = doc.querySelector('p').firstChild; r.setStart(t, 1); r.setEnd(t, 2); r.surroundContents(doc.createElement('i')); doc.querySelector('p').innerHTML + r.startOffset", "o<i>n</i>e<b>two</b>1")?
+    verify_page(m, "let r = doc.createRange(); r.selectNodeContents(doc.body); doc.body.firstChild.remove(); let a = r.endOffset; doc.body.insertBefore(doc.createElement('u'), doc.body.firstChild); a + ',' + r.endOffset", "1,2")?
+}
+
+test "DOM: iterators and walkers" {
+    let m = "<div><p>a</p><!--c--><p>b</p></div>"
+    verify_page(m, "let w = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT, n => n.tagName === 'DIV' ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT); let s = ''; while (w.nextNode()) s += w.currentNode.textContent; s + w.previousSibling().textContent", "aba")?
+    verify_page(m, "let i = doc.createNodeIterator(doc.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT, null); let s = ''; let n; while (n = i.nextNode()) s += n.data; doc.querySelector('div').remove(); J(s, i.referenceNode.tagName, i.pointerBeforeReferenceNode)", "acb,BODY,false")?
+}
+
+test "DOM: selection" {
+    verify_page("<p>hello</p>", "let s = getSelection(); let t = doc.querySelector('p').firstChild; s.setBaseAndExtent(t, 4, t, 1); J(s.toString(), s.direction, s.anchorOffset, s.type, s.rangeCount, s.getRangeAt(0).startOffset)", "ell,backward,4,Range,1,1")?
+}
+
+test "DOM: custom elements" {
+    let c = "var log = []; class A extends HTMLElement { static get observedAttributes() { return ['x'] } constructor() { super(); log.push('new') } connectedCallback() { log.push('in') } disconnectedCallback() { log.push('out') } attributeChangedCallback(n, a, b) { log.push(n + a + b) } }; "
+    verify_page("<a-a x=1></a-a>", "$c customElements.define('a-a', A); let e = doc.body.firstChild; e.setAttribute('x', 2); e.remove(); J(log.join(' '), e instanceof A)", "new xnull1 in x12 out,true")?
+    verify_page("", "$c customElements.define('a-a', A); let e = doc.createElement('a-a'); log.push('made'); doc.body.appendChild(e); doc.body.innerHTML = '<a-a></a-a>'; J(log.join(' '), new A().localName, customElements.get('a-a') === A)", "new made in out new in,a-a,true")?
+    verify_page("", "class B extends HTMLButtonElement {}; customElements.define('b-b', B, {extends: 'button'}); let e = doc.createElement('button', {is: 'b-b'}); doc.body.innerHTML = '<button is=b-b></button>'; J(e instanceof B, doc.body.firstChild instanceof B)", "true,true")?
+    verify_page("", "var out; customElements.whenDefined('q-q').then(c => out = c === Q); class Q extends HTMLElement {}; customElements.define('q-q', Q)", "true")?
+}
+
+test "DOM: shadow roots and slots" {
+    verify_page("<div><b slot=x>1</b><i>2</i></div>", "var out = ''; let h = doc.body.firstChild; let s = h.attachShadow({mode: 'open'}); s.innerHTML = '<slot name=x></slot><slot></slot>'; let [a, b] = s.querySelectorAll('slot'); out += J(a.assignedNodes()[0].tagName, b.assignedNodes()[0].tagName, h.firstChild.assignedSlot === a, h.shadowRoot === s, s.host === h, h.getRootNode() === doc, a.getRootNode() === s); s.addEventListener('slotchange', e => out += ' ' + (e.target === a ? 'a' : 'b')); h.firstChild.remove()", "B,I,true,true,true,true,true a b")?
+    verify_page("<div></div>", "let h = doc.body.firstChild; h.attachShadow({mode: 'closed'}); let e; try { h.attachShadow({mode: 'open'}) } catch (x) { e = x.name } J(h.shadowRoot, e)", ",NotSupportedError")?
+}
+
+test "DOM: getters that keep their object, through collections" {
+    // Enough members to grow the list they are kept in, then garbage to reuse what lies after it.
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let n = rt.host.doc.create_element("div")
+    let o = wrap_node(mut rt, n)
+    let _ = rt.root(o)
+    let names = ["classList", "childNodes", "attributes", "children", "dataset"]
+    let first: Vec<js.Value> = []
+    for name in names { first.push(rt.get_str(o, name)?) }
+    for i in 0..2000u64 { let _ = rt.new_array([js.Value.uint(i), js.Value.uint(i)]) }
+    rt.collect()
+    for i in 0..names.len() {
+        assert first[i].is_object() && rt.get_str(o, names[i])? == first[i]
+    }
+}
+
+test "DOM: innerText follows the layout, not the source" {
+    let m = "<div id=a>  one\n <b>two</b><p>three</p><p>four</p><span style='display:none'>no</span>five<br>six <i style='text-transform:uppercase'>up</i></div><table id=t><tr><td>1<td>2<tr><td>3<td>4</table>"
+    verify_page(m, "doc.getElementById('a').innerText.replace(/\\n/g, '|')", "one two||three||four||five|six UP")?
+    verify_page(m, "doc.getElementById('t').innerText.replace(/\\n/g, '|').replace(/\\t/g, '>')", "1>2|3>4")?
+    verify_page("<p></p>", "let p = doc.querySelector('p'); p.innerText = 'a\\nb'; p.innerHTML", "a<br>b")?
+}
+
+test "DOM: focus, states and page facts" {
+    verify_page("<input id=i>", "let i = doc.getElementById('i'); let a = doc.activeElement.tagName; i.focus(); J(a, doc.activeElement === i, doc.visibilityState, doc.hidden, doc.hasFocus())", "BODY,true,visible,false,true")?
+    verify_page("", "class S extends HTMLElement { constructor() { super(); this.i = this.attachInternals() } }; customElements.define('s-s', S); let s = doc.createElement('s-s').i.states; s.add('on').add('on'); J(s.size, s.has('on'), [...s].length, s.delete('on'), s.size)", "1,true,1,true,0")?
+}
+
+test "DOM: XML serialization keeps, drops and makes up prefixes" {
+    let p = "const S=x=>new XMLSerializer().serializeToString(x), P=s=>new DOMParser().parseFromString(s,'text/xml');"
+    verify_page("", "$p S(P('<r xmlns:a=\"u\" xmlns=\"d\"><a:b a:c=\"1\"/><e/></r>'))", "<r xmlns:a=\"u\" xmlns=\"d\"><a:b a:c=\"1\"/><e/></r>")?
+    verify_page("", "$p let d=P('<r xmlns:xx=\"uri\"/>').documentElement; d.setAttributeNS('uri','name','v'); d.setAttributeNS('u2','p:n','w'); S(d)", "<r xmlns:xx=\"uri\" xx:name=\"v\" xmlns:ns1=\"u2\" ns1:n=\"w\"/>")?
+    verify_page("<p>a<br>&lt;</p><i></i>", "$p S(doc.querySelector('p')) + S(doc.querySelector('i'))", "<p xmlns=\"http://www.w3.org/1999/xhtml\">a<br />&lt;</p><i xmlns=\"http://www.w3.org/1999/xhtml\"></i>")?
+}
+
+test "DOM: form-associated elements hear of their form and of being disabled" {
+    verify_page("<form id=f><fieldset><x-f></x-f></fieldset></form>", "var out=''; class F extends HTMLElement { static formAssociated = true; formAssociatedCallback(f) { out += (f ? f.id : '-') + ' ' } formDisabledCallback(d) { out += d + ' ' } }; customElements.define('x-f', F); let f = doc.querySelector('fieldset'); f.disabled = true; f.disabled = false; out += doc.forms[0].elements.length + ' '; doc.querySelector('x-f').remove()", "f true false 2 - ")?
+}
+
+test "innerText respects skipped boxes, closed disclosures and visible descendants" {
+    let src = "<main id=m>a<div style='content-visibility:hidden'>x<span id=t>kid</span></div>b<details>under<span>kid</span><summary>top</summary><summary>again</summary></details>c<div style='visibility:hidden'>h<br><span style='visibility:visible'>end</span></div>d</main>"
+    verify_page(src, "doc.getElementById('m').innerText.replace(/\\n/g, '|')", "ab|top|cendd")?
+    verify_page(src, "doc.getElementById('t').innerText", "")?
+    verify_page("<section style='display:none'><div id=t>in<br>line</div></section>", "doc.getElementById('t').innerText", "inline")?
+}
+
+test "DOM: markup of a customized built-in names it, so that polyfills stay away" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<ul id=u></ul>")
+    let v = rt.eval_script("""
+        class L extends HTMLLIElement {}; customElements.define('x-li', L, { extends: 'li' });
+        const own = document.createElement('li', { is: 'x-li' }); u.append(new L, document.createElement('li'));
+        const set = new L; set.setAttribute('is', 'other');
+        [own.outerHTML, own.hasAttribute('is'), u.innerHTML, set.outerHTML, new L().cloneNode().outerHTML, new XMLSerializer().serializeToString(new L).includes('is=')].join('|')
+        """, "t.js")?
+    assert rt.to_utf8(v) == "<li is=\"x-li\"></li>|false|<li is=\"x-li\"></li><li></li>|<li is=\"other\"></li>|<li is=\"x-li\"></li>|false"
+}

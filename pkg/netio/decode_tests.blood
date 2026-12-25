@@ -1,0 +1,70 @@
+namespace net
+
+priv fn run_decoding(header: str, bytes: [u8], limit: u64, step: u64) -> str fails { DecodeError } {
+    let .Some(d) = Decoding.from_header(header, limit) else { return "none" }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min(at + step, bytes.len())
+        d.feed(bytes[at..to], mut out)?
+        at = to
+    }
+    d.finish(mut out)?
+    out.to_str() ?? "?"
+}
+
+test "gzip in pieces, deflate with and without its wrapper" {
+    let text = "hello hello hello hello hello"
+    let gz = std.compress.gzip.compress(text)
+    for step in 1..gz.len() + 1 { assert run_decoding("gzip", gz, 1000, step)? == text }
+    assert run_decoding("deflate", std.compress.deflate.deflate_zlib(text), 1000, 5)? == text
+    assert run_decoding("deflate", std.compress.deflate.deflate(text), 1000, 5)? == text
+    assert run_decoding("zstd", std.compress.zstd.compress(text), 1000, 5)? == text
+    assert run_decoding("deflate, gzip", std.compress.gzip.compress(std.compress.deflate.deflate_zlib(text)), 1000, 5)? == text
+    assert run_decoding("banana", gz, 1000, 5)? == "none"
+}
+
+test "junk after a gzip stream is ignored and a cut one shows what it has" {
+    let gz = std.compress.gzip.compress("hello")
+    gz.push_str("trailing junk")
+    assert run_decoding("gzip", gz, 1000, 100)? == "hello"
+    let cut = std.compress.gzip.compress("hello world")
+    cut.truncate(cut.len() - 6)
+    assert run_decoding("gzip", cut, 1000, 100)? == "hello world"
+}
+
+test "a gzip stream with the wrong checksum is taken" {
+    let gz = std.compress.gzip.compress("hello world")
+    gz[gz.len() - 8] ^= 1
+    for step in [1u64, 100u64] { assert run_decoding("gzip", gz, 1000, step)? == "hello world" }
+}
+
+test "a bomb stops at the limit" {
+    let big: Vec<u8> = Vec.filled<u8>(1_000_000, 0)
+    let gz = std.compress.gzip.compress(big)
+    let r = try run_decoding("gzip", gz, 10_000, 100)
+    assert r is .Err(.TooLarge)
+    let z = std.compress.zstd.compress(big)
+    let r2 = try run_decoding("zstd", z, 10_000, 100)
+    assert r2 is .Err(.TooLarge)
+}
+
+test "garbage is an error" {
+    let r = try run_decoding("gzip", "this is not gzip at all", 1000, 100)
+    assert r is .Err(.Corrupt)
+    let r2 = try run_decoding("br", b"\xff\xff this is not brotli", 1000, 100)
+    assert r2 is .Err(.Corrupt)
+}
+
+test "gzip deferred overflow at end of a single input packet" {
+    let gz = std.compress.gzip.compress(Vec.filled<u8>(32768, 'x'))
+    let r = try run_decoding("gzip", gz, 1024, gz.len())
+    assert r is .Err(.TooLarge)
+}
+
+test "a zlib checksum failure is not a request for raw DEFLATE" {
+    let bad = std.compress.deflate.deflate_zlib("corrupt trailer")
+    let last = bad.len() - 1
+    bad[last] ^= 1
+    assert (try run_decoding("deflate", bad, 1024, 3)) is .Err(.Corrupt)
+}

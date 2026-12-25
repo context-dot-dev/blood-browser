@@ -1,0 +1,125 @@
+namespace js
+
+/// Cache next once, as required even if someone changes it during iteration.
+@derive(Copy)
+pub struct Iter { pub object: Value, pub next: Value }
+
+pub fn Runtime.iterate(mut rt: Runtime, v: Value) -> Iter fails { Throw } {
+    let f = rt.get_method(v, js.sym.AT_ITERATOR)?
+    if f.is_undefined() { fail rt.type_error("Value is not iterable") }
+    let object = rt.call(f, v, [])?
+    if !object.is_object() { fail rt.type_error("Iterator is not an object") }
+    Iter { object, next: rt.get(object, js.sym.NEXT)? }
+}
+
+pub fn Runtime.step(mut rt: Runtime, it: Iter) -> Option<Value> fails { Throw } {
+    let o = rt.call(it.next, it.object, [])?
+    if !o.is_object() { fail rt.type_error("Iterator result is not an object") }
+    let done = rt.get(o, js.sym.DONE)?
+    if rt.truthy(done) { return .None }
+    .Some(rt.get(o, js.sym.VALUE)?)
+}
+
+pub fn Runtime.close_iter(mut rt: Runtime, it: Iter) fails { Throw } {
+    let f = rt.get_method(it.object, js.sym.RETURN)?
+    if f.is_undefined() { return }
+    let result = rt.call(f, it.object, [])?
+    if !result.is_object() { fail rt.type_error("Iterator return must produce an object") }
+}
+
+pub fn Runtime.iterate_to_vec(mut rt: Runtime, v: Value) -> Vec<Value> fails { Throw } {
+    let it = rt.iterate(v)?
+    let items: Vec<Value> = []
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    while rt.step(it)? is .Some(x) {
+        if items.len() >= rt.max_stack {
+            let _ = try rt.close_iter(it)
+            fail rt.range_error("Too many iterator results")
+        }
+        items.push(x)
+    }
+    move items
+}
+
+pub fn Runtime.iter_result(mut rt: Runtime, v: Value, done: bool) -> Value {
+    let o = rt.new_object()
+    rt.define(o, js.sym.VALUE, v)
+    rt.define(o, js.sym.DONE, Value.bool(done))
+    o
+}
+
+priv fn install_iterators(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: iterator_dispatch })
+    let iterator = rt.proto(P_ITERATOR)
+    rt.install(iterator, m, [Def { name: "@@iterator", id: 0 }])
+    let array = rt.proto(P_ARRAY)
+    rt.install(array, m, [Def { name: "keys", id: 1 }, Def { name: "entries", id: 2 }])
+    let values = rt.new_native(m, 3, "values", 0)
+    rt.set_intrinsic(F_ARRAY_VALUES, values)
+    let key = rt.key("values")
+    rt.define_flags(array, key, values, HIDDEN)
+    rt.define_flags(array, js.sym.AT_ITERATOR, values, HIDDEN)
+    let ap = rt.proto(P_ARRAY_ITERATOR)
+    rt.set_tag(ap, "Array Iterator")
+    let next = rt.new_native(m, 4, "next", 0)
+    rt.define_flags(ap, js.sym.NEXT, next, HIDDEN)
+    rt.set_intrinsic(F_ARRAY_ITERATOR_NEXT, next)
+    let sp = rt.proto(P_STRING_ITERATOR)
+    rt.set_tag(sp, "String Iterator")
+    rt.install(sp, m, [Def { name: "next", id: 6 }])
+    rt.install(rt.proto(P_STRING), m, [Def { name: "@@iterator", id: 5 }])
+}
+
+priv fn iterator_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let this = rt.this(Args { base, argc })
+    let result = iterator_call(mut rt, id, this) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = result
+    true
+}
+
+priv fn iterator_call(mut rt: Runtime, id: u32, this: Value) -> Value fails { Throw } {
+    if id == 0 { return this }
+    if id <= 3 {
+        let o = rt.to_object(this)?
+        return rt.new_state_object(rt.proto(P_ARRAY_ITERATOR), STATE_ARRAY_ITERATOR, [o, Value.int(0), Value.raw(id.to_u64())])
+    }
+    if id == 5 {
+        if this.is_nullish() { fail rt.type_error("String iterator needs a receiver") }
+        let s = rt.to_string(this)?
+        return rt.new_state_object(rt.proto(P_STRING_ITERATOR), STATE_STRING_ITERATOR, [s, Value.int(0)])
+    }
+    let kind = if id == 4 { STATE_ARRAY_ITERATOR } else { STATE_STRING_ITERATOR }
+    if !rt.is_state(this, kind) { fail rt.type_error("Invalid iterator receiver") }
+    let o = rt.hidden(this, 1)
+    if o.is_undefined() { return rt.iter_result(UNDEFINED, true) }
+    let index = rt.hidden(this, 2)
+    let i = index.as_num().to_u64()
+    let len = if id != 4 { rt.str_len(o).to_u64() } else if rt.class_of(o) == CLASS_TYPED_ARRAY {
+        if view_span(rt, o).is_none() { fail rt.type_error("Invalid typed array iterator") }
+        typed_length(rt, o)
+    } else { rt.length_of(o)? }
+    if i >= len {
+        rt.set_hidden(this, 1, UNDEFINED)
+        return rt.iter_result(UNDEFINED, true)
+    }
+    if id == 6 {
+        let c = rt.chars(o)
+        let j = i.to_u32() + 1
+        let first = rt.unit(c, j - 1)
+        if first >= 0xD800 && first < 0xDC00 && j < c.len {
+            let second = rt.unit(c, j)
+            if second >= 0xDC00 && second < 0xE000 { j += 1 }
+        }
+        rt.set_hidden(this, 2, Value.uint(j.to_u64()))
+        let s = rt.substring(o, i.to_u32(), j)
+        return rt.iter_result(s, false)
+    }
+    rt.set_hidden(this, 2, Value.uint(i + 1))
+    let mode = rt.hidden(this, 3).bits
+    if mode == 1 { return rt.iter_result(index, false) }
+    let k = rt.key_at(i)
+    let v = rt.get(o, k)?
+    if mode == 2 { v = rt.new_array([index, v]) }
+    rt.iter_result(v, false)
+}

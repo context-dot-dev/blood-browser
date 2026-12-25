@@ -1,0 +1,107 @@
+/// The `Tracing` domain: what happened to a page, in the Trace Event Format that `chrome://tracing`,
+/// Perfetto and DevTools read. It holds requests, navigations, load states, console calls and errors as
+/// they happened, how long styles, layout, paint and scripts took in all, and pictures when asked for.
+/// Chrome's traces have far more in them; nothing here is made up to fill the gap.
+namespace app
+
+priv struct Trace {
+    on: bool = false
+    session: u32 = 0
+    stream: bool = false
+    pictures: bool = false
+    /// Event objects, comma-separated.
+    events: std.bytes.Bytes
+    from: u64 = 0
+    /// Time the page had spent on each kind of work when the trace began, in microseconds.
+    before: Map<str, u64>
+}
+
+priv const TRACE_CATEGORIES: [str; 5] = ["devtools.timeline", "blink.user_timing", "loading", "v8.console", "disabled-by-default-devtools.screenshot"]
+/// A trace that nobody stops must not fill memory.
+priv const TRACE_LIMIT: u64 = 268_435_456
+
+priv fn trace_event(mut t: Trace, name: str, cat: str, phase: str, args: str) {
+    if t.events.len() > TRACE_LIMIT { return }
+    if t.events.len() > 0 { t.events.push_str(",\n") }
+    t.events.push_str("{\"name\":\"$name\",\"cat\":\"$cat\",\"ph\":\"$phase\",\"ts\":${std.perf.now_ns() / 1000},\"pid\":1,\"tid\":1,")
+    if phase == "I" { t.events.push_str("\"s\":\"t\",") }
+    if phase == "O" { t.events.push_str("\"id\":\"0x1\",") }
+    t.events.push_str("\"args\":$args}")
+}
+
+/// Note a protocol event that a timeline shows. `params` is what clients get.
+priv fn trace_note(mut t: Trace, method: str, params: str) {
+    let name = match method {
+        "Network.requestWillBeSent" => "ResourceSendRequest", "Network.responseReceived" => "ResourceReceiveResponse"
+        "Network.loadingFinished" | "Network.loadingFailed" => "ResourceFinish"
+        "Page.frameStartedNavigating" => "navigationStart", "Page.frameNavigated" => "CommitLoad"
+        "Page.domContentEventFired" => "MarkDOMContent", "Page.loadEventFired" => "MarkLoad"
+        "Runtime.consoleAPICalled" => "ConsoleCall", "Runtime.exceptionThrown" => "UncaughtException"
+        _ => return
+    }
+    let cat = if name == "navigationStart" { "blink.user_timing" } else if name is "ConsoleCall" | "UncaughtException" { "v8.console" } else { "devtools.timeline" }
+    trace_event(mut t, name, cat, "I", "{\"data\":$params}")
+}
+
+priv fn trace_picture(mut c: Cdp, mut p: web.Page) needs { std.tasks.Tasks } {
+    if !c.trace.on || !c.trace.pictures { return }
+    let v = std.json.object()
+    v.push("format", .Str("jpeg"))
+    v.push("quality", std.json.Value.from_i64(50))
+    let shot: Option<str> = try capture(mut c, mut p, std.json.ObjectBuilder.finish(move v))
+    let .Some(s) = shot else { return }
+    // `{"data":"..."}`: the picture is all of it but the ends.
+    trace_event(mut c.trace, "Screenshot", TRACE_CATEGORIES[4], "O", "{\"snapshot\":${s[8..s.len() - 1]}}")
+}
+
+priv fn work_done(p: web.Page) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..p.host.clock.names.len() { out.insert(p.host.clock.names[i].clone(), p.host.clock.us[i]) }
+    out
+}
+
+priv fn tracing_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> needs { std.tasks.Tasks } fails { CdpError } {
+    match method {
+        "Tracing.getCategories" => {
+            let all: Vec<str> = []
+            for k in TRACE_CATEGORIES { all.push("\"$k\"") }
+            return .Some("{\"categories\":[${std.text.join(all, ",")}]}")
+        }
+        "Tracing.start" => {
+            if c.trace.on { fail cdp_fail("Tracing has already been started (possibly in another tab).") }
+            let wanted = j_str(v, "categories")
+            let list = j_at(j_at(v, "traceConfig"), "includedCategories")
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { wanted.push(",${x.as_str() ?? ""}") } }
+            c.trace = Trace {
+                on: true, session, stream: j_str(v, "transferMode") == "ReturnAsStream", pictures: wanted.contains("devtools.screenshot")
+                events: std.bytes.Bytes.new(), from: std.perf.now_ns(), before: work_done(p)
+            }
+            trace_event(mut c.trace, "TracingStartedInBrowser", "devtools.timeline", "I", "{\"data\":{\"frames\":[{\"frame\":\"${c.frames[0].id}\",\"url\":${q(c.frames[0].url)},\"name\":\"\",\"processId\":1}]}}")
+            trace_picture(mut c, mut p)
+        }
+        "Tracing.end" => {
+            if !c.trace.on { fail cdp_fail("Tracing is not started") }
+            trace_picture(mut c, mut p)
+            let done: Vec<str> = []
+            work_done(p).for_each { k, us =>
+                let was = c.trace.before.lookup(k) ?? 0
+                if us > was { done.push("${q(k)}:${us - was}") }
+            }
+            trace_event(mut c.trace, "WorkInMicroseconds", "devtools.timeline", "I", "{\"data\":{${std.text.join(done, ",")}}}")
+            c.trace.on = false
+            let body = std.mem.replace(mut c.trace.events, std.bytes.Bytes.new()).to_str() ?? ""
+            let to = c.trace.session
+            if c.trace.stream {
+                c.next_stream += 1
+                let name = "${c.next_stream}"
+                c.streams.insert(name.clone(), std.bytes.of_str("{\"traceEvents\":[$body],\"metadata\":{\"product\":\"blood-browser $VERSION\"}}"))
+                c.emit_to(to, "Tracing.tracingComplete", "{\"dataLossOccurred\":false,\"stream\":\"$name\",\"traceFormat\":\"json\",\"streamCompression\":\"none\"}")
+            } else {
+                c.emit_to(to, "Tracing.dataCollected", "{\"value\":[$body]}")
+                c.emit_to(to, "Tracing.tracingComplete", "{\"dataLossOccurred\":false}")
+            }
+        }
+        _ => fail cdp_fail("$method isn't supported by blood-browser")
+    }
+    .Some("{}")
+}

@@ -1,0 +1,271 @@
+namespace js
+
+priv const RAW_JSON: u32 = 90
+
+priv fn install_json(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: json_dispatch })
+    let obj = rt.new_object()
+    rt.set_tag(obj, "JSON")
+    rt.install(obj, m, [
+        Def { name: "parse", id: 0, len: 2 }, Def { name: "stringify", id: 1, len: 3 }
+        Def { name: "rawJSON", id: 2, len: 1 }, Def { name: "isRawJSON", id: 3, len: 1 }
+    ])
+    rt.define_global("JSON", obj)
+}
+
+priv fn json_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = json_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = result
+    true
+}
+
+priv fn json_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let arg = rt.arg(a, 0)
+    if id == 1 { return json_stringify(mut rt, arg, rt.arg(a, 1), rt.arg(a, 2))? }
+    if id == 3 { return Value.bool(rt.is_state(arg, RAW_JSON)) }
+    let text = rt.to_string(arg)?
+    let b = rt.to_wtf8(text)
+    js.json.validate(b) catch { js.json.Bad { .. } => { let said = json_message(b); fail rt.syntax_error(said) } }
+    if id == 2 {
+        let t = json_token(mut rt, b, 0)?
+        if t.start != 0 || t.end != b.len() || t.kind is .Object | .Array { fail rt.syntax_error("Expected a JSON primitive") }
+        let raw = rt.new_state_object(NULL, RAW_JSON, [text])
+        let k = rt.key("rawJSON")
+        rt.define_flags(raw, k, text, ENUMERABLE)
+        let _ = rt.prevent_extensions(raw.ix())?
+        return raw
+    }
+    json_parse(mut rt, b, rt.arg(a, 1))?
+}
+
+priv fn json_token(mut rt: Runtime, b: [u8], at: u64) -> js.json.Token fails { Throw } {
+    js.json.scan(b, at) catch { js.json.Bad { .. } => fail rt.syntax_error("Invalid JSON") }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct JsonPlace { holder: u32, key: u64 }
+
+@derive(Copy)
+priv struct JsonSource { value: Value, start: u64, end: u64 }
+
+/// The grammar is already checked. Build directly into the JS heap, keeping
+/// only open containers, and only retain source ranges if there's a reviver.
+priv fn json_parse(mut rt: Runtime, b: [u8], reviver: Value) -> Value fails { Throw } {
+    let revive = rt.is_callable(reviver)
+    let sources: Map<JsonPlace, JsonSource> = []
+    let root = rt.new_object()
+    let empty = rt.key("")
+    let stack: Vec<Value> = []
+    let holder = root
+    let key = empty
+    let scratch: Vec<u16> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let t = json_token(mut rt, b, at)?
+        at = t.end
+        let v = match t.kind {
+            .Eof => break
+            .Comma | .Colon => continue
+            .EndObject | .EndArray => { holder = stack.pop() ?? root; continue }
+            .Object => rt.new_object()
+            .Array => rt.new_array([])
+            .Null => NULL, .True => TRUE, .False => FALSE
+            .Number => Value.num(js.num.decimal_value(b, t.start, t.end))
+            .String => {
+                if !t.escaped { rt.str_wtf8(b[t.start + 1..t.end - 1]) } else {
+                    scratch.clear()
+                    js.json.unquote(b[t.start..t.end], mut scratch) catch { js.json.Bad { .. } => fail rt.syntax_error("Invalid string") }
+                    rt.str_utf16(scratch)
+                }
+            }
+        }
+        let array = rt.class_of(holder) == CLASS_ARRAY
+        if array {
+            key = Key.index(rt.array_len(holder.ix()))
+            rt.array_push(holder, v)
+        } else {
+            if holder != root && key.bits == 0 { key = rt.key_of(v); continue }
+            rt.define(holder, key, v)
+        }
+        if revive && !v.is_object() {
+            sources.insert(JsonPlace { holder: holder.ix(), key: key.bits }, JsonSource { value: v, start: t.start, end: t.end })
+        }
+        key = Key { bits: 0 }
+        if v.is_object() { stack.push(holder); holder = v }
+        if rt.debt >= rt.heap_limit { rt.poll()? }
+    }
+    if !revive { return rt.get(root, empty)? }
+    json_revive(mut rt, root, empty, reviver, b, sources)?
+}
+
+priv fn enumerable_names(mut rt: Runtime, obj: Value) -> Vec<Key> fails { Throw } {
+    let result: Vec<Key> = []
+    let keys = rt.own_keys(obj.ix())?
+    for k in keys {
+        if k.is_symbol() { continue }
+        if rt.get_own(obj.ix(), k)? is .Some(d) && (d.flags & ENUMERABLE) != 0 { result.push(k) }
+    }
+    result
+}
+
+priv fn json_revive(mut rt: Runtime, obj: Value, key: Key, reviver: Value, b: [u8], sources: Map<JsonPlace, JsonSource>) -> Value fails { Throw } {
+    if rt.nesting >= MAX_DATA_NESTING { fail rt.range_error("Maximum call stack size exceeded") }
+    rt.nesting += 1
+    defer { rt.nesting -= 1 }
+    let v = rt.get(obj, key)?
+    let context = rt.new_object()
+    if v.is_object() {
+        let array = rt.is_array(v)?
+        let keys: Vec<Key> = if array { [] } else { enumerable_names(mut rt, v)? }
+        let n = if array { rt.length_of(v)? } else { keys.len() }
+        for i in 0..n {
+            let k = if array { rt.key_at(i) } else { keys[i] }
+            let child = json_revive(mut rt, v, k, reviver, b, sources)?
+            if child.is_undefined() { let _ = rt.delete(v, k)? }
+            else { let _ = rt.define_own(v.ix(), k, Desc.data(child, PLAIN))? }
+        }
+    } else if sources.lookup(JsonPlace { holder: obj.ix(), key: key.bits }) is .Some(src) && rt.same_value(v, src.value) {
+        let text = rt.str_wtf8(b[src.start..src.end])
+        let k = rt.key("source")
+        rt.define(context, k, text)
+    }
+    let name = rt.key_value(key)
+    rt.call(reviver, obj, [name, v, context])?
+}
+
+priv struct JsonWriter {
+    out: std.bytes.Bytes, gap: Vec<u8>, path: Vec<Value>
+    replacer: Value, filter: bool, names: Vec<Key>
+}
+
+priv fn json_stringify(mut rt: Runtime, v: Value, replacer: Value, space: Value) -> Value fails { Throw } {
+    let callable = rt.is_callable(replacer)
+    let filter = !callable && rt.is_array(replacer)?
+    let names: Vec<Key> = []
+    if filter {
+        let count = rt.length_of(replacer)?
+        let seen: Set<u64> = []
+        for i in 0..count {
+            if i % 1024 == 0 { rt.poll()? }
+            let idx = rt.key_at(i)
+            let x = rt.get(replacer, idx)?
+            if x.is_number() || x.is_string() || rt.class_of(x) is CLASS_STRING | CLASS_NUMBER {
+                let s = rt.to_string(x)?
+                let k = rt.key_of(s)
+                if seen.insert(k.bits) { names.push(k) }
+            }
+        }
+    }
+    let pad = match rt.class_of(space) {
+        CLASS_NUMBER => Value.num(rt.to_number(space)?)
+        CLASS_STRING => rt.to_string(space)?
+        _ => space
+    }
+    let gap: Vec<u8> = []
+    if pad.is_number() { gap = Vec.filled(std.num.min(10, pad.as_num().to_u64()), 32) }
+    if pad.is_string() {
+        let prefix = rt.substring(pad, 0, std.num.min(rt.str_len(pad), 10))
+        gap = rt.to_wtf8(prefix)
+    }
+    let w = JsonWriter { out: std.bytes.Bytes.new(), gap, path: [], replacer: if callable { replacer } else { UNDEFINED }, filter, names }
+    let root = rt.new_object()
+    let empty = rt.key("")
+    rt.define(root, empty, v)
+    if !json_write(mut rt, mut w, root, empty)? { return UNDEFINED }
+    rt.str_wtf8(w.out)
+}
+
+priv fn json_indent(mut w: JsonWriter) {
+    if !w.gap.is_empty() {
+        w.out.push_byte('\n')
+        for i in 0..w.path.len() { w.out.push_bytes(w.gap) }
+    }
+}
+
+/// No less than the bytes `json_quote` writes, and exact for plain ASCII.
+priv fn quoted_size(rt: Runtime, c: Chars) -> u64 {
+    let n: u64 = 2
+    for i in 0u32..c.len {
+        let u = rt.unit(c, i)
+        n += if u < 32 || (u >= 0xd800 && u <= 0xdfff) { 6 } else if u < 128 && u != '"' && u != '\\' { 1 } else if u < 2048 { 2 } else { 3 }
+    }
+    n
+}
+
+priv fn json_quote(mut rt: Runtime, mut w: JsonWriter, v: Value) {
+    let c = rt.chars(v)
+    if c.wide { js.json.quote(mut w.out, rt.units(c)) } else { js.json.quote_latin1(mut w.out, rt.narrow(c)) }
+}
+
+priv fn json_write(mut rt: Runtime, mut w: JsonWriter, obj: Value, k: Key) -> bool fails { Throw } {
+    let v = rt.get(obj, k)?
+    if v.is_object() || v.is_bigint() {
+        let method = rt.get_str(v, "toJSON")?
+        if rt.is_callable(method) {
+            let name = rt.key_value(k)
+            v = rt.call(method, v, [name])?
+        }
+    }
+    if !w.replacer.is_undefined() {
+        let name = rt.key_value(k)
+        v = rt.call(w.replacer, obj, [name, v])?
+    }
+    match rt.class_of(v) {
+        CLASS_NUMBER => { v = Value.num(rt.to_number(v)?) }
+        CLASS_STRING => { v = rt.to_string(v)? }
+        CLASS_BOOLEAN | CLASS_BIGINT => { v = rt.hidden(v, 0) }
+        _ => {}
+    }
+    if v.is_string() {
+        let c = rt.chars(v)
+        if c.len > 1_048_576 { rt.room(quoted_size(rt, c))? }
+        json_quote(mut rt, mut w, v)
+    }
+    else if v.is_number() {
+        if v.as_num().is_finite() { w.out.push_str(js.num.to_text(v.as_num())) } else { w.out.push_str("null") }
+    } else if v.is_null() { w.out.push_str("null") }
+    else if v.is_bool() { w.out.push_str(if v == TRUE { "true" } else { "false" }) }
+    else if v.is_bigint() { fail rt.type_error("Cannot serialize BigInt") }
+    else if rt.is_state(v, RAW_JSON) {
+        let raw = rt.to_wtf8(rt.hidden(v, 1))
+        w.out.push_bytes(raw)
+    } else if !v.is_object() || rt.is_callable(v) { return false }
+    else { json_container(mut rt, mut w, v)? }
+    if w.out.len() > std.num.min(MAX_STRING.to_u64(), rt.heap_limit) { fail rt.range_error("JSON output too long") }
+    true
+}
+
+priv fn json_container(mut rt: Runtime, mut w: JsonWriter, v: Value) fails { Throw } {
+    if w.path.contains(v) { fail rt.type_error("Converting circular structure to JSON") }
+    if rt.nesting >= MAX_DATA_NESTING { fail rt.range_error("Maximum call stack size exceeded") }
+    rt.nesting += 1
+    defer { rt.nesting -= 1 }
+    let array = rt.is_array(v)?
+    let keys: Vec<Key> = if array || w.filter { [] } else { enumerable_names(mut rt, v)? }
+    let count = if array { rt.length_of(v)? } else if w.filter { w.names.len() } else { keys.len() }
+    w.path.push(v)
+    w.out.push_byte(if array { '[' } else { '{' })
+    let any = false
+    for i in 0..count {
+        if i % 1024 == 0 { rt.poll()? }
+        let k = if array { rt.key_at(i) } else if w.filter { w.names[i] } else { keys[i] }
+        let checkpoint = w.out.len()
+        if any { w.out.push_byte(',') }
+        json_indent(mut w)
+        if !array {
+            let name = rt.key_value(k)
+            json_quote(mut rt, mut w, name)
+            w.out.push_byte(':')
+            if !w.gap.is_empty() { w.out.push_byte(' ') }
+        }
+        if !json_write(mut rt, mut w, v, k)? {
+            if !array { w.out.truncate(checkpoint); continue }
+            w.out.push_str("null")
+        }
+        any = true
+        if w.out.len() > rt.heap_limit { fail rt.range_error("JSON output too long") }
+    }
+    w.path.truncate(w.path.len() - 1)
+    if any { json_indent(mut w) }
+    w.out.push_byte(if array { ']' } else { '}' })
+}

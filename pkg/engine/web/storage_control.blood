@@ -1,0 +1,116 @@
+namespace web
+
+/// Controller operations act on the same origin areas as Web Storage,
+/// without evaluating script or assuming that the main document is the one
+/// being inspected. Session storage is never sent to sibling pages.
+pub fn Host.storage_items(h: Host, origin: str, session: bool) -> Vec<(str,str)> {
+    let out: Vec<(str,str)> = []
+    for a in h.platform.areas {
+        if a.origin == origin && a.session == session {
+            a.data.items.for_each { k,v => out.push((k.clone(),v.clone())) }
+            break
+        }
+    }
+    out
+}
+pub fn Host.storage_usage(h: Host, origin: str, session: bool) -> u64 {
+    for a in h.platform.areas { if a.origin == origin && a.session == session { return a.data.bytes } }
+    0
+}
+pub fn storage_quota() -> u64 { STORAGE_BYTES }
+
+pub fn Host.storage_edit(mut h: Host, origin: str, session: bool, key: Option<str>, value: Option<str>) -> bool {
+    if origin.is_empty() || origin == "null" { return false }
+    let i = h.platform.areas.len().to_u32()
+    for j in 0u32..i {
+        if h.platform.areas[j].origin == origin && h.platform.areas[j].session == session { i=j; break }
+    }
+    if i == h.platform.areas.len() {
+        if value.is_none() { return true }
+        if i >= 4096 { return false }
+        let file = if session { "" } else { storage_file(h.platform.session_name,origin) }
+        let data = storage_load(mut h,file)
+        h.platform.areas.push(StorageArea { origin:base.own(origin),session,data:move data,file:move file })
+    }
+    if key is .Some(k) {
+        let old = h.platform.areas[i].data.items.lookup(k)
+        if old == value { return true }
+        let bytes = h.platform.areas[i].data.bytes
+        if old is .Some(s) { bytes -= storage_size(k)+storage_size(s) }
+        if value is .Some(s) {
+            bytes += storage_size(k)+storage_size(s)
+            if bytes > STORAGE_BYTES { return false }
+            h.platform.areas[i].data.items.insert(k.clone(),s.clone())
+        } else { let _ = h.platform.areas[i].data.items.shift_remove(k) }
+        h.platform.areas[i].data.bytes = bytes
+        storage_changed(mut h,i,key,old,value)
+    } else if !h.platform.areas[i].data.items.is_empty() {
+        h.platform.areas[i].data = StorageData {}
+        storage_changed(mut h,i,.None,.None,.None)
+    }
+    true
+}
+
+pub struct StorageNotice {
+    pub origin: str
+    pub session: bool
+    pub key: Option<str>
+    pub old: Option<str>
+    pub value: Option<str>
+}
+pub fn Host.take_storage_notices(mut h: Host) -> Vec<StorageNotice> {
+    h.platform.notice_bytes = 0
+    std.mem.take(mut h.platform.notices)
+}
+priv fn storage_notice(mut h: Host, area: u32, key: Option<str>, old: Option<str>, value: Option<str>) {
+    if !h.tools.on || !h.platform.observe_storage || h.platform.notices.len() >= 4096 { return }
+    let a: view StorageArea = h.platform.areas[area]
+    let size = a.origin.len()+string_space(key)+string_space(old)+string_space(value)
+    if h.platform.notice_bytes+size > 8388608 { return }
+    let notice = StorageNotice { origin:a.origin.clone(),session:a.session,key:key.clone(),old:old.clone(),value:value.clone() }
+    h.platform.notice_bytes += size
+    h.platform.notices.push(move notice)
+}
+
+pub fn Host.storage_origin(h: Host, doc: u32) -> str {
+    if doc >= h.documents() { return "null" }
+    frame_origin(h,doc)
+}
+
+/// Inspect or remove the per-realm registry entries without invoking script,
+/// opening a new realm, or moving JS values across heaps. Outstanding JS
+/// handles retain their current data until released by the caller.
+pub fn Page.storage_registry(mut p: Page, origin: str, caches: bool, remove: Option<str>, clear: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    if caches {
+        // Cache handles are ephemeral wrappers. The origin store survives
+        // navigation and may also have been opened from a worker.
+        for store in mut p.host.services.caches {
+            if !store.live || store.origin != origin { continue }
+            let name = std.utf16.utf16_to_utf8_lossy(store.name)
+            if clear || (remove is .Some(k) && store.name == std.utf16.utf8_to_utf16(k)) { store.live = false }
+            names.push(move name)
+        }
+        names.sort()
+        return names
+    }
+    let back = p.host.at
+    defer p.host.enter(back)
+    for doc in 0u32..p.host.documents() {
+        p.host.enter(doc)
+        let w = p.host.platform.realm.worker_ix
+        if w < p.host.platform.workers.len() {
+            if p.host.platform.workers[w].stopped || p.host.platform.workers[w].origin != origin { continue }
+        } else if p.host.view.retired || frame_origin(p.host,doc) != origin { continue }
+        let keys = p.host.platform.realm.databases.keys()
+        for name in keys {
+            if clear || (remove is .Some(k) && k == name) {
+                let root = p.host.platform.realm.databases.shift_remove(name)
+                if root is .Some(r) { p.unroot(doc,r) }
+            }
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    names.sort()
+    names
+}

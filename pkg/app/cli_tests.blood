@@ -1,0 +1,80 @@
+namespace app
+
+test "page options and parallel URLs" {
+    provide { std.sys.Host } {
+        let m = cli.matches(page_spec(), ["localhost:3000", "example.com", "--no-js", "--dark", "--viewport=300x200", "--scale", "2", "-j2", "--timeout-ms", "120", "-H", "A: b", "-b", "c=d", "--block", "image,font"])?
+        let b = batch(.Screenshot, m)?
+        assert b.urls == ["http://localhost:3000", "https://example.com"] && b.width == 2 && b.json
+        assert b.job.dark && !b.job.scripts && b.job.width == 300 && b.job.height == 200 && b.job.scale == 2.0
+        assert b.job.headers[0].name == "A" && b.job.cookies[0].value == "c=d; Path=/" && b.job.timeout_ms == 120
+        assert b.job.block == ["image","font"]
+    }
+}
+
+test "cookie files" {
+    let r = ApiRequest { job: Job {} }
+    cookies_from(mut r, "a=b\n#HttpOnly_example.com\tTRUE\t/\tTRUE\t0\tx\ty")?
+    cookies_from(mut r, r#"{"c":"d"}"#)?
+    assert r.job.cookies.len() == 3 && r.job.cookies[1].value == "x=y; Domain=example.com; Path=/; Secure; HttpOnly"
+}
+
+test "CLI publishes whole files in both modes and propagates save errors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("result-1")?
+        let pattern = tmp.join("result-{n}")?
+        let b = batch(.Screenshot, cli.matches(page_spec(), ["localhost", "-o", pattern.clone()])?)?
+        assert !b.synced && emit(b, 1, Output { body: b"first" })? == 0
+        assert std.sys.Fs.read_text(path)? == "first"
+        let synced = batch(.Screenshot, cli.matches(page_spec(), ["localhost", "--sync", "-o", pattern.clone()])?)?
+        assert synced.synced && emit(synced, 1, Output { body: b"next" })? == 0
+        assert std.sys.Fs.read_text(path)? == "next"
+        b.output = tmp.path()
+        assert (try emit(b, 1, Output { body: b"bad" })).is_err()
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "a bare URL keeps the full parser defaults and validates missing script operands" {
+    provide { std.sys.Host } {
+        for url in ["localhost:8246", "example.test", "file:///tmp/one", "data:text/html,hi"] {
+            let b = parse_batch(.Markdown, ["markdown",url.clone()])?
+            let full = batch(.Markdown, cli.matches(page_spec(), [url.clone()])?)?
+            assert b.job.encode() == full.job.encode() && b.urls == full.urls
+            assert b.json == full.json && b.synced == full.synced && b.output == full.output && b.width == full.width
+        }
+        let missing: Option<Batch> = try parse_batch(.Evaluate, ["eval","localhost"])
+        let unknown: Option<Batch> = try parse_batch(.Screenshot, ["screenshot","--unknown"])
+        assert missing.is_none() && unknown.is_none()
+    }
+}
+
+test "CLI uses service action grammar and preserves order" {
+    provide { std.sys.Host } {
+        let m = cli.matches(page_spec(), ["--html","<button>ok</button>","--actions",r#"[{"hover":"button"},{"click":"button"},{"scroll":{"y":15}}]"#,"--outputs","markdown,html"])?
+        let b = batch(.Render, m)?
+        assert b.job.actions.len() == 3 && b.job.actions[0] is .Hover(_) && b.job.actions[2] is .Scroll { y, .. } && y == 15.0
+        assert b.job.outputs == [What.Markdown, What.Html]
+    }
+}
+
+test "default screenshot text is grayscale; LCD is an explicit option" {
+    provide { std.sys.Host } {
+        let normal = batch(.Screenshot, cli.matches(page_spec(), ["example.test"])?)?
+        let lcd = batch(.Screenshot, cli.matches(page_spec(), ["example.test","--text-aa","lcd"])?)?
+        assert !normal.job.lcd_text && lcd.job.lcd_text
+        let invalid = cli.matches(page_spec(), ["example.test","--text-aa","auto"])?
+        let parsed: Option<Batch> = try batch(.Screenshot, invalid)
+        assert parsed.is_none()
+    }
+}
+
+test "CLI and API agree on the explicit grayscale and LCD policies" {
+    provide { std.sys.Host } {
+        let gray = parse_batch(.Screenshot, ["screenshot","--text-aa=grayscale","example.test"])?
+        assert !gray.job.lcd_text
+        assert read_request(.Screenshot,"","url=example.test&text_aa=lcd")?.job.lcd_text
+        assert refusal(.Screenshot,"","url=example.test&text_aa=auto").contains("grayscale or lcd")
+    }
+}

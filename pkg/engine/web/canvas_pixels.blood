@@ -1,0 +1,163 @@
+namespace web
+
+@derive(Copy)
+pub struct ImageData {
+    priv w: u32 = 0
+    priv h: u32 = 0
+    priv bytes: js.Value = js.UNDEFINED
+    priv format: ImageDataPixelFormat = .RgbaUnorm8
+    priv space: PredefinedColorSpace = .Srgb
+}
+
+pub fn ImageData.trace(d: ImageData, mut m: Trace) { m.value(d.bytes) }
+pub fn ImageData_width(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.image_data.at[this.ix].w }
+pub fn ImageData_height(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.image_data.at[this.ix].h }
+pub fn ImageData_data(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.image_data.at[this.ix].bytes }
+pub fn ImageData_color_space(rt: js.Runtime, this: Handle) -> PredefinedColorSpace { rt.host.slots.image_data.at[this.ix].space }
+pub fn ImageData_pixel_format(rt: js.Runtime, this: Handle) -> ImageDataPixelFormat { rt.host.slots.image_data.at[this.ix].format }
+
+priv fn cv_error(mut rt: js.Runtime, name: str) -> js.Throw {
+    dom_error(mut rt,name,"Canvas 2D: $name")
+}
+
+priv fn cv_data(mut rt: js.Runtime, w: u32, h: u32, format: ImageDataPixelFormat, space: PredefinedColorSpace) -> Handle fails { js.Throw } {
+    if w == 0 || h == 0 { fail cv_error(mut rt, "IndexSizeError") }
+    let n = w.to_u64() * h.to_u64()
+    if n > 67108864 { fail rt.range_error("ImageData is too large") }
+    let bytes = js.pixel_array(mut rt, n * 4, format is .RgbaFloat16)?
+    add_image_data(mut rt, ImageData { w, h, format, space, bytes })
+}
+
+pub fn ImageData_new(mut rt: js.Runtime, w: u32, h: u32, options: ImageDataSettings) -> Handle fails { js.Throw } {
+    cv_data(mut rt, w, h, options.pixel_format, options.color_space ?? .Srgb)?
+}
+pub fn ImageData_new_2(mut rt: js.Runtime, data: js.Value, w: u32, height: Option<u32>, options: ImageDataSettings) -> Handle fails { js.Throw } {
+    let .Some(s) = js.pixel_span(rt, data) else { fail rt.type_error("Expected a fixed pixel array") }
+    if s.half != (options.pixel_format is .RgbaFloat16) { fail cv_error(mut rt, "InvalidStateError") }
+    let n = s.bytes >> (if s.half { 1u64 } else { 0u64 })
+    if n == 0 || n % 4 != 0 { fail cv_error(mut rt, "InvalidStateError") }
+    if w == 0 || n % (4 * w.to_u64()) != 0 { fail cv_error(mut rt, "IndexSizeError") }
+    let h = (n / (4 * w.to_u64())).to_u32()
+    if (height ?? h) != h { fail cv_error(mut rt, "IndexSizeError") }
+    add_image_data(mut rt, ImageData { w, h, bytes: data, format: options.pixel_format, space: options.color_space ?? .Srgb })
+}
+
+priv fn cv_abs(n: i32) -> u32 { if n < 0 { (-n.to_i64()).to_u32() } else { n.to_u32() } }
+
+pub fn CanvasImageData_create_image_data(mut rt: js.Runtime, this: Ref, w: i32, h: i32, options: ImageDataSettings) -> Handle fails { js.Throw } {
+    let space = options.color_space ?? cv(rt, this).settings.color_space
+    cv_data(mut rt, cv_abs(w), cv_abs(h), options.pixel_format, space)?
+}
+
+pub fn CanvasImageData_create_image_data_2(mut rt: js.Runtime, data: Handle) -> Handle fails { js.Throw } {
+    let d = rt.host.slots.image_data.at[data.ix]
+    cv_data(mut rt, d.w, d.h, d.format, d.space)?
+}
+
+priv fn cv_write(mut bytes: [u8], i: u64, x: u8, half: bool) {
+    if !half { bytes[i] = x; return }
+    let b = js.num.to_f16_bits(x.to_f64() / 255.0)
+    bytes[i * 2] = b.to_u8()
+    bytes[i * 2 + 1] = (b >> 8).to_u8()
+}
+priv fn cv_read(bytes: [u8], i: u64, half: bool) -> u8 {
+    if !half { return bytes[i] }
+    let b = bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8)
+    (js.num.from_f16_bits(b) * 255.0).round().to_u8()
+}
+
+priv fn cv_readback(b: raster.Bitmap, x: i64, y: i64, w: u32, h: u32, mut bytes: [u8], half: bool, from: PredefinedColorSpace, to: PredefinedColorSpace) {
+    let left = std.num.max(0i64, -x)
+    let right = std.num.min(w.to_i64(), b.w.to_i64() - x)
+    if right <= left { return }
+    for j in std.num.max(0i64, -y)..std.num.min(h.to_i64(), b.h.to_i64() - y) {
+        for i in left..right {
+            let at = ((j + y) * b.w.to_i64() + x + i).to_u64() * 4
+            let dst = (j * w.to_i64() + i).to_u64() * 4
+            let a = b.px[at + 3].to_u32()
+            if a == 0 { continue }
+            let channels: [f32;3] = [0.0;3]
+            for k in 0u64..3 { channels[k] = b.px[at+k].to_f32()/a.to_f32() }
+            let converted = css.convert(css.WideColor { space:cv_space(from),c:channels,a:1.0 },cv_space(to))
+            for k in 0u64..3 {
+                if half {
+                    let bits = js.num.to_f16_bits(converted.c[k].to_f64())
+                    bytes[2*(dst+k)] = bits.to_u8()
+                    bytes[2*(dst+k)+1] = (bits >> 8).to_u8()
+                } else { bytes[dst+k] = cv_byte(converted.c[k]) }
+            }
+            cv_write(mut bytes, dst + 3, a.to_u8(), half)
+        }
+    }
+}
+
+pub fn CanvasImageData_get_image_data(mut rt: js.Runtime, this: Ref, sx: i32, sy: i32, sw: i32, sh: i32, options: ImageDataSettings) -> Handle fails { js.Throw } {
+    if !cv(rt,this).layers.is_empty() { fail cv_error(mut rt,"InvalidStateError") }
+    if cv(rt,this).tainted { fail dom_error(mut rt, "SecurityError", "The canvas has been tainted by cross-origin data.") }
+    if sw == 0 || sh == 0 { fail dom_error(mut rt, "IndexSizeError", "The source ${if sw == 0 { "width" } else { "height" }} is 0.") }
+    let data = CanvasImageData_create_image_data(mut rt, this, sw, sh, options)?
+    let .Some(s) = js.pixel_span(rt, ImageData_data(rt, data)) else { fail cv_error(mut rt, "InvalidStateError") }
+    let x = sx.to_i64() + std.num.min(sw.to_i64(), 0)
+    let y = sy.to_i64() + std.num.min(sh.to_i64(), 0)
+    let from = cv(rt,this).settings.color_space
+    let to = ImageData_color_space(rt,data)
+    let w = cv_abs(sw)
+    let h = cv_abs(sh)
+    if this.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
+        cv_readback(rt.host.slots.canvas_rendering_context2_d.at[this.ix].ctx.surface.pixels(), x, y, w, h, mut rt.buffers[s.index][s.off..s.off + s.bytes], s.half,from,to)
+    } else {
+        cv_readback(rt.host.slots.offscreen_canvas_rendering_context2_d.at[this.ix].ctx.surface.pixels(), x, y, w, h, mut rt.buffers[s.index][s.off..s.off + s.bytes], s.half,from,to)
+    }
+    data
+}
+
+@derive(Copy)
+priv struct DirtyPixels { x: i64, y: i64, w: i64, h: i64 }
+
+/// Intersect the dirty rectangle in ImageData space with both buffers in i64
+/// before narrowing. Ignore transforms, globalAlpha, filters and clips.
+priv fn cv_upload(mut b: raster.Canvas, opaque: bool, bytes: [u8], half: bool, from: PredefinedColorSpace, to: PredefinedColorSpace, w: i64, h: i64, dx: i64, dy: i64, rect: DirtyPixels) {
+    let x0 = std.num.max(std.num.max(0i64, -dx), std.num.min(rect.x, rect.x + rect.w))
+    let x1 = std.num.min(std.num.min(w, b.w.to_i64() - dx), std.num.max(rect.x, rect.x + rect.w))
+    let y0 = std.num.max(std.num.max(0i64, -dy), std.num.min(rect.y, rect.y + rect.h))
+    let y1 = std.num.min(std.num.min(h, b.h.to_i64() - dy), std.num.max(rect.y, rect.y + rect.h))
+    if x0 >= x1 || y0 >= y1 { return }
+    let stride = b.w.to_i64()
+    b.edit_pixels { mut px =>
+        for j in y0..y1 {
+            for i in x0..x1 {
+                let at = (j * w + i).to_u64() * 4
+                let dst = ((dy + j) * stride + dx + i).to_u64() * 4
+                let a = if opaque { 255u8 } else { cv_read(bytes, at + 3, half) }
+                let channels: [f32;3] = [0.0;3]
+                for k in 0u64..3 {
+                    let off = 2*(at+k)
+                    channels[k] = if half {
+                        js.num.from_f16_bits(bytes[off].to_u16() | (bytes[off+1].to_u16()<<8)).to_f32()
+                    } else { bytes[at+k].to_f32()/255.0 }
+                }
+                let converted = css.convert(css.WideColor { space:cv_space(from),c:channels,a:1.0 },cv_space(to))
+                for k in 0u64..3 { px[dst+k] = ((cv_byte(converted.c[k]).to_u32()*a.to_u32()+127)/255).to_u8() }
+                px[dst + 3] = a
+            }
+        }
+    }
+}
+
+priv fn cv_put(mut rt: js.Runtime, r: Ref, data: Handle, dx: i32, dy: i32, rect: DirtyPixels) fails { js.Throw } {
+    if !cv(rt,r).layers.is_empty() { fail cv_error(mut rt,"InvalidStateError") }
+    let .Some(s) = js.pixel_span(rt, ImageData_data(rt, data)) else { fail cv_error(mut rt, "InvalidStateError") }
+    let from = ImageData_color_space(rt,data)
+    let w = ImageData_width(rt, data).to_i64()
+    let h = ImageData_height(rt, data).to_i64()
+    let bytes: [u8] = rt.buffers[s.index][s.off..s.off + s.bytes]
+    edit_cv(mut rt.host.slots, r) { mut c =>
+        cv_upload(mut c.surface, !c.settings.alpha, bytes, s.half, from, c.settings.color_space, w, h, dx.to_i64(), dy.to_i64(), rect)
+    }
+}
+pub fn CanvasImageData_put_image_data(mut rt: js.Runtime, this: Ref, data: Handle, dx: i32, dy: i32) fails { js.Throw } {
+    cv_put(mut rt, this, data, dx, dy, DirtyPixels { x: 0, y: 0, w: ImageData_width(rt, data).to_i64(), h: ImageData_height(rt, data).to_i64() })?
+}
+pub fn CanvasImageData_put_image_data_2(mut rt: js.Runtime, this: Ref, data: Handle, dx: i32, dy: i32, x: i32, y: i32, w: i32, h: i32) fails { js.Throw } {
+    cv_put(mut rt, this, data, dx, dy, DirtyPixels { x: x.to_i64(), y: y.to_i64(), w: w.to_i64(), h: h.to_i64() })?
+}

@@ -1,0 +1,138 @@
+/// Small built-in functions of numbers, strings and arrays that a call can answer on the spot, without a
+/// frame for a native. They are half of all calls of natives on script-heavy pages. An answer of EMPTY
+/// means that something isn't as usual, and the function itself runs.
+namespace js
+
+priv const Q_CHAR_CODE_AT: u8 = 1
+priv const Q_CHAR_AT: u8 = 2
+priv const Q_IMUL: u8 = 3
+priv const Q_SQRT: u8 = 4
+priv const Q_FLOOR: u8 = 5
+priv const Q_CEIL: u8 = 6
+priv const Q_ABS: u8 = 7
+priv const Q_MIN: u8 = 8
+priv const Q_MAX: u8 = 9
+priv const Q_PUSH: u8 = 10
+priv const Q_IS_ARRAY: u8 = 11
+priv const Q_HAS_OWN: u8 = 12
+priv const Q_FROM_CHAR_CODE: u8 = 13
+/// `Function.prototype.call`: its window is the target's, one place further.
+priv const Q_CALL: u8 = 14
+priv const Q_HAS_INSTANCE: u8 = 15
+/// Getter of a typed array's length.
+priv const Q_TYPED_LENGTH: u8 = 16
+
+/// `rt.quick` has a place for the first 64 functions of the first 32 modules.
+priv const QUICK_SIZE: u64 = 2048
+
+@inline(always)
+priv fn quick_number(rt: Runtime, f: Value) -> u8 {
+    let raw = rt.heap[f.ix() + 2]
+    let m = raw & 4095
+    let id = (raw >> 12) & 65535
+    if m < 32 && id < 64 { rt.quick[(m << 6) | id] } else { 0 }
+}
+
+/// Note which natives these are, once the first realm has them. Realms share the numbers.
+priv fn find_quick(mut rt: Runtime) {
+    rt.quick = Vec.filled(QUICK_SIZE, 0)
+    let math = rt.get(rt.global(), rt.key("Math")) ?? UNDEFINED
+    let text = rt.proto(P_STRING)
+    let ctor = rt.get(text, js.sym.CONSTRUCTOR) ?? UNDEFINED
+    let list: [(Value, str, u8); 13] = [
+        (text, "charCodeAt", Q_CHAR_CODE_AT), (text, "charAt", Q_CHAR_AT), (math, "imul", Q_IMUL)
+        (math, "sqrt", Q_SQRT), (math, "floor", Q_FLOOR), (math, "ceil", Q_CEIL), (math, "abs", Q_ABS)
+        (math, "min", Q_MIN), (math, "max", Q_MAX), (rt.proto(P_ARRAY), "push", Q_PUSH)
+        (rt.proto(F_ARRAY), "isArray", Q_IS_ARRAY), (rt.proto(P_OBJECT), "hasOwnProperty", Q_HAS_OWN)
+        (ctor, "fromCharCode", Q_FROM_CHAR_CODE)
+    ]
+    for item in list {
+        let f = rt.get(item.0, rt.key(item.1)) ?? UNDEFINED
+        note_quick(mut rt, f, item.2)
+    }
+    note_quick(mut rt, rt.proto(F_FUNCTION_CALL), Q_CALL)
+    let test_instance = rt.get(rt.proto(P_FUNCTION), js.sym.AT_HAS_INSTANCE) ?? UNDEFINED
+    note_quick(mut rt, test_instance, Q_HAS_INSTANCE)
+    let bytes = rt.get(rt.global(), rt.key("Uint8Array")) ?? UNDEFINED
+    let typed = if bytes.is_object() { rt.get(rt.proto_of(bytes.ix()) ?? NULL, js.sym.PROTOTYPE) ?? NULL } else { NULL }
+    if typed.is_object() && (try rt.get_own(typed.ix(), js.sym.LENGTH)) is .Ok(.Some(d)) { note_quick(mut rt, d.get, Q_TYPED_LENGTH) }
+}
+
+priv fn note_quick(mut rt: Runtime, f: Value, q: u8) {
+    if rt.class_of(f) != CLASS_NATIVE { return }
+    let raw = rt.heap[f.ix() + 2]
+    let m = raw & 4095
+    let id = (raw >> 12) & 65535
+    if m < 32 && id < 64 { rt.quick[(m << 6) | id] = q }
+}
+
+/// Function `q` with its window at `at`: itself, `this` and `argc` arguments. No script can run in here,
+/// and nothing is collected.
+@inline(never)
+@overflow(wrap)
+priv fn quick_native(mut rt: Runtime, q: u8, at: u32, argc: u32) -> Value {
+    if q == Q_CALL {
+        if argc == 0 { return EMPTY }
+        let f = rt.stack[at + 1]
+        if rt.class_of(f) != CLASS_NATIVE { return EMPTY }
+        let inner = quick_number(rt, f)
+        return if inner == 0 || inner == Q_CALL { EMPTY } else { quick_native(mut rt, inner, at + 1, argc - 1) }
+    }
+    let this = rt.stack[at + 1]
+    let x = if argc > 0 { rt.stack[at + 2] } else { UNDEFINED }
+    match q {
+        Q_CHAR_CODE_AT | Q_CHAR_AT => {
+            if !this.is_string() || !(x.is_int() || argc == 0) { return EMPTY }
+            let i = if argc == 0 { 0 } else { x.as_int().to_u32() }
+            if i >= rt.str_len(this) { return if q == Q_CHAR_AT { EMPTY_STRING } else { NAN } }
+            let c = rt.chars(this)
+            let u = rt.unit(c, i)
+            if q == Q_CHAR_AT { rt.str_unit(u) } else { Value.int(u.to_i32()) }
+        }
+        Q_IMUL => {
+            let y = if argc > 1 { rt.stack[at + 3] } else { UNDEFINED }
+            if !x.is_number() || !y.is_number() { return EMPTY }
+            let l = if x.is_int() { x.as_int() } else { js.num.to_int32(x.as_num()) }
+            let r = if y.is_int() { y.as_int() } else { js.num.to_int32(y.as_num()) }
+            Value.int((l.to_u32() * r.to_u32()).to_i32())
+        }
+        Q_FLOOR | Q_CEIL => {
+            if x.is_int() { x } else if x.is_number() { Value.num(if q == Q_FLOOR { x.as_num().floor() } else { x.as_num().ceil() }) } else { EMPTY }
+        }
+        Q_SQRT => if x.is_number() { Value.num(x.as_num().sqrt()) } else { EMPTY }
+        Q_ABS => if x.is_number() { Value.num(x.as_num().abs()) } else { EMPTY }
+        Q_MIN | Q_MAX => {
+            if argc != 2 { return EMPTY }
+            let y = rt.stack[at + 3]
+            if !x.is_number() || !y.is_number() { return EMPTY }
+            let l = x.as_num()
+            let r = y.as_num()
+            // NaN and zeros of either sign are left to the full rules.
+            if l < r { if q == Q_MIN { x } else { y } }
+            else if r < l { if q == Q_MIN { y } else { x } }
+            else if x.is_int() && y.is_int() { x } else { EMPTY }
+        }
+        Q_PUSH => {
+            if argc != 1 || rt.class_of(this) != CLASS_ARRAY { return EMPTY }
+            let n = rt.array_len(this.ix())
+            if n >= 0x7FFF_FFFF || !set_index_fast(mut rt, this, Value.int(n.to_i32()), x) { return EMPTY }
+            Value.int(n.to_i32() + 1)
+        }
+        Q_IS_ARRAY => {
+            let class = rt.class_of(x)
+            if class == CLASS_PROXY { EMPTY } else { Value.bool(class == CLASS_ARRAY) }
+        }
+        Q_HAS_OWN => {
+            if !this.is_object() || !x.is_string() || rt.heap[x.ix()] & HF_ATOM == 0 { return EMPTY }
+            let class = rt.kind_of(this.ix())
+            if class != CLASS_OBJECT && class != CLASS_FUNCTION { return EMPTY }
+            let k = Key { bits: x.bits }
+            if rt.heap[this.ix()] & HF_LAZY != 0 && is_lazy_key(k) { return EMPTY }
+            Value.bool(rt.find_prop(rt.shape_of(this.ix()), k) != NIL)
+        }
+        Q_FROM_CHAR_CODE => {
+            if argc == 1 && x.is_int() { rt.str_unit(x.as_int().to_u32() & 0xFFFF) } else { EMPTY }
+        }
+        _ => EMPTY
+    }
+}

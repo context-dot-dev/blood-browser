@@ -1,0 +1,72 @@
+namespace web
+
+test "committed database survives another heap, with cycles, typed data, indexes and key generator" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.tools.on = true
+    rt.host.doc.url = "https://a.example/one"
+    let _ = win_eval(mut rt, r#"var q=indexedDB.open('db',2);
+        q.onupgradeneeded=()=>{
+            let os=q.result.createObjectStore('os',{keyPath:'id',autoIncrement:true});
+            os.createIndex('byName','name',{unique:true});
+            let row={name:'abc',date:new Date(100),data:new Uint8Array([9,7]),huge:1234567890123456789n};
+            row.self=row;
+            os.put(row)
+        }; q.onsuccess=()=>q.result.close()"#)?
+    rt.run_jobs()?
+    assert rt.host.tools.databases.len() == 1 && !rt.host.tools.databases[0].body.is_empty()
+    let fresh = js.Runtime.new()?
+    defer fresh.close()
+    install_bindings(mut fresh, false)
+    fresh.host.tools.on = true
+    fresh.host.tools.databases = rt.host.tools.databases.clone()
+    fresh.host.doc.url = "https://other.example/x"
+    restore_databases(mut fresh)
+    assert fresh.host.platform.realm.databases.len() == 0
+    fresh.host.doc.url = "https://a.example/two"
+    let _ = win_eval(mut fresh, r#"var req=indexedDB.open('db'), row, key;
+        req.onsuccess=()=>{
+            let os=req.result.transaction('os','readwrite').objectStore('os');
+            let a=os.index('byName').get('abc');a.onsuccess=()=>row=a.result;
+            let b=os.add({name:'def'});b.onsuccess=()=>key=b.result
+        }"#)?
+    fresh.run_jobs()?
+    assert win_eval(mut fresh,"req.result.version===2 && key===2 && row.id===1 && row===row.self && row.data[1]===7 && row.huge===1234567890123456789n && row.date.getTime()===100")? == js.TRUE
+}
+
+test "the control snapshot of a commit excludes a disjoint write that still can abort" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.tools.on = true
+    rt.host.doc.url = "https://a.example/one"
+    let _ = win_eval(mut rt,r#"var q=indexedDB.open('db'), order='';
+        q.onupgradeneeded=()=>{
+            q.result.createObjectStore('a');
+            q.result.createObjectStore('b',{autoIncrement:true})
+        };
+        q.onsuccess=()=>{
+            const a=q.result.transaction('a','readwrite'), b=q.result.transaction('b','readwrite');
+            a.objectStore('a').put('ok',1);
+            b.objectStore('b').add('rollback');
+            a.oncomplete=()=>{order+='a';b.abort()};
+            b.onabort=()=>order+='b'
+        }"#)?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"order==='ab'")? == js.TRUE
+    let fresh = js.Runtime.new()?
+    defer fresh.close()
+    install_bindings(mut fresh,false)
+    fresh.host.tools.on = true
+    fresh.host.doc.url = "https://a.example/two"
+    fresh.host.tools.databases = rt.host.tools.databases.clone()
+    let _ = win_eval(mut fresh,r#"var q=indexedDB.open('db'),a,b;
+        q.onsuccess=()=>{
+            const t=q.result.transaction(['a','b'],'readwrite');
+            t.objectStore('a').get(1).onsuccess=e=>a=e.target.result;
+            t.objectStore('b').add('next').onsuccess=e=>b=e.target.result
+        }"#)?
+    fresh.run_jobs()?
+    assert win_eval(mut fresh,"a==='ok' && b===1")? == js.TRUE
+}
