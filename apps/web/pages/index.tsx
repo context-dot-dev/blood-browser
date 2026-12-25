@@ -57,6 +57,11 @@ export default function Home({ tabs, install, works, missing, data, drop, docs, 
         <meta property="og:title" content={site.title} />
         <meta property="og:description" content={site.description} />
         <meta property="og:url" content={`${site.url}/`} />
+        <meta property="og:type" content="website" />
+        <meta property="og:image" content={`${site.url}/brand/og.png`} />
+        <meta property="og:image:width" content="1200" />
+        <meta property="og:image:height" content="630" />
+        <meta name="twitter:card" content="summary_large_image" />
         <link rel="canonical" href={`${site.url}/`} />
       </Head>
       <a className="skip" href="#main">Skip to the content</a>
