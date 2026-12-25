@@ -19,6 +19,8 @@ const options={cwd:tmp,env:{HOME:tmp,PATH:process.env.PATH},encoding:'utf8',time
 const run=(...args)=>execFileSync(exe,['agent',...args],options).trim();
 const ask=cmd=>run('--no-llm','--task',cmd);
 const code=s=>'`'+s+'`';
+// Every mention of Context.dev on the site is a link.
+const mention=s=>s.replace(/\bcontext\.dev\b/gi,'[$&](https://link.context.dev/blood)');
 const list=keys=>keys.length?keys.map(code).join(', '):'None';
 async function endpoints(providers) {
   const calls=[];
@@ -72,7 +74,7 @@ try {
     for(const entry of names.split(/\s+(?:or )?(?=--)/)) {
       const [,flag,value]=entry.match(/^(--[a-z-]+)(?: (.+))?$/);
       const detail=[value?.replaceAll('|',', '),note].filter(Boolean).map(plain).join(': ');
-      lines.push('| '+code(flag)+' | '+(detail||'No value')+' |');
+      lines.push('| '+code(flag)+' | '+(mention(detail)||'No value')+' |');
     }
   }
   lines.push('','## Model requests','',

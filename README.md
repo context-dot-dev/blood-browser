@@ -1,4 +1,4 @@
-# [![Blood Browser by Context.dev](docs/assets/banner.png)](https://www.context.dev)
+# [![Blood Browser by Context.dev](docs/assets/banner.png)](https://link.context.dev/blood)
 
 <p align="center">
   <b>A whole browser in one 26 MB file.</b><br>
@@ -231,4 +231,4 @@ On another system, `doctor` names the packages it needs. [How the code is laid o
 
 [MIT](LICENSE). Fork it, change it, make it better. Fonts and other third-party files keep [their own terms](THIRD-PARTY.md).
 
-**Why it exists:** we're [Context.dev](https://www.context.dev), and we wanted to see if our web crawler could run faster on far fewer resources. So we built it a browser.
+**Why it exists:** we're [Context.dev](https://link.context.dev/blood), and we wanted to see if our web crawler could run faster on far fewer resources. So we built it a browser.

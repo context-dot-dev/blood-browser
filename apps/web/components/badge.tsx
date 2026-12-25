@@ -1,4 +1,10 @@
+import type { ReactNode } from 'react';
 import { site } from '@/lib/site';
+
+/** A mention of Context.dev. Every one on the site is a link: this in the pages, `[Context.dev](…)` in the documentation. */
+export function ContextLink({ children = 'Context.dev', className = 'to-context' }: { children?: ReactNode; className?: string }) {
+  return <a className={className} href={site.context} target="_blank" rel="noopener">{children}</a>;
+}
 
 /** Context.dev's floating badge, as on its other sites, in blood red. Plain HTML and CSS: the landing page has no script. */
 export function ContextBadge() {

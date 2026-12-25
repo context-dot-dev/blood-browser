@@ -29,7 +29,7 @@ See the [generated command reference](../apps/web/content/docs/agent-commands.md
 | Anthropic, OpenAI, Gemini, OpenRouter, any compatible address, Ollama, llama.cpp | Partly | Real llama.cpp and Ollama, including three local wire shapes. Hosted providers exercised with fixtures only |
 | Keys from the environment, detection, `--provider`, `--model`, `--base-url`, `--effort`, `--list-models` | Done | `providers.py` |
 | Choices remembered per directory; `--no-llm` | Done | Addresses and keys are never stored |
-| Web search with a choice of providers, including Context.dev | Partly | Live keyless Context.dev search; all three wire fixtures. No paid Brave or Tavily calls |
+| Web search with a choice of providers, including [Context.dev](https://link.context.dev/blood) | Partly | Live keyless [Context.dev](https://link.context.dev/blood) search; all three wire fixtures. No paid Brave or Tavily calls |
 | Save with explicit selectors and schemas, replay with `run` | Done | `prompt.py` saves real tab IDs as tab positions and rebinds upload data from named inputs |
 | Page API for scripts, nothing from Node | Done | `scripts.py` |
 | `--save` replays a read-only script once | Done | Counted visits in `prompt.py` |
@@ -225,7 +225,7 @@ and compatible chat adapters against its local emulation of those APIs.
 That is not a test of the hosted services. A small model can select the
 wrong control or report success incorrectly. Check the actual outcome.
 
-Context.dev returned live public results without a key. Anthropic, OpenAI,
-Gemini, OpenRouter, Brave and Tavily services and paid Context.dev access
+[Context.dev](https://link.context.dev/blood) returned live public results without a key. Anthropic, OpenAI,
+Gemini, OpenRouter, Brave and Tavily services and paid [Context.dev](https://link.context.dev/blood) access
 were not tested live. No cloud model credentials, AI logins or real
 accounts were used. See [tests and measurements](../tests/agent/README.md).

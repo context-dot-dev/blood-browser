@@ -1,7 +1,7 @@
 # Blood Browser
 
 A whole browser in one file, built for scraping, automation and AI agents. Written from scratch in
-[Blood](https://blood-lang.org) by [Context.dev](https://www.context.dev). No Chromium inside.
+[Blood](https://blood-lang.org) by [Context.dev](https://link.context.dev/blood). No Chromium inside.
 
 ```sh
 npx -y @context-dot-dev/blood-browser html example.com

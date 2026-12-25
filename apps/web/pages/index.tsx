@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import type { GetStaticProps, PageConfig } from 'next';
 import Head from 'next/head';
 import { Comparison } from '@/components/comparison';
-import { BrandLinks, ContextBadge } from '@/components/badge';
+import { BrandLinks, ContextBadge, ContextLink } from '@/components/badge';
 import { type Panel, Section, Tabs } from '@/components/parts';
 import { bench, type Bench } from '@/lib/bench';
 import { examples } from '@/lib/examples';
@@ -85,7 +85,7 @@ export default function Home({ tabs, install, works, missing, data, drop, docs, 
       <main id="main">
         <div className="hero">
           <div className="col">
-            <p className="eyebrow">Blood Browser by Context.dev</p>
+            <p className="eyebrow">Blood Browser by <ContextLink /></p>
             <h1>A browser written<br /> from scratch <em className="keep">in Blood</em></h1>
             <p className="lead">A whole browser in one 26 MB file, built for scraping and automation. It works with Playwright, Puppeteer and Selenium. No Chromium inside.</p>
             <p className="buttons"><a className="pill" href="#install">Install it</a><a className="pill line" href="/docs">Read the docs</a></p>
@@ -161,8 +161,8 @@ export default function Home({ tabs, install, works, missing, data, drop, docs, 
       <footer className="footer">
         <div className="col">
           <div className="about">
-            <img src="/brand/context-dev-logo-red-white.svg" alt="Context.dev" width={137} height={24} />
-            <p>Blood Browser is a Context.dev project.<br />The engine, the command line and the service are all written in Blood.</p>
+            <ContextLink className="logo"><img src="/brand/context-dev-logo-red-white.svg" alt="Context.dev" width={137} height={24} /></ContextLink>
+            <p>Blood Browser is a <ContextLink /> project.<br />The engine, the command line and the service are all written in Blood.</p>
           </div>
           <nav aria-label="Footer">
             <div><h3>Browser</h3><a href="#engine">Engine</a><a href="#install">Install</a><a href="#support">What works</a></div>
