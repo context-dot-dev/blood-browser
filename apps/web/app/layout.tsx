@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+import { Analytics } from '@/components/analytics';
 import { site, themeScript } from '@/lib/site';
 import '@/styles/brand.css';
 
@@ -16,6 +17,7 @@ export default function Layout({ children }: LayoutProps<'/'>) {
       <head>
         <link rel="preload" href="/fonts/rethink-sans.woff2" as="font" type="font/woff2" crossOrigin="" />
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
+        <Analytics />
       </head>
       <body>{children}</body>
     </html>

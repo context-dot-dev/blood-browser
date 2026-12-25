@@ -1,4 +1,4 @@
-// The landing page's only script: theme, tabs, copy, and drawings that fill in once. The page works without it.
+// The landing page's own script: theme, tabs, copy, and drawings that fill in once. The page works without it.
 (() => {
   const root = document.documentElement;
   document.querySelector('[data-theme]')?.addEventListener('click', () => {

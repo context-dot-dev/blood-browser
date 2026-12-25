@@ -31,5 +31,6 @@ The last five but `art` need Chrome, and Playwright from `(cd tests/cdp && npm c
 
 - **The landing page has no framework script.** It's a page of Next's pages router with its runtime turned off (`unstable_runtimeJS`), because the App Router can't leave it out. `public/site.js` (2 KB) does tabs, copying and the theme. The docs are an ordinary App Router app.
 - **Links between the two load a new page,** so neither's styles reach the other.
+- **Analytics are off unless the build has a `DATABUDDY_CLIENT_ID`.** Only the published site does, from its host's settings, so the ID isn't in this repository.
 - **Fonts are plain `@font-face` rules** with a fallback of the same metrics, so nothing moves when they arrive.
 - **Nothing hides until it's scrolled to.** Printing or capturing the whole page shows everything.

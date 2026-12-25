@@ -1,4 +1,5 @@
 import { Head, Html, Main, NextScript } from 'next/document';
+import { Analytics } from '@/components/analytics';
 import { themeScript } from '@/lib/site';
 
 export default function Document() {
@@ -9,6 +10,7 @@ export default function Document() {
         <link rel="preload" href="/fonts/rethink-sans.woff2" as="font" type="font/woff2" crossOrigin="" />
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
         <script src="/site.js" defer />
+        <Analytics />
       </Head>
       <body><Main /><NextScript /></body>
     </Html>
