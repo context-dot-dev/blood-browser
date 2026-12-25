@@ -45,7 +45,7 @@ export function inventory() {
   for(const [id,file] of Object.entries(files)) {
     const source=fs.readFileSync(path.join(examples,file),'utf8');
     assert.equal(source.trim(),passed[id],'stale landing sample: '+id);
-    assert.deepEqual(publicHosts(source),Array(id==='cli'?4:1).fill('example.com'),file);
+    assert.deepEqual(publicHosts(source),Array(id==='cli'?5:1).fill('example.com'),file);
     assert(!source.includes('h1'),'do not assume the public site has an h1: '+id);
   }
 }

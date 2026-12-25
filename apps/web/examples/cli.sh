@@ -1,3 +1,9 @@
+# Run it with npx, nothing to install
+npx -y @context-dot-dev/blood-browser html example.com
+
+# Or install the command, for everything below
+npm install -g @context-dot-dev/blood-browser
+
 # A page's HTML, after its JavaScript has run
 blood-browser html example.com
 
