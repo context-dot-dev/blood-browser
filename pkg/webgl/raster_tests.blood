@@ -189,3 +189,62 @@ test "a canvas has an allowance for long draws, and after it a short limit" {
     let _ = call(mut g,"drawArrays",[4,0,3])
     assert g.state.until < std.perf.now_ns()+400000000
 }
+
+test "parallel tile rows preserve quad coordinates, blending, coverage and draw budget" {
+    let fs = compile("""
+        precision highp float;
+        void main() {
+            float y = gl_FragCoord.y;
+            gl_FragColor = vec4(gl_FragCoord.x / 144., y / 144., dFdy(y), 0.5);
+        }
+        """,false)?
+    let p = Program { fragment:move fs }
+    let tri = Triangle {
+        a:Vertex {}, b:Vertex { x:144.0 }, c:Vertex { y:144.0 },
+        det:20736.0, front:true, left:3, right:140, bottom:3, top:139
+    }
+    let s = State { blend:true, src:770, dst:771, rgba:[true,true,true,false] }
+    // Two complete batches and an odd tail. With little fuel the first
+    // batch must fall back at exactly the same quad as serial execution.
+    for budget in [10000000i64, 20000i64] {
+        let serial = Target { w:144,h:144,color:Vec.filled(144*144*4,73) }
+        let tiled = Target { w:144,h:144,color:serial.color.clone() }
+        let m = machine(p.fragment)
+        let seed = machine(p.fragment)
+        let a = budget
+        let b = budget
+        let ok = rows(mut serial,s,p,mut m,tri,Textures {},mut a,0)
+        let done = provide { std.tasks.PoolTasks } {
+            strips(mut tiled,s,p,seed,tri,Textures {},mut b)
+        }
+        assert ok == (budget == 10000000)
+        assert done == ok && a == b
+        assert serial.samples > 0 && tiled.samples == serial.samples
+        assert tiled.color == serial.color
+    }
+}
+
+test "a queued draw returns the context with its pixels and GL state" {
+    let g = Context.new(Attributes { two:true },144,144)
+    let vertex = compile("""
+        #version 300 es
+        void main() {
+            gl_Position = vec4(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1., 0., 1.);
+        }
+        """,true)?
+    let src = "precision highp float; void main(){float x=gl_FragCoord.x;"
+    for _ in 0..64 { src.push("x=sin(x)+1.;") }
+    let fragment = compile("${src}gl_FragColor=vec4(x,1.,0.,1.);}",false)?
+    assert fragment.code.len() >= 96
+    g.programs.push(Program { linked:true,vertex:move vertex,fragment:move fragment })
+    g.program = 1
+    provide { std.tasks.PoolTasks } {
+        with_pool({ move pool =>
+            let _ = execute_with_pool(mut g,"drawArrays",Args { u:[4,0,3,0,0,0,0,0,0,0,0,0] },pool)
+            pool.close()
+        })
+    }
+    assert g.error == 0 && g.program == 1
+    assert g.target.samples == 144*144
+    assert g.target.color[1] == 255 && g.target.color[144*144*4-3] == 255
+}
