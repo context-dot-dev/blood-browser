@@ -1,24 +1,114 @@
 name: PR tests
 
+# Run every test gate for every pull-request revision, without path filters.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
   merge_group:
 
+# Only cancel duplicate runs of the same tested ref and merge SHA. An old
+# revision rerun must not cancel the required check for the current revision.
 concurrency:
   group: pr-tests-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
-# Fork PRs run with GitHub's read-only token. Do not add secrets, caches, or
-# pull_request_target: this workflow builds and executes PR-controlled code.
+# Fork PRs run with GitHub's read-only token.  Do not add secrets, caches, or
+# pull_request_target here: this workflow builds and executes PR-controlled code.
 permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build browser
+  integration:
+    name: Build and integration tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # install.sh expects roughly 20 GiB of RAM plus swap for compilation. This
+      # only adds swap on the hosted runner; it neither deletes runner software
+      # nor changes existing swap.
+      - name: Provision compiler memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          available_kb=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          size_gb=$(( available_kb / 1048576 - 6 ))
+          (( size_gb > 20 )) && size_gb=20
+          if (( size_gb >= 2 )); then
+            swapfile="$RUNNER_TEMP/blood-browser.swap"
+            if sudo fallocate -l "${size_gb}G" "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count=$(( size_gb * 1024 )) status=none; then
+              sudo chmod 600 "$swapfile"
+              sudo mkswap "$swapfile" >/dev/null
+              sudo swapon "$swapfile" || echo "::warning::could not enable compiler swap"
+            else
+              echo "::warning::not enough space for compiler swap"
+            fi
+          else
+            echo "::warning::not enough disk space for compiler swap"
+          fi
+          free -h
+          total_gb=$(awk '/^(MemTotal|SwapTotal):/ { n += $2 } END { print int(n / 1048576 + 0.5) }' /proc/meminfo)
+          if (( total_gb < 20 )); then
+            echo "::warning::memory and swap total ${total_gb} GiB; trying the build anyway"
+            echo "BUILD_ANYWAY=1" >>"$GITHUB_ENV"
+          fi
+
+      - name: Install build and runtime dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation binutils >/dev/null
+          docker buildx version
+          node --version
+          python3 --version
+
+      - name: Build browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+          # Use the repository's glibc sysroot and linker wrapper, matching the
+          # portable Linux release build (glibc 2.28 rather than runner glibc).
+          BLOOD_SYSROOT="$(./packaging/glibc/sysroot.sh x64 "$RUNNER_TEMP/sysroot")"
+          export BLOOD_SYSROOT
+          BLOOD_CC="$GITHUB_WORKSPACE/packaging/glibc/clang"
+          export BLOOD_CC
+          ./install.sh build
+          test -x "$HOME/.local/bin/blood-browser"
+          "$HOME/.local/bin/blood-browser" version
+
+      - name: Browser smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          browser="$HOME/.local/bin/blood-browser"
+          node "$GITHUB_WORKSPACE/tests/smoke/smoke.mjs" "$browser" --js
+          node "$GITHUB_WORKSPACE/packaging/font-smoke.mjs" "$browser"
+
+      - name: Native WebDriver integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/tests/webdriver/native.py" "$HOME/.local/bin/blood-browser"
+
+      - name: Docker integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          docker buildx inspect --bootstrap
+          ./packaging/docker/build.sh --x64 "$HOME/.local/bin/blood-browser"
+          ./packaging/docker/test.sh blood-browser:test
+
+  check:
+    name: Workspace check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,32 +122,23 @@ jobs:
           (( size_gb > 20 )) && size_gb=20
           if (( size_gb >= 2 )); then
             swapfile="$RUNNER_TEMP/blood-browser.swap"
-            if sudo fallocate -l "${size_gb}G" "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count=$(( size_gb * 1024 )) status=none; then
-              sudo chmod 600 "$swapfile"
-              sudo mkswap "$swapfile" >/dev/null
-              sudo swapon "$swapfile" || echo "::warning::could not enable compiler swap"
-            fi
+            sudo fallocate -l "${size_gb}G" "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count=$(( size_gb * 1024 )) status=none
+            sudo chmod 600 "$swapfile"
+            sudo mkswap "$swapfile" >/dev/null
+            sudo swapon "$swapfile" || echo "::warning::could not enable compiler swap"
           fi
-          total_gb=$(awk '/^(MemTotal|SwapTotal):/ { n += $2 } END { print int(n / 1048576 + 0.5) }' /proc/meminfo)
-          if (( total_gb < 20 )); then echo "BUILD_ANYWAY=1" >>"$GITHUB_ENV"; fi
-      - name: Install build dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld fonts-liberation binutils >/dev/null
-      - name: Build browser
+      - name: Install compiler dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld fonts-liberation >/dev/null
+      - name: Check workspace
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
-          BLOOD_SYSROOT="$(./packaging/glibc/sysroot.sh x64 "$RUNNER_TEMP/sysroot")"
-          export BLOOD_SYSROOT BLOOD_CC="$GITHUB_WORKSPACE/packaging/glibc/clang"
-          ./install.sh build
-          test -x "$HOME/.local/bin/blood-browser"
-          "$HOME/.local/bin/blood-browser" version
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pr-browser
-          path: ~/.local/bin/blood-browser
-          if-no-files-found: error
-          retention-days: 1
+          export PATH="$HOME/.blood/bin:$PATH"
+          version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o /tmp/blood-install
+          sh /tmp/blood-install --version "$version"
+          blood pkg fetch
+          blood check
 
   unit:
     name: Unit tests
@@ -67,61 +148,46 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install unit-test dependencies
+      - name: Provision compiler memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          available_kb=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          size_gb=$(( available_kb / 1048576 - 6 ))
+          (( size_gb > 20 )) && size_gb=20
+          if (( size_gb >= 2 )); then
+            swapfile="$RUNNER_TEMP/blood-browser.swap"
+            sudo fallocate -l "${size_gb}G" "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count=$(( size_gb * 1024 )) status=none
+            sudo chmod 600 "$swapfile"
+            sudo mkswap "$swapfile" >/dev/null
+            sudo swapon "$swapfile" || echo "::warning::could not enable compiler swap"
+          fi
+      - name: Install compiler dependencies
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld fonts-liberation >/dev/null
-      - name: Check and test all reaching tests
+      - name: Run all reaching unit tests
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$HOME/.blood/bin:$PATH"
-          # Run the two complete validations concurrently; each has its own
-          # compiler database, so neither can reuse or corrupt the other's work.
-          ( blood check --db "$RUNNER_TEMP/check-db" ) & check_pid=$!
-          ( BLOOD_TEST_COHORT=1 BLOOD_TEST_VM=1 blood test --all-reaching --db "$RUNNER_TEMP/test-db" ) & test_pid=$!
-          status=0
-          wait "$check_pid" || status=1
-          wait "$test_pid" || status=1
-          exit "$status"
-
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    needs: build
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install runtime dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-liberation >/dev/null
-      - uses: actions/download-artifact@v4
-        with:
-          name: pr-browser
-          path: out
-      - name: Browser smoke and native WebDriver integration
-        run: |
-          node tests/smoke/smoke.mjs out/blood-browser --js
-          node packaging/font-smoke.mjs out/blood-browser
-          python3 tests/webdriver/native.py out/blood-browser
-      - name: Docker integration
-        run: |
-          docker buildx inspect --bootstrap
-          packaging/docker/build.sh --x64 out/blood-browser
-          packaging/docker/test.sh blood-browser:test
+          version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o /tmp/blood-install
+          sh /tmp/blood-install --version "$version"
+          blood pkg fetch
+          BLOOD_TEST_COHORT=1 BLOOD_TEST_VM=1 blood test --all-reaching
 
   required:
     name: PR tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [build, unit, integration]
+    needs: [integration, check, unit]
     if: always()
     steps:
       - name: Require every test gate
         env:
-          BUILD: ${{ needs.build.result }}
-          UNIT: ${{ needs.unit.result }}
           INTEGRATION: ${{ needs.integration.result }}
+          CHECK: ${{ needs.check.result }}
+          UNIT: ${{ needs.unit.result }}
         run: |
-          test "$BUILD" = success
-          test "$UNIT" = success
           test "$INTEGRATION" = success
+          test "$CHECK" = success
+          test "$UNIT" = success
