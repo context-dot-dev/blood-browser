@@ -28,6 +28,9 @@ pub struct Lookup {
     priv missing: bool = false
     priv server: u64 = 0
     priv tries: u64 = 0
+    /// FORMERR asks for one plain-DNS retry of the just-sent server.
+    priv retry_plain: bool = false
+    priv sent_plain: bool = false
     pub deadline_ns: u64 = 0
 }
 
@@ -150,27 +153,32 @@ pub fn Lookup.new(d: Dns, host: str, gen: u32, ids: [u16; 2]) -> Lookup {
 /// The two questions for the name being tried, or `None` when there is nothing left to try.
 /// The caller sends each as one datagram to the server returned.
 pub fn Lookup.ask(mut l: Lookup, d: Dns, now_ns: u64) -> Option<(std.sys.SocketAddr, Vec<u8>, Vec<u8>)> {
-    if l.names.is_empty() || l.tries >= d.servers.len() * 2 { return .None }
-    let addr = d.servers[l.server % d.servers.len()]
-    l.server += 1
-    l.tries += 1
+    let plain = l.retry_plain
+    l.retry_plain = false
+    l.sent_plain = plain
+    if l.names.is_empty() || d.servers.is_empty() || (!plain && l.tries >= d.servers.len() * 2) { return .None }
+    l.got = [false, false]
+    l.missing = false
+    let index = if plain && l.server > 0 { l.server - 1 } else { l.server }
+    let addr = d.servers[index % d.servers.len()]
+    if !plain { l.server += 1; l.tries += 1 }
     l.deadline_ns = now_ns + DNS_TRY_NS
     let name = l.names[l.names.len() - 1].clone()
-    let a = dns_query(name, l.ids[0], 1)
-    let aaaa = dns_query(name, l.ids[1], 28)
+    let a = dns_query(name, l.ids[0], 1, !plain)
+    let aaaa = dns_query(name, l.ids[1], 28, !plain)
     if a.is_empty() { return .None }
     .Some((addr, move a, move aaaa))
 }
 
 /// Empty when `name` can't be sent.
-priv fn dns_query(name: str, id: u16, kind: u16) -> Vec<u8> {
+priv fn dns_query(name: str, id: u16, kind: u16, edns: bool) -> Vec<u8> {
     let q: Vec<u8> = []
     q.push_u16_be(id)
     q.push_u16_be(0x0100)
     q.push_u16_be(1)
     q.push_u16_be(0)
     q.push_u16_be(0)
-    q.push_u16_be(1)
+    q.push_u16_be(if edns { 1 } else { 0 })
     for label in name.split(".") {
         if label.is_empty() || label.len() > 63 { return [] }
         q.push_byte(label.len().to_u8())
@@ -179,12 +187,14 @@ priv fn dns_query(name: str, id: u16, kind: u16) -> Vec<u8> {
     q.push_byte(0)
     q.push_u16_be(kind)
     q.push_u16_be(1)
-    // EDNS(0): we take answers up to 1232 bytes.
-    q.push_byte(0)
-    q.push_u16_be(41)
-    q.push_u16_be(1232)
-    q.push_u32_be(0)
-    q.push_u16_be(0)
+    if edns {
+        // EDNS(0): we take answers up to 1232 bytes.
+        q.push_byte(0)
+        q.push_u16_be(41)
+        q.push_u16_be(1232)
+        q.push_u32_be(0)
+        q.push_u16_be(0)
+    }
     q
 }
 
@@ -199,7 +209,10 @@ pub fn Lookup.take(mut l: Lookup, m: [u8], now_ns: u64) -> LookupState {
     let flags = std.bytes.load_u16_be(m, 2)
     if (flags & 0x8000) == 0 { return .Waiting }
     let rcode = flags & 15
-    if rcode == 3 { l.got[which] = true; l.missing = true }
+    if rcode == 1 && !l.sent_plain && l.addrs.is_empty() {
+        l.retry_plain = true
+        return .NextTry
+    } else if rcode == 3 { l.got[which] = true; l.missing = true }
     else if rcode != 0 {
         // A server that can't answer for one family may still answer for the other.
         if l.addrs.is_empty() { return .NextTry }
@@ -223,6 +236,8 @@ pub fn Lookup.next_name(mut l: Lookup, ids: [u16; 2]) -> bool {
     if l.names.is_empty() { return false }
     l.names.truncate(l.names.len() - 1)
     l.tries = 0
+    l.retry_plain = false
+    l.sent_plain = false
     l.got = [false, false]
     l.missing = false
     l.ids = ids
