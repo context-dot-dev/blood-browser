@@ -90,6 +90,7 @@ class Mock(BaseHTTPRequestHandler):
         if scenario=='bad' and count:assert 'Denied' in raw and '--allow-actions' in raw
         if scenario=='attachments':
             assert 'attachment-test' in raw and 'custom-policy' in policy and 'image' in raw
+            assert 'public-fixture-marker' not in raw
             count=1
         tool=count==0 or scenario=='login' and count==1
         note='Let me look.' if scenario=='chatty' and tool else ''
@@ -198,9 +199,10 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(('127.0.0.1',0),Moc
             assert 'Clicked' in run(provider,'retry','/click the change button').stdout and len(requests)==2
             run(provider,'login','/login',flags=['--secret','SHOP_TEST='+base],extra={'SHOP_TEST':secret})
             for name in ('logout','accept-cookies'):run(provider,name,'/'+name)
-            file=Path(d)/'context.txt';file.write_text('attachment-test '+secret)
+            public_marker='public-fixture-marker'
+            file=Path(d)/'context.txt';file.write_text('attachment-test '+public_marker)
             image=Path(d)/'example.png';image.write_bytes(b'\x89PNG\r\n\x1a\n')
-            run(provider,'attachments',flags=['--secret','SHOP_TEST='+base,'--attach',str(file),'--attach',str(image),'--system-prompt','custom-policy'],extra={'SHOP_TEST':secret})
+            run(provider,'attachments',flags=['--secret','SHOP_TEST='+base,'--secret','ATTACHMENT_TOKEN='+base,'--attach',str(file),'--attach',str(image),'--system-prompt','custom-policy'],extra={'SHOP_TEST':secret,'ATTACHMENT_TOKEN':public_marker})
         # Without --trace a person gets advice, and still never the reply's body.
         def advice(model,*flags):
             p=subprocess.run([bin,'agent','--provider','anthropic','--base-url',base+'/a','--model',model,'--task','hi',*flags],capture_output=True,text=True,cwd=d,env={'HOME':d,'ANTHROPIC_API_KEY':api},timeout=18)
