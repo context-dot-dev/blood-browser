@@ -46,8 +46,8 @@ jobs:
           - system: macos-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
-    # The macOS build and full unit suite exceeded 75 minutes on the hosted runner.
-    timeout-minutes: ${{ matrix.system == 'macos-arm64' && 120 || 75 }}
+    # macos-15 full suites measured 110–120 minutes; leave time to package verified artifacts.
+    timeout-minutes: ${{ matrix.system == 'macos-arm64' && 150 || 75 }}
     env:
       SYSTEM: ${{ matrix.system }}
     steps:
@@ -60,51 +60,21 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: node packaging/version.mjs stamp "$VERSION"
       - name: Memory for the compiler
-        # A build peaks at about 17 GB. Hosted Linux runners have 16 GB (public repositories) or less, so make room on
-        # disk and add as much swap as fits, up to 24 GB. Never fails: without swap the build is tried all the same.
+        # A build peaks at about 17 GB. Smaller Linux runners must provide enough swap; fail before compiling rather than risking an OOM.
         # macOS grows its own swap; the macos-15 runner has 7 GB of memory and still builds.
         shell: bash
         run: |
-          set +e +o pipefail
           if [[ "$RUNNER_OS" != Linux ]]; then sysctl hw.memsize vm.swapusage; exit 0; fi
-          # Jog x64 runners have enough RAM. Keep their preinstalled tools and swap intact.
-          if (( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) >= 20*1024*1024 )); then free -h; exit 0; fi
-          df -h / /mnt 2>/dev/null
-          # Preinstalled toolchains this build never uses: about 20 to 30 GB on the x86-64 image.
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
-            /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google \
-            /usr/lib/jvm /usr/local/julia* /opt/az /usr/local/aws-cli 2>/dev/null
-          sudo docker image prune -af >/dev/null 2>&1
-          sudo swapoff -a 2>/dev/null
-          sudo rm -f /mnt/swapfile /swapfile 2>/dev/null
-          # The file system with the most room (/mnt exists on some runners only), keeping 8 GB for the build itself.
-          best= free_kb=0
-          for dir in / /mnt; do
-            [[ -d $dir ]] || continue
-            kb=$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }')
-            if [[ -n $kb ]] && (( kb > free_kb )); then best=$dir free_kb=$kb; fi
-          done
-          size_gb=$(( free_kb / 1048576 - 8 ))
-          (( size_gb > 24 )) && size_gb=24
-          echo "Most room: ${best:-none}, $(( free_kb / 1048576 )) GB free; swap of ${size_gb} GB"
-          if (( size_gb >= 2 )); then
-            file=${best%/}/blood-swap
-            if sudo fallocate -l "${size_gb}G" "$file" || sudo dd if=/dev/zero of="$file" bs=1M count=$(( size_gb * 1024 )) status=none; then
-              sudo chmod 600 "$file" && sudo mkswap "$file" >/dev/null && sudo swapon "$file" || echo "::warning::swap could not be enabled"
-            else
-              echo "::warning::no room for a swap file"
-            fi
-          else
-            echo "::warning::too little disk for swap"
+          # The helper exits without cleanup when memory plus swap is already sufficient.
+          if (( $(awk '/^(MemTotal|SwapTotal):/ { n += $2 } END { print n + 0 }' /proc/meminfo) < 20*1024*1024 )); then
+            df -h / /mnt 2>/dev/null || true
+            # Best-effort cleanup only; provisioning itself remains strict.
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+              /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google \
+              /usr/lib/jvm /usr/local/julia* /opt/az /usr/local/aws-cli 2>/dev/null || true
+            sudo docker image prune -af >/dev/null 2>&1 || true
           fi
-          free -g
-          total=$(awk '/^(MemTotal|SwapTotal):/ { n += $2 } END { print int(n / 1048576 + 0.5) }' /proc/meminfo)
-          if (( total < 20 )); then
-            # install.sh would stop here; try anyway and let the log show whether memory ran out.
-            echo "::warning::memory and swap together are ${total} GB, under the 20 GB a build may need"
-            echo "BUILD_ANYWAY=1" >>"$GITHUB_ENV"
-          fi
-          exit 0
+          packaging/ci/provision-compiler-memory.sh
       - name: Tools
         shell: bash
         run: |
@@ -161,7 +131,14 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood check
-          blood test --all-reaching
+          # This 4 MB layout stress case exceeded the default 30 seconds on a 7 GiB macos-15 runner.
+          # Keep all-reaching coverage and every other case at its default deadline.
+          # --slowest only reports run times, so the long macOS suite shows where its time goes.
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            blood test --all-reaching --slowest 30 --timeout='layout.text beyond the limit is left out and the tree says so=90'
+          else
+            blood test --all-reaching --slowest 30
+          fi
       - name: Package
         shell: bash
         run: |
