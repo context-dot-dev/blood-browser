@@ -35,8 +35,23 @@ priv fn node_param(c: Cdp, mut p: web.Page, v: std.json.Value) -> NodeAt fails {
     at
 }
 
+/// DevTools normally omits whitespace-only text from its tree, even
+/// inside <pre>. This is not HTML trimming: NBSP remains visible.
+priv fn tree_child(h: web.Host, n: base.NodeId, whitespace: bool) -> bool {
+    if whitespace || !(h.doc.at(n).kind is .Text) { return true }
+    for ch in h.doc.at(n).text.chars() {
+        if (ch >= 9 && ch <= 13) || ch == 32 || (ch >= 0x2000 && ch <= 0x200A) { continue }
+        if !(ch is 0x1680 | 0x2028 | 0x205F | 0x3000) { return true }
+    }
+    false
+}
+
+priv fn include_whitespace(c: Cdp, session: u32) -> bool {
+    c.sess.any({ s => s.ix == session && s.dom_whitespace })
+}
+
 /// A `DOM.Node` of the document the host is in, with children down to `depth`, -1 for all.
-priv fn node_json(c: Cdp, h: web.Host, n: base.NodeId, depth: i64) -> str {
+priv fn node_json(c: Cdp, h: web.Host, n: base.NodeId, depth: i64, whitespace: bool) -> str {
     let x: view dom.Node = h.doc.at(n)
     let number = node_number(h.at, n)
     let kind: u32 = match x.kind { .Element => 1, .Text => 3, .CData => 4, .ProcessingInstruction => 7, .Comment => 8, .Document => 9, .Doctype => 10, .Fragment => 11, .Attribute => 2 }
@@ -54,8 +69,12 @@ priv fn node_json(c: Cdp, h: web.Host, n: base.NodeId, depth: i64) -> str {
     let count: u64 = 0
     let k = x.first
     while k.is_some() {
-        count += 1
-        if depth != 0 || (x.kids == 1 && h.doc.at(k).kind is .Text) { kids.push(node_json(c, h, k, next_depth)) }
+        if tree_child(h, k, whitespace) {
+            count += 1
+            if depth != 0 || (x.kids == 1 && h.doc.at(k).kind is .Text) {
+                kids.push(node_json(c, h, k, next_depth, whitespace))
+            }
+        }
         k = h.doc.at(k).next
     }
     let t = "{\"nodeId\":$number,\"backendNodeId\":$number,\"nodeType\":$kind,\"nodeName\":${q(name)},\"localName\":${q(local)},\"nodeValue\":${q(value)}"
@@ -76,7 +95,7 @@ priv fn node_json(c: Cdp, h: web.Host, n: base.NodeId, depth: i64) -> str {
             }
         }
         if x.parent == h.doc.root && x.name == base.atom.HTML { t.push(",\"frameId\":\"${frame_id_of(c, h, h.at)}\"") }
-        if x.shadow.is_some() && depth != 0 { t.push(",\"shadowRoots\":[${node_json(c, h, x.shadow, next_depth)}]") }
+        if x.shadow.is_some() && depth != 0 { t.push(",\"shadowRoots\":[${node_json(c, h, x.shadow, next_depth, whitespace)}]") }
     }
     if x.kind is .Document {
         t.push(",\"documentURL\":${q(h.doc.url)},\"baseURL\":${q(if h.doc.base_url == "" { h.doc.url } else { h.doc.base_url })},\"xmlVersion\":\"\",\"compatibilityMode\":\"${if h.doc.quirks is .Yes { "QuirksMode" } else { "NoQuirksMode" }}\"")
@@ -140,9 +159,10 @@ priv fn reveal(mut c: Cdp, h: web.Host, session: u32, matches: [base.NodeId]) {
 
 priv fn send_children(mut c: Cdp, h: web.Host, session: u32, up: base.NodeId, depth: i64) {
     let nodes: Vec<str> = []
+    let whitespace = include_whitespace(c, session)
     let k = h.doc.at(up).first
     while k.is_some() {
-        nodes.push(node_json(c, h, k, depth - 1))
+        if tree_child(h, k, whitespace) { nodes.push(node_json(c, h, k, depth - 1, whitespace)) }
         k = h.doc.at(k).next
     }
     let data = "{\"parentId\":${node_number(h.at, up)},\"nodes\":[${std.text.join(nodes, ",")}]}"
@@ -249,7 +269,15 @@ priv fn edit_attributes(mut c: Cdp, mut rt: js.Runtime, a: NodeAt, method: str, 
 priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
     // Asking for the document implicitly enables DOM events, too.
     if method is "DOM.enable" | "DOM.disable" | "DOM.getDocument" | "DOM.getFlattenedDocument" {
-        for s in mut c.sess { if s.ix == session { s.dom = method != "DOM.disable" } }
+        for s in mut c.sess {
+            if s.ix != session { continue }
+            s.dom = method != "DOM.disable"
+            if method is "DOM.enable" | "DOM.disable" {
+                s.dom_whitespace = s.dom && j_str(v, "includeWhitespace") == "all"
+                s.expanded = []
+                s.tree_depth = 0
+            }
+        }
     }
     match method {
         "DOM.enable" | "DOM.disable" | "DOM.markUndoableState" => {}
@@ -266,7 +294,7 @@ priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: s
         "DOM.describeNode" => {
             let a = node_param(c, mut p, v)?
             p.host.enter(a.doc)
-            let t = node_json(c, p.host, a.node, j_num(v, "depth", 0.0).to_i64())
+            let t = node_json(c, p.host, a.node, j_num(v, "depth", 0.0).to_i64(), include_whitespace(c, session))
             return .Some("{\"node\":$t}")
         }
         "DOM.getDocument" => {
@@ -279,14 +307,17 @@ priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: s
                     s.tree_version = p.host.doc.version
                 }
             }
-            let t = node_json(c, p.host, p.host.doc.root, depth)
+            let t = node_json(c, p.host, p.host.doc.root, depth, include_whitespace(c, session))
             return .Some("{\"root\":$t}")
         }
         "DOM.getFlattenedDocument" => {
+            let whitespace = include_whitespace(c, session)
             let all: Vec<str> = []
             for i in 0..p.host.doc.nodes.len() {
                 let n = base.NodeId { ix: i.to_u32() }
-                if in_document(p.host.doc, n) { all.push(node_json(c, p.host, n, 0)) }
+                if in_document(p.host.doc, n) && tree_child(p.host, n, whitespace) {
+                    all.push(node_json(c, p.host, n, 0, whitespace))
+                }
             }
             return .Some("{\"nodes\":[${std.text.join(all, ",")}]}")
         }
