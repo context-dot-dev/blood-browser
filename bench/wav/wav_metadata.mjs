@@ -29,7 +29,7 @@ const server = http.createServer((q, r) => {
 });
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const p = server.address().port;
-const html = `<script>let e=[],done=()=>{if(e.length===3)document.body.textContent=e.sort().join(',')},g=new Audio('http://127.0.0.1:${p}/tone.wav'),b=new Audio('http://127.0.0.1:${p}/bad.wav'),m=new Audio('http://127.0.0.1:${p}/missing.wav');g.onloadedmetadata=()=>{e.push('metadata:'+g.duration);done()};g.onerror=()=>{e.push('good-error');done()};b.onerror=()=>{e.push('bad-error');done()};m.onerror=()=>{e.push('missing-error');done()};g.load();b.load();m.load()</script>`;
+const html = `<body><output id="result">pending</output></body><script>let e=[],done=()=>{if(e.length===3)document.getElementById('result').textContent=e.sort().join(',')},g=new Audio('http://127.0.0.1:${p}/tone.wav'),b=new Audio('http://127.0.0.1:${p}/bad.wav'),m=new Audio('http://127.0.0.1:${p}/missing.wav');g.onloadedmetadata=()=>{e.push('metadata:'+g.duration);done()};g.onerror=()=>{e.push('good-error');done()};b.onerror=()=>{e.push('bad-error');done()};m.onerror=()=>{e.push('missing-error');done()};g.load();b.load();m.load()</script>`;
 const started = performance.now(),
   child = spawn(process.env.BLOOD_BROWSER, [
     "html",
