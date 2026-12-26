@@ -40,7 +40,70 @@ try {
   assert.deepEqual(branches, ['Seed,1:8,2:10,3:13', 'Seed,1:8', 'Seed,1:8,2:10']);
   await page.goto('data:text/html,<p>new document</p>');
   await assert.rejects(restore, /checkpoint/);
-  console.log(JSON.stringify({ branches, crossSession: 'rejected', afterNavigation: 'rejected' }));
+  // Keep one idle callback pending until the checkpoint command reaches the page.
+  await Promise.all([
+    session.send('Runtime.evaluate', {
+      expression: `window.idle = null;
+        window.until = Date.now() + 100;
+        requestIdleCallback(function again(deadline) {
+          if (Date.now() < until) requestIdleCallback(again, {timeout: 300});
+          else window.idle = [deadline.didTimeout, deadline.timeRemaining()];
+        }, {timeout: 300})`,
+    }),
+    session.send('Blood.checkpoint'),
+  ]);
+  await page.waitForTimeout(400);
+  await restore();
+  await page.waitForFunction(() => window.idle !== null, null, { timeout: 3000 });
+  const idle = await page.evaluate(() => window.idle);
+
+  await page.route('http://localhost/checkpoint', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '<p>db</p>' }),
+  );
+  await page.goto('http://localhost/checkpoint');
+  await page.evaluate(async () => {
+    const open = indexedDB.open('inventory', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('items');
+    window.db = await new Promise((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    window.item = (value) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction('items', value ? 'readwrite' : 'readonly');
+        const store = tx.objectStore('items');
+        if (value) store.put(value, 'key');
+        const read = store.get('key');
+        tx.oncomplete = () => resolve(read.result);
+        tx.onabort = () => reject(tx.error);
+      });
+    await item('before');
+  });
+  await session.send('Blood.checkpoint');
+  await restore();
+  assert.equal(await page.evaluate(() => item('after')), 'after');
+  const rejected = await restore().then(
+    () => false,
+    (e) => /IndexedDB/.test(e.message),
+  );
+  const persisted = await page.evaluate(() => item());
+  console.log(
+    JSON.stringify({
+      branches,
+      idle,
+      rejected,
+      persisted,
+      crossSession: 'rejected',
+      afterNavigation: 'rejected',
+    }),
+  );
+  assert.equal(rejected, true);
+  assert.equal(persisted, 'after');
+  assert.equal(idle[0], false);
+  assert.ok(idle[1] > 0);
+  await session.send('Blood.checkpoint');
+  await restore();
+  assert.equal(await page.evaluate(() => item()), 'after');
 } finally {
   await browser.close();
 }

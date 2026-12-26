@@ -177,7 +177,9 @@ await c.detach()
   including the JS heap, DOM, listeners and timers. `Blood.restore` can
   return to that point repeatedly. Finish observation before either command.
   A different document, new execution world, workers or pending external
-  work can prevent restore. Detach to release the slot. Use fresh locators
+  work can prevent restore. An IndexedDB commit, deletion or incoming database
+  update invalidates the saved checkpoint. Take a new checkpoint after the
+  change. Detach to release the slot. Use fresh locators
   after restore. Network effects, cookies, persistent storage, elapsed time
   and changes on a server are outside the checkpoint. Never use restore to
   undo a transaction.
