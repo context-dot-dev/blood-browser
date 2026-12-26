@@ -58,7 +58,7 @@ SH
 run_case exact_20 0 success 16777216 4194304 16777216 4194304 31457280
 run_case nineteen_point_five 1 swapon_fail 20447232 0 20447232 0 31457280
 run_case no_disk 1 success 16777216 0 16777216 0 1048576
-run_case fallocate_success 0 missing_mnt 16777216 0 16777216 4194304 31457280
+run_case missing_mnt 0 missing_mnt 16777216 0 16777216 4194304 31457280
 run_case prefer_mnt 0 prefer_mnt 16777216 0 16777216 4194304 31457280
 run_case swapon_then_dd 0 swapon_once_fail 16777216 0 16777216 4194304 31457280
 run_case both_swapon_fail 1 swapon_fail 16777216 0 16777216 0 31457280
