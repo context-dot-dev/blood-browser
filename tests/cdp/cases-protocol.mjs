@@ -62,3 +62,35 @@ t('many commands at once keep their order', async ({ cdp, eq }) => { const p = a
 t('twenty pages at once', async ({ cdp, eq }) => { const ps = await Promise.all(Array.from({ length: 20 }, () => cdp.page())); eq((await Promise.all(ps.map((p, i) => p.send('Runtime.evaluate', { expression: String(i) })))).map(r => r.result.value), Array.from({ length: 20 }, (_, i) => i)); await Promise.all(ps.map(p => cdp.send('Target.closeTarget', { targetId: p.targetId }))); });
 t('DOM.getDocument and queries', async ({ cdp, base, eq, ok }) => { const p = await cdp.page(base + '/'); await p.send('Page.enable'); for (let i = 0; i < 40 && (await p.send('Runtime.evaluate', { expression: 'location.href+document.readyState' })).result.value !== base + '/complete'; i++) await sleep(20); const { root } = await p.send('DOM.getDocument', { depth: -1 }); eq(root.nodeName, '#document'); const { nodeId } = await p.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#title' }); ok(nodeId); eq((await p.send('DOM.getOuterHTML', { nodeId })).outerHTML, '<h1 id="title">Hello</h1>'); eq((await p.send('DOM.getAttributes', { nodeId })).attributes, ['id', 'title']); eq((await p.send('DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'li' })).nodeIds.length, 3); });
 t('tracing answers rather than hangs', async ({ cdp, ok }) => { const p = await cdp.page(); await Promise.race([p.send('Tracing.start', {}).then(() => cdp.send('Tracing.end'), () => {}).catch(() => {}), sleep(3000).then(() => { throw new Error('hung'); })]); ok(true); });
+
+t('file chooser observation and interception are independent per session', async ({ cdp, eq }) => {
+  const page = await cdp.page();
+  const attach = async () => (await cdp.send('Target.attachToTarget',
+    { targetId: page.targetId, flatten: true })).sessionId;
+  const observer = await attach();
+  const other = await attach();
+  await page.send('Page.enable');
+  await cdp.send('Page.enable', { enableFileChooserOpenedEvent: true }, observer);
+  await cdp.send('Page.enable', {}, other);
+  const intercept = enabled => page.send('Page.setInterceptFileChooserDialog', { enabled });
+  const click = async expected => {
+    cdp.events.length = 0;
+    await page.send('Runtime.evaluate', {
+      expression: `document.body.innerHTML = '<input type=file multiple>'; document.querySelector('input').click()`,
+      userGesture: true,
+    });
+    // Round trip through the page after the synchronous click.
+    await page.send('Runtime.evaluate', { expression: '0' });
+    const events = cdp.events.filter(e => e.method === 'Page.fileChooserOpened');
+    eq(events.map(e => e.sessionId).sort(), expected.sort());
+    for (const e of events) eq(e.params.mode, 'selectMultiple');
+  };
+  await intercept(true);
+  await click([observer, page.sessionId]);
+  await intercept(false);
+  await click([observer]);
+  await cdp.send('Page.disable', {}, observer);
+  await cdp.send('Page.enable', {}, observer);
+  await intercept(true);
+  await click([page.sessionId]);
+});
