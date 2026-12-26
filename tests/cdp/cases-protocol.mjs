@@ -56,6 +56,25 @@ t('kinds of remote objects', async ({ cdp, eq }) => { const p = await cdp.page()
 t('exceptions carry a stack', async ({ cdp, eq, ok }) => { const p = await cdp.page(); await p.send('Runtime.enable'); const r = await p.send('Runtime.evaluate', { expression: 'function deep(){throw new RangeError("far")}\ndeep()\n//# sourceURL=mine.js' }); const x = r.exceptionDetails; eq([x.text, x.exception.className, x.exception.subtype], ['Uncaught', 'RangeError', 'error']); ok(x.exception.description.startsWith('RangeError: far\n'), x.exception.description); eq(x.stackTrace.callFrames[0].functionName, 'deep'); eq(x.stackTrace.callFrames[0].url, 'mine.js'); });
 t('a cycle cannot be returned by value', async ({ cdp, eq }) => { const p = await cdp.page(); const e = await p.send('Runtime.evaluate', { expression: 'a={};a.a=a', returnByValue: true }).catch(e => e); eq(e.message, 'Object reference chain is too long'); });
 t('navigation tells its story in order', async ({ cdp, base, eq }) => { const p = await cdp.page(); await p.send('Page.enable'); await p.send('Page.setLifecycleEventsEnabled', { enabled: true }); await p.send('Runtime.enable'); await p.send('Network.enable'); await sleep(50); cdp.events.length = 0; const r = await p.send('Page.navigate', { url: base + '/' }); await cdp.waitAny(m => m.method === 'Page.lifecycleEvent' && m.params.name === 'load' && m.params.loaderId === r.loaderId); const want = ['Network.requestWillBeSent', 'Network.responseReceived', 'Runtime.executionContextsCleared', 'Page.frameNavigated', 'Runtime.executionContextCreated', 'Page.domContentEventFired', 'Page.loadEventFired']; const seen = []; for (const e of cdp.events) if (want.includes(e.method) && !seen.includes(e.method)) seen.push(e.method); eq(seen, want); const q = cdp.events.find(e => e.method === 'Network.requestWillBeSent').params; eq([q.requestId, q.type, q.frameId], [r.loaderId, 'Document', p.targetId]); });
+t('a link to this URL reloads without a same-document event', async ({ cdp, base, eq }) => {
+  const page = await cdp.page();
+  await page.send('Page.enable');
+  const url = base + '/history';
+  const { loaderId } = await page.send('Page.navigate', { url });
+  await page.wait('Page.loadEventFired');
+  cdp.events.length = 0;
+  await page.send('Runtime.evaluate', {
+    expression: "const link = document.querySelector('#hash'); link.href = location.href; link.click()",
+  });
+  const commit = await page.wait('Page.frameNavigated');
+  eq(commit.params.frame.url, url);
+  eq(commit.params.frame.loaderId !== loaderId, true);
+  eq(cdp.events.some(e => e.method === 'Page.navigatedWithinDocument'), false);
+  await page.wait('Page.loadEventFired');
+  await page.send('Runtime.evaluate', { expression: "document.querySelector('#hash').click()" });
+  eq((await page.wait('Page.navigatedWithinDocument')).params.url, url + '#part');
+});
+
 t('a large answer arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); const { result } = await p.send('Runtime.evaluate', { expression: '"x".repeat(8e6)' }); eq(result.value.length, 8e6); });
 t('a large command arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); eq((await p.send('Runtime.evaluate', { expression: JSON.stringify('y'.repeat(4e6)) + '.length' })).result.value, 4e6); });
 t('many commands at once keep their order', async ({ cdp, eq }) => { const p = await cdp.page(); const r = await Promise.all(Array.from({ length: 300 }, (_, i) => p.send('Runtime.evaluate', { expression: 'window.n=(window.n||0)+1' }))); eq(r.map(x => x.result.value), Array.from({ length: 300 }, (_, i) => i + 1)); });
