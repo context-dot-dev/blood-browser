@@ -4,11 +4,13 @@ namespace app
 priv struct HeldCall { frame: u32, s: u32, request: std.json.Value, until: u64 = 0 }
 /// The code of such a failure, which no client gets to see.
 priv const BETWEEN: str = "between documents"
-priv struct FindWait { s: u32, id: i64, deadline: u64, op: str, v: std.json.Value }
+priv struct FindWait { s: u32, id: i64, deadline: u64, op: str, v: std.json.Value, file: bool }
 
 priv struct Control {
     background: bool = false
     minimized: bool = false
+    strict_files: bool = false
+    retry_file: bool = false
     identity_delay: bool = true
     related: Vec<RelatedWindow> = []
     installed: Vec<InstalledPreload> = []
@@ -85,14 +87,27 @@ priv fn control_check(mut c: Cdp, mut p: web.Page) {
     while i > 0 {
         i -= 1
         let w = c.driver.finds.swap_remove(i) ?? continue
+        // Unlike a find, a successful file selection has side effects. An
+        // overdue poll must not dispatch focus or install files.
+        if w.file && std.perf.now_ns() >= w.deadline {
+            control_fail(mut c, w.s, w.id, inactive())
+            continue
+        }
+        c.driver.retry_file = w.file
         let r = try element_command(mut c, mut p, w.op, w.v)
+        c.driver.retry_file = false
         p.host.enter(p.top)
-        if std.perf.now_ns() < w.deadline && empty_find(r) { c.driver.finds.push(move w); continue }
+        let retry = if w.file { waiting_for_file(r) } else { empty_find(r) }
+        if retry && std.perf.now_ns() < w.deadline { c.driver.finds.push(move w); continue }
         match r {
             .Ok(result) => control_ok(mut c, w.s, w.id, result)
             .Err(e) => control_fail(mut c, w.s, w.id, e)
         }
     }
+}
+
+priv fn waiting_for_file(r: Result<str, DriverError>) -> bool {
+    match r { .Err(e) => e.retry_file, .Ok(_) => false }
 }
 
 priv fn empty_find(r: Result<str, DriverError>) -> bool {
@@ -143,6 +158,7 @@ priv fn control_call(mut c: Cdp, mut p: web.Page, s: u32, request: std.json.Valu
     let v = j_at(request, "params")
     p.host.enter(p.top)
     let deadline = j_at(request, "deadline").as_u64() ?? 0
+    c.driver.strict_files = j_bool(request, "strictFiles", false)
     if op is "POST actions" | "input.performActions" {
         start_actions(mut c, s, id, op == "input.performActions", v, deadline) catch { e => control_fail(mut c, s, id, e) }
         return
@@ -179,9 +195,11 @@ priv fn control_call(mut c: Cdp, mut p: web.Page, s: u32, request: std.json.Valu
     p.host.enter(p.top)
     settle(mut c, mut p)
     let implicit = j_at(request, "implicit").as_u64() ?? 0
-    if implicit > 0 && (op is "POST element" | "POST elements" || op.ends_with("/element") || op.ends_with("/elements")) && empty_find(result) {
-        let until = std.perf.now_ns() + std.num.min(implicit, 3600000) * 1000000
-        c.driver.finds.push(FindWait { s, id, deadline: until, op, v })
+    let file = waiting_for_file(result)
+    let find = op is "POST element" | "POST elements" || op.ends_with("/element") || op.ends_with("/elements")
+    if implicit > 0 && (file || find && empty_find(result)) {
+        let until = std.num.min(deadline, std.perf.now_ns() + std.num.min(implicit, 3600000) * 1000000)
+        c.driver.finds.push(FindWait { s, id, deadline: until, op, v, file })
         return
     }
     match result {
