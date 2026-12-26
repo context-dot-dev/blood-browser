@@ -430,7 +430,7 @@ priv fn collect(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, mut d
             let t: view str = if n.is_some() && c.w[at].src == NONE { doc.at(n).text } else { texts[c.w[at].src] }
             let room = MAX_TEXT.saturating_sub(c.t.text.len() + p.text.len())
             if t.len() > room { c.t.cut = true }
-            push_text(c, mut p, at, tx, t[..if t.len() > room { t.floor_char_boundary(room) } else { t.len() }])
+            push_text(mut c, mut p, s, mut db, at, tx, t[..if t.len() > room { t.floor_char_boundary(room) } else { t.len() }])
         } else if kind is .Break {
             // Each line of a `plaintext` block has a direction of its own.
             let end = here
@@ -553,26 +553,45 @@ pub fn label_case(t: css.TextStyle, label: str) -> str {
     }
 }
 
-priv fn push_text(c: Ctx, mut p: Prep, box: u32, tx: u32, t: str) {
-    match c.ts[tx].transform {
-        .None => push_spaced(c, mut p, box, tx, t)
-        .Uppercase => push_spaced(c, mut p, box, tx, unorm.upper_in(t, c.ts[tx].casing))
-        .Lowercase => push_spaced(c, mut p, box, tx, unorm.lower_in(t, c.ts[tx].casing))
-        .Capitalize => push_spaced(c, mut p, box, tx, capitalize(t, c.ts[tx].casing, inside_word(p.text)))
-        .FullWidth => push_spaced(c, mut p, box, tx, full_width(t))
-        .FullSizeKana => push_spaced(c, mut p, box, tx, kana(t))
+priv fn push_text(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, box: u32, tx: u32, t: str) {
+    let lang = c.ts[tx].casing
+    let transformed = match c.ts[tx].transform {
+        .None => { push_spaced(mut c, mut p, s, mut db, box, tx, t); return }
+        .Uppercase => unorm.upper_in(t, lang)
+        .Lowercase => unorm.lower_in(t, lang)
+        .Capitalize => capitalize(t, lang, inside_word(p.text))
+        .FullWidth => full_width(t)
+        .FullSizeKana => kana(t)
     }
+    push_spaced(mut c, mut p, s, mut db, box, tx, transformed)
+}
+
+/// CSS Text 3 §4: Cc except TAB, LF and CR must be visible. Use Control
+/// Pictures where available. C1 has no such block. The embedded subset
+/// lacks even the replacement glyph, so keep an ASCII fallback for it.
+priv fn control_symbol(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, tx: u32, ch: u32) -> u32 {
+    if ch <= 0x7F {
+        let picture = if ch == 0x7F { 0x2421u32 } else { 0x2400 + ch }
+        let face = face_for(mut c, mut p, s, mut db, tx, picture)
+        if db.has_glyph(fonts.FaceId { ix: face }, picture) { return picture }
+    }
+    let face = face_for(mut c, mut p, s, mut db, tx, 0xFFFD)
+    if db.has_glyph(fonts.FaceId { ix: face }, 0xFFFD) { 0xFFFD } else { '?' }
 }
 
 /// Add `t` with white space processed, as text, tab and break items.
-priv fn push_spaced(c: Ctx, mut p: Prep, box: u32, tx: u32, t: str) {
+priv fn push_spaced(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, box: u32, tx: u32, t: str) {
     let ws = c.ts[tx].ws
     let collapse = collapses(ws)
     let lines = !(ws is .Normal | .NoWrap)
+    // Control pictures and text transforms can expand the input.
+    let limit = MAX_TEXT.saturating_sub(c.t.text.len())
     let b: [u8] = t
     let from = p.at()
     let i: u64 = 0
     while i < b.len() {
+        let room = limit.saturating_sub(p.text.len())
+        if room == 0 { c.t.cut = true; break }
         let j = i
         // An ordinary single space within a sentence needs no rewriting.
         // Keep it in the span rather than appending one word at a time.
@@ -581,11 +600,16 @@ priv fn push_spaced(c: Ctx, mut p: Prep, box: u32, tx: u32, t: str) {
             if v <= 32 {
                 if v == ' ' {
                     if collapse && (if i == j { p.space } else { b[j-1] == ' ' }) { break }
-                } else if v is '\n' | '\t' | '\r' | 12 { break }
-            }
+                } else { break }
+            } else if v == 0x7F || (v == 0xC2 && j + 1 < b.len() && b[j+1] <= 0x9F) { break }
             j += 1
         }
         if j > i {
+            if j - i > room {
+                p.text.push(t[i..t.floor_char_boundary(i + room)])
+                c.t.cut = true
+                break
+            }
             p.text.push(t[i..j])
             p.space = collapse && b[j-1] == ' '
             i = j
@@ -593,8 +617,15 @@ priv fn push_spaced(c: Ctx, mut p: Prep, box: u32, tx: u32, t: str) {
         }
         let ch = b[i]
         i += 1
-        if lines && (ch == '\n' || ch == '\r') {
-            if ch == '\r' && i < b.len() && b[i] == '\n' { i += 1 }
+        // The HTML parser already folded newlines to LF. A CR that
+        // survives in the DOM (e.g. from a character reference) is a space.
+        if !(ch is ' ' | '\t' | '\r' | '\n') {
+            let code = if ch == 0xC2 { i += 1; b[i-1].to_u32() } else { ch.to_u32() }
+            let glyph = control_symbol(mut c, mut p, s, mut db, tx, code)
+            if glyph > 127 && room < 3 { c.t.cut = true; break }
+            p.text.push_char(std.text.Char(glyph))
+            p.space = false
+        } else if lines && ch == '\n' {
             if p.at() > from { p.raw.push(RawItem { k: .Text, box, from, to: p.at(), tx }) }
             // The break is in the text, for extraction and for line breaking.
             let here = p.at()
