@@ -53,6 +53,10 @@ pub struct Scheduler {
     priv micro: Vec<(u32, u32)> = []
     priv next: u32 = 0
     priv epoch: u64 = 0
+    /// CDP's page clock, in the same units as alarm deadlines. Zero follows real time.
+    priv virtual_ns: u64 = 0
+    priv virtual_base: u64 = 0
+    priv stepping: bool = false
     /// When the last frame of a document ended and what the engine's own part of it took, in ns.
     priv frames: Map<u32,(u64,u64)> = Map.new()
     priv checking: bool = false
@@ -92,7 +96,7 @@ pub fn Host.schedule(mut h: Host, kind: Callback, handle: u32, delay_ms: u32, re
         h.scheduler.micro.push((h.at, handle))
         return
     }
-    let t = now()
+    let t = h.page_now()
     let epoch = h.scheduler.epoch
     let turn = h.scheduler.turn
     let at = match kind {
@@ -190,7 +194,7 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
     let start = now()
     let version = p.host.doc.version
     let prior = p.host.scheduler.turn
-    if p.host.o.replay_tasks && prior == 0 { p.host.scheduler.turn = start }
+    if p.host.o.replay_tasks && prior == 0 { p.host.scheduler.turn = if p.host.scheduler.virtual_ns == 0 { start } else { p.host.scheduler.virtual_ns } }
     let index = p.host.doc.changes.len()
     if p.host.scheduler.sprint && !p.host.doc.watch_places {
         p.host.doc.watch_places = true
@@ -286,7 +290,8 @@ priv fn ready_before(a: Alarm, previous: Alarm, t: u64) -> bool {
 priv fn next_task(mut p: Page, until: u64) -> u64 {
     if !p.host.o.scripts || p.host.unsettled { return until }
     checkpoint(mut p)
-    let t = now()
+    let t = p.host.page_now()
+    let frozen = p.host.scheduler.virtual_ns != 0
     let n = p.host.scheduler.alarms.len()
     let pick = n
     let idle = n
@@ -294,10 +299,11 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
     // of script queues can use up that poll before we reach the timers.
     // Still give already due tasks (or an idle callback) a turn instead
     // of skipping straight to the next virtual deadline.
-    let limit = if p.host.hurry && until <= t && t < p.host.deadline { t + 1 } else { until }
+    let limit = if frozen || p.host.hurry && until <= t && t < p.host.deadline { t + 1 } else { until }
     let wake = limit
     for i in 0..n {
         let a: view Alarm = p.host.scheduler.alarms[i]
+        if frozen && !p.host.scheduler.stepping && a.kind is .Timer | .Idle | .Animation { continue }
         if a.kind is .Idle && a.at > t {
             if idle == n { idle = i }
         } else if (!p.host.o.replay_tasks && a.at < wake) ||
@@ -307,7 +313,8 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
         }
     }
     if wake > t {
-        if idle == n { return wake }
+        // The caller sleeps against a real deadline. Frozen time cannot wake it.
+        if idle == n { return if frozen { until } else { wake } }
         if p.host.io.next(0) is .Some(ev) {
             p.host.on_event(move ev)
             return 0
@@ -323,7 +330,7 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
     // it must share a timestamp; don't synthesize missed frames.
     let stamp = t
     if a.kind is .Animation {
-        let edge = std.num.min(t, until.saturating_sub(1))
+        let edge = std.num.min(t, limit.saturating_sub(1))
         let epoch = p.host.scheduler.epoch
         let tick = edge - edge.saturating_sub(epoch) % FRAME_NS
         stamp = if p.host.hurry { a.at } else { std.num.max(a.at, tick) }
@@ -331,7 +338,7 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
     let kind = a.kind
     let a_doc = a.doc
     let handle = a.handle
-    if kind is .Idle && p.host.hurry { update_idle_timeout(mut p.host,handle,a.at) }
+    if kind is .Idle && (p.host.hurry || frozen) { update_idle_timeout(mut p.host,handle,a.at) }
     if p.host.tools.scripts_off && kind is .Timer && page_timer(p.host, handle) {
         // The page's intervals wait until its scripts run again. A timeout that comes up finds nobody.
         if a.interval > 0 {
