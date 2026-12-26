@@ -11,6 +11,9 @@ pub struct Canvas {
     pub h: u32
     /// What's drawn on now: the canvas itself or the innermost layer.
     priv bm: Bitmap
+    /// Optional premultiplied RGBA16F storage for Canvas 2D. bm remains the byte
+    /// presentation image; blending and readback use the half channels instead.
+    priv half: Vec<f16> = []
     /// Device position of `bm`'s corner.
     priv ox: i32
     priv oy: i32
@@ -36,11 +39,12 @@ pub struct Canvas {
 priv struct State { m: base.Affine, clip: Clip, masks: u64 }
 
 /// A layer in progress: what to go back to, and how to put the layer on it.
-priv struct Layer { bm: Bitmap, ox: i32, oy: i32, drawn: Clip, states: u64, alpha: u32, blend: Blend, filters: Vec<Filter> }
+priv struct Layer { bm: Bitmap, half: Vec<f16>, ox: i32, oy: i32, drawn: Clip, states: u64, alpha: u32, blend: Blend, filters: Vec<Filter> }
 
 /// What a shape is painted with, apart from an image's pixels.
 struct Ink {
     sh: Shader
+    tint: Option<[f32;4]> = .None
     tex: Texture
     alpha: u32
     blend: Blend
@@ -62,6 +66,27 @@ priv fn fits(w: u32, h: u32) -> bool {
 pub fn Bitmap.new(w: u32, h: u32) -> Bitmap {
     if !fits(w, h) { return no_image() }
     Bitmap { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 0) }
+}
+
+/// Allocate both representations under the same per-surface limit as RGBA8.
+pub fn Canvas.new_float16(w: u32, h: u32, opaque: bool) -> Canvas {
+    if w.to_u64() * h.to_u64() > 67108864 / 3 { return Canvas.new(0,0) }
+    let c = Canvas.new(w,h)
+    c.half = Vec.filled(c.bm.px.len(), std.f16.from_bits(0))
+    if opaque {
+        for i in 0..c.half.len()/4 {
+            c.half[4*i+3] = 1.0f32.to_f16()
+            c.bm.px[4*i+3] = 255
+        }
+    }
+    move c
+}
+
+pub fn Canvas.half_pixels(c: Canvas) -> view Vec<f16> { c.half }
+
+pub fn Canvas.edit_channels(mut c: Canvas, f: (mut [u8], mut [f16]) -> ()) {
+    c.touch(c.ox, c.oy, c.ox + c.bm.w.to_i32(), c.oy + c.bm.h.to_i32())
+    f(mut c.bm.px, mut c.half)
 }
 
 pub fn Canvas.new(w: u32, h: u32) -> Canvas { Canvas.over(Bitmap.new(w, h)) }
@@ -254,7 +279,7 @@ pub fn Canvas.fill_rect(mut c: Canvas, r: base.Rect, color: base.Color) {
     if color.a == 0 { return }
     let px = premul(color)
     if upright(c.m, r) is .Some(b) {
-        if c.clip.mask == NO_MASK && !c.clip.soft && is_whole(b.x0) && is_whole(b.y0) && is_whole(b.x1) && is_whole(b.y1) {
+        if c.half.is_empty() && c.clip.mask == NO_MASK && !c.clip.soft && is_whole(b.x0) && is_whole(b.y0) && is_whole(b.x1) && is_whole(b.y1) {
             let x0 = imax(c.clip.x0, to_px((b.x0 + 0.5).floor()))
             let y0 = imax(c.clip.y0, to_px((b.y0 + 0.5).floor()))
             let x1 = imin(c.clip.x1, to_px((b.x1 + 0.5).floor()))
@@ -299,6 +324,16 @@ pub fn Canvas.fill(mut c: Canvas, p: Path, rule: FillRule, s: Source, blend: Ble
     c.fill_ink(p, c.m, rule, ink, no_image())
 }
 
+/// Straight RGBA in the surface color space. Reuse the normal scan and clip;
+/// the shader contributes coverage only, so no color goes through RGBA8.
+pub fn Canvas.solid_float16(mut c: Canvas, p: Path, rule: FillRule, stroke: Option<view Stroke>, rgba: [f32;4], blend: Blend) {
+    let ink = Ink { sh: shader(.Solid(base.BLACK), c.m), tex: Texture {}, alpha: 255, blend, tint: .Some(rgba) }
+    if stroke is .Some(st) {
+        let o = outline(p, st, stretch(c.m))
+        c.fill_ink(o, c.m, .NonZero, ink, no_image())
+    } else { c.fill_ink(p, c.m, rule, ink, no_image()) }
+}
+
 fn Canvas.fill_ink(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule, ink: Ink, img: Bitmap) {
     if ink.sh.kind is .Nothing { return }
     if path_box(p) is .Some(r) && upright(m, r) is .Some(b) {
@@ -315,7 +350,7 @@ fn Canvas.fill_ink(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule, ink: 
         c.scan.resolve(row % BAND, rule)
         let y = c.scan.y + row.to_i32()
         clip_runs(mut c.scan, c.clip, c.masks, y)
-        paint_runs(mut c.bm, c.ox, c.oy, c.scan, y, ink, img, mut c.line)
+        paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, y, ink, img, mut c.line)
     }
 }
 
@@ -342,20 +377,20 @@ fn Canvas.box_ink(mut c: Canvas, b: Box, ink: Ink, img: Bitmap) {
         c.scan.runs.clear()
         rect_runs(mut c.scan.runs, b.x0, b.y0, b.x1, b.y1, c.scan.x, c.scan.w, y)
         clip_runs(mut c.scan, c.clip, c.masks, y)
-        paint_runs(mut c.bm, c.ox, c.oy, c.scan, y, ink, img, mut c.line)
+        paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, y, ink, img, mut c.line)
     }
 }
 
 fn snap(v: f32) -> f32 { if is_whole(v) { (v + 0.5).floor() } else { v } }
 
 /// Paints the scan's runs on device row `y`.
-fn paint_runs(mut bm: Bitmap, ox: i32, oy: i32, s: Scan, y: i32, ink: Ink, img: Bitmap, mut line: Vec<u8>) {
+fn paint_runs(mut bm: Bitmap, mut half: [f16], ox: i32, oy: i32, s: Scan, y: i32, ink: Ink, img: Bitmap, mut line: Vec<u8>) {
     for r in s.runs {
         let x0 = s.x + r.x0.to_i32()
         let x1 = s.x + r.x1.to_i32()
         let n = (r.x1 - r.x0).to_u64()
         let from = r.x0.to_u64()
-        if ink.sh.kind is .Solid && ink.blend is .SrcOver {
+        if half.is_empty() && ink.sh.kind is .Solid && ink.blend is .SrcOver {
             let px = if ink.alpha == 255 { ink.sh.solid } else { scale_px(ink.sh.solid, ink.alpha) }
             if r.v == FROM_COV {
                 over_cov(mut row_of(mut bm, ox, oy, x0, x1, y), s.cov[from..from + n], px)
@@ -370,6 +405,11 @@ fn paint_runs(mut bm: Bitmap, ox: i32, oy: i32, s: Scan, y: i32, ink: Ink, img: 
             .Solid => fill_span(mut line[0..n * 4], ink.sh.solid)
             .Image => image_row(ink.sh, ink.tex, img, ink.mip, ink.fraction, x0, y, n, mut line)
             _ => shade_row(ink.sh, x0, y, n, mut line)
+        }
+        if !half.is_empty() {
+            let at = ((y - oy).to_u64() * bm.w.to_u64() + (x0 - ox).to_u64()) * 4
+            blend_half(mut half[at..at+n*4], mut bm.px[at..at+n*4], line[0..n*4], s.cov[from..from+n], r.v, ink)
+            continue
         }
         scale_row(mut line[0..n * 4], ink.alpha)
         if ink.blend is .SrcOver {
@@ -491,7 +531,7 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
     let from = (x0 - l).to_u64()
     let n = (x1 - x0).to_u64()
     if table < 264 && c.scan.cov.len() < n { c.scan.cov = Vec.filled(n, 0) }
-    if c.clip.mask == NO_MASK && !c.clip.soft {
+    if c.half.is_empty() && c.clip.mask == NO_MASK && !c.clip.soft {
         for y in 0..(y1 - y0).to_u32() {
             let dy = y0 + y.to_i32()
             let at = (dy - t).to_u64() * m.w.to_u64() + from
@@ -506,6 +546,7 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
     }
     let ink = Ink { sh: Shader { kind: .Solid, solid: px }, tex: Texture {}, alpha: 255, blend: .SrcOver }
     let none = no_image()
+    if !c.half.is_empty() { c.need_line(n.to_u32()) }
     c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
     c.scan.need_row()
     for row in 0..c.scan.h {
@@ -516,7 +557,7 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
         if table < 264 { text_row(mut c.scan.cov, m.a[at..at + n], table) }
         else { let _ = std.slice.copy_from(mut c.scan.cov[0..n], m.a[at..at + n]) }
         clip_runs(mut c.scan, c.clip, c.masks, dy)
-        paint_runs(mut c.bm, c.ox, c.oy, c.scan, dy, ink, none, mut c.line)
+        paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, dy, ink, none, mut c.line)
     }
 }
 
@@ -551,7 +592,7 @@ pub fn Canvas.push_layer(mut c: Canvas, alpha: f32, blend: Blend, move filters: 
     c.layer_pixels += w.to_u64() * h.to_u64()
     c.filter_pixels += w.to_u64() * h.to_u64() * passes
     let old = std.mem.replace(mut c.bm, move top)
-    c.layers.push(Layer { bm: move old, ox: c.ox, oy: c.oy, drawn: c.drawn, states: c.states.len(), alpha: alpha_byte(alpha), blend, filters: move filters })
+    c.layers.push(Layer { bm: move old, half: std.mem.take(mut c.half), ox: c.ox, oy: c.oy, drawn: c.drawn, states: c.states.len(), alpha: alpha_byte(alpha), blend, filters: move filters })
     c.ox = r.x0
     c.oy = r.y0
     c.clip = Clip { x0: r.x0, y0: r.y0, x1: r.x0 + w.to_i32(), y1: r.y0 + h.to_i32() }
@@ -569,11 +610,16 @@ priv fn Canvas.reuse(mut c: Canvas, move top: Bitmap, d: Clip, ox: i32, oy: i32)
 }
 
 /// Does nothing without a matching `push_layer`.
-pub fn Canvas.pop_layer(mut c: Canvas) {
+pub fn Canvas.pop_layer(mut c: Canvas) { c.pop_tinted_layer(.None) }
+
+/// For an unbounded Canvas 2D operator the layer is an alpha mask; tint it
+/// only when applying the operator across the destination clip.
+pub fn Canvas.pop_tinted_layer(mut c: Canvas, tint: Option<[f32;4]>) {
     let .Some(l) = c.layers.try_pop() else { return }
     while c.states.len() > l.states { c.pop_state() }
     c.pop_state()
-    let Layer { bm, ox, oy, drawn, alpha, blend, filters, .. } = move l
+    let Layer { bm, half, ox, oy, drawn, alpha, blend, filters, .. } = move l
+    c.half = move half
     let used = c.drawn
     c.drawn = drawn
     let top = std.mem.replace(mut c.bm, move bm)
@@ -628,7 +674,7 @@ pub fn Canvas.pop_layer(mut c: Canvas) {
     let ink = Ink {
         sh: Shader { kind: .Image, inv: base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0 - tx.to_f32(), f: 0.0 - ty.to_f32() } }
         tex: Texture { x0: 0, y0: 0, x1: top.w.to_i32(), y1: top.h.to_i32(), clamp: false }
-        alpha, blend
+        alpha, blend, tint
     }
     c.box_ink(Box { x0: part.x0.to_f32(), y0: part.y0.to_f32(), x1: part.x1.to_f32(), y1: part.y1.to_f32() }, ink, top)
     if plain { c.reuse(move top, used, tx, ty) }
