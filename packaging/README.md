@@ -14,7 +14,8 @@
 - `docker/`: the image `ghcr.io/context-dot-dev/blood-browser` from built programs: `build.sh`, `test.sh`.
 - `mcp/` and `claude-plugin/`: `server.json` for the MCP registry, Cursor and VS Code install links, a Claude Code plugin.
 - [MAC.md](MAC.md): the Mac program's signature, notarization, and building it on a Mac by hand.
-- **Programs** and **Release archive** also run manually for testing. Neither can publish on its own.
+- Manual **Programs**, **Release archive** and **Docker image** runs build or test only.
+  A manual **MCP registry** run retries the latest release using its tagged manifest.
 
 ## Publishing from main
 
