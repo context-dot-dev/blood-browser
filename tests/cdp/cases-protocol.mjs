@@ -62,3 +62,24 @@ t('many commands at once keep their order', async ({ cdp, eq }) => { const p = a
 t('twenty pages at once', async ({ cdp, eq }) => { const ps = await Promise.all(Array.from({ length: 20 }, () => cdp.page())); eq((await Promise.all(ps.map((p, i) => p.send('Runtime.evaluate', { expression: String(i) })))).map(r => r.result.value), Array.from({ length: 20 }, (_, i) => i)); await Promise.all(ps.map(p => cdp.send('Target.closeTarget', { targetId: p.targetId }))); });
 t('DOM.getDocument and queries', async ({ cdp, base, eq, ok }) => { const p = await cdp.page(base + '/'); await p.send('Page.enable'); for (let i = 0; i < 40 && (await p.send('Runtime.evaluate', { expression: 'location.href+document.readyState' })).result.value !== base + '/complete'; i++) await sleep(20); const { root } = await p.send('DOM.getDocument', { depth: -1 }); eq(root.nodeName, '#document'); const { nodeId } = await p.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#title' }); ok(nodeId); eq((await p.send('DOM.getOuterHTML', { nodeId })).outerHTML, '<h1 id="title">Hello</h1>'); eq((await p.send('DOM.getAttributes', { nodeId })).attributes, ['id', 'title']); eq((await p.send('DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'li' })).nodeIds.length, 3); });
 t('tracing answers rather than hangs', async ({ cdp, ok }) => { const p = await cdp.page(); await Promise.race([p.send('Tracing.start', {}).then(() => cdp.send('Tracing.end'), () => {}).catch(() => {}), sleep(3000).then(() => { throw new Error('hung'); })]); ok(true); });
+
+t('Enter with a separate char event inserts one newline', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  const evaluate = async expression => (await send('Runtime.evaluate', { expression })).result.value;
+  await evaluate(`document.body.innerHTML = '<textarea></textarea>';
+    const box = document.querySelector('textarea'); box.focus();
+    const events = [];
+    for (const name of ['keydown', 'keypress', 'input', 'keyup'])
+      box.addEventListener(name, () => events.push(name))`);
+  const enter = (type, text = '') => send('Input.dispatchKeyEvent',
+    { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text });
+  await enter('keyDown');
+  eq(await evaluate('box.value'), '');
+  await enter('char', '\r');
+  await enter('keyUp');
+  eq(await evaluate('box.value'), '\n');
+  eq(await evaluate('events.join()'), 'keydown,keypress,input,keyup');
+  await enter('keyDown', '\r');
+  await enter('keyUp');
+  eq(await evaluate('box.value'), '\n\n');
+});
