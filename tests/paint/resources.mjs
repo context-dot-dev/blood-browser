@@ -9,8 +9,10 @@ import {visual} from '../lab/score.mjs';
 const bin=process.argv[2];
 if(!bin) throw Error('usage: node tests/paint/resources.mjs BINARY');
 const sprite='<svg xmlns="http://www.w3.org/2000/svg"><symbol id="tile" viewBox="0 0 30 30"><path d="M2 28L15 2L28 28Z" fill="currentColor"/></symbol><symbol id="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></symbol></svg>';
+const widths=[100,200,300,400,800];
+const svgByWidth=new Map(widths.map(width=>[width, '<svg xmlns="http://www.w3.org/2000/svg" width="'+width+'" height="50"><rect width="100%" height="100%" fill="purple"/></svg>']));
 const images=['auto, 50vw','calc(50vw - 120px)','min(60vw, 350px)'].map((sizes,i)=>{
-  const srcset=[100,200,300,400,800].map(w=>`/slot${i}/${w}.svg ${w}w`).join(', ');
+  const srcset=widths.map(w=>`/slot${i}/${w}.svg ${w}w`).join(', ');
   return `<img loading="lazy" sizes="${sizes}" srcset="${srcset}" style="display:block;width:145px;height:40px">`;
 });
 const markup=`<!doctype html><body style="margin:0">
@@ -32,11 +34,9 @@ const server=createServer((req,res)=>{
   if(req.url==='/') {res.setHeader('content-type','text/html');res.end(markup);return;}
   res.setHeader('content-type','image/svg+xml');
   if(req.url==='/sheet.svg') {sheets++;res.end(sprite);return;}
-  if(slot && Number(slot[1]) >= 0 && Number(slot[1]) <= 4 && [100,200,300,400,800].includes(Number(slot[2]))) {
-    const widths={100:'100',200:'200',300:'300',400:'400',800:'800'};
-    res.end('<svg xmlns="http://www.w3.org/2000/svg" width="'+widths[slot[2]]+'" height="50"><rect width="100%" height="100%" fill="purple"/></svg>');
-    return;
-  }
+  const width=slot && Number(slot[2]);
+  const svg=svgByWidth.get(width);
+  if(slot && Number(slot[1]) >= 0 && Number(slot[1]) <= 4 && svg) {res.end(svg);return;}
   res.writeHead(404);res.end();
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));

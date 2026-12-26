@@ -4,7 +4,11 @@ import assert from 'node:assert/strict'
 
 const out = 'out/regexp/'
 const cases = []
-const add = (p, f, x = '', start = 0, reps = 0) => cases.push({ p, f, x, start, reps })
+const add = (p, f, x = '', start = 0, reps = 0, expected) => cases.push({ p, f, x, start, reps, expected })
+const addEngineOnly = ({ pattern, flags, input, repeat }) => {
+  const c = { p: pattern, f: flags, x: input.repeat(repeat) + '!', start: 0, reps: 0 }
+  cases.push(c)
+}
 function execute() {
   const buffers = cases.map(({ p, f, x, start, reps }) => {
     const b = Buffer.alloc(20 + 2 * (p.length + x.length + f.length))
@@ -37,6 +41,8 @@ function reference({ p, f, x, start }) {
 }
 
 function difficult() {
+  // This backtracking case is checked against a fixed oracle so Node never compiles it.
+  add('(a|aa)+$', '', 'a'.repeat(22) + '!aa', 0, 0, 'M 23 25 24 25')
   for (const [p, f, x, start] of [
     ['(?<=([ab]+)([bc]+))$', '', 'abc'],
     ['(?<=\\1(\\w+))r', '', 'hodor'],
@@ -45,7 +51,6 @@ function difficult() {
     ['(z)((a+)?(b+)?(c))*', '', 'zaacbbbcac'],
     ['(a*)*', '', 'aaa'], ['(a*){2,3}', '', 'aaa'], ['((a)?b){2,4}?', '', 'abb'],
     ['(?:|a){2,}a$', '', 'aa'], ['(a|ab)+?b\\1', '', 'aaba'],
-    ['(a|aa)+$', '', 'a'.repeat(12) + '!aa'],
     ['(?:(?<x>a)|(?<x>b))+\\k<x>', '', 'abb'], ['(?<x>a)|(?<x>b)', '', 'b'],
     ['(?<a>x)(?<a>y)', ''], ['(?:(?<a>a)|b)(?<a>c)', ''],
     ['(?<\\u{10400}>x)\\k<𐐀>', '', 'xx'], ['(?<é>.)\\k<é>', 'iu', 'σς'],
@@ -178,7 +183,7 @@ else {
   const actual = execute()
   let bad = 0, errors = 0, matched = 0
   cases.forEach((c, i) => {
-    const want = reference(c)
+    const want = c.expected ?? reference(c)
     if (want === 'E') errors++
     if (want.startsWith('M')) matched++
     if (want !== actual[i] && ++bad <= 25) console.log(i, JSON.stringify(c), 'expected', want, 'got', actual[i])
@@ -204,16 +209,9 @@ function fuzz(n) {
       add(open.repeat(n) + 'a' + close.repeat(n), 'v', 'a')
     }
   }
-  const boundedHostStress = [
-    '(a+)+$', '(a+)+\\1$', '((a|aa)+)+$', '(a?){999999999999}',
-    '(?=(a+)+$)', '(?:[\\q{a|aa|aaa}])+$', '(?:a+?)+$', '(?:aa)+$',
-    '(?:(a?){1048576}){1048576}',
-  ]
-  for (const p of boundedHostStress) {
-    // This exercises the engine's rejection/budget path without making the Node
-    // fixture runner perform unbounded work while preparing the case.
-    add(p, 'v', 'a'.repeat(512) + '!')
-  }
+  // Deliberately costly vectors are declarative engine-only data. Do not pass
+  // them to the Node reference engine: this mode verifies Blood's bounded path.
+  for (const stress of JSON.parse(readFileSync('tests/regexp/stress.json', 'utf8'))) addEngineOnly(stress)
   add('a'.repeat(1048577), '', 'a')
   add('()'.repeat(65536), 'u', '')
   const results = execute()
