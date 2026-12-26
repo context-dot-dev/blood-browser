@@ -41,6 +41,38 @@ t('text that is not JSON', async ({ cdp, eq }) => { cdp.raw('{oops'); const m = 
 t('a command without an id', async ({ cdp, eq }) => { cdp.raw('{"method":"Browser.getVersion"}'); const m = await cdp.waitAny(m => m.error); eq(m.error.code, -32600); });
 t('missing parameters are errors', async ({ cdp, ok }) => { const p = await cdp.page(); for (const [m, a] of [['Runtime.getProperties', {}], ['DOM.describeNode', {}], ['Fetch.continueRequest', { requestId: 'x' }], ['Runtime.callFunctionOn', { functionDeclaration: '()=>1' }]]) { const e = await p.send(m, a).catch(e => e); ok(e instanceof Error, m); } });
 t('sessions attach and detach', async ({ cdp, eq, ok }) => { const p = await cdp.page(); const b = (await cdp.send('Target.attachToTarget', { targetId: p.targetId, flatten: true })).sessionId; ok(b !== p.sessionId); eq((await cdp.send('Runtime.evaluate', { expression: '1+1' }, b)).result.value, 2); await cdp.send('Target.detachFromTarget', { sessionId: b }); const e = await cdp.send('Page.enable', {}, b).catch(e => e); eq(e.code, -32001); eq((await p.send('Runtime.evaluate', { expression: '3' })).result.value, 3); });
+t('file chooser observation and interception are independent per session', async ({ cdp, eq }) => {
+  const page = await cdp.page();
+  const attach = async () => (await cdp.send('Target.attachToTarget',
+    { targetId: page.targetId, flatten: true })).sessionId;
+  const observer = await attach();
+  const other = await attach();
+  await page.send('Page.enable');
+  await cdp.send('Page.enable', { enableFileChooserOpenedEvent: true }, observer);
+  await cdp.send('Page.enable', {}, other);
+  const intercept = enabled => page.send('Page.setInterceptFileChooserDialog', { enabled });
+  const click = async expected => {
+    cdp.events.length = 0;
+    await page.send('Runtime.evaluate', {
+      expression: `document.body.innerHTML = '<input type=file multiple>'; document.querySelector('input').click()`,
+      userGesture: true,
+    });
+    // Round trip through the page after the synchronous click.
+    await page.send('Runtime.evaluate', { expression: '0' });
+    const events = cdp.events.filter(e => e.method === 'Page.fileChooserOpened');
+    eq(events.map(e => e.sessionId).sort(), expected.sort());
+    for (const e of events) eq(e.params.mode, 'selectMultiple');
+  };
+  await intercept(true);
+  await click([observer, page.sessionId]);
+  await intercept(false);
+  await click([observer]);
+  await cdp.send('Page.disable', {}, observer);
+  await cdp.send('Page.enable', {}, observer);
+  await intercept(true);
+  await click([page.sessionId]);
+});
+
 t('events go only to sessions that asked', async ({ cdp, eq }) => { const p = await cdp.page(); const b = (await cdp.send('Target.attachToTarget', { targetId: p.targetId, flatten: true })).sessionId; await p.send('Runtime.enable'); await p.send('Runtime.evaluate', { expression: 'console.log(1)' }); await p.wait('Runtime.consoleAPICalled'); eq(cdp.events.some(e => e.sessionId === b && e.method === 'Runtime.consoleAPICalled'), false); });
 t('discovery tells of targets', async ({ cdp, eq, ok }) => { await cdp.send('Target.setDiscoverTargets', { discover: true }); const p = await cdp.page(); ok(cdp.events.some(e => e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === p.targetId)); await cdp.send('Target.closeTarget', { targetId: p.targetId }); const d = await cdp.wait('Target.targetDestroyed'); eq(d.params.targetId, p.targetId); });
 t('auto-attach holds a page until it is let go', async ({ cdp, base, eq }) => { await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }); cdp.events.length = 0; const { targetId } = await cdp.send('Target.createTarget', { url: base + '/?held' }); const a = await cdp.waitAny(m => m.method === 'Target.attachedToTarget' && m.params.targetInfo.targetId === targetId); eq(a.params.waitingForDebugger, true); const s = a.params.sessionId; await sleep(100); await cdp.send('Runtime.runIfWaitingForDebugger', {}, s); let title; for (let i = 0; i < 100 && title !== 'Home'; i++) { await sleep(20); title = (await cdp.send('Runtime.evaluate', { expression: 'document.title' }, s).catch(() => ({ result: {} }))).result.value; } eq(title, 'Home'); });
