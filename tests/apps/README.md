@@ -18,10 +18,13 @@ data; it includes the body and, where rendered, the author. All comparisons
 are exact textContent arrays in document order. No baselining from Blood.
 The 66 additional cases live in cases.mjs and build.mjs. The build uses
 `../corpus/apps/build.sh`, then a separate lock (including a compatible Lezer
-for Parcel) so React 18, Vue 3 and Svelte 4 can coexist with the newer
+for Parcel) so React 18, Vue 3, React Router 7 and Svelte 5 can coexist with the newer
 versions. `build.sh --reuse` only regenerates these 66 with matching installed dependencies; it rejects a stale or missing lab before changing files and tells you to run without `--reuse`.
 Use `--suite corpus` or `--suite extra` to run a subset. Also: `--filter REGEX`, `--jobs N`, `--shard 1/4`, `--out FILE`. Use `--table` to print per-framework results. Default report:
 `$BB_LAB/script-MODE.json`. Nonzero exit on any failure.
+
+Svelte legacy component API coverage uses Svelte 5 with `compatibility: { componentApi: 4 }`. The two legacy fixtures remain (`thermometer` and `receipt`), but the native Svelte 4 compiler is deliberately not installed because its unresolved advisories are outside this fixture suite.
+
 
 * chrome: fresh offline browser context, WebGL disabled; wait for load, quiet
   network for 350 ms and frames. Fail on uncaught page exceptions or timeout.
