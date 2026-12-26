@@ -14,8 +14,10 @@ import { execFileSync, spawn } from 'node:child_process';
 const arg = (n, d = '') => { const i = process.argv.indexOf('--' + n); return i < 0 ? d : process.argv[i + 1]; }, has = n => process.argv.includes('--' + n);
 const cache = process.env.CONTROL_CACHE || path.join(os.homedir(), '.cache/control');
 const found = (re, tail) => fs.existsSync(cache) ? fs.readdirSync(cache).filter(n => re.test(n)).map(n => path.join(cache, n, tail)).find(p => fs.existsSync(p)) : '';
-const root = path.resolve(arg('wpt') || found(/^wpt-\w+$/, 'wai-aria/..') || '.'), driver = arg('driver') || found(/^se-\w+$/, 'chromedriver-linux64/chromedriver'), bin = path.resolve(arg('bin'));
-if (!fs.existsSync(root + '/wai-aria')) { console.error('no WPT checkout: run tests/suites/run wpt-classic once, or give --wpt'); process.exit(77); }
+const requestedRoot = path.resolve(arg('wpt') || found(/^wpt-\w+$/, 'wai-aria/..') || '.'), driver = arg('driver') || found(/^se-\w+$/, 'chromedriver-linux64/chromedriver'), bin = path.resolve(arg('bin'));
+let root;
+try { root = fs.realpathSync(requestedRoot); } catch { console.error('no WPT checkout: run tests/suites/run wpt-classic once, or give --wpt'); process.exit(77); }
+if (!fs.statSync(root).isDirectory() || !fs.existsSync(root + '/wai-aria')) { console.error('no WPT checkout: run tests/suites/run wpt-classic once, or give --wpt'); process.exit(77); }
 
 const pages = execFileSync('grep', ['-rlE', 'AriaUtils|get_computed_(label|role)', '--include=*.html', '--include=*.window.js', '.'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 }).trim().split('\n')
   .map(f => f.slice(2)).filter(f => !/^(resources|tools|infrastructure)\/|-manual|\/resources\//.test(f) && f.includes(arg('only'))).sort();
@@ -31,16 +33,26 @@ const VENDOR = `(() => {
 })();`;
 const REPORT = `add_completion_callback((tests, status) => { const r = { status: status.status, message: status.message, tests: tests.map(t => [t.name, t.status, t.message]) }; if (window.__aria) __aria.finish(r); else window.__late = r; }); setup({ output: false });`;
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.xhtml': 'application/xhtml+xml', '.json': 'application/json' };
+const safeFixture = (requestPath) => {
+  const relative = requestPath.replace(/^[/\\]+/, '');
+  const candidate = path.resolve(root, relative);
+  if (!candidate.startsWith(root + path.sep) || !fs.existsSync(candidate)) return null;
+  const actual = fs.realpathSync(candidate);
+  return actual.startsWith(root + path.sep) ? actual : null;
+};
 const server = http.createServer((q, s) => {
-  const u = decodeURIComponent(q.url.split('?')[0]).slice(1), send = (t, b) => { s.writeHead(200, { 'Content-Type': t + (/^text/.test(t) ? '; charset=utf-8' : '') }); s.end(b); };
+  let u; try { u = decodeURIComponent(q.url.split('?')[0]).replace(/^[/\\]+/, ''); } catch { s.writeHead(400); return s.end(); }
+  const send = (t, b) => { s.writeHead(200, { 'Content-Type': t + (/^text/.test(t) ? '; charset=utf-8' : '') }); s.end(b); };
   if (u === 'resources/testdriver-vendor.js') return send('text/javascript', VENDOR);
   if (u === 'resources/testharnessreport.js') return send('text/javascript', REPORT);
   if (u.endsWith('.window.html')) {
-    const js = u.slice(0, -4) + 'js', meta = [...fs.readFileSync(path.join(root, js), 'utf8').matchAll(/^\/\/ META: script=(.*)$/gm)].map(m => `<script src="${m[1]}"></script>`).join('');
+    const js = u.slice(0, -4) + 'js', script = safeFixture(js);
+    if (!script || !fs.statSync(script).isFile()) { s.writeHead(404); return s.end(); }
+    const meta = [...fs.readFileSync(script, 'utf8').matchAll(/^\/\/ META: script=(.*)$/gm)].map(m => `<script src="${m[1]}"></script>`).join('');
     return send('text/html', `<!doctype html><meta charset=utf-8><script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>${meta}<div id=log></div><script src="/${js}"></script>`);
   }
-  const f = path.join(root, u);
-  if (!f.startsWith(root) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { s.writeHead(404); return s.end(); }
+  const f = safeFixture(u);
+  if (!f || fs.statSync(f).isDirectory()) { s.writeHead(404); return s.end(); }
   send(TYPES[path.extname(f)] || 'application/octet-stream', fs.readFileSync(f));
 });
 await new Promise(ok => server.listen(0, '127.0.0.1', ok));

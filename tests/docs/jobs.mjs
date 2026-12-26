@@ -18,7 +18,8 @@ const {chromium}=createRequire(new URL('../cdp/package.json',import.meta.url))('
 const {values:opts}=parseArgs({options:{bin:{type:'string'},image:{type:'string'},
   chrome:{type:'string',default:'/usr/bin/google-chrome'}}});
 assert(opts.bin && opts.image,'node tests/docs/jobs.mjs --bin PATH --image LOCAL_TAG');
-const bin=path.resolve(opts.bin);
+const bin=fs.realpathSync(opts.bin);
+fs.accessSync(bin, fs.constants.X_OK);
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'bb-jobs-'));
 const name='bb-shop-'+randomBytes(8).toString('hex');
 const children=new Set();
@@ -40,7 +41,7 @@ function stop() {
 process.on('exit',stop);
 for(const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>process.exit(130));
 async function execute(exe,args,timeout=15000) {
-  const result=await run(exe,args,{cwd:tmp,timeout});
+  const result=await run(exe,args,{cwd:tmp,timeout,children});
   assert.equal(result.code,0,result.stderr||result.stdout.toString()||result.error||result.signal);
   return result.stdout.toString();
 }
@@ -120,7 +121,7 @@ async function behindProxy() {
     const mdx=fs.readFileSync(path.join(REPO,'apps/web/content/docs/server.mdx'),'utf8');
     const [sample]=mdx.matchAll(/^```python\n([\s\S]*?)^```$/gm);
     fs.writeFileSync(path.join(tmp,'verify.py'),sample[1]);
-    const result=await run('python3',['verify.py'],{cwd:tmp,timeout:25000,
+    const result=await run('python3',['verify.py'],{cwd:tmp,timeout:25000,children,
       env:{PROXY_PORT:String(gateway.address().port)}});
     assert.equal(result.code,0,result.stderr);
     assert.equal(result.stdout.toString(),'# Invoice 701\n');

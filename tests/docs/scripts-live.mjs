@@ -7,11 +7,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {parseArgs} from 'node:util';
 import {REPO,run,sleep} from '../lab/util.mjs';
+import {shell as runShell} from '../lab/sh.mjs';
 import {decode} from '../lab/png.mjs';
 import {opening} from './public-examples.mjs';
 
 const {values:{bin}}=parseArgs({options:{bin:{type:'string'}}});
 assert(bin,'supply --bin PATH');
+const executable=fs.realpathSync(bin);
+fs.accessSync(executable, fs.constants.X_OK);
 const dir=path.join(REPO,'apps/web/content/docs');
 const source=fs.readFileSync(path.join(dir,'saved-scripts.mdx'),'utf8');
 const blocks=[...source.matchAll(/^```(\w+)\n([\s\S]*?)^```$/gm)];
@@ -29,7 +32,7 @@ const stop=()=>{try {process.kill(-child.pid,'SIGKILL');} catch {}};
 process.on('exit',stop);
 for(const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>process.exit(130));
 const file=name=>fs.readFileSync(path.join(cwd,name),'utf8');
-const shell=cmd=>run('env',['-i','HOME='+cwd,'PATH='+env.PATH,'/bin/sh','-ec',cmd],{cwd,timeout:15000});
+const shell=cmd=>runShell(cmd,{cwd,timeout:15000,env:{HOME:cwd,PATH:env.PATH}});
 try {
   for(let i=0;i<100 && !line.includes('\n') && child.exitCode===null;i++) await sleep(30);
   const url='http://127.0.0.1:18371';
@@ -56,7 +59,7 @@ try {
   const realms=await shell('blood-browser run realms.js');
   assert.equal(realms.code,0,realms.stderr);
   assert.deepEqual(JSON.parse(realms.stdout),[Array(4).fill('undefined'),'object']);
-  const probe=await run('node',['tools/docs/scripts.mjs','--bin',path.resolve(bin)],{cwd:REPO,timeout:20000});
+  const probe=await run('node',['tools/docs/scripts.mjs','--bin',executable],{cwd:REPO,timeout:20000});
   assert.equal(probe.code,0,probe.stderr);
   console.log('4/4 script blocks: JSON, PNG, seven trace steps and blocked loopback without permission');
   console.log(probe.stdout.toString().trim());

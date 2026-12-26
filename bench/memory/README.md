@@ -12,7 +12,7 @@ The default workload is the generated corpus, not recorded pages.
     timeout 1900 bench/memory/run --modes shell --out /tmp/shell --jobs 5
 
 The last command needs the pinned chrome-headless-shell from bench/setup.sh.
-Use --only REGEXP to restrict generated IDs. For paired timing use --jobs 1,
+Use --only @paired to select the fixed paired-trial subset; other values are rejected. For paired timing use --jobs 1,
 --bin BEFORE --against AFTER --reps 7. Launch order alternates per page
 and repetition. A row is one page; the key for each action contains peak
 bytes for that isolated process tree, CPU microseconds, wall ms, exit
@@ -176,10 +176,10 @@ next page can try compiling from empty vectors.
 
 ## Alternating trials
 
-    timeout 700 bench/memory/run --bin BEFORE --against AFTER --jobs 1 --reps 7 --modes screenshot,markdown --out /tmp/paired --only '^(gen/site-[^/]+/0-|gen/(text/font-liberation-sans-13|cascade/rules-0|grid/columns-1fr-1fr-1fr-n5|image/format-photo1-jpg|flex/justify-flex-start-row|color/rebeccapurple|svg/shapes|table/collapse-auto-auto|form/input-text|i18n/en-article|huge/(paragraphs-20000|inline-elements|table-10000|log-page))$)'
+    timeout 700 bench/memory/run --bin BEFORE --against AFTER --jobs 1 --reps 7 --modes screenshot,markdown --out /tmp/paired --only @paired
     python3 -B bench/memory/timing.py /tmp/paired
 
-Compare the sums of per-page medians, plus the 10th percentile, median
+The same named `@paired` selection is applied to both warm and cold trials. It is the fixed trusted regular expression shown in the historical command (site fixtures whose variant begins `0-`, plus the listed representative IDs); it never compiles operator input. Other `--only` values use the restricted literal filter grammar below. Compare the sums of per-page medians, plus the 10th percentile, median
 and 90th percentile of after/before for the individual pages. Lower is
 better. Sums of peaks aren't a throughput or concurrency estimate. The
 script reports no timing ratio if even one trial in the group failed or
@@ -289,7 +289,7 @@ as above. This baseline **already has** the between-task loans.
   Separate --static links and snapshot checks also matched 1,500/1,500,
   including rectangles and the 22-property sample.
 * For a warm control, run `bench/memory/run --warm --bin BIN --out FILE`
-  with the same --only expression, A B A B A B. All 120 pairs matched.
+  with `--only @paired`, A B A B A B. All 120 pairs matched.
   For the 36 ordinary pages, total screenshot CPU by run in ms was
   816.2/632.6/740.9 (A/A spread 183.6) versus 777.7/649.9/681.9.
   Wall ms were 1060.3/757.3/916.1 (spread 303.0) versus

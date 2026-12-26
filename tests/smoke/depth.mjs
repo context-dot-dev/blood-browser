@@ -91,6 +91,7 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
   const kinds = (DEEP.match(/^run\('/gm) || []).length, want = `deep done||${kinds}`;
   const server = http.createServer((q, r) => { r.writeHead(200, { 'content-type': 'text/html' }); r.end(q.url === '/deep' ? DEEP : '<!doctype html><title>next</title>next page'); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r)); const base = `http://127.0.0.1:${server.address().port}`;
+  if (!Number.isSafeInteger(stack) || stack < 1024 || stack > 1048576) throw Error('invalid stack size');
   const limitStack = fileURLToPath(new URL('./limit-stack.sh', import.meta.url));
   const start = (...args) => {
     const options = { stdio: ['ignore', 'pipe', 'pipe'] };
@@ -117,7 +118,14 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
     }),
     mode('serve --cdp', ['serve', '--cdp', '--host', '127.0.0.1'], async (at) => {
       const { webSocketDebuggerUrl } = await json(`${at}/json/version`), ws = new WebSocket(webSocketDebuggerUrl); await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = () => no(Error('no connection')); });
-      let id = 0; const wait = new Map(); ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id) wait.get(d.id)?.(d); }; ws.onclose = () => { for (const f of wait.values()) f({ error: 'closed' }); };
+      let id = 0; const wait = new Map(); ws.onmessage = (m) => {
+        let d; try { d = JSON.parse(m.data); } catch { return; }
+        if (!Number.isSafeInteger(d?.id)) return;
+        const pending = wait.get(d.id);
+        if (typeof pending !== 'function') return;
+        wait.delete(d.id);
+        pending(d);
+      }; ws.onclose = () => { for (const f of wait.values()) if (typeof f === 'function') f({ error: 'closed' }); wait.clear(); };
       const send = (method, params = {}, sessionId) => new Promise((ok) => { const n = ++id; wait.set(n, ok); setTimeout(() => ok({ error: `no answer to ${method}` }), 60000).unref(); ws.send(JSON.stringify({ id: n, method, params, sessionId })); });
       const open = async (url) => { const { result } = await send('Target.createTarget', { url }); return (await send('Target.attachToTarget', { targetId: result.targetId, flatten: true })).result.sessionId; };
       const ask = async (s, expression) => { const r = await send('Runtime.evaluate', { expression, returnByValue: true }, s); return r.result?.result?.value ?? JSON.stringify(r); };

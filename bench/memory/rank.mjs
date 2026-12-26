@@ -7,7 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {generate} from '../../tests/corpus/generate.mjs';
 import {serve} from '../../tests/lab/server.mjs';
-import {args,pool} from '../../tests/lab/util.mjs';
+import {args,pairedSelection,pool} from '../../tests/lab/util.mjs';
 import {bins,flags} from '../browsers.mjs';
 import {dir,drain} from '../meter.mjs';
 
@@ -16,7 +16,8 @@ const jobs=Number(a.jobs||4);
 const modes=(a.modes||'screenshot,markdown,text,links').split(',');
 const reps=Number(a.reps||1);
 const binary=a.bin||'out/blood-browser';
-const pages=generate().pages.filter(p=>!a.only || new RegExp(a.only).test(p.id)).slice(0,Number(a.limit||Infinity));
+const only = a.only ? pairedSelection(a.only, 'only filter') : null;
+const pages=generate().pages.filter(p=>!only || only.test(p.id)).slice(0,Number(a.limit||Infinity));
 if (!a.out || !process.env.BB_CGROUP || !pages.length || jobs<1 || jobs>12) throw Error('Usage: bench/memory/run --bin PATH --out /tmp/FILE [--modes screenshot,markdown,text,links,probe,shell]');
 const file=fs.openSync(a.out,'w',0o600);
 // The caller's inspection is permitted with author scripts off. Read only

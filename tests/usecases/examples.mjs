@@ -86,14 +86,14 @@ function markdown() {
 
 if (process.argv[1]===fileURLToPath(import.meta.url)) process.stdout.write(markdown());
 
-export function examples({add,tmp,bin,run,serviceURL}) {
+export function examples({add,tmp,bin,run,serviceURL,shell}) {
   assert.equal(a.length,30);
   assert.equal(fs.readFileSync(new URL('../../docs/examples.md',import.meta.url),'utf8'),markdown(),
     'regenerate docs/examples.md from tests/usecases/examples.mjs');
   if (bin.includes('/')) fs.symlinkSync(bin,tmp+'/blood-browser');
   a.forEach(({cmd,check,file},i)=>add('examples/'+(i+1),async()=>{
     const env = {PATH:tmp+':'+process.env.PATH,BB:serviceURL()};
-    const c = await run('/bin/sh',['-ec',cmd],{env,cwd:tmp,timeout:10000});
+    const c = await shell(cmd,{env,cwd:tmp,timeout:10000});
     assert.equal(c.code,0,c.stderr);
     check(file?fs.readFileSync(tmp+'/'+file):c.stdout);
   }));

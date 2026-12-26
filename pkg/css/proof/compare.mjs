@@ -57,6 +57,15 @@ async function compare() {
       if(r.exceptionDetails) throw Error(r.exceptionDetails.exception.description)
       return r.result.value
     }
+    const apply = async (declaration, args) => {
+      const r = await call('Runtime.callFunctionOn', { objectId: declaration.objectId, functionDeclaration: declaration.source, arguments: args.map(value => ({ value })), returnByValue: true }, sessionId)
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception.description)
+      return r.result.value
+    }
+    const global = await call('Runtime.evaluate',{expression:'globalThis'},sessionId);
+    if (global.exceptionDetails || !global.result.objectId) throw Error(global.exceptionDetails?.exception?.description || 'no global object');
+    const baselineFn = { objectId: global.result.objectId, source: "function(names) { document.open(); document.write('<!doctype html><body><div></div>'); document.close(); const s=getComputedStyle(document.querySelector('div')); return names.map(n=>s.getPropertyValue(n)); }" }
+    const expectedFn = { objectId: global.result.objectId, source: "function(html,names) { document.open(); document.write(html); document.close(); const s=getComputedStyle(document.querySelector('div')); return names.map(n=>s.getPropertyValue(n)); }" }
     const names=await evaluate('[...getComputedStyle(document.documentElement)]')
     const input=join(tmp,'cases')
     writeFileSync(input,[names.join(' '),...docs].join('\n'))
@@ -64,9 +73,9 @@ async function compare() {
     if(rows.length!==docs.length) throw Error('row count')
     let ok=0, total=0,changed=0,same=0
     const misses=new Map()
-    const baseline=await evaluate(`(()=>{document.open();document.write('<!doctype html><body><div></div>');document.close();const s=getComputedStyle(document.querySelector('div'));return ${JSON.stringify(names)}.map(n=>s.getPropertyValue(n))})()`)
+    const baseline=await apply(baselineFn, [names])
     for(let i=0;i<docs.length;i++){
-      const expected=await evaluate(`(()=>{document.open();document.write(${JSON.stringify('<!doctype html><style>'+docs[i]+'</style><body><div id="target"></div>')});document.close();const s=getComputedStyle(document.querySelector('div'));return ${JSON.stringify(names)}.map(n=>s.getPropertyValue(n))})()`)
+      const expected=await apply(expectedFn, ['<!doctype html><style>'+docs[i]+'</style><body><div id="target"></div>', names])
       names.forEach((name,j)=>{
         total++
         const match=expected[j]===rows[i][j]

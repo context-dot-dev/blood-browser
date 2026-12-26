@@ -8,13 +8,14 @@ import {once} from 'node:events';
 const [exe,label,pattern='.*']=process.argv.slice(2);
 const ref=exe==='chrome';
 if(!exe||!ref&&(!label||label==='chrome'||!/^[A-Za-z0-9_-]+$/.test(label)))
-  throw Error('input.mjs chrome | input.mjs BIN LABEL [regex]');
+  throw Error('input.mjs chrome | input.mjs BIN LABEL [filter: .*, literal, ^prefix, suffix$, a|b]');
 if(!ref)process.env.CHROME=path.resolve(exe);
 const {Browser,withTimeout}=await import('../lab/cdp.mjs');
-const {pool,writeJson}=await import('../lab/util.mjs');
+const {filterRegex,jsLiteral,pool,writeJson}=await import('../lab/util.mjs');
 const {probe}=await import('./probe.mjs');
 const root=path.resolve(process.env.INTERACTIVE||'out/interactive');
-const pages=JSON.parse(fs.readFileSync(root+'/manifest.json')).filter(p=>new RegExp(pattern).test(p.id));
+const patternRe=filterRegex(pattern, 'fixture filter');
+const pages=JSON.parse(fs.readFileSync(root+'/manifest.json')).filter(p=>patternRe.test(p.id));
 if(!pages.length)throw Error('No matching fixtures');
 const file=(p,phase,who=ref?'chrome':label)=>root+'/input/'+who+'/'+p.id+'-'+phase;
 
@@ -38,7 +39,7 @@ async function drive(page,p){
     await send('Input.dispatchKeyEvent',{type:'keyUp',...common});
   }
   async function click(id){
-    const [x,y]=await page.eval(`(()=>{const r=document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();
+    const [x,y]=await page.eval(`(()=>{const r=document.getElementById(${jsLiteral(id)}).getBoundingClientRect();
       if(!r.width||!r.height)throw Error("No target area");
       return [Math.floor(r.x+r.width/2),Math.floor(r.y+r.height/2)]})()`);
     if(x<0||y<0||x>=p.width||y>=p.height)throw Error('Outside viewport: '+id);
@@ -63,7 +64,9 @@ async function drive(page,p){
       if(await page.eval("document.activeElement.id!=='stock'"))await key('Tab');
       await key('Tab');
       if(await page.eval('document.activeElement.id')!==id)throw Error('Select focus');
-      const count=await page.eval(`document.querySelector('#price option[value="${value}"]').index`);
+      const values=await page.eval("Array.from(document.querySelectorAll('#price option'), option => option.value)");
+      const count=values.indexOf(String(value));
+      if(count<0) throw Error('Unknown price option');
       for(let i=0;i<count;i++)await key('ArrowDown');
     }else{
       await click(id);

@@ -10,7 +10,14 @@ export async function open() {
   const ws = new WebSocket(list.find(t => t.type == 'page').webSocketDebuggerUrl);
   await new Promise(r => ws.onopen = r);
   let id = 0; const wait = new Map();
-  ws.onmessage = m => { const d = JSON.parse(m.data); wait.get(d.id)?.(d); wait.delete(d.id); };
+  ws.onmessage = m => {
+    let d; try { d = JSON.parse(m.data); } catch { return; }
+    if (!Number.isSafeInteger(d?.id)) return;
+    const pending = wait.get(d.id);
+    if (typeof pending !== 'function') return;
+    wait.delete(d.id);
+    pending(d);
+  };
   const send = (method, params) => new Promise(r => { wait.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
   const ev = async e => { const r = await send('Runtime.evaluate', { expression: e, returnByValue: true, awaitPromise: true }); if (r.result.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails)); return r.result.result.value; };
   await ev(`window.breaks = (list, css, lang) => {

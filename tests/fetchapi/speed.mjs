@@ -68,8 +68,10 @@ const server=http.createServer((req,res)=>{
   res.setHeader('Cache-Control','no-store');
   const path=req.url.split('?')[0];
   if(path.startsWith('/run/')) {
+    const task = path.slice(5);
+    if (!['small','stream','json'].includes(task)) { res.writeHead(404); return res.end(); }
     res.setHeader('Content-Type','text/html');
-    return res.end('<!doctype html><meta charset=utf-8><title>Fetch bench</title><script>('+workload.toString()+')('+JSON.stringify(path.slice(5))+');</script>');
+    return res.end('<!doctype html><meta charset=utf-8><title>Fetch bench</title><script>('+workload.toString()+')('+JSON.stringify(task)+');</script>');
   }
   if(path==='/favicon.ico') {res.writeHead(204);return res.end();}
   if(!['/stream','/small','/json'].includes(path)){res.writeHead(404);return res.end();}

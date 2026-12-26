@@ -3,26 +3,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {Browser,withTimeout} from '../lab/cdp.mjs';
-import {pool,writeJson} from '../lab/util.mjs';
+import {filterRegex,jsLiteral,pool,writeJson} from '../lab/util.mjs';
 import {Service} from '../lab/engine.mjs';
 import {visual,textSimilarity,agreement} from '../lab/score.mjs';
 
 const [mode,bin,label='blood',pattern='.*']=process.argv.slice(2);
 const root=path.resolve(process.env.INTERACTIVE||'out/interactive');
-const pages=JSON.parse(fs.readFileSync(root+'/manifest.json')).filter(p=>new RegExp(pattern).test(p.id));
+const patternRe=filterRegex(pattern, 'fixture filter');
+const pages=JSON.parse(fs.readFileSync(root+'/manifest.json')).filter(p=>patternRe.test(p.id));
 const jobs=Number(process.env.JOBS||4);
 if(!/^[A-Za-z0-9_-]+$/.test(label)||['chrome','pages'].includes(label))throw Error('Use a distinct alphanumeric candidate label');
-if(!['chrome','blood','score','input-score'].includes(mode)||!pages.length)throw Error('run.mjs chrome | blood BIN [label [regex]] | score - [label [regex]]');
+if(!['chrome','blood','score','input-score'].includes(mode)||!pages.length)throw Error('run.mjs chrome | blood BIN [label [filter: .*, literal, ^prefix, suffix$, a|b]] | score - [label [filter: .*, literal, ^prefix, suffix$, a|b]]');
 const file=(p,who,state)=>root+'/'+(mode==='input-score'?'input/':'')+who+'/'+p.id+'-'+state;
 const html=p=>root+'/pages/'+p.id+'.html';
 
 // Exactly the same actions, including DOM activation (not manual event
 // synthesis for clicks). No script waits for a successful outcome.
-const act=p=>`(()=>{for(const a of ${JSON.stringify(p.action)}){
+const ACTION = `(actions=>{for(const a of actions){
   const el=document.getElementById(a[0]);
   if(a.length===1)el.click();
   else{el.value=a[1];for(const k of ['input','change'])el.dispatchEvent(new Event(k,{bubbles:true}))}
-}})()`;
+}})`;
+const act = p => `(${ACTION})(${jsLiteral(p.action)})`;
 async function chrome(browser,p,state) {
   const page=await browser.page(p);
   const errors=[];

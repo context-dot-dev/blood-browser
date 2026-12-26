@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Browser } from '../lab/cdp.mjs'
+import { inertMarkup } from '../lab/markup.mjs'
 
 const [binary, mode, root] = process.argv.slice(2)
 function run(scripts) {
@@ -71,7 +72,7 @@ function wpt(area) {
     if (!html.includes('/html/canvas/tools/gentest.py')) continue
     const code = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)].map(m=>m[1]).join('\n')
     if (!/\b(?:async_test|test|promise_test)\s*\(/.test(code)) continue
-    const fixture = html.replace(/<script[^>]*>[\s\S]*?<\/script>/gi,'')
+    const fixture = inertMarkup(html)
     const group=code.includes('var t = async_test(')&&code.includes(area==='element'?'_addTest(':'t.step(')?'legacy':'other'
     cases.push({name, group, html:fixture, source:common+'\n'+code+'\n;function canvasResult(){return failure || (pending>0 && completed===pending ? "pass" : "incomplete")}'})
   }
