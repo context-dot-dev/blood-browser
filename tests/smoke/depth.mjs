@@ -93,7 +93,7 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r)); const base = `http://127.0.0.1:${server.address().port}`;
   const start = (...args) => process.platform === 'win32'
     ? spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-    : spawn('/bin/sh', ['-c', `ulimit -s ${stack} 2>/dev/null; exec "$0" "$@"`, bin, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    : spawn('/bin/sh', ['-c', 'ulimit -s "$1" 2>/dev/null; shift; exec "$@"', 'depth', String(stack), bin, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
   const once = (...args) => new Promise((done) => { const p = start(...args); let out = '', err = ''; p.stdout.on('data', (d) => out += d); p.stderr.on('data', (d) => err += d); p.on('close', (code, sig) => done({ code, sig, out, err })); setTimeout(() => p.kill('SIGKILL'), 60000).unref(); });
   const free = () => new Promise((ok) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); });
   const json = async (url, body, method) => { const r = await fetch(url, { method: method || (body ? 'POST' : 'GET'), headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) }); return r.json().catch(() => ({})); };
