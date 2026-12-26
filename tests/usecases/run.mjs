@@ -35,6 +35,7 @@ const start = performance.now();
 const tmp = fs.mkdtempSync(os.tmpdir() + '/bb-cases-');
 process.env.BB_LAB = tmp;
 const {pool, run, shard, sleep, writeJson} = await import('../lab/util.mjs');
+const {shell} = await import('../lab/sh.mjs');
 delete process.env.BLOOD_BROWSER_TOKEN;
 for (const name of Object.keys(process.env)) if (/^(https?|all|no)_proxy$/i.test(name)) delete process.env[name];
 const cli = argv => run(opts.bin, argv, {timeout: 10000, cwd: tmp});
@@ -86,7 +87,7 @@ try {
   site = await origins();
   const cases = [];
   const add = (id, test) => cases.push({id, test});
-  const context = {site, add, api, cli, tmp, run, bin:opts.bin, serviceURL:()=>base};
+  const context = {site, add, api, cli, tmp, run, bin:opts.bin, serviceURL:()=>base, shell};
   for (const generate of [encodings,catalog,pictures,network,errors,flows,sessions,documents,bundle,printCases,examples]) {
     generate(context);
   }

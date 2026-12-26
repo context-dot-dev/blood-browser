@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {pixels} from './pictures.mjs';
 import {decode} from '../lab/png.mjs';
-import {shell} from '../lab/sh.mjs';
 
 const quote = s => "'"+s.replaceAll("'","'\\''")+"'";
 const json = value => b => assert.deepEqual(JSON.parse(b),value);
@@ -87,7 +86,7 @@ function markdown() {
 
 if (process.argv[1]===fileURLToPath(import.meta.url)) process.stdout.write(markdown());
 
-export function examples({add,tmp,bin,run,serviceURL}) {
+export function examples({add,tmp,bin,run,serviceURL,shell}) {
   assert.equal(a.length,30);
   assert.equal(fs.readFileSync(new URL('../../docs/examples.md',import.meta.url),'utf8'),markdown(),
     'regenerate docs/examples.md from tests/usecases/examples.mjs');
