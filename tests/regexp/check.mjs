@@ -1,12 +1,23 @@
 import { readFileSync, writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 
 const out = 'out/regexp/'
+const stressPath = resolve(dirname(fileURLToPath(import.meta.url)), 'stress.json')
+const stressFixtures = JSON.parse(readFileSync(stressPath, 'utf8'))
 const cases = []
+const fixedExpected = new Set()
 const add = (p, f, x = '', start = 0, reps = 0, expected) => cases.push({ p, f, x, start, reps, expected })
-const addEngineOnly = ({ pattern, flags, input, repeat }) => {
-  const c = { p: pattern, f: flags, x: input.repeat(repeat) + '!', start: 0, reps: 0 }
+const addFixedExpected = (c) => {
+  assert.equal(typeof c.expected, 'string', 'fixed expectation missing')
+  const test = { p: c.pattern, f: c.flags, x: c.input.repeat(c.repeat) + c.suffix, start: 0, reps: 0, expected: c.expected }
+  fixedExpected.add(test)
+  cases.push(test)
+}
+const addEngineOnly = ({ pattern, flags, input, repeat, suffix = '' }) => {
+  const c = { p: pattern, f: flags, x: input.repeat(repeat) + suffix, start: 0, reps: 0 }
   cases.push(c)
 }
 function execute() {
@@ -41,8 +52,10 @@ function reference({ p, f, x, start }) {
 }
 
 function difficult() {
-  // This backtracking case is checked against a fixed oracle so Node never compiles it.
-  add('(a|aa)+$', '', 'a'.repeat(22) + '!aa', 0, 0, 'M 23 25 24 25')
+  // Fixed-oracle cases are declarative and never reach the Node reference engine.
+  for (const c of stressFixtures.fixedExpectationCases) {
+    addFixedExpected(c)
+  }
   for (const [p, f, x, start] of [
     ['(?<=([ab]+)([bc]+))$', '', 'abc'],
     ['(?<=\\1(\\w+))r', '', 'hodor'],
@@ -183,7 +196,7 @@ else {
   const actual = execute()
   let bad = 0, errors = 0, matched = 0
   cases.forEach((c, i) => {
-    const want = c.expected ?? reference(c)
+    const want = fixedExpected.has(c) ? c.expected : reference(c)
     if (want === 'E') errors++
     if (want.startsWith('M')) matched++
     if (want !== actual[i] && ++bad <= 25) console.log(i, JSON.stringify(c), 'expected', want, 'got', actual[i])
@@ -211,7 +224,7 @@ function fuzz(n) {
   }
   // Deliberately costly vectors are declarative engine-only data. Do not pass
   // them to the Node reference engine: this mode verifies Blood's bounded path.
-  for (const stress of JSON.parse(readFileSync('tests/regexp/stress.json', 'utf8'))) addEngineOnly(stress)
+  for (const stress of stressFixtures.engineOnlyFuzzCases) addEngineOnly(stress)
   add('a'.repeat(1048577), '', 'a')
   add('()'.repeat(65536), 'u', '')
   const results = execute()
