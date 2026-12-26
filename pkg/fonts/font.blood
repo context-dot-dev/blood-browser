@@ -60,7 +60,18 @@ priv fn font_offsets(d: [u8]) -> Vec<u64> {
     out
 }
 
-priv fn read_tables(d: [u8], base: u64) -> Tables {
+/// A sampled file keeps its directory at the front and skips a range of
+/// bytes before the tail. Only whole tables have a usable offset.
+@derive(Copy)
+priv struct IndexGap { head: u64 = 0, skipped: u64 = 0 }
+
+priv fn IndexGap.offset(g: IndexGap, at: u64, size: u64) -> Option<u64> {
+    if g.skipped == 0 || at + size <= g.head { return .Some(at) }
+    if at < g.head + g.skipped { return .None }
+    .Some(at - g.skipped)
+}
+
+priv fn read_tables(d: [u8], base: u64, gap: IndexGap = IndexGap {}) -> Tables {
     let t = Tables {}
     let n = std.num.min(off16(d, base + 4), 4096)
     let resource = base >= 4 && rd32(d, 0) != tag4("ttcf")
@@ -68,7 +79,6 @@ priv fn read_tables(d: [u8], base: u64) -> Tables {
     let len = if resource { std.num.min(d.len(), base + off32(d, base - 4)) } else { d.len() }
     for i in 0..n {
         let r = base + 12 + i * 16
-        let at = origin + off32(d, r + 8)
         let size = off32(d, r + 12)
         // The presence of colour glyphs is index metadata, even on a prefix
         // read that deliberately omits the (often huge) bitmap payload.
@@ -80,6 +90,7 @@ priv fn read_tables(d: [u8], base: u64) -> Tables {
                 _ => {}
             }
         }
+        let .Some(at) = gap.offset(origin + off32(d, r + 8), size) else { continue }
         if at >= len { continue }
         let tab = Tab { at, len: if size > len - at { len - at } else { size } }
         match rd32(d, r) {
@@ -117,9 +128,9 @@ priv fn read_tables(d: [u8], base: u64) -> Tables {
 }
 
 /// Header and cmap selection only. Indexing never has to build glyph caches.
-priv fn font_header(d: [u8], base: u64) -> Font {
+priv fn font_header(d: [u8], base: u64, gap: IndexGap = IndexGap {}) -> Font {
     let f = Font {}
-    let t = read_tables(d, base)
+    let t = read_tables(d, base, gap)
     f.tabs = t
     if !has(t.cmap) && !has(t.head) { return f }
     let upem = if has(t.head) { rd16(d, t.head.at + 18) } else { 1000 }
@@ -349,23 +360,26 @@ priv fn unit_metrics(d: [u8], t: Tables, upem: u32) -> UnitMetrics {
 /// Tables needed by the index may come after the outlines. For a partial read
 /// return false until all the metadata is present, rather than poisoning the
 /// path cache with incomplete names, coverage or collection directories.
-priv fn index_prefix(d: [u8]) -> bool {
-    if d.len() < 12 { return false }
+priv fn index_prefix(d: [u8], gap: IndexGap) -> bool {
+    let head = if gap.skipped == 0 { d.len() } else { gap.head }
+    if head < 12 { return false }
     if rd32(d, 0) == tag4("ttcf") {
         let n = off32(d, 8)
-        if n > 256 || 12 + 4 * n > d.len() { return false }
-        for i in 0..n { if off32(d, 12 + i * 4) + 12 > d.len() { return false } }
+        if n > 256 || 12 + 4 * n > head { return false }
+        for i in 0..n { if off32(d, 12 + i * 4) + 12 > head { return false } }
     }
     let offsets = font_offsets(d)
     if offsets.is_empty() { return false }
     for at in offsets {
         let n = off16(d, at + 4)
-        if n > 4096 || at + 12 + n * 16 > d.len() { return false }
+        if n > 4096 || at + 12 + n * 16 > head { return false }
         for i in 0..n {
             let r = at + 12 + i * 16
             match rd32(d, r) {
                 0x68656164 | 0x68686561 | 0x6D617870 | 0x6E616D65 | 0x636D6170 | 0x4F532F32 | 0x706F7374 | 0x66766172 => {
-                    if off32(d, r + 8) + off32(d, r + 12) > d.len() { return false }
+                    let size = off32(d, r + 12)
+                    let .Some(pos) = gap.offset(off32(d, r + 8), size) else { return false }
+                    if pos + size > d.len() { return false }
                 }
                 _ => {}
             }
