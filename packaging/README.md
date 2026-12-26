@@ -1,5 +1,6 @@
 # Packaging
 
+- [install.ps1](../install.ps1) installs or updates the [Windows CLI](../docs/WINDOWS.md) for the current user.
 - `../install.sh` installs the finished program, or builds it with `build`.
 - `../Dockerfile` and `../compose.yaml` use the finished program. `source.Dockerfile` compiles.
 - `docker-entrypoint.sh` starts the container: CDP and WebDriver, `api`, or any command.
@@ -29,9 +30,9 @@ The workflow increments the patch of the latest stable GitHub release. For examp
 merged commit and there is no version commit on `main`. To reproduce a tagged binary from source, run
 `node packaging/version.mjs stamp 0.1.2` in a disposable checkout of that tag before building.
 
-1. CI, three native builds, unit and smoke tests, checksum verification, npm packing and an offline
-   launcher test must pass before the workflow creates the GitHub release. This updates `install.sh` downloads.
-2. npm receives the three platform packages before the launcher. The workflow verifies their integrity
+1. CI, four platform builds, unit and smoke tests, checksum verification, npm packing and an offline
+   launcher test must pass before the workflow creates the GitHub release. This updates `install.sh` and `install.ps1` downloads.
+2. npm receives the four platform packages, starting with Windows, before the launcher. The workflow verifies their integrity
    against the public registry. The MCP publisher waits for that exact npm version.
 3. In parallel with npm, Docker tests both Linux platforms from the GitHub release and pushes the version
    and `latest` tags to `ghcr.io/context-dot-dev/blood-browser`.
@@ -47,6 +48,7 @@ GitHub Actions as a trusted publisher with repository `context-dot-dev/blood-bro
 - `@context-dot-dev/blood-browser-linux-x64`
 - `@context-dot-dev/blood-browser-linux-arm64`
 - `@context-dot-dev/blood-browser-darwin-arm64`
+- `@context-dot-dev/blood-browser-win32-x64`
 
 npm and the MCP registry use GitHub OIDC. GitHub Releases and GHCR use the job's GitHub token.
 Keep the repository's write access to the linked GHCR package. No long-lived registry secrets are needed.

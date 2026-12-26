@@ -10,9 +10,11 @@ const read = f=>fs.readFileSync(new URL('../../'+f,import.meta.url),'utf8');
 const log = read('docs/CONFORMANCE.md');
 const original = conformance(log);
 assert.equal(original.suites.length,4);
+assert.throws(()=>conformance(log.replace('Blood Browser pinned at','Blood Browser at')),/missing pin/);
 assert.throws(()=>conformance(log.replaceAll('| Suite | Passed / run','| Other | Passed / run')),/missing table/);
 assert.throws(()=>conformance(log.replaceAll('| WPT reftests |','| Reftests |')),/missing suite/);
-assert.throws(()=>conformance(log.replace('| 64.8% |','| 64.9% |')),/percentage disagrees/);
+const wrongRate = log.replace(/(\| WPT reftests \| [\d, /]+\| )([\d.]+)%/,(_,row,rate)=>row+(Number(rate)+1)+'%');
+assert.throws(()=>conformance(wrongRate),/percentage disagrees/);
 assert.throws(()=>conformance(log.replace('test262 pinned at','test262 at')),/missing pin/);
 const suites = control(log);
 for(const label of ['Playwright page, over CDP','Playwright library, launch','Puppeteer, over CDP','Selenium','WPT WebDriver BiDi'])

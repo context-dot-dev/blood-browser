@@ -244,7 +244,8 @@ if not os.fork():
         after = {k: {'status': 'timedOut'} for k in ref}
 
         def report(candidate):
-            return dict(suite='page', grep='', shard='1/1', timeout=9, upstream=['repo', 'rev'],
+            timeout, count = history.SCHEDULE['page']
+            return dict(suite='page', grep='', shard=f'all {count}', timeout=timeout, upstream=['repo', 'rev'],
                         version='151', chrome=dict(tests=ref, seconds=4, sha256='hash'),
                         blood=dict(tests=candidate, seconds=1), areas=compare(ref, candidate))
 
@@ -253,8 +254,13 @@ if not os.fork():
         newer, lost, misses = history.summarize('page', report(after), stats)
         self.assertEqual((newer['matched'], lost, misses), (0, ['x', 'y'], ['x']))
         self.assertRaises(ValueError, history.summarize, 'page', report({}), stats)
+        self.assertRaises(ValueError, history.summarize, 'page', dict(report(after), shard='1/6'), stats)
+        self.assertRaises(ValueError, history.summarize, 'page', dict(report(after), timeout=9), stats)
+        # A fresh Chrome denominator starts a new baseline, not a regression.
         ref['x']['status'] = 'failed'
-        self.assertRaises(ValueError, history.summarize, 'page', report(after), stats)
+        fresh, lost, misses = history.summarize('page', report(after), stats)
+        self.assertTrue(fresh['newControl'])
+        self.assertEqual((fresh['reference'], lost, misses), (0, [], []))
 
     def test_generated_sections_preserve_neighbors(self):
         path = self.root / 'doc'

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Makes the files of a release from built programs:
-#   packaging/release.sh OUT_DIR linux-x64=PROGRAM [linux-arm64=PROGRAM] [macos-arm64=PROGRAM]
+#   packaging/release.sh OUT_DIR linux-x64=PROGRAM [linux-arm64=PROGRAM] [macos-arm64=PROGRAM] [windows-x64=PROGRAM.exe]
 #   packaging/release.sh PROGRAM OUT_DIR                        (Linux x86-64 only, as before)
 # The Publish workflow uploads these files after the release checks pass.
 set -eu
@@ -18,9 +18,16 @@ mkdir -p "$out"
 names=
 for pair; do
     system=${pair%%=*} program=${pair#*=}
-    case $system in linux-x64|linux-arm64|macos-arm64) ;; *) echo "unknown system $system" >&2; exit 2 ;; esac
-    gzip -9nc "$program" >"$out/blood-browser-$system.gz"
-    names="$names blood-browser-$system.gz"
+    case $system in
+        linux-x64|linux-arm64|macos-arm64)
+            file=blood-browser-$system.gz
+            gzip -9nc "$program" >"$out/$file" ;;
+        windows-x64)
+            file=blood-browser-$system.exe
+            cp "$program" "$out/$file" ;;
+        *) echo "unknown system $system" >&2; exit 2 ;;
+    esac
+    names="$names $file"
 done
 {
     cat "$here/LICENSE" "$here/THIRD-PARTY.md"
@@ -30,6 +37,7 @@ done
     done
 } >"$out/NOTICES.txt"
 cp "$here/install.sh" "$out/install.sh"
+cp "$here/install.ps1" "$out/install.ps1"
 if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi
 # shellcheck disable=SC2086
-(cd "$out" && $sum $names NOTICES.txt install.sh >SHA256SUMS && cat SHA256SUMS)
+(cd "$out" && $sum $names NOTICES.txt install.sh install.ps1 >SHA256SUMS && cat SHA256SUMS)

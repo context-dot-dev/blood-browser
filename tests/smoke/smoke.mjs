@@ -7,6 +7,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { decode } from '../lab/png.mjs';
 import { depth } from './depth.mjs';
@@ -84,7 +85,8 @@ async function page(kind, url, linkBase) {
     check(`${kind}: heading has ink`, dark > 400 && dark < 4000, dark);
   } catch (e) { check(`${kind}: PNG decodes`, false, e); }
 }
-await Promise.all([page('http', `${base}/start`, `${base}/dir/`), page('file', `file://${dir}/page.html`, `file://${dir}/`)]);
+const file = pathToFileURL(path.join(dir, 'page.html'));
+await Promise.all([page('http', `${base}/start`, `${base}/dir/`), page('file', file.href, new URL('.', file).href)]);
 const fixture = `<!doctype html><title>A &amp; B</title><meta name=description content=Example>
   <nav><a href="/other">skip</a></nav><main><h1>Story</h1>
   <p>This is a complete sentence in the first paragraph of the article. It has a <a href="/go">destination</a>.</p>
@@ -126,11 +128,18 @@ check('js: a text page wraps its lines whatever policy came with it', (await run
   }
 }
 // The agent and saved scripts have a loop of their own around the page.
-const agent = await run('agent', '--no-llm', '--allow-private-networks', '--url', `${base}/start`, '--task', '/extract {"first":"li"}');
-check('agent: a command without a model', agent.code === 0 && agent.out.toString().trim() === '{"first":"first"}', agent.out + agent.err);
-fs.writeFileSync(`${dir}/saved.js`, `await page.goto(${JSON.stringify(`${base}/start`)}); return page.extract({ first: 'li' });`);
-const saved = await run('run', `${dir}/saved.js`, '--allow-private-networks');
-check('run: a saved script', saved.code === 0 && saved.out.toString().trim() === '{"first":"first"}', saved.out + saved.err);
+if (process.platform === 'win32') {
+  for (const command of ['agent', 'run', 'serve', 'mcp']) {
+    const r = await run(command);
+    check(`Windows: ${command} reports the Windows limitation`, r.code === 2 && r.err.includes('not available'), r.err);
+  }
+} else {
+  const agent = await run('agent', '--no-llm', '--allow-private-networks', '--url', `${base}/start`, '--task', '/extract {"first":"li"}');
+  check('agent: a command without a model', agent.code === 0 && agent.out.toString().trim() === '{"first":"first"}', agent.out + agent.err);
+  fs.writeFileSync(`${dir}/saved.js`, `await page.goto(${JSON.stringify(`${base}/start`)}); return page.extract({ first: 'li' });`);
+  const saved = await run('run', `${dir}/saved.js`, '--allow-private-networks');
+  check('run: a saved script', saved.code === 0 && saved.out.toString().trim() === '{"first":"first"}', saved.out + saved.err);
+}
 await depth(bin, check);
 server.close(); fs.rmSync(dir, { recursive: true });
 console.log(`${pass} passed, ${fail} failed`);
