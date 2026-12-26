@@ -67,8 +67,24 @@ def session(i):
 
 
 try:
-    line = service.stderr.readline()
-    assert 'WebDriver listening on ' in line, line
+    # With --verbose, the browser may announce its BiDi endpoint before the
+    # HTTP WebDriver endpoint. Read stderr asynchronously so a broken startup
+    # cannot block forever, and retain every unexpected line for diagnostics.
+    startup_lines = []
+    startup_done = threading.Event()
+
+    def read_startup():
+        for line in service.stderr:
+            startup_lines.append(line.rstrip())
+            if 'WebDriver listening on ' in line:
+                startup_done.set()
+                return
+        startup_done.set()
+
+    threading.Thread(target=read_startup, daemon=True).start()
+    assert startup_done.wait(8), 'timed out waiting for HTTP WebDriver endpoint; stderr: ' + repr(startup_lines)
+    line = next((line for line in startup_lines if 'WebDriver listening on ' in line), '')
+    assert line, 'WebDriver service exited before announcing HTTP endpoint; stderr: ' + repr(startup_lines)
     port = int(line.rsplit(':', 1)[-1])
     assert command('GET', '/status')['ready']
     with ThreadPoolExecutor(max_workers=6) as pool:
