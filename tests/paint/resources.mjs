@@ -33,7 +33,8 @@ const server=createServer((req,res)=>{
   res.setHeader('content-type','image/svg+xml');
   if(req.url==='/sheet.svg') {sheets++;res.end(sprite);return;}
   if(slot && Number(slot[1]) >= 0 && Number(slot[1]) <= 4 && [100,200,300,400,800].includes(Number(slot[2]))) {
-    res.end(`<svg xmlns="http://www.w3.org/2000/svg" width="${slot[2]}" height="50"><rect width="100%" height="100%" fill="purple"/></svg>`);
+    const widths={100:'100',200:'200',300:'300',400:'400',800:'800'};
+    res.end('<svg xmlns="http://www.w3.org/2000/svg" width="'+widths[slot[2]]+'" height="50"><rect width="100%" height="100%" fill="purple"/></svg>');
     return;
   }
   res.writeHead(404);res.end();
