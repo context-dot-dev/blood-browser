@@ -26,7 +26,10 @@ required; the fixtures listen on ephemeral loopback ports.
 - `userscripts.mjs`: the userscripts tool and `--userscript` over raw
   stdio: live apply to an open page, `document-start` before page scripts,
   page and isolated worlds, `@exclude`, `@noframes` and removal.
-- `flows.py`: sends all 25 tools through the Python SDK on both protocol
+- `branches.mjs`: the branches tool over raw stdio: forks replay from the
+  tape without touching the server, branches diverge with their own
+  cookies, nested forks, the 8-branch limit and keep.
+- `flows.py`: sends all 26 tools through the Python SDK on both protocol
   generations. It exercises local sign-in using a fresh random test
   password, deliberate password reflection, hostile page text, search,
   the cart, CSS and role locators, refs, frames, shadow DOM, uploads,

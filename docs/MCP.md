@@ -75,6 +75,22 @@ scripts of their opener's browser. `remove` stops a script on pages loaded
 later and drops its values. `--userscript FILE` adds one to every browser
 for the life of the server; `serve --cdp` takes it too. Once a secret is
 used, `add` is refused like `evaluate`.
+`branches` forks the current tab to try different actions side by side.
+Each tab remembers its calls since its last `goto` or `search` (reads
+other than `wait` are skipped, refs are saved as selectors) and the
+responses those calls got. `fork` opens `count` tabs (default 2, at most
+8 branches per browser), each a separate browser with the cookies and
+`localStorage` of that `goto`, the same userscripts, and replays the calls.
+Every replayed request is answered from the recorded responses, matched by
+method, URL and body, then by path for URLs that carry a fresh nonce, so
+replayed clicks and form posts never reach a server again. A request
+nothing answers goes to the network and is counted. The tape holds up to
+64 MiB per tab. Calls to a branch wait until its replay ends; `tabs` and
+`branches` show whether it is ready or where it diverged. A branch can be
+forked again. `keep` keeps the current tab's branch as the browser and
+closes the others. Timers, `Math.random` and IndexedDB are not replayed, so
+a page that depends on them can diverge. Forking is refused after a secret
+was filled.
 `search` navigates to DuckDuckGo by default. Choose a search URL prefix
 ending in the query assignment with `--search-url`. Queries go to that
 provider. The tests use a local search endpoint, not a live provider.

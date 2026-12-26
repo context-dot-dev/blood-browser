@@ -1,0 +1,278 @@
+/// Forking a tab. The page keeps every call since its last goto or search and
+/// the responses those calls got. A fork replays the calls in fresh browsers and
+/// answers each request from that tape, so replayed steps send nothing to servers.
+namespace app
+
+priv const BRANCH_STEPS: u64 = 200
+priv const BRANCH_MAX: u64 = 8
+priv const TAPE_BYTES: u64 = 67_108_864
+priv const TAPE_ENTRIES: u64 = 4096
+
+/// `key` names the method, URL and body; `path` the method and the URL without
+/// its query, for a request that carries a fresh nonce each time.
+priv struct TapeEntry { key: str, path: str, status: u16, text: str, headers: Vec<net.Header>, body: Vec<u8>, used: bool = false }
+
+priv struct BranchPage {
+    /// Calls since the last goto or search, as JSON, with refs replaced by selectors.
+    steps: Vec<str> = []
+    /// Why the steps can't be replayed.
+    broken: str = ""
+    recording: bool = false
+    tape: Vec<TapeEntry> = []
+    tape_bytes: u64 = 0
+    full: bool = false
+    /// While replaying: what is left, the tape it answers from, and requests it answered.
+    playing: bool = false
+    queue: Vec<str> = []
+    source: Vec<TapeEntry> = []
+    served: Set<u64> = Set.new()
+    done: u64 = 0
+    misses: u64 = 0
+    failure: str = ""
+    /// A client's call that came during the replay. It runs after.
+    stash: std.json.Value = .Null
+}
+
+/// Saved by the front at each goto or search: what a fork starts from.
+priv struct Checkpoint { cookies: str, storage: Map<str, str> }
+
+priv fn tape_key(method: str, url: str, body: [u8]) -> str {
+    let bare = url[..url.find("#") ?? url.len()]
+    if body.is_empty() { return "$method $bare" }
+    let hex = ""
+    std.enc.push_hex(mut hex, std.crypto.sha256(body), 32)
+    "$method $bare $hex"
+}
+
+priv fn tape_path(method: str, url: str) -> str {
+    let cut = url.find("?") ?? (url.find("#") ?? url.len())
+    "$method ${url[..cut]}"
+}
+
+/// The first unused answer to the same request, else to the same path. A request
+/// asked for more often than it was recorded gets its last answer again.
+priv fn tape_pick(tape: [TapeEntry], key: str, path: str) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..tape.len() {
+        if tape[i].key != key { continue }
+        if !tape[i].used { return .Some(i) }
+        last = .Some(i)
+    }
+    if last.is_some() { return last }
+    for i in 0..tape.len() { if !tape[i].used && tape[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn tape_add(mut b: BranchPage, move e: TapeEntry) {
+    let size = e.body.len() + 512
+    if b.full || b.tape.len() >= TAPE_ENTRIES || b.tape_bytes + size > TAPE_BYTES { b.full = true; return }
+    b.tape_bytes += size
+    b.tape.push(move e)
+}
+
+/// Keep what request `raw` got: the redirect `hop`, or its whole response.
+priv fn tape_put(mut c: Cdp, raw: u64, hop: Option<net.Head>) {
+    if !c.branch.recording || c.branch.full || c.branch.served.contains(raw) { return }
+    let entry: Option<TapeEntry> = .None
+    if c.net.reqs.get_view(raw) is .Some(rec) {
+        let head: Option<net.Head> = if hop is .Some(h) { .Some(h.clone()) } else { rec.head.clone() }
+        let web_url = rec.req.url.starts_with("http:") || rec.req.url.starts_with("https:")
+        if head is .Some(h) && web_url && !(rec.req.dest is .WebSocket) && h.protocol != "cache" {
+            let headers: Vec<net.Header> = []
+            for x in h.headers { if !(x.name is "content-encoding" | "content-length" | "transfer-encoding") { headers.push(x.clone()) } }
+            let body: Vec<u8> = if hop.is_some() { [] } else { std.slice.to_vec(rec.body.view_of()) }
+            entry = .Some(TapeEntry { key: tape_key(rec.req.method, rec.req.url, rec.req.body), path: tape_path(rec.req.method, rec.req.url),
+                status: h.status, text: h.status_text.clone(), headers, body })
+        }
+    }
+    if entry is .Some(e) { tape_add(mut c.branch, e.clone()) }
+}
+
+/// Answer a held request from the tape. False: nothing was recorded for it.
+priv fn tape_answer(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Request) -> bool {
+    let .Some(at) = tape_pick(c.branch.source, tape_key(req.method, req.url, req.body), tape_path(req.method, req.url)) else {
+        c.branch.misses += 1
+        let _ = c.branch.served.remove(id.raw)
+        return false
+    }
+    let e = c.branch.source[at].clone()
+    c.branch.source[at].used = true
+    let _ = c.branch.served.insert(id.raw)
+    if c.branch.recording { tape_add(mut c.branch, e.clone()) }
+    if can_auth(req) {
+        for h in e.headers { if h.name == "set-cookie" { p.host.io.send(.PutCookies([(req.url.clone(), h.value.clone())])) } }
+    }
+    let head = net.Head { status: e.status, status_text: e.text.clone(), url: req.url.clone(), redirected: req.chain.hops != 0, headers: e.headers.clone(), protocol: "http/1.1" }
+    answer_with(mut p, id, req, move head, e.body.clone())
+    true
+}
+
+/// A goto or search starts a new journal and tape.
+priv fn branch_begin(mut c: Cdp, mut p: web.Page) {
+    c.branch.steps = []
+    c.branch.broken = ""
+    c.branch.tape = []
+    c.branch.tape_bytes = 0
+    c.branch.full = false
+    c.branch.served = Set.new()
+    if !c.branch.recording { c.branch.recording = true; net_modes(mut c, mut p) }
+}
+
+/// Keep a finished call for replay. Reads change nothing, but a wait may be what made the next step work.
+priv fn branch_record(mut c: Cdp, result: ToolResult) {
+    let name = c.tools.name.clone()
+    if result.failed || c.branch.broken != "" || name is "branches" | "userscripts" { return }
+    let tool = tool_named(name) ?? return
+    if tool.read && name != "wait" { return }
+    let m = c.tools.message.clone()
+    let args = j_at(m, "args")
+    if j_has(m, "credential") { c.branch.broken = "A secret was filled since the last goto. Forking would copy it."; return }
+    if j_has(args, "ref") {
+        let locator = std.json.Value.parse(c.tools.replay) ?? .Null
+        if !j_has(locator, "selector") { c.branch.broken = "A step used a ref without a stable selector. Use a CSS selector, then goto again."; return }
+        let obj = std.json.object()
+        for k in j_keys(args) { if k != "ref" { obj.push(k, j_at(args, k)) } }
+        for k in j_keys(locator) { obj.push(k, j_at(locator, k)) }
+        args = std.json.ObjectBuilder.finish(move obj)
+    }
+    if c.branch.steps.len() >= BRANCH_STEPS { c.branch.broken = "More than 200 steps since the last goto."; return }
+    c.branch.steps.push("{\"name\":${q(name)},\"url\":${q(j_str(m, "url"))},\"timeout\":${j_num(m, "timeout", 30000.0).to_u64()},\"args\":${args.encode()}}")
+}
+
+/// The steps and tape, as JSON for the front, which opens the branches.
+priv fn branch_bundle(c: Cdp, args: std.json.Value) -> ToolResult {
+    if c.branch.broken != "" { return tool_bad(c.branch.broken) }
+    if c.branch.steps.is_empty() { return tool_bad("Nothing to fork. Open a page with goto or search first.") }
+    let s = "{\"count\":${j_num(args, "count", 2.0).to_u64()},\"full\":${c.branch.full},\"steps\":[${std.text.join(c.branch.steps, ",")}],\"tape\":["
+    for i in 0..c.branch.tape.len() {
+        let e: view TapeEntry = c.branch.tape[i]
+        if i > 0 { s.push(",") }
+        let hs: Vec<str> = []
+        for h in e.headers { hs.push("[${q(h.name)},${q(h.value)}]") }
+        s.push("{\"key\":${q(e.key)},\"path\":${q(e.path)},\"status\":${e.status},\"text\":${q(e.text)},\"headers\":[${std.text.join(hs, ",")}],\"body\":\"${std.enc.base64_str(e.body, .Standard)}\"}")
+    }
+    s.push("]}")
+    ToolResult { text: s }
+}
+
+/// The front's "branch" message: replay these steps against this tape.
+priv fn branch_start(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    let steps = j_at(v, "steps")
+    let tape = j_at(v, "tape")
+    c.branch.queue = []
+    for i in 0..steps.len() { if steps.at_view(i) is .Some(s) { c.branch.queue.push(s.encode()) } }
+    c.branch.source = []
+    for i in 0..tape.len() {
+        let .Some(e) = tape.at_view(i) else { continue }
+        let .Ok(body) = try std.enc.base64_decode_vec(j_str(e, "body"), .Standard) else { continue }
+        let headers: Vec<net.Header> = []
+        let hs = j_at(e, "headers")
+        for k in 0..hs.len() {
+            if hs.at_view(k) is .Some(h) && h.at_view(0) is .Some(n) && h.at_view(1) is .Some(x) {
+                headers.push(net.Header { name: base.own(n.as_str() ?? ""), value: base.own(x.as_str() ?? "") })
+            }
+        }
+        c.branch.source.push(TapeEntry { key: j_str(e, "key"), path: j_str(e, "path"), status: j_num(e, "status", 200.0).to_u16(), text: j_str(e, "text"), headers, body })
+    }
+    c.branch.done = 0
+    c.branch.misses = 0
+    c.branch.failure = ""
+    c.branch.playing = true
+    net_modes(mut c, mut p)
+}
+
+/// Keep a client's call until the replay ends. True: it was kept or cancelled.
+priv fn branch_hold(mut c: Cdp, v: std.json.Value) -> bool {
+    if !c.branch.playing { return false }
+    if j_bool(v, "cancel", false) {
+        if j_at(c.branch.stash, "seq").as_u64() == j_at(v, "seq").as_u64() { c.branch.stash = .Null }
+    } else { c.branch.stash = v.clone() }
+    true
+}
+
+/// Start the next step, or end the replay: send requests to the network again and tell the front.
+priv fn branch_next(mut c: Cdp, mut p: web.Page) {
+    if !c.branch.queue.is_empty() && c.branch.failure == "" {
+        let step = c.branch.queue.remove(0) ?? return
+        let m = std.json.Value.parse("{\"seq\":${c.branch.done + 1},${step[1..]}") ?? .Null
+        tool_enter(mut c, mut p, m)
+        return
+    }
+    c.branch.playing = false
+    c.branch.queue = []
+    c.branch.source = []
+    net_modes(mut c, mut p)
+    let status = if c.branch.failure != "" { "Diverged at ${c.branch.failure}" }
+        else { "Ready: replayed ${c.branch.done} steps, ${c.branch.misses} requests not on the tape went to the network" }
+    c.tell_front("{\"op\":\"branch\",\"status\":${q(status)}}")
+    let waiting = std.mem.replace(mut c.branch.stash, .Null)
+    if waiting.is_object() { tool_enter(mut c, mut p, waiting) }
+}
+
+/// A replayed step finished. The next turn starts another.
+priv fn branch_stepped(mut c: Cdp, result: ToolResult) {
+    if result.failed {
+        c.branch.failure = "step ${c.branch.done + 1} (${c.tools.name}): ${tool_short(result.text, 300)}"
+        return
+    }
+    branch_record(mut c, result)
+    c.branch.done += 1
+}
+
+priv fn browser_contexts(b: ToolBrowser) -> Vec<str> {
+    let all = [b.context.clone()]
+    for x in b.forks { all.push(x.clone()) }
+    all
+}
+
+priv fn dispose_browser(mut f: Front, b: ToolBrowser) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    for ctx in browser_contexts(b) { dispose_context(mut f, ctx) }
+}
+
+/// The page sent its steps and tape: open `count` branches, each a fresh
+/// browser with the cookies and storage the source had at its goto.
+priv fn branch_open(mut f: Front, mut browser: ToolBrowser, result: ToolResult) -> ToolResult needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if result.failed { return result.clone() }
+    let bundle = std.json.Value.parse(result.text) ?? return tool_bad("The tab sent no steps to fork.")
+    let t = find_target(f, browser.active) ?? return tool_bad("The tab closed. Use tabs.")
+    let .Some(mark) = f.targets[t].checkpoint.clone() else { return tool_bad("Fork a tab you opened with goto or search.") }
+    let c = find_context(f, f.targets[t].ctx) ?? return tool_bad("Browser closed. Open a new one.")
+    let count = std.num.min(j_num(bundle, "count", 2.0).to_u64(), BRANCH_MAX)
+    let steps = j_at(bundle, "steps")
+    let msg = "{\"op\":\"branch\",\"steps\":${steps.encode()},\"tape\":${j_at(bundle, "tape").encode()}}"
+    let opened: Vec<str> = []
+    for _i in 0..count {
+        let id = hex_id()
+        if id.len() != 32 { break }
+        let from: view Context = f.contexts[c]
+        let made = Context { id: id.clone(), cookies: mark.cookies.clone(), storage: mark.storage.clone(), names: Map.new(), downloads: from.downloads.clone(),
+            proxy: from.proxy.clone(), no_proxy: from.no_proxy.clone(), grants: from.grants.clone(), browser_insecure: from.browser_insecure,
+            userscripts: from.userscripts.clone(), userscript_values: from.userscript_values.clone() }
+        f.contexts.push(made)
+        browser.forks.push(id.clone())
+        let .Some(n) = open_target(mut f, id, "about:blank", "") else { break }
+        f.targets[n].checkpoint = .Some(mark.clone())
+        f.targets[n].branch = "Replaying ${steps.len()} steps"
+        control(mut f, n.to_u64(), msg)
+        opened.push(f.targets[n].id.clone())
+    }
+    if opened.is_empty() { return tool_bad("Could not open a branch. Close tabs or keep a branch first.") }
+    let gaps = if j_bool(bundle, "full", false) { " The tape filled up, so later requests go to the network." } else { "" }
+    let text = "Forked ${opened.len()} branches, each replaying ${steps.len()} steps since the last goto with its own cookies and storage. Replayed requests are answered from recorded responses and never reach a server.$gaps Calls to a branch wait for its replay. Switch with tabs, try something different in each, then call branches with action keep in the winner.\n"
+    for id in opened { text.push("- $id\n") }
+    ToolResult { text }
+}
+
+/// Close every branch but the current tab's, which becomes the browser.
+priv fn branch_keep(mut f: Front, mut browser: ToolBrowser) -> ToolResult needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if browser.forks.is_empty() { return tool_bad("No branches. Call branches with action fork first.") }
+    let t = find_target(f, browser.tab) ?? return tool_bad("No current tab. Switch to the branch to keep with tabs.")
+    let keep = f.targets[t].ctx.clone()
+    let all = browser_contexts(browser)
+    if !all.contains(keep) { return tool_bad("No such tab. Call tabs with action list.") }
+    let closed: u64 = 0
+    for ctx in all { if ctx != keep { dispose_context(mut f, ctx); closed += 1 } }
+    browser.context = keep
+    browser.forks = []
+    ToolResult { text: "Kept ${f.targets[t].id}. Closed $closed other branches." }
+}

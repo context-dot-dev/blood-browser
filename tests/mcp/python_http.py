@@ -7,7 +7,7 @@ from transport import server
 async def run(port,mode):
     async with mcp.Client(f'http://127.0.0.1:{port}/mcp',auth=BearerAuth('fixture-token'),
                           mode=mode,read_timeout_seconds=6) as c:
-        assert len((await c.list_tools()).tools)==25
+        assert len((await c.list_tools()).tools)==26
         events=[]
         async def progress(done,total,message):
             events.append((done,total))
