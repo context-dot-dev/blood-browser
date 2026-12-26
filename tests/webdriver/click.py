@@ -53,4 +53,16 @@ with webdriver.Chrome(service=Service(str(Path(sys.argv[1]).resolve())), options
             pass
         assert d.execute_script("return [scrollY, clicks.length]") == [0, 1], kind
         d.execute_script("document.getElementById('cover').remove()")
+    # The parent overlay covers the button's initial projected position,
+    # but scrolling the inner scrollport moves the button clear of it.
+    d.get("data:text/html," + quote("""
+        <!doctype html><style>body {margin:0} iframe {border:0}</style>
+        <iframe width=320 height=300 srcdoc="<body style='margin:0'>
+            <div style='height:60px;overflow:auto'>
+            <button style='margin-top:200px' onclick='window.pressed=true'>Go</button></div>"></iframe>
+        <div style="position:fixed;left:0;top:195px;width:320px;height:40px"></div>
+    """))
+    d.switch_to.frame(0)
+    d.find_element(By.TAG_NAME, "button").click()
+    assert d.execute_script("return window.pressed && document.querySelector('div').scrollTop > 0")
 print("classic element click checks passed")
