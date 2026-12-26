@@ -155,11 +155,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path[1:]
-        if path in ENC:
-            return self.answer(ENC[path](HELLO), Content_Encoding=path)
-        if path.startswith('bomb-'):
-            coding = path[5:]
-            return self.answer(ENC[coding](b'x' * 32768), Content_Encoding=coding)
+        for coding, encoder in ENC.items():
+            if path == coding:
+                return self.answer(encoder(HELLO), Content_Encoding=coding)
+            if path == 'bomb-' + coding:
+                return self.answer(encoder(b'x' * 32768), Content_Encoding=coding)
         if path == 'bighead':
             return self.raw(b'HTTP/1.1 200 OK\r\nX-Large: ' + b'x' * 270000 + b'\r\n\r\n')
         if path == 'truncated':
@@ -195,10 +195,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == 'set':
             return self.answer(b'', 302, Set_Cookie='secret=yes; HttpOnly; Path=/', Location='/cookie')
         if path == 'cookie':
-            return self.answer(b'secret=yes' if self.headers.get('Cookie') == 'secret=yes' else b'')
+            return self.answer(self.headers.get('Cookie', '').encode())
         if path == 'cache':
-            agent = self.headers.get('User-Agent')
-            return self.answer(b'agent-a' if agent == 'agent-a' else b'agent-b', Cache_Control='max-age=120', Vary='User-Agent')
+            return self.answer(self.headers['User-Agent'].encode(), Cache_Control='max-age=120', Vary='User-Agent')
         if path == 'revoke':
             if self.headers.get('If-None-Match') == '"one"':
                 return self.answer(b'', 304, Cache_Control='no-store, max-age=120')
