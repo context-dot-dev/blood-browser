@@ -1,7 +1,7 @@
 // Run the unedited guide with its own local server. A saved script is an
 // async body for the browser, not a Node module. No model or credentials.
 import assert from 'node:assert/strict';
-import {spawn,execFile} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

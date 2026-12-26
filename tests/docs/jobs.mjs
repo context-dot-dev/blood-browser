@@ -2,7 +2,7 @@
 // The first five are tested as written in the MDX. For job ten supply the
 // locally built Docker image; do not silently substitute a host process.
 import assert from 'node:assert/strict';
-import {spawn,spawnSync,execFile} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {reverseProxy} from './gateway.mjs';
 import fs from 'node:fs';
@@ -41,11 +41,8 @@ function stop() {
 process.on('exit',stop);
 for(const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>process.exit(130));
 async function execute(exe,args,timeout=15000) {
-  const result=await new Promise(resolve => {
-    const child=execFile(exe,args,{cwd:tmp,timeout,encoding:'buffer',maxBuffer:32<<20},(error,stdout,stderr)=>resolve({error,stdout,stderr}));
-    child.on('error',()=>{});
-  });
-  assert.equal(result.error, null, result.stderr?.toString()||result.error?.message);
+  const result=await run(exe,args,{cwd:tmp,timeout});
+  assert.equal(result.code,0,result.stderr||result.stdout.toString()||result.error||result.signal);
   return result.stdout.toString();
 }
 const cli=(...args)=>execute(bin,args);

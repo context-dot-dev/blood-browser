@@ -14,8 +14,10 @@ import { execFileSync, spawn } from 'node:child_process';
 const arg = (n, d = '') => { const i = process.argv.indexOf('--' + n); return i < 0 ? d : process.argv[i + 1]; }, has = n => process.argv.includes('--' + n);
 const cache = process.env.CONTROL_CACHE || path.join(os.homedir(), '.cache/control');
 const found = (re, tail) => fs.existsSync(cache) ? fs.readdirSync(cache).filter(n => re.test(n)).map(n => path.join(cache, n, tail)).find(p => fs.existsSync(p)) : '';
-const root = path.resolve(arg('wpt') || found(/^wpt-\w+$/, 'wai-aria/..') || '.'), driver = arg('driver') || found(/^se-\w+$/, 'chromedriver-linux64/chromedriver'), bin = path.resolve(arg('bin'));
-if (!fs.existsSync(root + '/wai-aria')) { console.error('no WPT checkout: run tests/suites/run wpt-classic once, or give --wpt'); process.exit(77); }
+const requestedRoot = path.resolve(arg('wpt') || found(/^wpt-\w+$/, 'wai-aria/..') || '.'), driver = arg('driver') || found(/^se-\w+$/, 'chromedriver-linux64/chromedriver'), bin = path.resolve(arg('bin'));
+let root;
+try { root = fs.realpathSync(requestedRoot); } catch { console.error('no WPT checkout: run tests/suites/run wpt-classic once, or give --wpt'); process.exit(77); }
+if (!fs.statSync(root).isDirectory() || !fs.existsSync(root + '/wai-aria')) { console.error('no WPT checkout: run tests/suites/run wpt-classic once, or give --wpt'); process.exit(77); }
 
 const pages = execFileSync('grep', ['-rlE', 'AriaUtils|get_computed_(label|role)', '--include=*.html', '--include=*.window.js', '.'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 }).trim().split('\n')
   .map(f => f.slice(2)).filter(f => !/^(resources|tools|infrastructure)\/|-manual|\/resources\//.test(f) && f.includes(arg('only'))).sort();
@@ -45,7 +47,7 @@ const server = http.createServer((q, s) => {
   if (u === 'resources/testharnessreport.js') return send('text/javascript', REPORT);
   if (u.endsWith('.window.html')) {
     const js = u.slice(0, -4) + 'js', script = safeFixture(js);
-    if (!script) { s.writeHead(404); return s.end(); }
+    if (!script || !fs.statSync(script).isFile()) { s.writeHead(404); return s.end(); }
     const meta = [...fs.readFileSync(script, 'utf8').matchAll(/^\/\/ META: script=(.*)$/gm)].map(m => `<script src="${m[1]}"></script>`).join('');
     return send('text/html', `<!doctype html><meta charset=utf-8><script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>${meta}<div id=log></div><script src="/${js}"></script>`);
   }
