@@ -1,5 +1,5 @@
 name: Programs
-# Native release builds for linux-x64, linux-arm64 and macos-arm64, uploaded as artifacts. Publishes nothing.
+# Native release builds for linux-x64, linux-arm64, macos-arm64 and windows-x64, uploaded as artifacts. Publishes nothing.
 # Start it by hand (Actions > Programs > Run workflow), with a tag programs-* (git tag programs-$(git rev-parse --short HEAD)
 # && git push origin --tags), or from the Release archive workflow.
 # Linux links against glibc 2.28 (packaging/glibc), so the programs run on Ubuntu 20.04, Debian 10, RHEL 8 and newer.
@@ -8,6 +8,10 @@ on:
     inputs:
       tests:
         description: Also run the unit tests (blood test --all-reaching), about 5 to 10 more minutes
+        type: boolean
+        default: false
+      windows_only:
+        description: Build and test only the Windows x64 release artifact; publishes nothing
         type: boolean
         default: false
   push:
@@ -26,6 +30,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -164,5 +169,85 @@ jobs:
         with:
           name: blood-browser-${{ matrix.system }}
           path: ${{ runner.temp }}/out/
+          overwrite: true
+          retention-days: 30
+
+  windows-build:
+    # This is the production cross-link route.  The native job below tests exactly this PE.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Stamp release version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node packaging/version.mjs stamp "$VERSION"
+      - name: Build Windows PE
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld gcc-mingw-w64-x86-64
+          # Use the same pinned Blood installer as install.sh without building a Linux browser.
+          version=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL --retry 3 -o "$installer" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          echo "56f2d69efbca86a911f67daf073b426152a68a7cae29757f5aa83f20b8008a10  $installer" | sha256sum -c -
+          sh "$installer" --version "$version"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version | grep -F "blood $version "
+          blood pkg fetch
+          mkdir -p "$RUNNER_TEMP/win-ir"
+          blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/win-ir"
+          JOBS=4 packaging/windows/build-x64.sh "$RUNNER_TEMP/win-ir" "$RUNNER_TEMP/blood-browser-windows-x64.exe"
+          file "$RUNNER_TEMP/blood-browser-windows-x64.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-pe-untested
+          path: ${{ runner.temp }}/blood-browser-windows-x64.exe
+          overwrite: true
+          retention-days: 1
+
+  windows-test:
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-pe-untested
+          path: in
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - name: Exercise the native executable and local npm installation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = (Resolve-Path in/blood-browser-windows-x64.exe).Path
+          & $exe doctor
+          node tests/smoke/smoke.mjs $exe --js
+          node packaging/npm/pack.mjs --out packages --allow-missing --no-dry-run --win32-x64 $exe
+          $tarballs = (Get-ChildItem packages/*.tgz).FullName
+          New-Item -ItemType Directory "windows & npm" | Out-Null
+          Push-Location "windows & npm"
+          npm.cmd install --offline --no-audit --no-fund --ignore-scripts @tarballs
+          Pop-Location
+          node packaging/windows/test/installed.mjs $exe "windows & npm"
+      - name: Package verified artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item in/blood-browser-windows-x64.exe out/blood-browser-windows-x64.exe
+          (Get-FileHash out/blood-browser-windows-x64.exe -Algorithm SHA256).Hash.ToLower() + '  blood-browser-windows-x64.exe' | Set-Content -Encoding ascii out/SHA256SUMS-windows-x64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blood-browser-windows-x64
+          path: out/
           overwrite: true
           retention-days: 30

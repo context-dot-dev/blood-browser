@@ -51,7 +51,10 @@ function older(version, than) {
 // Says, in one line, why this system has no program; undefined if it should have one.
 function unsupported() {
   const { platform, arch } = process;
-  if (platform === 'win32') return 'there is no Windows program yet. Use WSL (Ubuntu 22.04 or newer) or Docker: ' + DOCKER + ' html example.com';
+  if (platform === 'win32') {
+    if (arch === 'x64' && require('./package.json').optionalDependencies[SCOPE + '-win32-x64']) return undefined;
+    return 'there is no Windows program yet. Use WSL (Ubuntu 22.04 or newer) or Docker: ' + DOCKER + ' html example.com';
+  }
   if (platform === 'darwin' && arch === 'x64') {
     return 'the Mac program needs Apple silicon. On an Intel Mac use Docker: ' + DOCKER +
       ' html example.com. On Apple silicon this Node is an Intel build under Rosetta: install the arm64 Node.';
@@ -79,12 +82,12 @@ function program() {
   const own = require('./package.json').version;
   const theirs = JSON.parse(fs.readFileSync(manifest, 'utf8')).version;
   if (own !== theirs) fail(pkg + ' is version ' + theirs + ', not ' + own + '. Reinstall ' + SCOPE + '.');
-  return path.join(path.dirname(manifest), 'bin', NAME);
+  return path.join(path.dirname(manifest), 'bin', process.platform === 'win32' ? NAME + '.exe' : NAME);
 }
 
 // When the program can't start at all, the system tells us why with a code, not a message of its own.
 function explain(error, bin) {
-  if (error.code === 'ENOENT' && fs.existsSync(bin)) {
+  if (process.platform === 'linux' && error.code === 'ENOENT' && fs.existsSync(bin)) {
     // The program exists but its loader doesn't: an unusual libc.
     fail('this system has no glibc loader for the program. It needs glibc ' + MIN_GLIBC + ' or later (' + MIN_GLIBC_SYSTEMS + ').');
   }
@@ -120,7 +123,7 @@ const args = process.argv.slice(2);
 // and stop the program when the shell or package manager above has gone. Started from a shell or a supervisor
 // directly (a global install), become the program, so that nothing stays in between.
 const managed = Boolean(process.env.npm_config_user_agent || process.env.npm_lifecycle_event || process.env.npm_execpath);
-if (typeof process.execve === 'function' && !managed) {
+if (process.platform !== 'win32' && typeof process.execve === 'function' && !managed) {
   // Become the program: no Node process stays in between.
   try {
     process.execve(bin, [bin, ...args], process.env);
