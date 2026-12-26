@@ -77,6 +77,15 @@ t('full page and element screenshots', async ({ page, base, eq, ok }) => { await
 t('clip and JPEG screenshots', async ({ page, base, eq }) => { await page.goto(base + '/boxes'); eq(size(await page.screenshot({ clip: { x: 0, y: 0, width: 50, height: 20 } })), [50, 20]); eq((await page.screenshot({ type: 'jpeg' })).subarray(0, 2).toString('hex'), 'ffd8'); });
 t('screenshot with a mask', async ({ page, base, eq }) => { await page.goto(base + '/boxes'); eq((await page.screenshot({ mask: [page.locator('#box')] })).subarray(1, 4).toString(), 'PNG'); });
 t('pdf', async ({ page, base, eq }) => { await page.goto(base + '/'); eq((await page.pdf()).subarray(0, 5).toString(), '%PDF-'); });
+t('pdf outline is opt-in per print', async ({ page, context, eq }) => {
+  await page.setContent('<h1>Introduction</h1><h2>Details</h2>');
+  const session = await context.newCDPSession(page);
+  for (const options of [{}, { generateDocumentOutline: true }, { generateDocumentOutline: false }]) {
+    const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true, ...options });
+    const pdf = Buffer.from(data, 'base64').toString('latin1');
+    eq(/\/Outlines\s+\d+\s+0\s+R/.test(pdf), !!options.generateDocumentOutline);
+  }
+});
 
 // Network
 t('request and response events', async ({ page, base, ok }) => { const q = [], r = []; page.on('request', x => q.push(x.resourceType())); page.on('response', x => r.push(x.status())); await page.goto(base + '/assets'); for (const k of ['document', 'stylesheet', 'script', 'image']) ok(q.includes(k), q.join()); ok(r.every(s => s === 200), r.join()); });
