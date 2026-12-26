@@ -99,6 +99,7 @@ npx -y @context-dot-dev/blood-browser html example.com
 | **MCP** (Claude Code, Codex, Cursor) | `blood-browser mcp` |
 | **Command line** | `blood-browser html example.com` |
 | **HTTP**, from any language | `blood-browser serve` |
+| **Camou / deterministic fixtures** | `blood-browser html --host-resolver-rules 'MAP *.test 127.0.0.1' example.test` |
 
 Start it, then change one line in the script you already have.
 
@@ -134,6 +135,22 @@ In one click: [Cursor](https://cursor.com/en/install-mcp?name=blood-browser&conf
 ```sh
 curl http://127.0.0.1:9222/v1/html -H 'Content-Type: application/json' -d '{"url":"https://example.com"}'
 ```
+
+### Scraping through Camou
+
+Camou can launch Blood Browser with Chrome-style flags. Pass Camou’s resolver
+rules through unchanged when its target is a deterministic local fixture or a
+mapped scraping origin:
+
+```sh
+blood-browser html --host-resolver-rules 'MAP target.test 127.0.0.1:8080' target.test
+```
+
+The HTTP API accepts the same setting as `host_resolver_rules`. Rules use
+Chromium’s `MAP host destination[:port]` and `EXCLUDE host` syntax. They only
+choose the host and port to dial; the requested URL, Host header, TLS server
+name and page-visible origin are preserved. Normal scraping is unchanged when
+the option is omitted.
 
 <details>
 <summary><b>Full example scripts</b></summary>
