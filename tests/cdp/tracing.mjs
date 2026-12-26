@@ -35,6 +35,14 @@ await run(['--remote-debugging-port=0', '--no-first-page'], async (a, b) => {
   const first = await a.page();
   const second = await b.page();
   const other = await a.page();
+  await first.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+  await first.send('Runtime.evaluate', {
+    expression: `window.worker = new Worker(URL.createObjectURL(new Blob(['onmessage = () => {}'], {type: 'text/javascript'}))); void 0`,
+  });
+  const worker = (await first.wait('Target.attachedToTarget')).params;
+  assert.equal(worker.targetInfo.type, 'worker');
+  await assert.rejects(a.send('Tracing.start', {}, worker.sessionId), { code: -32601 });
+  // An unsupported target must not take the reservation.
   const pending = start(first);
   await assert.rejects(start(other), /already been started/);
   await pending;
