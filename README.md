@@ -28,6 +28,17 @@
 
 ## Quickstart
 
+**Windows x64** — Download and review [install.ps1](https://github.com/context-dot-dev/blood-browser/releases/latest/download/install.ps1) from the latest release, then run it from the download directory in x64 PowerShell.
+
+```powershell
+.\install.ps1 -AddToPath
+blood-browser html example.com
+```
+
+The [Windows CLI](docs/WINDOWS.md) requires AVX2. To update, run the installer again.
+
+**Linux and macOS**
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/context-dot-dev/blood-browser/main/install.sh | sh
 ```
@@ -44,7 +55,7 @@ Take a screenshot:
 blood-browser screenshot example.com -o page.png
 ```
 
-That's it. No Chrome to download, no drivers, nothing else to install. The same line works on Linux (x64 and Arm64, glibc 2.28 or newer: Ubuntu 20.04, Debian 10, RHEL 8, Amazon Linux 2023) and on Macs with Apple silicon.
+That's it. No Chrome to download, no drivers, nothing else to install. The shell installer works on Linux (x64 and Arm64, glibc 2.28 or newer: Ubuntu 20.04, Debian 10, RHEL 8, Amazon Linux 2023) and on Macs with Apple silicon.
 
 With Node, there's nothing to install at all:
 
@@ -213,18 +224,9 @@ It's early, and it's moving fast. Not there yet:
 
 ### Windows x64
 
-Use a Developer PowerShell with the x64 MSVC build tools, Windows SDK, LLVM
-(Clang 16 or later and lld-link) and the [Blood version pinned in the workspace](workspace.blood).
-From the repository root, run
-
-```powershell
-blood pkg fetch
-New-Item -ItemType Directory -Force out | Out-Null
-blood build app.main --dev -o out/blood-browser.exe
-./out/blood-browser.exe doctor
-./out/blood-browser.exe html example.com
-node tests/smoke/smoke.mjs out/blood-browser.exe --js
-```
+The release workflow cross-compiles the Windows executable on Linux with the pinned
+Blood compiler, Clang, LLD and MinGW-w64, then tests it on Windows Server 2025.
+See [build and test instructions](docs/WINDOWS.md#build-and-test).
 
 The [Windows release](docs/WINDOWS.md) processes multiple URLs sequentially. The worker
 pool, servers, MCP, agent and saved scripts still need Unix process support.

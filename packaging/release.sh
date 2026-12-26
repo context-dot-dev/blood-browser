@@ -37,6 +37,7 @@ done
     done
 } >"$out/NOTICES.txt"
 cp "$here/install.sh" "$out/install.sh"
+cp "$here/install.ps1" "$out/install.ps1"
 if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi
 # shellcheck disable=SC2086
-(cd "$out" && $sum $names NOTICES.txt install.sh >SHA256SUMS && cat SHA256SUMS)
+(cd "$out" && $sum $names NOTICES.txt install.sh install.ps1 >SHA256SUMS && cat SHA256SUMS)

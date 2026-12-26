@@ -24,6 +24,11 @@ const late = spawnSync(process.execPath, [launcher, 'screenshot', '--timeout', '
 assert.equal(late.status, 5, late.stderr);
 assert.match(late.stderr, /page 1: timeout/);
 assert.match(late.stderr, /page 2: timeout/);
+// The Windows root helper must reject arbitrary input, even when it decodes successfully.
+for (const [value, status] of [['!', 2], [Buffer.from('not DER').toString('base64'), 1]]) {
+  const probe = spawnSync(installed, ['__windows_root', value], { timeout: 5000 });
+  assert.equal(probe.status, status);
+}
 const unsupported = spawnSync(process.execPath, [launcher, 'serve'], { encoding: 'utf8', timeout: 5000 });
 assert.equal(unsupported.status, 2);
 assert.match(unsupported.stderr, /not available/);
