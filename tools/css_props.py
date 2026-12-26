@@ -6,8 +6,8 @@ getComputedStyle gives. The grammar is the CSS value definition syntax with thes
   angle time time0 color image url str ident dashed pos family res ratio any
 Order matters: the first block is what later values depend on, so it is computed first.
 """
-AL = "[ normal | stretch | [ first | last ]? baseline | [ unsafe | safe ]? [ center | start | end | flex-start | flex-end | self-start | self-end ] ]"
-CP = "[ center | start | end | flex-start | flex-end ]"
+AL = "[ stretch | [ first | last ]? baseline | [ unsafe | safe ]? [ normal | center | start | end | flex-start | flex-end | flow-start | flow-end | self-start | self-end ] ]"
+CP = "[ center | start | end | flex-start | flex-end | flow-start | flow-end ]"
 TR = "[ <lp0> | <flex> | min-content | max-content | auto | minmax( <any>+ ) | fit-content( <lp0> ) ]"
 BS = "none | hidden | dotted | dashed | solid | double | groove | ridge | inset | outset"
 BW = "<len0> | thin | medium | thick"
@@ -146,8 +146,8 @@ justify-content || normal | normal | stretch | space-between | space-around | sp
 align-content || normal | normal | stretch | space-between | space-around | space-evenly | [ first | last ]? baseline | [ unsafe | safe ]? {CP}
 align-items || normal | {AL}
 align-self || auto | auto | [ unsafe | safe ]? anchor-center | {AL}
-justify-items || normal | [ legacy && [ left | right | center ]? ] | left | right | [ unsafe | safe ] [ left | right ] | [ unsafe | safe ]? anchor-center | {AL}
-justify-self || auto | auto | left | right | [ unsafe | safe ] [ left | right ] | {AL}
+justify-items || normal | [ legacy && [ left | right | center ]? ] | left | right | [ unsafe | safe ] [ left | right ] | {AL}
+justify-self || auto | auto | left | right | [ unsafe | safe ] [ left | right ] | [ unsafe | safe ]? anchor-center | {AL}
 row-gap || normal | normal | <lp0>
 column-gap || normal | normal | <lp0>
 grid-template-columns || none | none | <tracks>
