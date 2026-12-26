@@ -77,26 +77,31 @@ export const cores = os.availableParallelism();
 export const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 export const quantile = (xs, q) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(q * s.length))]; };
 
-/** Runs a program with a hard time limit. Kills its whole process group, and keeps at most `cap` bytes of output. */
-export function run(cmd, argv, { timeout = 30000, cap = 32 << 20, env, cwd, input, children } = {}) {
-  return new Promise((resolve) => {
-    if (typeof cmd !== 'string' || !cmd || !Array.isArray(argv)) throw Error('invalid command');
-    const t0 = performance.now();
-    const c = spawn(cmd, argv, { detached: true, env: env ? { ...process.env, ...env } : process.env, cwd, shell: false, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
-    if (children instanceof Set && c.pid) children.add(c);
+/** Collect a detached child with a hard process-group timeout. */
+export function collect(child, { timeout = 30000, cap = 32 << 20, input, children } = {}) {
+  return new Promise(resolve => {
+    if (children instanceof Set && child.pid) children.add(child);
     const out = [], err = []; let no = 0, ne = 0, timedOut = false, done = false;
-    const kill = () => { try { process.kill(-c.pid, 'SIGKILL'); } catch {} };
-    const t = setTimeout(() => { timedOut = true; kill(); }, timeout);
-    c.stdout.on('data', (d) => { if (no < cap) out.push(d); no += d.length; });
-    c.stderr.on('data', (d) => { if (ne < cap) err.push(d); ne += d.length; });
-    if (input !== undefined) { c.stdin.on('error', () => {}); c.stdin.end(input); }
+    const kill = () => { try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); } catch {} };
+    const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
+    child.stdout.on('data', d => { if (no < cap) out.push(d); no += d.length; });
+    child.stderr.on('data', d => { if (ne < cap) err.push(d); ne += d.length; });
+    if (input !== undefined) { child.stdin.on('error', () => {}); child.stdin.end(input); }
     const end = (code, signal, error) => {
-      if (done) return; done = true; clearTimeout(t); children?.delete(c);
-      resolve({ code, signal, error, timedOut, ms: performance.now() - t0, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString('utf8') });
+      if (done) return; done = true; clearTimeout(timer); children?.delete(child);
+      resolve({code, signal, error, timedOut, stdout:Buffer.concat(out), stderr:Buffer.concat(err).toString('utf8')});
     };
-    c.on('error', (e) => end(null, null, String(e)));
-    c.on('close', (code, signal) => end(code, signal));
+    child.on('error', error => end(null, null, String(error)));
+    child.on('close', (code, signal) => end(code, signal));
   });
+}
+/** Runs a shell-free program with a hard time limit. */
+export function run(cmd, argv, options = {}) {
+  if (typeof cmd !== 'string' || !cmd || !Array.isArray(argv)) throw Error('invalid command');
+  const t0 = performance.now();
+  const child = spawn(cmd, argv, {detached:true, env:options.env ? {...process.env,...options.env} : process.env,
+    cwd:options.cwd, shell:false, stdio:[options.input === undefined ? 'ignore' : 'pipe','pipe','pipe']});
+  return collect(child, options).then(result => ({...result, ms:performance.now()-t0}));
 }
 
 /** A hash of the installed fonts: the same page looks different when they change. */
