@@ -48,6 +48,8 @@ author index, then flattens any edited CSSOM trees. A replacement loader
 response invalidates the old index. Imports retain a pristine copy because
 inclusion can modify layers and scopes. Use `copy_rules` for an independent consumer (print) after the
 current style pass, never between reclaim and `set_sheets`.
+A constructed sheet that several trees adopt has its rules in the first of its entries only. The others
+name that one in `Sheet.same`: read rules through `rule_at` or `holder`, never through `sheets[i].rules`.
 
 Layout handoff: only a valid `Styles.local_edit` permits remapping a
 previous tree. Check that its version precedes the style version by
