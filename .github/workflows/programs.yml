@@ -1,5 +1,5 @@
 name: Programs
-# Native release builds for linux-x64, linux-arm64 and macos-arm64, uploaded as artifacts. Publishes nothing.
+# Native release builds for linux-x64, linux-arm64, macos-arm64 and windows-x64, uploaded as artifacts. Publishes nothing.
 # Start it by hand (Actions > Programs > Run workflow), with a tag programs-* (git tag programs-$(git rev-parse --short HEAD)
 # && git push origin --tags), or from the Release archive workflow.
 # Linux links against glibc 2.28 (packaging/glibc), so the programs run on Ubuntu 20.04, Debian 10, RHEL 8 and newer.
@@ -10,10 +10,18 @@ on:
         description: Also run the unit tests (blood test --all-reaching), about 5 to 10 more minutes
         type: boolean
         default: false
+      windows_only:
+        description: Build and test only the Windows x64 release artifact; publishes nothing
+        type: boolean
+        default: false
   push:
     tags: ['programs-*']
   workflow_call:
     inputs:
+      skip_windows:
+        description: Skip Windows for consumers of Unix programs only
+        type: boolean
+        default: false
       version:
         type: string
         default: ''
@@ -26,18 +34,20 @@ permissions:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_only }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - system: linux-x64
-            runner: ubuntu-24.04
+            runner: jog-max-8vcpu
           - system: linux-arm64
             runner: ubuntu-24.04-arm
           - system: macos-arm64
             runner: macos-15
-    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'jog-4vcpu' || matrix.runner }}
-    timeout-minutes: 75
+    runs-on: ${{ matrix.runner }}
+    # The macOS build and full unit suite exceeded 75 minutes on the hosted runner.
+    timeout-minutes: ${{ matrix.system == 'macos-arm64' && 120 || 75 }}
     env:
       SYSTEM: ${{ matrix.system }}
     steps:
@@ -57,6 +67,8 @@ jobs:
         run: |
           set +e +o pipefail
           if [[ "$RUNNER_OS" != Linux ]]; then sysctl hw.memsize vm.swapusage; exit 0; fi
+          # Jog x64 runners have enough RAM. Keep their preinstalled tools and swap intact.
+          if (( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) >= 20*1024*1024 )); then free -h; exit 0; fi
           df -h / /mnt 2>/dev/null
           # Preinstalled toolchains this build never uses: about 20 to 30 GB on the x86-64 image.
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
@@ -164,5 +176,106 @@ jobs:
         with:
           name: blood-browser-${{ matrix.system }}
           path: ${{ runner.temp }}/out/
+          overwrite: true
+          retention-days: 30
+
+  windows-build:
+    if: ${{ !inputs.skip_windows }}
+    # This is the production cross-link route.  The native job below tests exactly this PE.
+    runs-on: jog-max-8vcpu
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Stamp release version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node packaging/version.mjs stamp "$VERSION"
+      - name: Build Windows PE
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld gcc-mingw-w64-x86-64
+          # Blood peaks above the memory available on some runners. Leave existing swap intact.
+          if (( $(awk '/^(MemTotal|SwapTotal):/ { n += $2 } END { print n }' /proc/meminfo) < 20*1024*1024 )); then
+            swap="$RUNNER_TEMP/windows-build.swap"
+            sudo fallocate -l 12G "$swap"
+            sudo chmod 600 "$swap"
+            sudo mkswap "$swap"
+            sudo swapon "$swap"
+          fi
+          free -h
+          # Use the same pinned Blood installer as install.sh without building a Linux browser.
+          version=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL --retry 3 -o "$installer" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          echo "56f2d69efbca86a911f67daf073b426152a68a7cae29757f5aa83f20b8008a10  $installer" | sha256sum -c -
+          sh "$installer" --version "$version"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version | grep -F "blood $version "
+          blood pkg fetch
+          mkdir -p "$RUNNER_TEMP/win-ir"
+          export BLOOD_QUERY_V2_COLD=1
+          time blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/win-ir"
+          JOBS=8 packaging/windows/build-x64.sh "$RUNNER_TEMP/win-ir" "$RUNNER_TEMP/blood-browser-windows-x64.exe"
+          file "$RUNNER_TEMP/blood-browser-windows-x64.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-pe-untested
+          path: ${{ runner.temp }}/blood-browser-windows-x64.exe
+          overwrite: true
+          retention-days: 1
+
+  windows-test:
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-pe-untested
+          path: in
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - name: Exercise the native executable and local npm installation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = (Resolve-Path in/blood-browser-windows-x64.exe).Path
+          & $exe doctor
+          ./packaging/windows/test/install.ps1 -Exe $exe
+          node tests/smoke/smoke.mjs $exe --js
+          node packaging/npm/pack.mjs --out packages --allow-missing --no-dry-run --win32-x64 $exe
+          $tarballs = (Get-ChildItem packages/*.tgz).FullName
+          New-Item -ItemType Directory "windows & npm" | Out-Null
+          Push-Location "windows & npm"
+          npm.cmd install --offline --no-audit --no-fund --ignore-scripts @tarballs
+          Pop-Location
+          node packaging/windows/test/installed.mjs $exe "windows & npm"
+      - name: Check system DNS and HTTPS on demand
+        if: github.event_name == 'workflow_dispatch' && inputs.windows_only
+        shell: pwsh
+        run: |
+          $html = & node "windows & npm/node_modules/@context-dot-dev/blood-browser/launcher.cjs" html example.com
+          if ($LASTEXITCODE -ne 0 -or ($html -join '') -notmatch '<title>Example Domain</title>') {
+            throw 'Windows launcher failed to load example.com'
+          }
+      - name: Package verified artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item in/blood-browser-windows-x64.exe out/blood-browser-windows-x64.exe
+          $hash = (Get-FileHash out/blood-browser-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD/out/SHA256SUMS-windows-x64", "$hash  blood-browser-windows-x64.exe`n")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blood-browser-windows-x64
+          path: out/
           overwrite: true
           retention-days: 30

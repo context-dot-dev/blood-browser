@@ -57,7 +57,7 @@ test('stamp the CLI, package and embedded MCP version in a disposable checkout',
 test('stop on partial failure, resume in platform-first order, and never overwrite a version', async t => {
   sandbox(t);
   mkdirSync('npm');
-  const files = ['-linux-x64', '-linux-arm64', '-darwin-arm64', ''].map(suffix =>
+  const files = ['-win32-x64', '-linux-x64', '-linux-arm64', '-darwin-arm64', ''].map(suffix =>
     'npm/context-dot-dev-blood-browser' + suffix + '-0.1.2.tgz');
   for (const file of files) writeFileSync(file, file);
   const uploaded = [];
@@ -66,6 +66,11 @@ test('stop on partial failure, resume in platform-first order, and never overwri
     const integrity = 'sha512-' + createHash('sha512').update(file).digest('base64');
     return { versions: uploaded.includes(file) ? { '0.1.2': { dist: { integrity } } } : {} };
   };
+  await assert.rejects(publishAll('0.1.2', read, file => {
+    assert.equal(file, files[0]);
+    throw new Error('Windows publisher unavailable');
+  }), /Windows publisher unavailable/);
+  assert.deepEqual(uploaded, []);
   await assert.rejects(publishAll('0.1.2', read, file => {
     if (file === files[1]) throw new Error('registry unavailable');
     uploaded.push(file);

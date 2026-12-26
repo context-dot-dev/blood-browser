@@ -7,12 +7,15 @@ import { pathToFileURL } from 'node:url';
 
 const registry = 'https://registry.npmjs.org/';
 const launcher = '@context-dot-dev/blood-browser';
-const packages = ['-linux-x64', '-linux-arm64', '-darwin-arm64', ''].map(suffix => launcher + suffix);
+// Verify the new platform first so a missing trusted publisher cannot leave a partial Unix release.
+const packages = ['-win32-x64', '-linux-x64', '-linux-arm64', '-darwin-arm64', ''].map(suffix => launcher + suffix);
 
 async function metadata(name) {
   const res = await fetch(registry + name.replaceAll('/', '%2f'), {
     headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000),
   });
+  // A package with a new trusted publisher may not have any versions yet.
+  if (res.status === 404 && name === launcher + '-win32-x64') return { versions: {} };
   if (!res.ok) throw new Error(name + ': registry returned ' + res.status);
   return res.json();
 }
@@ -35,7 +38,7 @@ export async function publishAll(version, read = metadata, upload = publish) {
     };
     if (!matches(await read(name))) {
       upload(file);
-      // The launcher has exact optional dependencies. Don't expose it before all three resolve.
+      // The launcher has exact optional dependencies. Don't expose it before all four resolve.
       for (let attempt = 0; !matches(await read(name)); attempt++) {
         if (attempt >= 24) throw new Error(name + '@' + version + ' not visible after publishing');
         await sleep(5000);
