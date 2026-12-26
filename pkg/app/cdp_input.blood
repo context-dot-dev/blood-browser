@@ -34,6 +34,9 @@ priv fn button_mask(n: i16) -> u16 { match n { 0 => 1, 1 => 4, 2 => 2, 3 => 8, _
 
 priv fn whole(v: std.json.Value, key: str) -> Option<i32> { let x = j_at(v, key).as_f64()?; .Some(x.to_i32()) }
 
+// Distinct from CDP touch point IDs, including the default point 0.
+priv const MOUSE_CONTACT: str = "cdp mouse"
+
 priv fn mouse_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { CdpError } {
     let kind = j_str(v, "type")
     let x = j_num(v, "x", 0.0).to_f32()
@@ -44,9 +47,10 @@ priv fn mouse_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { Cd
     // must not turn into a left click (or a tap under touch emulation).
     if (kind is "mousePressed" | "mouseReleased") && button < 0 {
         if kind == "mouseReleased" && j_num(v, "buttons", 0.0) == 0.0 {
-            if c.input.touch_mouse && c.driver.input.contacts.any({ f => f.active }) {
-                touch_command(mut c, mut p, std.json.Value.parse("{\"type\":\"touchCancel\",\"touchPoints\":[]}") ?? .Null)?
-            } else if c.input.pressed_doc is .Some(doc) && doc < p.host.documents() {
+            if c.driver.input.contacts.find_index({ f => f.active && f.source == MOUSE_CONTACT }) is .Some(i) {
+                touch_step(mut c, mut p, i, "pointerCancel", .Null)
+            }
+            if c.input.pressed_doc is .Some(doc) && doc < p.host.documents() {
                 if p.open_heap(doc) is .Some(h) {
                     web.user_cancel_press(mut p.runtimes[h.ix])
                     p.close_heap(h)
@@ -58,9 +62,9 @@ priv fn mouse_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { Cd
     }
     let (a, at) = hit_at(mut p, x, y)
     if c.input.touch_mouse && kind is "mousePressed" | "mouseMoved" | "mouseReleased" {
-        if kind != "mousePressed" && !c.driver.input.contacts.any({ f => f.active }) { return }
+        if kind != "mousePressed" && !c.driver.input.contacts.any({ f => f.active && f.source == MOUSE_CONTACT }) { return }
         let text = "{\"type\":\"${match kind { "mousePressed" => "touchStart", "mouseMoved" => "touchMove", _ => "touchEnd" }}\",\"touchPoints\":[${if kind == "mouseReleased" { "" } else { "{\"x\":${num(x.to_f64())},\"y\":${num(y.to_f64())}}" }}]}"
-        touch_command(mut c, mut p, std.json.Value.parse(text) ?? .Null)?
+        touch_command(mut c, mut p, std.json.Value.parse(text) ?? .Null, true)?
         return
     }
     let mods = j_num(v, "modifiers", 0.0).to_u64()
@@ -167,7 +171,7 @@ pub fn Cdp.key_target(mut c: Cdp, mut p: web.Page) -> u32 {
 
 /// Fingers are the same as WebDriver's (`control_touch.blood`). A start or a move adds to those that are
 /// down; an end names the ones that go, or none for all of them.
-priv fn touch_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { CdpError } {
+priv fn touch_command(mut c: Cdp, mut p: web.Page, v: std.json.Value, mouse: bool = false) fails { CdpError } {
     let points = j_at(v, "touchPoints")
     let kind = j_str(v, "type")
     let mods = c.driver.input.modifiers
@@ -179,12 +183,15 @@ priv fn touch_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { Cd
     if !c.driver.input.contacts.any({ f => f.active }) { c.driver.input.contacts.clear() }
     let how: str = if kind == "touchCancel" { "pointerCancel" } else { "pointerUp" }
     if ending && points.len() == 0 {
-        for i in 0..c.driver.input.contacts.len() { touch_step(mut c, mut p, i, how, .Null) }
+        for i in 0..c.driver.input.contacts.len() {
+            if (c.driver.input.contacts[i].source == MOUSE_CONTACT) == mouse { touch_step(mut c, mut p, i, how, .Null) }
+        }
         return
     }
     for i in 0..points.len() {
         let .Some(t) = points.at_view(i) else { continue }
-        let slot = contact_slot(mut c.driver.input, "cdp ${if j_has(t, "id") { num(j_num(t, "id", 0.0)) } else { "$i" }}") catch { DriverError { .. } => fail cdp_params("Too many touch points") }
+        let source = if mouse { MOUSE_CONTACT } else { "cdp ${if j_has(t, "id") { num(j_num(t, "id", 0.0)) } else { "$i" }}" }
+        let slot = contact_slot(mut c.driver.input, source) catch { DriverError { .. } => fail cdp_params("Too many touch points") }
         if ending { touch_step(mut c, mut p, slot, how, .Null); continue }
         let x = j_num(t, "x", 0.0)
         let y = j_num(t, "y", 0.0)
@@ -192,7 +199,7 @@ priv fn touch_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { Cd
         if f.active && f.x == x && f.y == y { continue }
         c.driver.input.contacts[slot].x = x
         c.driver.input.contacts[slot].y = y
-        c.driver.input.contacts[slot].touch = if j_has(t, "id") { j_num(t, "id", 0.0).to_i32() } else { i.to_i32() }
+        c.driver.input.contacts[slot].touch = if mouse { -1 } else if j_has(t, "id") { j_num(t, "id", 0.0).to_i32() } else { i.to_i32() }
         let shape = "{\"width\":${num(j_num(t, "radiusX", 1.0) * 2.0)},\"height\":${num(j_num(t, "radiusY", 1.0) * 2.0)},\"pressure\":${num(j_num(t, "force", 1.0))},\"twist\":${num(j_num(t, "twist", 0.0))},\"tangentialPressure\":${num(j_num(t, "tangentialPressure", 0.0))}}"
         touch_step(mut c, mut p, slot, if f.active { "pointerMove" } else { "pointerDown" }, std.json.Value.parse(shape) ?? .Null)
     }

@@ -86,6 +86,19 @@ t('buttonless release clears a pending drag without clicking', async ({ cdp, eq 
   eq((await send('Runtime.evaluate', { expression: 'log.join()' })).result.value, 'mousedown');
 });
 
+t('buttonless mouse release leaves explicit touches alone', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  await send('Emulation.setEmitTouchEventsForMouse', { enabled: true });
+  await send('Runtime.evaluate', { expression: `window.touches = [];
+    for (const name of ['touchstart', 'touchend', 'touchcancel'])
+      document.addEventListener(name, () => touches.push(name))` });
+  await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 25, y: 25, id: 0 }] });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 25, y: 25, buttons: 0 });
+  await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  eq((await send('Runtime.evaluate', { expression: 'touches.join()' })).result.value, 'touchstart,touchend');
+});
+
 t('navigation tells its story in order', async ({ cdp, base, eq }) => { const p = await cdp.page(); await p.send('Page.enable'); await p.send('Page.setLifecycleEventsEnabled', { enabled: true }); await p.send('Runtime.enable'); await p.send('Network.enable'); await sleep(50); cdp.events.length = 0; const r = await p.send('Page.navigate', { url: base + '/' }); await cdp.waitAny(m => m.method === 'Page.lifecycleEvent' && m.params.name === 'load' && m.params.loaderId === r.loaderId); const want = ['Network.requestWillBeSent', 'Network.responseReceived', 'Runtime.executionContextsCleared', 'Page.frameNavigated', 'Runtime.executionContextCreated', 'Page.domContentEventFired', 'Page.loadEventFired']; const seen = []; for (const e of cdp.events) if (want.includes(e.method) && !seen.includes(e.method)) seen.push(e.method); eq(seen, want); const q = cdp.events.find(e => e.method === 'Network.requestWillBeSent').params; eq([q.requestId, q.type, q.frameId], [r.loaderId, 'Document', p.targetId]); });
 t('a large answer arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); const { result } = await p.send('Runtime.evaluate', { expression: '"x".repeat(8e6)' }); eq(result.value.length, 8e6); });
 t('a large command arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); eq((await p.send('Runtime.evaluate', { expression: JSON.stringify('y'.repeat(4e6)) + '.length' })).result.value, 4e6); });
