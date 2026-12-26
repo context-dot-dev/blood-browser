@@ -54,7 +54,7 @@ pub fn XMLHttpRequest_status_text(rt: js.Runtime, this: Handle) -> str { rt.host
 pub fn XMLHttpRequest_response_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.xml_http_request.at[this.ix].response_url.clone() }
 pub fn XMLHttpRequest_timeout(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.xml_http_request.at[this.ix].timeout }
 pub fn XMLHttpRequest_set_timeout(mut rt: js.Runtime, this: Handle, ms: u32) fails { js.Throw } {
-    if rt.host.slots.xml_http_request.at[this.ix].sync { fail xhr_access(mut rt) }
+    if rt.host.slots.xml_http_request.at[this.ix].sync && !rt.host.in_worker() { fail xhr_access(mut rt) }
     rt.host.slots.xml_http_request.at[this.ix].timeout = ms
 }
 pub fn XMLHttpRequest_with_credentials(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.xml_http_request.at[this.ix].credentials }
@@ -64,8 +64,10 @@ pub fn XMLHttpRequest_set_with_credentials(mut rt: js.Runtime, this: Handle, b: 
 }
 pub fn XMLHttpRequest_response_type(rt: js.Runtime, this: Handle) -> XMLHttpRequestResponseType { rt.host.slots.xml_http_request.at[this.ix].kind }
 pub fn XMLHttpRequest_set_response_type(mut rt: js.Runtime, this: Handle, kind: XMLHttpRequestResponseType) fails { js.Throw } {
+    // Ignored in workers even when setting other types would throw.
+    if kind is .Document && rt.host.in_worker() { return }
     if XMLHttpRequest_ready_state(rt,this) >= 3 { fail xhr_invalid(mut rt) }
-    if rt.host.slots.xml_http_request.at[this.ix].sync { fail xhr_access(mut rt) }
+    if rt.host.slots.xml_http_request.at[this.ix].sync && !rt.host.in_worker() { fail xhr_access(mut rt) }
     rt.host.slots.xml_http_request.at[this.ix].kind = kind
 }
 pub fn XMLHttpRequest_override_mime_type(mut rt: js.Runtime, this: Handle, mime: str) fails { js.Throw } {
@@ -88,7 +90,7 @@ pub fn XMLHttpRequest_open_2(mut rt: js.Runtime, this: Handle, method: str, url:
     }
     let timeout = XMLHttpRequest_timeout(rt,this)
     let kind = XMLHttpRequest_response_type(rt,this)
-    if !asynchronous && (timeout != 0 || !(kind is .Empty)) { fail xhr_access(mut rt) }
+    if !asynchronous && !rt.host.in_worker() && (timeout != 0 || !(kind is .Empty)) { fail xhr_access(mut rt) }
     let old = rt.host.slots.xml_http_request.at[this.ix].id
     if old != 0 { cancel_binding(mut rt.host,net.ReqId { raw:old }) }
     let changed = XMLHttpRequest_ready_state(rt,this) != 1
@@ -265,16 +267,23 @@ priv fn xhr_next(mut host: Host, id: u64, until: u64) -> Option<net.Event> {
         }
     }
 }
-priv fn xhr_sync(mut rt: js.Runtime, h: Handle, id: u64) fails { js.Throw } {
-    let until = std.num.min(rt.host.deadline,deadline_in(30000))
+priv fn xhr_sync(mut rt: js.Runtime, h: Handle, id: u64, deadline: u64) fails { js.Throw } {
+    let until = std.num.min(deadline,std.num.min(rt.host.deadline,deadline_in(30000)))
     inspect_sync(mut rt.host, rt.sync_hook, id, until)
     loop {
-        match move xhr_next(mut rt.host,id,until) {
+        let event = xhr_next(mut rt.host,id,until)
+        // xhr_next can return a queued blob response without waiting, or
+        // the deadline can pass while the transport returns a packet.
+        let expired = std.perf.now_ns() >= deadline
+        if expired { event = .None }
+        match move event {
             .None => {
                 cancel_binding(mut rt.host,net.ReqId { raw:id })
+                rt.host.backlog.retain { e => event_id(e) != id }
                 let _ = finish_load(mut rt.host,id)
-                xhr_error(mut rt,h,"timeout")
-                fail dom_error(mut rt,"TimeoutError","Request timed out")
+                xhr_error(mut rt,h,if expired { "timeout" } else { "error" })
+                if expired { fail dom_error(mut rt,"TimeoutError","Request timed out") }
+                fail dom_error(mut rt,"NetworkError","Failed to load")
             }
             .Some(e) => {
                 let failed = e is .Failed
@@ -348,9 +357,13 @@ pub fn XMLHttpRequest_send(mut rt: js.Runtime, this: Handle, data: js.Value) fai
     let obj = wrap_xml_http_request(mut rt,this)
     let token = if sync { 0 } else { rt.root(obj).ix }
     let snapshot = rt.host.slots.xml_http_request.at[i].snapshot
+    // The synchronous pump owns the XHR timer. Transport timeouts (e.g.
+    // connecting or idle) remain network errors, not XHR deadline expiry.
+    let deadline = if sync && req.timeout_ms != 0 { deadline_in(req.timeout_ms) } else { std.u64.MAX }
+    if sync { req.timeout_ms = 0 }
     let id = submit_request(mut rt,move req,API_XHR,token,snapshot)
     rt.host.slots.xml_http_request.at[i].id = id.raw
-    if sync { xhr_sync(mut rt,this,id.raw)? }
+    if sync { xhr_sync(mut rt,this,id.raw,deadline)? }
 }
 
 /// Reconcile the charset on an author-supplied Content-Type for UTF-8 data.
