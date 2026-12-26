@@ -1,4 +1,5 @@
 // node pkg/css/proof/compare.mjs [--bench [--paired]]. No browser dependencies beyond Chrome.
+import {jsLiteral} from '../../../tests/lab/util.mjs';
 import {spawn,spawnSync,execFileSync} from 'node:child_process'
 import {mkdtempSync,cpSync,writeFileSync,mkdirSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -64,9 +65,9 @@ async function compare() {
     if(rows.length!==docs.length) throw Error('row count')
     let ok=0, total=0,changed=0,same=0
     const misses=new Map()
-    const baseline=await evaluate(`(()=>{document.open();document.write('<!doctype html><body><div></div>');document.close();const s=getComputedStyle(document.querySelector('div'));return ${JSON.stringify(names)}.map(n=>s.getPropertyValue(n))})()`)
+    const baseline=await evaluate(`(names=>{document.open();document.write('<!doctype html><body><div></div>');document.close();const s=getComputedStyle(document.querySelector('div'));return names.map(n=>s.getPropertyValue(n))})(${jsLiteral(names)})`)
     for(let i=0;i<docs.length;i++){
-      const expected=await evaluate(`(()=>{document.open();document.write(${JSON.stringify('<!doctype html><style>'+docs[i]+'</style><body><div id="target"></div>')});document.close();const s=getComputedStyle(document.querySelector('div'));return ${JSON.stringify(names)}.map(n=>s.getPropertyValue(n))})()`)
+      const expected=await evaluate(`((html,names)=>{document.open();document.write(html);document.close();const s=getComputedStyle(document.querySelector('div'));return names.map(n=>s.getPropertyValue(n))})(${jsLiteral('<!doctype html><style>'+docs[i]+'</style><body><div id="target"></div>')},${jsLiteral(names)})`)
       names.forEach((name,j)=>{
         total++
         const match=expected[j]===rows[i][j]

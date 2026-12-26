@@ -2,6 +2,7 @@
 import {files} from './theme.mjs';
 import {pages} from './pages.mjs';
 import {Browser,load,STOP} from '../lab/cdp.mjs';
+import {jsLiteral} from '../lab/util.mjs';
 import {visual} from '../lab/score.mjs';
 import fs from 'node:fs';
 import {execFile} from 'node:child_process';
@@ -45,7 +46,7 @@ const selectors={
   announcements:'.announcement-bar,.announcement-bar__message,.announcement-bar .slider-button',
   scroll:'.slider'
 };
-const script=`(()=>{const result={};for(const [group,sel] of Object.entries(${JSON.stringify(selectors)})){
+const script=`(selectors=>{const result={};for(const [group,sel] of Object.entries(selectors)){
   result[group]=Array.from(document.querySelectorAll(sel),e=>{
     const b=e.getBoundingClientRect(),s=getComputedStyle(e);
     if(group==='scroll') return [e.scrollLeft,e.clientWidth,e.scrollWidth];
@@ -57,7 +58,7 @@ const script=`(()=>{const result={};for(const [group,sel] of Object.entries(${JS
     return v;
   });
 }
-return JSON.stringify(result)})()`;
+return JSON.stringify(result)})(${jsLiteral(selectors)})`;
 function compare(a,b) {
   const counts={};
   for(const key of Object.keys(selectors)) {

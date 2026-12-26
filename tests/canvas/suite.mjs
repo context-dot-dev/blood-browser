@@ -59,6 +59,8 @@ function assert_throws_dom(name,f) {
 function _addTest(f,attrs) { f(canvas,canvas.getContext("2d",attrs)); if(!_deferred)t.done() }
 `
 
+const inertMarkup = (html) => html.replace(/<!--[\s\S]*?-->/g, ' ')
+  .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ');
 function wpt(area) {
   const dir = join(root,'html/canvas',area)
   const helpers = fs.readFileSync(join(root,'html/canvas/resources/canvas-tests.js'),'utf8')
@@ -71,7 +73,7 @@ function wpt(area) {
     if (!html.includes('/html/canvas/tools/gentest.py')) continue
     const code = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)].map(m=>m[1]).join('\n')
     if (!/\b(?:async_test|test|promise_test)\s*\(/.test(code)) continue
-    const fixture = html.replace(/<script[^>]*>[\s\S]*?<\/script>/gi,'')
+    const fixture = inertMarkup(html)
     const group=code.includes('var t = async_test(')&&code.includes(area==='element'?'_addTest(':'t.step(')?'legacy':'other'
     cases.push({name, group, html:fixture, source:common+'\n'+code+'\n;function canvasResult(){return failure || (pending>0 && completed===pending ? "pass" : "incomplete")}'})
   }

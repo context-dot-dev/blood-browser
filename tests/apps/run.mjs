@@ -2,12 +2,12 @@
 import {isDeepStrictEqual} from 'node:util';
 import {Browser, load, withTimeout} from '../lab/cdp.mjs';
 import {serve} from '../lab/server.mjs';
-import {args, at, pool, readJson, run, shard, writeJson} from '../lab/util.mjs';
+import {args, at, filterRegex, pool, readJson, run, shard, writeJson} from '../lab/util.mjs';
 
 const o = args();
 const mode = o._[0];
 if (!['chrome','page','eval'].includes(mode))
-  throw Error('run.mjs chrome|page|eval [--suite corpus|extra] [--filter regex] [--bin FILE] [--out FILE]');
+  throw Error('run.mjs chrome|page|eval [--suite corpus|extra] [--filter FILTER (.*, literal, ^prefix, suffix$, a|b)] [--bin FILE] [--out FILE]');
 const root = at('script-apps');
 const server = await serve({tmp:root});
 const start = performance.now();
@@ -57,7 +57,7 @@ try {
   if (!o.suite || o.suite==='extra') pages.push(...readJson(root+'/index.json').map(p =>
     ({width:1280,height:720,...p,dir:root+'/'+p.id})));
   if (mode==='eval') pages = pages.filter(p => p.script);
-  if (o.filter) pages = pages.filter(p => new RegExp(o.filter).test(p.id));
+  if (o.filter) { const filter = filterRegex(o.filter); pages = pages.filter(p => filter.test(p.id)); }
   pages = shard(pages,o.shard);
   if (!pages.length) throw Error('empty selection');
   if (mode==='chrome') browser = await Browser.launch({args:['--disable-webgl']});

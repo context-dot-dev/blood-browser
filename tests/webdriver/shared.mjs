@@ -18,9 +18,19 @@ try {
   const open = async (url) => {
     const ws = new WebSocket(url), wait = new Map(), events = []; let n = 0;
     await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
-    ws.onmessage = ({ data }) => { const v = JSON.parse(data); if (v.id) wait.get(v.id)(v); else events.push(v); };
+    ws.onmessage = ({ data }) => {
+      let v; try { v = JSON.parse(data); } catch { return; }
+      if (!Number.isSafeInteger(v?.id)) { events.push(v); return; }
+      const pending = wait.get(v.id);
+      if (typeof pending !== 'function') return;
+      wait.delete(v.id);
+      pending(v);
+    };
     const closed = new Promise((ok) => { ws.onclose = ok; });
-    const send = (method, params = {}) => new Promise((ok, no) => { wait.set(++n, (v) => (v.error ? no(Error(`${method}: ${JSON.stringify(v)}`)) : ok(v.result))); ws.send(JSON.stringify({ id: n, method, params })); });
+    const send = (method, params = {}) => new Promise((ok, no) => {
+      wait.set(++n, (v) => (v.error ? no(Error(`${method}: ${JSON.stringify(v)}`)) : ok(v.result)));
+      ws.send(JSON.stringify({ id: n, method, params }));
+    });
     const call = async (context, functionDeclaration) => { const r = await send('script.callFunction', { functionDeclaration, awaitPromise: true, target: { context } }); return r.result?.value ?? r; };
     return { events, send, call, closed, ws };
   };

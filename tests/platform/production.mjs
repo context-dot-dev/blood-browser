@@ -9,6 +9,7 @@ const main = http.createServer((req,res)=>{
   res.end('<!doctype html><title>Fixture</title>');
 });
 const requests = new Map();
+let mainOrigin = '';
 // 2x1 px, red and blue.
 const picture = '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><path fill="#f00" d="M0 0h1v1H0z"/><path fill="#00f" d="M1 0h1v1H1z"/></svg>';
 const other = http.createServer((req,res)=>{
@@ -22,7 +23,15 @@ const other = http.createServer((req,res)=>{
   }
   if (path.endsWith('.svg')) {
     if (path === '/open.svg') res.setHeader('access-control-allow-origin','*');
-    if (path === '/mine.svg') { res.setHeader('access-control-allow-origin',req.headers.origin || 'none');res.setHeader('access-control-allow-credentials','true'); }
+    if (path === '/mine.svg') {
+      // This fixture intentionally permits credentials only for its known local
+      // test origin; never reflect an arbitrary Origin request header.
+      const origin = req.headers.origin;
+      if (origin === mainOrigin) {
+        res.setHeader('access-control-allow-origin', mainOrigin);
+        res.setHeader('access-control-allow-credentials', 'true');
+      }
+    }
     res.setHeader('cache-control','no-store');
     res.setHeader('content-type','image/svg+xml');res.end(picture);return;
   }
@@ -37,6 +46,7 @@ async function open(s) {
   return 'http://127.0.0.1:'+s.address().port;
 }
 const origin=await open(main), remote=await open(other);
+mainOrigin = origin;
 try {
   await withPage(origin,async ({page})=>{
     const checks = [];

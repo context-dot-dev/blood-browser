@@ -19,6 +19,7 @@ if(a.css) {
   cfg.support=['dom/common','css/support','css/reference','resources','fonts','images','common','css/css-contain','css/cssom','css/css-backgrounds/support']; cfg.expectations ??= {};
 }
 const root=at(a.css?'wpt-css':'wpt');
+const withoutComments = text => text.replace(/<!--[\s\S]*?-->/g, ' ');
 function prepare() {
   const git=(...args)=>execFileSync('git',args,{cwd:root,timeout:240000,encoding:'utf8'}).trim();
   if(!fs.existsSync(root+'/.git')) {
@@ -45,7 +46,7 @@ function* discover() {
   for(const category of cfg.tests) for(const name of fs.readdirSync(root+'/'+category,{recursive:!!a.css}).sort()) {
     if(a.css && /(^|\/)(support|resources|reference|reftest-ref)\//.test(name)) continue;
     if(!name.endsWith('.html') || /(-manual|-print|-crash|-ref\d*|\.https|\.sub|\.tentative)\b/.test(name)) continue;
-    const id=category+'/'+name, src=fs.readFileSync(root+'/'+id,'utf8').replace(/<!--[\s\S]*?-->/g,'');
+    const id=category+'/'+name, src=withoutComments(fs.readFileSync(root+'/'+id,'utf8'));
     if(/testdriver|\.sub\.|\.py\b|\{\{hosts|name=["']?(fuzzy|variant)|http-equiv=["']?refresh/i.test(src)) continue;
     const urls=src.match(/<(?:script|img|link)\b[^>]*>/gi)||[];
     const resolve=v=>new URL(v,'http://wpt/'+id);

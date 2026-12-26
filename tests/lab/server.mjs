@@ -152,7 +152,7 @@ const listen = (s, port, host) => new Promise((ok, no) => { s.once('error', no);
  * directory served at /tmp/. With `tls`, HTTPS servers for good and bad certificates start too.
  */
 export async function serve(o = {}) {
-  const socks = new Set(), run = (req, res) => handle(req, res, o).catch((e) => { try { send(res, 500, String(e.stack)); } catch { res.destroy(); } });
+  const socks = new Set(), run = (req, res) => handle(req, res, o).catch((e) => { console.error('lab request failed:', e); try { send(res, 500, 'internal server error'); } catch { res.destroy(); } });
   const make = () => { const s = http.createServer({ keepAliveTimeout: 20000, requestTimeout: 0 }, run); s.on('upgrade', (q, k) => q.url.startsWith('/ws/') ? wsAccept(q, k) : k.destroy()); s.on('connection', (k) => { socks.add(k); k.on('close', () => socks.delete(k)); }); return s; };
   const a = make(), b = make(); let port;
   for (let i = 0; ; i++) { port = await listen(a, o.port || 0, '127.0.0.1'); try { await listen(b, port, '::1'); break; } catch (e) { if (e.code !== 'EADDRINUSE' || o.port || i > 20) break; await new Promise((r) => a.close(r)); } }

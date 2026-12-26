@@ -31,16 +31,26 @@ const VENDOR = `(() => {
 })();`;
 const REPORT = `add_completion_callback((tests, status) => { const r = { status: status.status, message: status.message, tests: tests.map(t => [t.name, t.status, t.message]) }; if (window.__aria) __aria.finish(r); else window.__late = r; }); setup({ output: false });`;
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.xhtml': 'application/xhtml+xml', '.json': 'application/json' };
+const safeFixture = (requestPath) => {
+  const relative = requestPath.replace(/^[/\\]+/, '');
+  const candidate = path.resolve(root, relative);
+  if (!candidate.startsWith(root + path.sep) || !fs.existsSync(candidate)) return null;
+  const actual = fs.realpathSync(candidate);
+  return actual.startsWith(root + path.sep) ? actual : null;
+};
 const server = http.createServer((q, s) => {
-  const u = decodeURIComponent(q.url.split('?')[0]).slice(1), send = (t, b) => { s.writeHead(200, { 'Content-Type': t + (/^text/.test(t) ? '; charset=utf-8' : '') }); s.end(b); };
+  let u; try { u = decodeURIComponent(q.url.split('?')[0]).replace(/^[/\\]+/, ''); } catch { s.writeHead(400); return s.end(); }
+  const send = (t, b) => { s.writeHead(200, { 'Content-Type': t + (/^text/.test(t) ? '; charset=utf-8' : '') }); s.end(b); };
   if (u === 'resources/testdriver-vendor.js') return send('text/javascript', VENDOR);
   if (u === 'resources/testharnessreport.js') return send('text/javascript', REPORT);
   if (u.endsWith('.window.html')) {
-    const js = u.slice(0, -4) + 'js', meta = [...fs.readFileSync(path.join(root, js), 'utf8').matchAll(/^\/\/ META: script=(.*)$/gm)].map(m => `<script src="${m[1]}"></script>`).join('');
+    const js = u.slice(0, -4) + 'js', script = safeFixture(js);
+    if (!script) { s.writeHead(404); return s.end(); }
+    const meta = [...fs.readFileSync(script, 'utf8').matchAll(/^\/\/ META: script=(.*)$/gm)].map(m => `<script src="${m[1]}"></script>`).join('');
     return send('text/html', `<!doctype html><meta charset=utf-8><script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>${meta}<div id=log></div><script src="/${js}"></script>`);
   }
-  const f = path.join(root, u);
-  if (!f.startsWith(root) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { s.writeHead(404); return s.end(); }
+  const f = safeFixture(u);
+  if (!f || fs.statSync(f).isDirectory()) { s.writeHead(404); return s.end(); }
   send(TYPES[path.extname(f)] || 'application/octet-stream', fs.readFileSync(f));
 });
 await new Promise(ok => server.listen(0, '127.0.0.1', ok));

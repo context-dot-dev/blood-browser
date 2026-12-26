@@ -28,6 +28,8 @@ export function localize(text, port) {
     // Protocol-relative addresses in markup and CSS.
     .replace(/((?:src|href|srcset|content|data-src|action|poster)\s*=\s*["']?|url\(\s*["']?|,\s*)\/\/((?:[a-z0-9-]+\.)+[a-z]{2,})(?=[/"'?])/gi, (m, a, host) => /\.localhost$/i.test(host) ? m : `${a}http://${host}.localhost:${port}`);
 }
+const inertMarkup = (html) => html.replace(/<!--[\s\S]*?-->/g, ' ')
+  .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ');
 const globalize = (s) => s.replace(/http(:|%3A)(\/\/|%2F%2F)([a-z0-9.-]+)\.localhost(:|%3A)\d+/gi, 'https$1$2$3');
 
 export async function replay(req, res, u, name) {
@@ -36,13 +38,19 @@ export async function replay(req, res, u, name) {
   const r = table.get(key) || table.loose.get(`${host}${u.pathname}`);
   if (!r) { res.writeHead(404, { 'content-type': 'text/plain', 'access-control-allow-origin': '*' }); res.end('not recorded'); return true; }
   const h = { 'content-security-policy': "default-src 'none'; img-src http://*.localhost:* data:; style-src http://*.localhost:* 'unsafe-inline'; font-src http://*.localhost:* data:; base-uri 'none'; form-action 'none'",
-    'content-type': r.type || 'application/octet-stream', 'access-control-allow-origin': req.headers.origin || '*', 'access-control-allow-credentials': 'true', 'cache-control': 'max-age=600' };
+    'content-type': r.type || 'application/octet-stream', 'cache-control': 'max-age=600' };
+  const origin = req.headers.origin;
+  const expectedOrigin = `http://${name}:${port}`;
+  if (origin === expectedOrigin) {
+    h['access-control-allow-origin'] = expectedOrigin;
+    h['access-control-allow-credentials'] = 'true';
+  }
   if (r.location) { h.location = localize(new URL(r.location, r.url).href, port); res.writeHead(r.status, h); res.end(); return true; }
   let b; try { b = fs.readFileSync(path.join(r.dir, r.body)); } catch { res.writeHead(404); res.end(); return true; }
   if (/^(text\/|application\/(json|javascript|x-javascript|xml|xhtml|manifest|ld\+json)|image\/svg)/.test(h['content-type'])) {
     // Latin-1 keeps every byte of any ASCII-compatible encoding.
     let t = localize(b.toString('latin1'), port);
-    if (/html/.test(h['content-type'])) t = t.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '').replace(/\sintegrity\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '').replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy[^>]*>/gi, '');
+    if (/html/.test(h['content-type'])) t = inertMarkup(t).replace(/\sintegrity\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '').replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy[^>]*>/gi, '');
     b = Buffer.from(t, 'latin1');
   }
   h['content-length'] = b.length; res.writeHead(r.status, h); res.end(req.method === 'HEAD' ? undefined : b);

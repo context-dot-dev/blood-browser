@@ -20,7 +20,7 @@ if(process.argv.includes('--fetch')) {
   git('checkout','-q','--detach',pin);
 }
 if(git('rev-parse','HEAD')!==pin || git('status','--porcelain')) throw Error('Need clean WPT '+pin);
-const read = f=>fs.readFileSync(f,'utf8').replace(/<!--[\s\S]*?-->/g,'');
+const read = f=>fs.readFileSync(f,'utf8').replace(/<!--[\s\S]*?-->/g, ' ');
 const standalone = src=>!/<(script|iframe|img|object|video|embed|canvas)\b|\bon\w+\s*=|@import|url\(|ahem|rel\s*=\s*['"]?stylesheet|http-equiv|animation:|transition:/i.test(src);
 for(const suite of suites) {
   if(process.env.SUITES && !process.env.SUITES.split(',').includes(suite)) continue;

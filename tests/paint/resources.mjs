@@ -32,7 +32,7 @@ const server=createServer((req,res)=>{
   if(req.url==='/') {res.setHeader('content-type','text/html');res.end(markup);return;}
   res.setHeader('content-type','image/svg+xml');
   if(req.url==='/sheet.svg') {sheets++;res.end(sprite);return;}
-  if(slot) {
+  if(slot && Number(slot[1]) >= 0 && Number(slot[1]) <= 4 && [100,200,300,400,800].includes(Number(slot[2]))) {
     res.end(`<svg xmlns="http://www.w3.org/2000/svg" width="${slot[2]}" height="50"><rect width="100%" height="100%" fill="purple"/></svg>`);
     return;
   }

@@ -46,6 +46,23 @@ export async function pool(items, n, work) {
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** A JavaScript expression literal with no raw data embedded in source text. */
+export const jsLiteral = (value) => `JSON.parse(decodeURIComponent(${JSON.stringify(encodeURIComponent(JSON.stringify(value)))}))`;
+/** Match documented test filters without evaluating user-provided regular expressions.
+ * Supports the default `.*`, literal text, `^`/`$` anchors, and literal `|`
+ * alternatives. Regex metacharacters are treated literally. */
+export const filterRegex = (source, name = 'filter') => {
+  if (typeof source !== 'string' || source.length > 256) throw Error(`${name} must be a filter of at most 256 characters`);
+  if (source === '.*') return { test: () => true };
+  const choices = source.split('|').map(part => {
+    const start = part.startsWith('^'), end = part.endsWith('$');
+    const text = part.slice(start ? 1 : 0, end ? -1 : undefined);
+    if (!text) throw Error(`invalid ${name} filter`);
+    return { text, start, end };
+  });
+  return { test: value => choices.some(({text,start,end}) =>
+    start && end ? value === text : start ? value.startsWith(text) : end ? value.endsWith(text) : value.includes(text)) };
+};
 export const mkdir = (d) => { fs.mkdirSync(d, { recursive: true }); return d; };
 export const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { if (dflt !== undefined) return dflt; throw e; } };
 export function writeFile(f, d) { mkdir(path.dirname(f)); const t = `${f}.${process.pid}.tmp`; fs.writeFileSync(t, d); fs.renameSync(t, f); }
@@ -58,8 +75,9 @@ export const quantile = (xs, q) => { if (!xs.length) return null; const s = [...
 /** Runs a program with a hard time limit. Kills its whole process group, and keeps at most `cap` bytes of output. */
 export function run(cmd, argv, { timeout = 30000, cap = 32 << 20, env, cwd, input } = {}) {
   return new Promise((resolve) => {
+    if (typeof cmd !== 'string' || !cmd || !Array.isArray(argv)) throw Error('invalid command');
     const t0 = performance.now();
-    const c = spawn(cmd, argv, { detached: true, env: env ? { ...process.env, ...env } : process.env, cwd, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+    const c = spawn(cmd, argv, { detached: true, env: env ? { ...process.env, ...env } : process.env, cwd, shell: false, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     const out = [], err = []; let no = 0, ne = 0, timedOut = false, done = false;
     const kill = () => { try { process.kill(-c.pid, 'SIGKILL'); } catch {} };
     const t = setTimeout(() => { timedOut = true; kill(); }, timeout);
