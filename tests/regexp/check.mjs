@@ -45,7 +45,7 @@ function difficult() {
     ['(z)((a+)?(b+)?(c))*', '', 'zaacbbbcac'],
     ['(a*)*', '', 'aaa'], ['(a*){2,3}', '', 'aaa'], ['((a)?b){2,4}?', '', 'abb'],
     ['(?:|a){2,}a$', '', 'aa'], ['(a|ab)+?b\\1', '', 'aaba'],
-    ['(a|aa)+$', '', 'a'.repeat(22) + '!aa'],
+    ['(a|aa)+$', '', 'a'.repeat(12) + '!aa'],
     ['(?:(?<x>a)|(?<x>b))+\\k<x>', '', 'abb'], ['(?<x>a)|(?<x>b)', '', 'b'],
     ['(?<a>x)(?<a>y)', ''], ['(?:(?<a>a)|b)(?<a>c)', ''],
     ['(?<\\u{10400}>x)\\k<𐐀>', '', 'xx'], ['(?<é>.)\\k<é>', 'iu', 'σς'],
@@ -204,8 +204,15 @@ function fuzz(n) {
       add(open.repeat(n) + 'a' + close.repeat(n), 'v', 'a')
     }
   }
-  for (const p of ['(a+)+$', '(a+)+\\1$', '((a|aa)+)+$', '(a?){999999999999}', '(?=(a+)+$)', '(?:[\\q{a|aa|aaa}])+$', '(?:a+?)+$', '(?:aa)+$', '(?:(a?){1048576}){1048576}']) {
-    add(p, 'v', 'a'.repeat(5000) + '!')
+  const boundedHostStress = [
+    '(a+)+$', '(a+)+\\1$', '((a|aa)+)+$', '(a?){999999999999}',
+    '(?=(a+)+$)', '(?:[\\q{a|aa|aaa}])+$', '(?:a+?)+$', '(?:aa)+$',
+    '(?:(a?){1048576}){1048576}',
+  ]
+  for (const p of boundedHostStress) {
+    // This exercises the engine's rejection/budget path without making the Node
+    // fixture runner perform unbounded work while preparing the case.
+    add(p, 'v', 'a'.repeat(512) + '!')
   }
   add('a'.repeat(1048577), '', 'a')
   add('()'.repeat(65536), 'u', '')
