@@ -69,7 +69,10 @@ const checks = {
   'guides/extraction': [json({title:'Menu',items:[
     {id:6,name:'Tea',url:'https://cafe.test/tea',price:4},
     {id:7,name:'Coffee',url:'https://cafe.test/coffee',price:null}
-  ]}),json({amount:19.5}),(_,cwd)=>assert.equal(file(cwd,'prices.csv'),'Item,USD\r\nTea,4\r\n')],
+  ]}),json({amount:19.5}),
+    json({heading:'Menu',note:'',subtitle:null}),
+    out=>assert.equal(JSON.parse(out).title,'River Cafe'),
+    (_,cwd)=>assert.equal(file(cwd,'prices.csv'),'Item,USD\r\nTea,4\r\n')],
   'guides/screenshots': [png('page.png',320,600),png('card.png',96,48),async (_,cwd)=>{
     const text = await command('pdftotext',['walk.pdf','-'],{cwd,timeout:5000});
     assert.match(text,/Field notes/);
