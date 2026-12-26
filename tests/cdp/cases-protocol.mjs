@@ -55,6 +55,23 @@ t('remote objects and properties', async ({ cdp, eq }) => { const p = await cdp.
 t('kinds of remote objects', async ({ cdp, eq }) => { const p = await cdp.page(); const kinds = []; for (const x of ['undefined', 'null', '[1,2]', 'new Map([[1,2]])', '/a/g', 'new Error("m")', 'Promise.resolve()', 'new Uint8Array(3)', 'document.body', 'Symbol("s")', '12n', '()=>1', 'NaN', 'new Date(0)']) { const { result: r } = await p.send('Runtime.evaluate', { expression: '(' + x + ')' }); kinds.push([r.type, r.subtype ?? '', r.className ?? '', r.unserializableValue ?? ''].join('/')); } eq(kinds, ['undefined///', 'object/null//', 'object/array/Array/', 'object/map/Map/', 'object/regexp/RegExp/', 'object/error/Error/', 'object/promise/Promise/', 'object/typedarray/Uint8Array/', 'object/node/HTMLBodyElement/', 'symbol///', 'bigint///12n', 'function//Function/', 'number///NaN', 'object/date/Date/']); });
 t('exceptions carry a stack', async ({ cdp, eq, ok }) => { const p = await cdp.page(); await p.send('Runtime.enable'); const r = await p.send('Runtime.evaluate', { expression: 'function deep(){throw new RangeError("far")}\ndeep()\n//# sourceURL=mine.js' }); const x = r.exceptionDetails; eq([x.text, x.exception.className, x.exception.subtype], ['Uncaught', 'RangeError', 'error']); ok(x.exception.description.startsWith('RangeError: far\n'), x.exception.description); eq(x.stackTrace.callFrames[0].functionName, 'deep'); eq(x.stackTrace.callFrames[0].url, 'mine.js'); });
 t('a cycle cannot be returned by value', async ({ cdp, eq }) => { const p = await cdp.page(); const e = await p.send('Runtime.evaluate', { expression: 'a={};a.a=a', returnByValue: true }).catch(e => e); eq(e.message, 'Object reference chain is too long'); });
+t('buttonless mouse presses do not activate controls', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  const evaluate = async expression => (await send('Runtime.evaluate', { expression })).result.value;
+  await evaluate(`document.body.innerHTML = '<button style="width:100px;height:60px">Go</button>';
+    window.log = [];
+    for (const name of ['mousedown', 'mouseup', 'click', 'auxclick'])
+      document.addEventListener(name, () => log.push(name))`);
+  const error = await send('Input.dispatchMouseEvent',
+    { type: 'mousePressed', x: 25, y: 25, button: 'invalid' }).catch(e => e);
+  eq(error.message, 'Invalid mouse button');
+  for (const button of ['none', undefined, 'left']) {
+    for (const type of ['mousePressed', 'mouseReleased'])
+      await send('Input.dispatchMouseEvent', { type, x: 25, y: 25, button, clickCount: 1 });
+    eq(await evaluate('log.join()'), button === 'left' ? 'mousedown,mouseup,click' : '');
+  }
+});
+
 t('navigation tells its story in order', async ({ cdp, base, eq }) => { const p = await cdp.page(); await p.send('Page.enable'); await p.send('Page.setLifecycleEventsEnabled', { enabled: true }); await p.send('Runtime.enable'); await p.send('Network.enable'); await sleep(50); cdp.events.length = 0; const r = await p.send('Page.navigate', { url: base + '/' }); await cdp.waitAny(m => m.method === 'Page.lifecycleEvent' && m.params.name === 'load' && m.params.loaderId === r.loaderId); const want = ['Network.requestWillBeSent', 'Network.responseReceived', 'Runtime.executionContextsCleared', 'Page.frameNavigated', 'Runtime.executionContextCreated', 'Page.domContentEventFired', 'Page.loadEventFired']; const seen = []; for (const e of cdp.events) if (want.includes(e.method) && !seen.includes(e.method)) seen.push(e.method); eq(seen, want); const q = cdp.events.find(e => e.method === 'Network.requestWillBeSent').params; eq([q.requestId, q.type, q.frameId], [r.loaderId, 'Document', p.targetId]); });
 t('a large answer arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); const { result } = await p.send('Runtime.evaluate', { expression: '"x".repeat(8e6)' }); eq(result.value.length, 8e6); });
 t('a large command arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); eq((await p.send('Runtime.evaluate', { expression: JSON.stringify('y'.repeat(4e6)) + '.length' })).result.value, 4e6); });
