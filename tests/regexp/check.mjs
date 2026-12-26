@@ -1,24 +1,22 @@
 import { readFileSync, writeFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-import { dirname, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 
 const out = 'out/regexp/'
-const stressPath = resolve(dirname(fileURLToPath(import.meta.url)), 'stress.json')
-const stressFixtures = JSON.parse(readFileSync(stressPath, 'utf8'))
+const stressFixtures = JSON.parse(readFileSync(new URL('./stress.json', import.meta.url), 'utf8'))
 const cases = []
 const fixedExpected = new Set()
-const add = (p, f, x = '', start = 0, reps = 0, expected) => cases.push({ p, f, x, start, reps, expected })
+const add = (p, f, x = '', start = 0, reps = 0) => cases.push({ p, f, x, start, reps })
 const addFixedExpected = (c) => {
   assert.equal(typeof c.expected, 'string', 'fixed expectation missing')
   const test = { p: c.pattern, f: c.flags, x: c.input.repeat(c.repeat) + c.suffix, start: 0, reps: 0, expected: c.expected }
   fixedExpected.add(test)
   cases.push(test)
 }
-const addEngineOnly = ({ pattern, flags, input, repeat, suffix = '' }) => {
-  const c = { p: pattern, f: flags, x: input.repeat(repeat) + suffix, start: 0, reps: 0 }
-  cases.push(c)
+const addEngineOnly = ({ pattern, flags, input, repeat }) => {
+  const x = input.repeat(repeat) + '!'
+  assert.equal(x, 'a'.repeat(5000) + '!')
+  cases.push({ p: pattern, f: flags, x, start: 0, reps: 0 })
 }
 function execute() {
   const buffers = cases.map(({ p, f, x, start, reps }) => {
