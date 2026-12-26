@@ -16,7 +16,7 @@
   util: function (e, t, n) {
     var r = Object.prototype.hasOwnProperty, o = 'k';
     function i(e) { return e && 'object' === typeof e && !Array.isArray(e); }
-    function a(e, t) { for (var n in t) r.call(t, n) && (e[n] = i(t[n]) && i(e[n]) ? a(e[n], t[n]) : t[n]); return e; }
+    function a(e, t) { for (var n in t) r.call(t, n) && '__proto__' !== n && 'constructor' !== n && 'prototype' !== n && (e[n] = i(t[n]) && i(e[n]) ? a(e[n], t[n]) : t[n]); return e; }
     function s(e) { var t = 5381; for (var n = 0; n < e.length; n++) t = (t * 33 ^ e.charCodeAt(n)) >>> 0; return t; }
     t.assign = a; t.hash = s; t.key = function (e) { return o + e; };
     t.each = function (e, t) { for (var n = 0, r = e.length; n < r; n++) if (!1 === t(e[n], n)) break; };
