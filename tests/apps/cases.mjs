@@ -29,9 +29,9 @@ export function cases(add) {
     createApp({data(){return {n:1}},mounted(){this.n++},render(){return h('b',this.n+' pears')}}).mount('#item')`,
     '<span id=item></span>');
   add('tasks','Vue 3','washdry',`
-    import {createApp} from 'vue';
-    createApp({data(){return {tasks:['wash']}},created(){this.tasks.push('dry')},render(){return this.tasks.join('')}}).mount('#list')`,
-    '<div id=list></div>');
+    import {createApp} from 'vue/dist/vue.esm-bundler.js';
+    createApp({data(){return {tasks:['wash']}},created(){this.tasks.push('dry')}}).mount('#list')`,
+    '<ul id=list><li v-for="name in tasks">{{name}}</li></ul>');
   add('thermometer','Svelte 4','21 C',`
     <script>import {onMount} from 'svelte'; let t=19; onMount(()=>{t+=2})</script><b>{t} C</b>`);
   add('receipt','Svelte 4','7 units',`
