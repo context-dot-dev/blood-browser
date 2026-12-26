@@ -106,12 +106,18 @@ fs.mkdirSync(opts.out, { recursive: true });
 const sums = [];
 const tarballs = [];
 
-function npm(args, cwd) {
-  return execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+function npm(args, cwd, stdio = ['ignore', 'pipe', 'inherit']) {
+  // Node can't spawn npm.cmd directly. Run the bundled CLI without passing paths through cmd.exe.
+  const cli = path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+  if (process.platform === 'win32' && fs.existsSync(cli)) {
+    return execFileSync(process.execPath, [cli, ...args], { cwd, encoding: 'utf8', stdio });
+  }
+  return execFileSync('npm', args, { cwd, encoding: 'utf8', stdio });
 }
 
 function pack(dir) {
-  const [info] = JSON.parse(npm(['pack', '--json', '--pack-destination', opts.out], dir));
+  // npm 12 keys the results by package name. Earlier versions return an array.
+  const [info] = Object.values(JSON.parse(npm(['pack', '--json', '--pack-destination', opts.out], dir)));
   const tarball = path.join(opts.out, info.filename);
   tarballs.push(tarball);
   sums.push(sha256(fs.readFileSync(tarball)) + '  ' + info.filename);
@@ -173,7 +179,7 @@ fs.writeFileSync(path.join(opts.out, 'SHA256SUMS'), sums.join('\n') + '\n');
 if (!opts.noDryRun) {
   for (const tarball of tarballs) {
     // A dry run checks the manifest and the files; it uploads nothing and needs no login.
-    execFileSync('npm', ['publish', '--dry-run', '--access', 'public', '--tag', 'latest', tarball], { stdio: ['ignore', 'ignore', 'pipe'] });
+    npm(['publish', '--dry-run', '--access', 'public', '--tag', 'latest', tarball], undefined, ['ignore', 'ignore', 'pipe']);
   }
   console.log('npm publish --dry-run: ' + tarballs.length + ' packages pass');
 }
