@@ -32,9 +32,9 @@ export function cases(add) {
     import {createApp} from 'vue/dist/vue.esm-bundler.js';
     createApp({data(){return {tasks:['wash']}},created(){this.tasks.push('dry')}}).mount('#list')`,
     '<ul id=list><li v-for="name in tasks">{{name}}</li></ul>');
-  add('thermometer','Svelte 4','21 C',`
+  add('thermometer','Svelte legacy API','21 C',`
     <script>import {onMount} from 'svelte'; let t=19; onMount(()=>{t+=2})</script><b>{t} C</b>`);
-  add('receipt','Svelte 4','7 units',`
+  add('receipt','Svelte legacy API','7 units',`
     <script>let amounts=[1,4]; $: total=amounts.reduce((a,b)=>a+b,0); amounts=[...amounts,2]</script>
     <output>{total} units</output>`);
   add('ranking','Preact','BethAna',`

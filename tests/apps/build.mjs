@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {build} from 'esbuild';
-import {compile} from 'svelte4/compiler';
+import {compile} from 'svelte/compiler';
 import {cases,platform} from './cases.mjs';
 
 const root=path.join(process.env.BB_LAB,'script-apps');
@@ -25,15 +25,13 @@ cases((...a)=>entries.push(a));
 platform((...a)=>entries.push(a));
 for(let [id,group,text,contents,body] of entries) {
   const dir=page(id,group,text,'app.js');
-  const alias={};
-  if(group==='Svelte 4') {
-    put('Card.js',compile(contents,{filename:'Card.svelte'}).js.code);
+  if(group==='Svelte legacy API') {
+    put('Card.js',compile(contents,{filename:'Card.svelte',compatibility:{componentApi:4}}).js.code);
     contents="import Card from './Card.js';new Card({target:root})";
-    alias.svelte='svelte4';
   }
   put(dir+'/index.html',html(body));
   await build({stdin:{contents:"const root=document.getElementById('root');\n"+contents,loader:'jsx',resolveDir:process.cwd()},
-    alias,bundle:true,minify:true,format:'iife',outfile:dir+'/app.js',define:{'process.env.NODE_ENV':'"production"'}});
+    bundle:true,minify:true,format:'iife',outfile:dir+'/app.js',define:{'process.env.NODE_ENV':'"production"'}});
 }
 put(root+'/fragment/news.html','<article>Loaded fragment</article>');
 put(root+'/tag-manager/tag.js',`
