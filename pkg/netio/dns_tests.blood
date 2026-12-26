@@ -154,3 +154,80 @@ test "host rules send names elsewhere, the first that fits, and leave out what t
     assert mapped_host(rules, "six.example") == .Some(("[::1]", 99))
     assert mapped_host(rules, "no.test") is .None && mapped_host(rules, "b.example") is .None
 }
+
+priv fn dns_error(q: Vec<u8>, code: u8) -> Vec<u8> {
+    let r = q.clone()
+    r[2] = 0x81
+    r[3] = 0x80 | code
+    r
+}
+
+priv fn dns_a_answer(q: Vec<u8>) -> Vec<u8> {
+    let r = q.clone()
+    r[2] = 0x81
+    r[3] = 0x80
+    r[7] = 1
+    r[11] = 0
+    r.truncate(r.len() - 11)
+    r.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    r
+}
+
+test "AAAA SERVFAIL first waits for and accepts A" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
+    let .Some((_, a, aaaa)) = l.ask(d, 1_000) else { fail std.NotFound {} }
+    assert l.take(dns_error(aaaa, 2), 1_000) is .Waiting
+    assert l.take(dns_a_answer(a), 1_000) is .Done
+    assert l.addrs().len() == 1 && l.ttl() == 60
+}
+
+test "two transient family errors rotate once" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    let .Some((first, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert l.take(dns_error(a, 2), 0) is .Waiting
+    assert l.take(dns_error(aaaa, 5), 0) is .NextTry
+    let .Some((next, _, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert next != first
+}
+
+test "NODATA and a transient family error rotate in either order" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    for error_first in [true, false] {
+        let l = Lookup.new(d, "example.com", 0, [1, 2])
+        let .Some((first, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+        let nodata = dns_error(if error_first { a } else { aaaa }, 0)
+        let transient = dns_error(if error_first { aaaa } else { a }, 2)
+        if error_first {
+            assert l.take(transient, 0) is .Waiting
+            assert l.take(nodata, 0) is .NextTry
+        } else {
+            assert l.take(nodata, 0) is .Waiting
+            assert l.take(transient, 0) is .NextTry
+        }
+        let .Some((next, _, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+        assert next != first
+    }
+}
+
+test "one transient family error times out into bounded rotation" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    let .Some((first, _a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert l.take(dns_error(aaaa, 2), 0) is .Waiting
+    assert l.expired() is .NextTry
+    let .Some((next, _, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert next != first
+}
+
+test "transient failure rotation exhausts normally" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    for _ in 0..2 {
+        let .Some((_, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+        assert l.take(dns_error(a, 2), 0) is .Waiting
+        assert l.take(dns_error(aaaa, 2), 0) is .NextTry
+    }
+    assert l.ask(d, 0) is .None
+}
