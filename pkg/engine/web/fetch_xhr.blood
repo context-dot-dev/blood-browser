@@ -12,6 +12,7 @@ pub struct XMLHttpRequest {
     pub generation: u64 = 0
     pub url: str = ""
     pub method: str = "GET"
+    /// Author ByteStrings, combined by name with the first spelling retained.
     pub headers: Vec<net.Header> = []
     pub timeout: u32 = 0
     pub credentials: bool = false
@@ -106,7 +107,15 @@ priv fn xhr_can_send(rt: js.Runtime, h: Handle) -> bool {
 pub fn XMLHttpRequest_set_request_header(mut rt: js.Runtime, this: Handle, name: str, value: str) fails { js.Throw } {
     if !xhr_can_send(rt,this) { fail xhr_invalid(mut rt) }
     let pair = header_validate(mut rt,name,value) catch { js.Throw { .. } => fail dom_error(mut rt,"SyntaxError","Invalid header") }
-    header_change(mut rt.host.slots.xml_http_request.at[this.ix].headers,"request",pair.0,pair.1,true)
+    if forbidden_header(pair.0,pair.1) { return }
+    for i in 0..rt.host.slots.xml_http_request.at[this.ix].headers.len() {
+        if std.text.eq_ignore_ascii_case(rt.host.slots.xml_http_request.at[this.ix].headers[i].name,pair.0) {
+            rt.host.slots.xml_http_request.at[this.ix].headers[i].value.push(", ")
+            rt.host.slots.xml_http_request.at[this.ix].headers[i].value.push(pair.1)
+            return
+        }
+    }
+    rt.host.slots.xml_http_request.at[this.ix].headers.push(net.Header { name:base.own(name), value:pair.1.clone() })
 }
 pub fn XMLHttpRequest_get_response_header(rt: js.Runtime, this: Handle, name: str) -> Option<str> {
     fetch_header(rt.host.slots.xml_http_request.at[this.ix].fields,std.text.ascii_lower_str(name))
@@ -295,8 +304,12 @@ pub fn XMLHttpRequest_send(mut rt: js.Runtime, this: Handle, data: js.Value) fai
     let (b,mime) = if data.is_nullish() { (Vec.new<u8>(),"") }
         else if doc.cls >= CLS_DOCUMENT && doc.cls <= CLS_DOCUMENT_END {
             utf8 = true
-            let s = html.serialize(rt.host.doc,doc.as_node(),false)
-            (std.bytes.of_str(s),"text/html;charset=UTF-8")
+            let node = doc.as_node()
+            if rt.host.doc.is_html(node) {
+                (std.bytes.of_str(html.serialize(rt.host.doc,node,false)),"text/html;charset=UTF-8")
+            } else {
+                (std.bytes.of_str(xml_markup(rt.host.doc,node,false)),"application/xml;charset=UTF-8")
+            }
         } else {
             // XMLHttpRequestBodyInit does not include streams. As with other
             // unrecognized objects, send their USVString representation.
@@ -307,16 +320,9 @@ pub fn XMLHttpRequest_send(mut rt: js.Runtime, this: Handle, data: js.Value) fai
     if !xhr_can_send(rt,this) { fail xhr_invalid(mut rt) }
     let method = rt.host.slots.xml_http_request.at[i].method.clone()
     if method is "GET" | "HEAD" { b.clear(); mime = "" }
-    let headers = rt.host.slots.xml_http_request.at[i].headers.clone()
     let with_body = !data.is_nullish() && !(method is "GET" | "HEAD")
-    if !mime.is_empty() {
-        if fetch_header(headers,"content-type") is .Some(author) {
-            if utf8 && mime_param(author,"charset").is_some() {
-                let revised = xhr_utf8_type(author)
-                header_change(mut headers,"request","content-type",revised,false)
-            }
-        } else { header_change(mut headers,"request","content-type",mime,false) }
-    }
+    let byte_fields = rt.host.slots.xml_http_request.at[i].headers.clone()
+    let headers = xhr_request_headers(mut byte_fields,mime,utf8)
     let sync = rt.host.slots.xml_http_request.at[i].sync
     let length = b.len()
     let credentials: net.Credentials = if XMLHttpRequest_with_credentials(rt,this) { .Include } else { .SameOrigin }
@@ -330,7 +336,7 @@ pub fn XMLHttpRequest_send(mut rt: js.Runtime, this: Handle, data: js.Value) fai
     let parts = std.mem.take(mut rt.host.network.body_files)
     let blob_upload = parts.is_some()
     let req = net.Request { blob_upload,disk_parts:move parts ?? [],force_preflight,url:strip_fragment(rt.host.slots.xml_http_request.at[i].url),method:move method,
-        headers:move headers,body:move b,dest:.Xhr,mode:.Cors,credentials,stream:!sync,
+        headers:move headers,byte_fields:move byte_fields,body:move b,dest:.Xhr,mode:.Cors,credentials,stream:!sync,
         timeout_ms:XMLHttpRequest_timeout(rt,this).to_u64(),referrer:requesting_page(rt.host.doc) }
     rt.host.slots.xml_http_request.at[i].sent = true
     let generation = rt.host.slots.xml_http_request.at[i].generation
@@ -353,18 +359,52 @@ pub fn XMLHttpRequest_send(mut rt: js.Runtime, this: Handle, data: js.Value) fai
     if sync { xhr_sync(mut rt,this,id.raw)? }
 }
 
-/// Reconcile the charset on an author-supplied Content-Type for UTF-8 data.
-priv fn xhr_utf8_type(original: str) -> str {
-    let parts = original.split(";")
-    let out = parts[0].trim()
-    let replaced = false
-    for i in 1..parts.len() {
-        let p = parts[i].trim()
-        let colon = p.find("=") ?? p.len()
-        if std.text.eq_ignore_ascii_case(http_trim(p[..colon]),"charset") {
-            if !replaced { out.push(";charset=UTF-8") }
-            replaced = true
-        } else if !p.is_empty() { out.push(";$p") }
+/// Keep the normalized policy view separate from HTTP/1 spelling and
+/// ByteString encoding. Only author headers belong in byte_fields.
+priv fn xhr_request_headers(mut fields: Vec<net.Header>, mime: str, utf8: bool) -> Vec<net.Header> {
+    let headers: Vec<net.Header> = []
+    let has_type = false
+    for i in 0..fields.len() {
+        let name = std.text.ascii_lower_str(fields[i].name)
+        if name == "content-type" {
+            has_type = true
+            if utf8 && !mime.is_empty() {
+                let revised = xhr_utf8_type(fields[i].value)
+                fields[i].value = move revised
+            }
+        }
+        headers.push(net.Header { name:move name, value:fields[i].value.clone() })
     }
-    out
+    if !has_type && !mime.is_empty() { headers.push(net.Header { name:"content-type", value:base.own(mime) }) }
+    headers
+}
+
+/// Re-serialize only when the parsed charset actually needs replacing.
+/// Otherwise even whitespace, casing and duplicate parameters are observable.
+priv fn xhr_utf8_type(original: str) -> str {
+    let .Some(mime) = net.normalized_mime(original) else { return base.own(original) }
+    let .Some(label) = mime_param(mime,"charset") else { return base.own(original) }
+    if std.text.eq_ignore_ascii_case(label,"utf-8") { return base.own(original) }
+    // Normalization has lowercased names and kept only their first
+    // occurrence. A semicolon inside a quoted value is not a separator.
+    let start = mime.find(";") ?? mime.len()
+    while start < mime.len() {
+        let end = start + 1
+        let quoted = false
+        while end < mime.len() {
+            let b = mime.byte(end)
+            if b == ';' && !quoted { break }
+            if b == 34 { quoted = !quoted }
+            else if b == 92 && quoted && end + 1 < mime.len() { end += 1 }
+            end += 1
+        }
+        if mime[start..end].starts_with(";charset=") {
+            let out = base.own(mime[..start])
+            out.push(";charset=UTF-8")
+            out.push(mime[end..])
+            return out
+        }
+        start = end
+    }
+    base.own(original)
 }
