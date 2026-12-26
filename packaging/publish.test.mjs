@@ -62,7 +62,7 @@ test('stop on partial failure, resume in platform-first order, and never overwri
   for (const file of files) writeFileSync(file, file);
   const uploaded = [];
   const read = async name => {
-    const file = 'npm/' + name.slice(1).replace('/', '-') + '-0.1.2.tgz';
+    const file = 'npm/' + name.slice(1).replaceAll('/', '-') + '-0.1.2.tgz';
     const integrity = 'sha512-' + createHash('sha512').update(file).digest('base64');
     return { versions: uploaded.includes(file) ? { '0.1.2': { dist: { integrity } } } : {} };
   };

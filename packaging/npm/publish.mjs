@@ -10,7 +10,7 @@ const launcher = '@context-dot-dev/blood-browser';
 const packages = ['-linux-x64', '-linux-arm64', '-darwin-arm64', ''].map(suffix => launcher + suffix);
 
 async function metadata(name) {
-  const res = await fetch(registry + name.replace('/', '%2f'), {
+  const res = await fetch(registry + name.replaceAll('/', '%2f'), {
     headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) throw new Error(name + ': registry returned ' + res.status);
@@ -25,7 +25,7 @@ function publish(file) {
 export async function publishAll(version, read = metadata, upload = publish) {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid release version');
   for (const name of packages) {
-    const file = 'npm/' + name.slice(1).replace('/', '-') + '-' + version + '.tgz';
+    const file = 'npm/' + name.slice(1).replaceAll('/', '-') + '-' + version + '.tgz';
     const expected = 'sha512-' + createHash('sha512').update(readFileSync(file)).digest('base64');
     const matches = doc => {
       const existing = doc.versions[version];
