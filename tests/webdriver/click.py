@@ -36,16 +36,21 @@ with webdriver.Chrome(service=Service(str(Path(sys.argv[1]).resolve())), options
     # The button intersects the outer viewport but is clipped by the scrollport.
     d.find_element(By.TAG_NAME, "button").click()
     assert d.execute_script("return window.pressed && document.getElementById('box').scrollTop > 0")
-    d.execute_script("""
-        scrollTo(0, 0);
-        const cover = document.createElement('div');
-        cover.style.cssText = 'position:fixed;inset:0;z-index:5';
-        document.body.append(cover);
-    """)
-    try:
-        host.click()
-        raise AssertionError("an unrelated overlay received the click")
-    except ElementClickInterceptedException:
-        pass
-    assert d.execute_script("return [scrollY, clicks.length]") == [0, 1]
+    for kind in ("div", "iframe", "dialog"):
+        d.execute_script("""
+            scrollTo(0, 0);
+            const cover = document.createElement(arguments[0]);
+            cover.id = 'cover';
+            if (arguments[0] !== 'dialog')
+                cover.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:5';
+            document.body.append(cover);
+            if (arguments[0] === 'dialog') cover.showModal();
+        """, kind)
+        try:
+            host.click()
+            raise AssertionError(f"{kind} overlay did not intercept the click")
+        except ElementClickInterceptedException:
+            pass
+        assert d.execute_script("return [scrollY, clicks.length]") == [0, 1], kind
+        d.execute_script("document.getElementById('cover').remove()")
 print("classic element click checks passed")
