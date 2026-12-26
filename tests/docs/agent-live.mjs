@@ -27,8 +27,10 @@ const site=await shop();
 const model=await provider();
 const visits=()=>site.hits.filter(url=>url==='/product/mint').length;
 async function execute(code,success=true) {
+  const script=path.join(cwd, 'example.sh');
+  fs.writeFileSync(script, code, {mode:0o700});
   const result=await run('env',['-i','HOME='+cwd,'PATH='+cwd+':'+process.env.PATH,
-    'SHOP_URL='+site.url,'MODEL_BASE='+model.url,'MODEL_ID=docs-local','/bin/sh','-ec',code],{cwd,timeout:14000});
+    'SHOP_URL='+site.url,'MODEL_BASE='+model.url,'MODEL_ID=docs-local','/bin/sh',script],{cwd,timeout:14000});
   assert.equal(result.code===0,success,result.stderr||result.signal||result.error);
   return {out:result.stdout.toString().trim(),err:result.stderr};
 }

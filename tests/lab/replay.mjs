@@ -9,13 +9,14 @@ import { at, readJson } from './util.mjs';
 let table = null;
 /** Every recorded response by "host path?query", for all archives together. */
 function load() {
-  table = new Map(); table.loose = new Map();
+  table = new Map(); table.loose = new Map(); table.origins = new Set();
   const root = at('corpus/recorded'); let dirs = []; try { dirs = fs.readdirSync(root); } catch {}
   for (const d of dirs) {
     const ix = readJson(path.join(root, d, 'index.json'), null); if (!ix) continue;
     for (const r of ix.resources) {
       let u; try { u = new URL(r.url); } catch { continue; }
       const e = { ...r, dir: path.join(root, d) }, k = `${u.hostname}${u.pathname}${u.search}`, l = `${u.hostname}${u.pathname}`;
+      table.origins.add(u.hostname.toLowerCase());
       if (!table.has(k)) table.set(k, e); if (!table.loose.has(l)) table.loose.set(l, e);
     }
   }
@@ -38,16 +39,15 @@ export async function replay(req, res, u, name) {
   const r = table.get(key) || table.loose.get(`${host}${u.pathname}`);
   if (!r) { res.writeHead(404, { 'content-type': 'text/plain', 'access-control-allow-origin': '*' }); res.end('not recorded'); return true; }
   const h = { 'content-security-policy': "default-src 'none'; img-src http://*.localhost:* data:; style-src http://*.localhost:* 'unsafe-inline'; font-src http://*.localhost:* data:; base-uri 'none'; form-action 'none'",
-    'content-type': r.type || 'application/octet-stream', 'cache-control': 'max-age=600' };
+    'content-type': r.type || 'application/octet-stream', 'cache-control': 'max-age=600', vary: 'Origin' };
   const origin = req.headers.origin;
   // Recorded fixtures use multiple local hosts. Permit only known recorded origins
   // on this replay port, and do not grant credentials to public fixture bodies.
   if (origin) {
     let source; try { source = new URL(origin); } catch {}
-    if (source?.protocol === 'http:' && source.port === port && table.loose.has(`${source.hostname.replace(/\.localhost$/i, '')}/`)) {
-      h['access-control-allow-origin'] = origin;
-      h.vary = 'Origin';
-    }
+    const localHost = source?.hostname.toLowerCase().endsWith('.localhost') ? source.hostname.slice(0, -'.localhost'.length).toLowerCase() : '';
+    const canonical = localHost ? `http://${localHost}.localhost:${port}` : '';
+    if (source?.protocol === 'http:' && source.port === port && origin === canonical && table.origins.has(localHost)) h['access-control-allow-origin'] = origin;
   }
   if (r.location) { h.location = localize(new URL(r.location, r.url).href, port); res.writeHead(r.status, h); res.end(); return true; }
   let b; try { b = fs.readFileSync(path.join(r.dir, r.body)); } catch { res.writeHead(404); res.end(); return true; }
