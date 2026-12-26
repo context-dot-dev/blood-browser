@@ -67,8 +67,16 @@ def session(i):
 
 
 try:
-    line = service.stderr.readline()
-    assert 'WebDriver listening on ' in line, line
+    # With --verbose, the browser may announce its BiDi endpoint before the
+    # HTTP WebDriver endpoint.  Read until the latter, which is the port this
+    # native HTTP smoke test uses.
+    for _ in range(8):
+        line = service.stderr.readline()
+        assert line, 'WebDriver service exited before announcing its HTTP endpoint'
+        if 'WebDriver listening on ' in line:
+            break
+    else:
+        raise AssertionError('no HTTP WebDriver endpoint announced')
     port = int(line.rsplit(':', 1)[-1])
     assert command('GET', '/status')['ready']
     with ThreadPoolExecutor(max_workers=6) as pool:
