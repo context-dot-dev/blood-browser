@@ -1,0 +1,121 @@
+namespace web
+
+/// Restrict snapshots to a single settled document with no outstanding
+/// external work. Never fork the multithreaded page process or copy an IO
+/// handle. The browser context and effects outside the page stay live.
+pub fn Page.checkpoint_ready(p: Page) -> bool {
+    let h: view Host = p.host
+    if p.top != 0 || h.at != 0 || h.documents() != 1 || !p.active.is_empty_linear() ||
+        h.unsettled || h.closing || h.active != 0 || h.view.pending != 0 ||
+        !(h.view.phase is .Complete) || !h.loads.is_empty() || !h.bound.is_empty() ||
+        !h.backlog.is_empty() || !h.scheduler.micro.is_empty() || !h.tops.is_empty() ||
+        !h.platform.workers.is_empty() || !h.services.registrations.is_empty() ||
+        !h.network.persistent.is_empty() || h.awaited.is_some() ||
+        h.doc.nodes.len() > 100_000 || p.runtimes.len_linear() != 1 { return false }
+    let rt: view js.Runtime = p.runtimes[0]
+    rt.peer_heaps.is_empty_linear() && rt.frames.is_empty() && !rt.out_of_memory && rt.live_bytes + rt.metadata_bytes < 64 * 1024 * 1024
+}
+
+priv fn copy_document(move source: Host, move heap: js.Runtime, since: u64, move host: Host, move dummy: Host, mut p: Page, restore: bool) {
+    let original_heaps = Vec.new_linear<js.Runtime>()
+    let copies = Vec.new_linear<js.Runtime>()
+    js.copy_checkpoint(move heap, move dummy, mut original_heaps, mut copies)
+    host.tools.database_revision = source.tools.database_revision
+    host.doc = source.doc.clone()
+    host.network = source.network.clone()
+    host.services = source.services.clone()
+    host.work = source.work.clone()
+    host.canvases = source.canvases.clone()
+    host.platform = source.platform.clone()
+    host.html_api = source.html_api.clone()
+    host.view = source.view.clone()
+    host.parked = source.parked.clone()
+    host.journals = source.journals.clone()
+    host.came = source.came.clone()
+    host.carry = source.carry.clone()
+    host.window_names = source.window_names.clone()
+    host.clusters = source.clusters.clone()
+    host.images = source.images.clone()
+    host.image_ix = source.image_ix.clone()
+    host.pictures = source.pictures.clone()
+    host.paint_cache = source.paint_cache.clone()
+    host.db = source.db.clone()
+    host.font = source.font.clone()
+    host.notes = source.notes.clone()
+    host.rejection_counts = source.rejection_counts.clone()
+    host.scheduler = source.scheduler.clone()
+    host.cssom = source.cssom.clone()
+    host.clock = source.clock.clone()
+    if restore {
+        p.saved.push_linear(Frozen { host: move source, heaps: move original_heaps, since, loader: "" })
+        switch_host(mut p.host, mut host)
+        p.host.observation = host.observation
+        frame_exchange(mut copies, mut p.runtimes)
+        let t = now()
+        let elapsed = t.saturating_sub(since)
+        for alarm in mut p.host.scheduler.alarms { alarm.at = alarm.at.saturating_add(elapsed) }
+        let callbacks = p.host.view.scripts.callbacks.len()
+        for i in 0..callbacks {
+            p.host.view.scripts.callbacks.with_value_mut(i, { mut timer =>
+                if timer.kind is .Idle && timer.timeout != std.u64.MAX {
+                    timer.timeout = timer.timeout.saturating_add(elapsed)
+                }
+            })
+        }
+        p.host.quiet_since = t
+        p.host.quiet_two_since = t
+        discard_frozen(Frozen { loader: "", since, host: move host, heaps: move copies })
+    } else {
+        frame_exchange(mut source, mut p.host)
+        source.close()
+        frame_exchange(mut p.runtimes, mut original_heaps)
+        original_heaps.drain_with { move item => item.close() }
+        p.saved.push_linear(Frozen { loader: "", since, host: move host, heaps: move copies })
+    }
+}
+
+pub fn Page.drop_checkpoint(mut p: Page) {
+    while move (try p.saved.pop_linear()) is .Ok(old) { discard_frozen(move old) }
+}
+
+pub fn Page.save_checkpoint(mut p: Page) -> bool {
+    if !p.checkpoint_ready() { return false }
+    p.drop_checkpoint()
+    let a = Host.offline() ?? return false
+    let b = Host.offline() catch { _ => { a.close(); return false } }
+    let dummy = Host.offline() catch { _ => { a.close(); b.close(); return false } }
+    let heaps = Vec.new_linear<js.Runtime>()
+    frame_exchange(mut heaps, mut p.runtimes)
+    let .Ok(rt) = move (try heaps.pop_linear()) else {
+        dummy.close(); a.close(); b.close()
+        heaps.drain_with { move item => item.close() }
+        return false
+    }
+    heaps.drain_with { move item => item.close() }
+    frame_exchange(mut dummy, mut p.host)
+    copy_document(move dummy, move rt, now(), move a, move b, mut p, false)
+    true
+}
+
+pub fn Page.checkpoint_database_changed(p: Page) -> bool {
+    !p.saved.is_empty_linear() && p.saved[0].host.tools.database_revision != p.host.tools.database_revision
+}
+
+pub fn Page.restore_checkpoint(mut p: Page) -> bool {
+    if p.saved.is_empty_linear() || p.checkpoint_database_changed() || !p.checkpoint_ready() { return false }
+    let a = Host.offline() ?? return false
+    let b = Host.offline() catch { _ => { a.close(); return false } }
+    let images = Vec.new_linear<Frozen>()
+    frame_exchange(mut images, mut p.saved)
+    let .Ok(saved) = move (try images.pop_linear()) else {
+        a.close(); b.close()
+        images.drain_with { move item => discard_frozen(move item) }
+        return false
+    }
+    images.drain_with { move item => discard_frozen(move item) }
+    let .Ok(rt) = move (try saved.heaps.pop_linear()) else { a.close(); b.close(); discard_frozen(move saved); return false }
+    let Frozen { host: source, heaps: original, since: started, .. } = move saved
+    original.drain_with { move item => item.close() }
+    copy_document(move source, move rt, started, move a, move b, mut p, true)
+    true
+}

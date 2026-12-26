@@ -38,7 +38,7 @@ priv fn resolve_value(mut rt: Runtime, p: Value, value: Value) {
         }
         if rt.is_callable(then) {
             let realm = if rt.worlds { web.home_or(rt, p, rt.realm) } else { rt.realm }
-            rt.jobs.push(Job { kind: JOB_ASSIMILATE, a: p, b: value, c: then, d: UNDEFINED, realm })
+            rt.jobs.push(Job { cause: rt.host.cause, kind: JOB_ASSIMILATE, a: p, b: value, c: then, d: UNDEFINED, realm })
             return
         }
     }
@@ -62,16 +62,25 @@ priv fn settle(mut rt: Runtime, p: Value, v: Value, rejected: bool) {
         let at = r.ix()
         let child = rt.list_get(at, 0)
         let handler = rt.list_get(at, if rejected { 2 } else { 1 })
-        enqueue_reaction(mut rt, child, handler, v, rejected)
+        let cause = rt.host.cause
+        if rt.host.observe && rt.list_cap(at) >= 8 && rt.list_get(at, 4).ix() == rt.host.observation {
+            // Preserve the registering action across unrelated promise resolution.
+            cause.epoch = rt.host.observation
+            cause.action = rt.list_get(at, 5).ix()
+            if cause.response == 0 {
+                cause.response = rt.list_get(at, 6).bits | (rt.list_get(at, 7).bits << 32)
+            }
+        }
+        enqueue_reaction(mut rt, child, handler, v, rejected, cause)
         r = rt.list_get(at, 3)
     }
     rt.set_hidden(p, 2, UNDEFINED)
     rt.set_hidden(p, 3, UNDEFINED)
 }
 
-priv fn enqueue_reaction(mut rt: Runtime, child: Value, f: Value, x: Value, rejected: bool) {
+priv fn enqueue_reaction(mut rt: Runtime, child: Value, f: Value, x: Value, rejected: bool, cause: web.Cause) {
     let realm = if rt.worlds { web.home_or(rt, child, rt.realm) } else { rt.realm }
-    rt.jobs.push(Job { kind: JOB_THEN, a: child, b: f, c: x, d: Value.bool(rejected), realm })
+    rt.jobs.push(Job { cause, kind: JOB_THEN, a: child, b: f, c: x, d: Value.bool(rejected), realm })
 }
 
 /// PerformPromiseThen on a promise, returning a fresh promise.
@@ -99,9 +108,18 @@ priv fn react(mut rt: Runtime, p: Value, ok: Value, err: Value, child: Value) {
     rt.set_hidden(p, 4, TRUE)
     if state != 0 {
         let x = rt.hidden(p, 1)
-        enqueue_reaction(mut rt, child, if state == 1 { ok } else { err }, x, state == 2)
+        let cause = rt.host.cause
+        enqueue_reaction(mut rt, child, if state == 1 { ok } else { err }, x, state == 2, cause)
     } else {
-        let r = rt.new_list(4)
+        let cause = rt.host.cause
+        let track = rt.host.observe && (cause.action != 0 || cause.response != 0)
+        let r = rt.new_list(if track { 8 } else { 4 })
+        if track {
+            rt.list_set(r, 4, Value.raw(cause.epoch.to_u64()))
+            rt.list_set(r, 5, Value.raw(cause.action.to_u64()))
+            rt.list_set(r, 6, Value.raw(cause.response & 0xFFFF_FFFF))
+            rt.list_set(r, 7, Value.raw(cause.response >> 32))
+        }
         rt.list_set(r, 0, child)
         rt.list_set(r, 1, ok)
         rt.list_set(r, 2, err)
@@ -113,7 +131,7 @@ priv fn react(mut rt: Runtime, p: Value, ok: Value, err: Value, child: Value) {
 }
 
 pub fn Runtime.enqueue(mut rt: Runtime, f: Value) {
-    rt.jobs.push(Job { kind: JOB_CALL, a: f, b: UNDEFINED, c: UNDEFINED, d: UNDEFINED, realm: rt.realm })
+    rt.jobs.push(Job { cause: rt.host.cause, kind: JOB_CALL, a: f, b: UNDEFINED, c: UNDEFINED, d: UNDEFINED, realm: rt.realm })
 }
 
 pub fn Runtime.run_jobs(mut rt: Runtime) fails { Throw } {
@@ -126,7 +144,10 @@ pub fn Runtime.run_jobs(mut rt: Runtime) fails { Throw } {
         let old = rt.realm
         rt.realm = j.realm
         // `jobs[i]` keeps the values of `j` while it runs.
+        let previous = rt.host.cause
+        rt.host.cause = rt.host.live_cause(j.cause)
         let result = try run_job(mut rt, j)
+        rt.host.cause = previous
         rt.realm = old
         rt.jobs[i] = Job { kind: 0, a: UNDEFINED, b: UNDEFINED, c: UNDEFINED, d: UNDEFINED, realm: 0 }
         if result is .Err(e) { fail e }

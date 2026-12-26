@@ -789,6 +789,15 @@ class Gen:
                         conv = ['let v = %sarg(rt, a, 0)' % B, 'let s = %sto_text(mut rt, v)?' % B, 'let .Some(x) = web.%s.parse(s) else { return }' % rt.name]
                     else:
                         conv = ['let v = %sarg(rt, a, 0)' % B, 'let x: %s = %s' % (show(ty.replace('view ', '')), self.conv(m.type, 'v', ty.replace('view ', '')))]
+                    if what in ('Node.textContent', 'Node.nodeValue', 'HTMLElement.innerText'):
+                        # These bindings turn the original JS value into plain text.
+                        # Preserve its identity until the native setter writes it.
+                        source = 'web.text_source(rt, this, v)'
+                        if what == 'HTMLElement.innerText':
+                            source = r'if x.contains("\n") || x.contains("\r") { web.TextSource {} } else { %s }' % source
+                        conv += ['let previous = rt.host.changes.source',
+                                 'defer { rt.host.changes.source = previous }',
+                                 'if rt.host.observe { rt.host.changes.source = %s }' % source]
                     void = Type('prim', 'undefined')
                     return ['rt.ret = js.UNDEFINED'] + lines + conv + self.finish(void, g, self.call(g, lead, [('move ' if ps[0][0] == 'move' else '') + 'x']), 'CEReactions' in m.ext, False)
                 lines = self.attempt(g, 'setting ' + what, build_set)
