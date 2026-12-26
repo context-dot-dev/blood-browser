@@ -119,7 +119,7 @@ const {environment,errors} = JSON.parse(cli('reference'));
 const sources = dir=>fs.readdirSync(dir).filter(f=>f.endsWith('.blood')&&!f.endsWith('_tests.blood'))
   .map(f=>read(path.join(dir,f))).join('\n');
 const src = sources(app);
-const envNames = [...(src+sources(path.join(app,'../netio'))).matchAll(/(?:Env\.var|os\.env)\("([A-Z_0-9]+)"\)/g)].map(m=>m[1]);
+const envNames = [...(src+sources(path.join(app,'../netio'))).matchAll(/(?:Env\.var|os\.env)\("([A-Za-z_0-9]+)"\)/g)].map(m=>m[1]);
 assert.deepEqual(environment.map(p=>p.name).sort(),[...new Set(envNames)].sort(),'update reference_json environment');
 const kinds = src.match(/enum FailKind\s*\{([^}]+)\}/)[1].match(/\b[A-Z]\w*/g).filter(k=>k!=='None');
 assert.deepEqual(errors.map(e=>e.kind.split('.').at(-1)).sort(),kinds.sort(),'update reference_json job errors');
@@ -142,7 +142,9 @@ function agentVariables() {
     'Use '+settings.map(code).join(' and ')+' to select the provider and model. Keep keys out of prompts and arguments. Only use trusted endpoints.','',
     ...table(['Provider','Key','API prefix'],providers.map(row=>row.map(code))),'',
     code(fallback[1])+' also checks '+code(fallback[2])+' if its primary key is missing.','',
-    ...table(['Search service','Key'],search.map(row=>row.map(code))),'',
+    ...table(['Search service','Key'],search.map(([name,key])=>[
+      name==='context.dev'?'['+code(name)+'](https://link.context.dev/blood)':code(name),code(key)
+    ])),'',
     'See the [agent quickstart](/docs/agent) for the local setup and test coverage.'];
 }
 make('environment','Environment variables','Settings read by the browser and its doctor command.',[
