@@ -13,6 +13,8 @@ priv struct Coverage {
     next: u64 = 0
     /// Sessions with `Debugger` and `CSS` on.
     debug: Vec<u32> = []
+    /// One final synchronization clears the flags after the last disable or detach.
+    had_debug: bool = false
     css: Vec<u32> = []
     sheets: Vec<str> = []
     precise: bool = false
@@ -42,11 +44,22 @@ priv fn doc_realm(mut p: web.Page, doc: u32) -> Option<u32> {
 
 /// Tell debuggers of scripts that are new since the last turn, and CSS clients of sheets.
 priv fn sync_coverage(mut c: Cdp, mut p: web.Page) {
-    if !c.cover.debug.is_empty() || c.cover.precise {
+    if !c.cover.debug.is_empty() || c.cover.had_debug || c.cover.precise {
+        c.cover.had_debug = !c.cover.debug.is_empty()
         for i in 0..c.frames.len() {
             if !c.frames[i].live { continue }
-            let ix = doc_realm(mut p, c.frames[i].doc) ?? continue
             let f = i.to_u32()
+            let home = c.home_of(f)
+            let to: Vec<u32> = []
+            for s in c.sess {
+                if c.cover.debug.contains(s.ix) && (s.worker == home || s.whole && c.frames[home].remote) { to.push(s.ix) }
+            }
+            // An iframe with its own CDP target has no page ToolSession.
+            // Use the same target mapping for retention and event delivery.
+            let watching = !to.is_empty()
+            p.host.view_at(c.frames[i].doc) { mut v => v.debug_evals = watching }
+            if !watching && !c.cover.precise { continue }
+            let ix = doc_realm(mut p, c.frames[i].doc) ?? continue
             let loader = c.frames[i].loader.clone()
             let seen: u32 = 0
             for s in c.cover.scripts { if s.frame == f && s.loader == loader { seen = std.num.max(seen, s.unit + 1) } }
@@ -56,7 +69,6 @@ priv fn sync_coverage(mut c: Cdp, mut p: web.Page) {
                 if url is "<eval>" | "eval" { url = "" }
                 c.cover.scripts.push(ScriptRec { id: c.cover.next, frame: f, loader: loader.clone(), unit: u, url })
                 let text = script_parsed(c, p.runtimes[ix], c.cover.scripts[c.cover.scripts.len() - 1])
-                let to = c.cover.debug.clone()
                 for s in to { c.emit_to(s, "Debugger.scriptParsed", text) }
             }
         }
@@ -92,18 +104,19 @@ priv fn script_parsed(c: Cdp, rt: js.Runtime, s: ScriptRec) -> str {
     "{\"scriptId\":\"${s.id}\",\"url\":${q(s.url)},\"startLine\":0,\"startColumn\":0,\"endLine\":$lines,\"endColumn\":${src.len() - last},\"executionContextId\":${main_world(c, s.frame)},\"hash\":\"\",\"isLiveEdit\":false,\"sourceMapURL\":\"\",\"hasSourceURL\":${!js.source_url(src).is_empty()},\"isModule\":${rt.units[s.unit].tree.is_module},\"length\":${src.len()},\"scriptLanguage\":\"JavaScript\"}"
 }
 
+/// A stored source belongs to its original loader and CDP target.
+priv fn script_visible(c: Cdp, s: ScriptRec) -> bool {
+    s.frame < c.frames.len() && c.frames[s.frame].live && c.frames[s.frame].loader == s.loader && c.reaches(c.home_of(s.frame))
+}
+
 priv fn debugger_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
-    if method is "Debugger.enable" | "Debugger.disable" {
-        for s in mut p.host.tools.sessions {
-            if s.ix == session { s.debug = method == "Debugger.enable" }
-        }
-    }
     match method {
         "Debugger.enable" => {
             if !c.cover.debug.contains(session) {
                 c.cover.debug.push(session)
                 let known = c.cover.scripts.clone()
                 for s in known {
+                    if !script_visible(c, s) { continue }
                     let ix = doc_realm(mut p, c.frames[s.frame].doc) ?? continue
                     let text = script_parsed(c, p.runtimes[ix], s)
                     c.emit_to(session, "Debugger.scriptParsed", text)
@@ -116,7 +129,7 @@ priv fn debugger_command(mut c: Cdp, mut p: web.Page, session: u32, method: str,
         "Debugger.getScriptSource" => {
             let id = std.num.parse_u64(j_str(v, "scriptId")) ?? 0
             for s in c.cover.scripts {
-                if s.id != id { continue }
+                if s.id != id || !script_visible(c, s) { continue }
                 let ix = doc_realm(mut p, c.frames[s.frame].doc) ?? break
                 if s.unit >= p.runtimes[ix].units.len() { break }
                 let text = std.text.from_utf8_lossy(p.runtimes[ix].units[s.unit].tree.text())
