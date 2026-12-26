@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 
 import {filterRegex, jsLiteral, pairedSelection, run} from './util.mjs';
+import {inertMarkup} from './markup.mjs';
 import {shell} from './sh.mjs';
 for (const [pattern, value, expected] of [['.*','x',true],['foo.*bar','fooZZbar',false],['foo|bar','bar',true],['^foo','foobar',true],['bar$','foobar',true]]) assert.equal(filterRegex(pattern).test(value), expected);
 assert.deepEqual(Function(`return ${jsLiteral({quote:'\"', tag:'<x>'})}`)(), {quote:'\"', tag:'<x>'});
@@ -26,9 +27,10 @@ assert.equal(clean.stdout.toString(),'/clean|');
 const shellTimed = await shell('sleep 10',{timeout:20,children,env:{PATH:process.env.PATH}});
 assert(shellTimed.timedOut); assert.equal(children.size,0);
 
-// The replay sanitizer must not treat comment-looking text inside scripts as markup.
-const replaySource = await import('node:fs').then(fs => fs.readFileSync(new URL('./replay.mjs', import.meta.url), 'utf8'));
-const inert = Function(`${replaySource.match(/const inertMarkup = \(html\) => \{[\s\S]*?\n\};/)[0]}; return inertMarkup;`)();
-assert.equal(inert('<script>const marker = "<!--";</script><main>Visible</main><!-- end -->'), ' <main>Visible</main> ');
-assert.equal(inert('<!-- <script>bad()</script> --><main>Visible</main>'), ' <main>Visible</main>');
-assert.equal(inert('<script-custom>keep</script-custom><main>Visible</main>'), '<script-custom>keep</script-custom><main>Visible</main>');
+// Fixture markup keeps visible text while ignoring scripts and comments.
+assert.equal(inertMarkup('<script>const marker = "<!--";</script><main>Visible</main><!-- end -->'), ' <main>Visible</main> ');
+assert.equal(inertMarkup('<!-- <script>bad()</script> --><main>Visible</main>'), ' <main>Visible</main>');
+assert.equal(inertMarkup('<script-custom>keep</script-custom><main>Visible</main>'), '<script-custom>keep</script-custom><main>Visible</main>');
+assert.equal(inertMarkup('<SCRIPT data-note=">">const text = "😀";</SCRIPT attr="x"><main>Visible</main>'), ' <main>Visible</main>');
+assert.equal(inertMarkup('<div data-note="<!--">Visible</div><!-- hidden -->'), '<div data-note="<!--">Visible</div> ');
+assert.equal(inertMarkup('<script>ignored</script data-x=">"><main>Visible</main>'), ' <main>Visible</main>');
