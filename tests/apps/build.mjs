@@ -7,7 +7,7 @@ import {compile} from 'svelte/compiler';
 import {cases,platform} from './cases.mjs';
 
 const root=path.join(process.env.BB_LAB,'script-apps');
-const legacyLab=process.env.BB_APPS_SVELTE4_LAB;
+let legacyLab=process.env.BB_APPS_SVELTE4_LAB;
 const pages=[];
 const legacyPages=[];
 const put=(name,data)=>{
@@ -20,28 +20,37 @@ function page(id,group,text,script='') {
   return root+'/'+id;
 }
 function legacyPage(id, text) {
-  const oldRoot = path.join(legacyLab, 'script-apps');
-  const source = path.join(oldRoot, id);
-  const manifest = JSON.parse(fs.readFileSync(path.join(oldRoot, 'index.json'), 'utf8'));
+  const source = path.join(legacyLab, 'script-apps', id);
+  const manifest = JSON.parse(fs.readFileSync(path.join(legacyLab, 'script-apps', 'index.json'), 'utf8'));
   const entry = manifest.find(p => p.id === id && p.group === 'Svelte 4' && p.expected?.[0] === text && p.script === 'app.js');
-  if (!entry || !fs.statSync(path.join(source, 'index.html')).isFile() || !fs.statSync(path.join(source, 'app.js')).isFile())
-    throw Error(`BB_APPS_SVELTE4_LAB is missing trusted Svelte 4 fixture ${id}`);
-  const target = page('svelte4-'+id, 'Svelte 4 native (opt-in)', text, 'app.js');
-  fs.cpSync(source, target, {recursive:true, filter: name => ['index.html', 'app.js'].includes(path.basename(name)) || fs.statSync(name).isDirectory()});
+  if (!entry) throw Error(`BB_APPS_SVELTE4_LAB is missing trusted Svelte 4 manifest metadata for ${id}`);
+  const target = root+'/svelte4-'+id;
+  fs.mkdirSync(target, {recursive:true});
+  for (const name of ['index.html', 'app.js']) {
+    const file = path.join(source, name);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw Error(`BB_APPS_SVELTE4_LAB has unsafe or missing ${id}/${name}`);
+    fs.copyFileSync(file, path.join(target, name));
+  }
+  page('svelte4-'+id, 'Svelte 4 native (opt-in)', text, 'app.js');
   legacyPages.push(id);
 }
 function legacyVersion() {
-  const pkg = JSON.parse(fs.readFileSync(path.join(legacyLab, 'script-build', 'package.json'), 'utf8'));
+  const old = fs.realpathSync(legacyLab), current = fs.realpathSync(process.env.BB_LAB);
+  if (old === current || old.startsWith(current+path.sep) || current.startsWith(old+path.sep))
+    throw Error('BB_APPS_SVELTE4_LAB must be a separate trusted lab, not BB_LAB or a nested path');
+  const pkg = JSON.parse(fs.readFileSync(path.join(old, 'script-build', 'package.json'), 'utf8'));
   if (pkg.dependencies?.svelte4 !== 'npm:svelte@4.2.20') throw Error('BB_APPS_SVELTE4_LAB does not identify the trusted Svelte 4.2.20 fixture build');
-  const lock = JSON.parse(fs.readFileSync(path.join(legacyLab, 'script-build', '.installed-package-lock.json'), 'utf8'));
+  const lock = JSON.parse(fs.readFileSync(path.join(old, 'script-build', '.installed-package-lock.json'), 'utf8'));
   if (lock.packages?.['node_modules/svelte4']?.version !== '4.2.20') throw Error('BB_APPS_SVELTE4_LAB lock metadata does not contain Svelte 4.2.20');
+  return old;
 }
 const html=(body='',script='app.js',type='text/javascript')=>
   `<!doctype html><meta charset=utf-8><title>Lab</title><div id=root>${body}</div><script type="${type}" src="${script}"></script>`;
 fs.rmSync(root,{recursive:true,force:true});
 if (legacyLab) {
   if (!path.isAbsolute(legacyLab)) throw Error('BB_APPS_SVELTE4_LAB must be an absolute trusted lab path');
-  legacyVersion();
+  legacyLab=legacyVersion();
 }
 const entries=[];
 cases((...a)=>entries.push(a));

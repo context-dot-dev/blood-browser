@@ -28,9 +28,10 @@ The default 66 extra cases remain dependency-safe: `thermometer` and `receipt` u
 Maintainers can opt into genuine native Svelte 4 coverage without installing or executing legacy modules here. First create a trusted historical lab from the pre-removal main build in a separate location, then build this checkout against its already-produced fixture bundles:
 
 ```sh
-BB_LAB=/tmp/apps-v4-main tests/apps/build.sh
+git worktree add /tmp/blood-svelte4 29e1a69bab36f8d6fffadf4e03865dceb7f3dcb5
+(cd /tmp/blood-svelte4 && BB_LAB=/tmp/apps-v4-main tests/apps/build.sh)
 BB_LAB=/tmp/apps-current BB_APPS_SVELTE4_LAB=/tmp/apps-v4-main tests/apps/build.sh
-tests/apps/run.mjs chrome --suite extra --filter '^(svelte4-)?(thermometer|receipt)$'
+BB_LAB=/tmp/apps-current tests/apps/run.mjs chrome --suite extra --filter '^thermometer$|^receipt$|^svelte4-thermometer$|^svelte4-receipt$'
 ```
 
 The opt-in gate validates the old lab's installed lock metadata (`svelte4` 4.2.20), its legacy manifest metadata, and the two prebuilt `index.html`/`app.js` files before copying them under the distinct `svelte4-thermometer` and `svelte4-receipt` IDs. It fails clearly if the trusted input is absent or wrong; it never runs Node from that lab, downloads packages, or changes the current lockfile.
