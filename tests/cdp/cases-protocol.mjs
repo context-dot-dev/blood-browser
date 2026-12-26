@@ -82,5 +82,42 @@ t('DOM whitespace is a per-session tree option', async ({ cdp, eq }) => {
   eq((await page.send('Runtime.evaluate', { expression: 'document.body.childNodes.length' })).result.value, 7);
 });
 
+t('DOM whitespace: explicit text references and edits', async ({ cdp, eq, ok }) => {
+  const page = await cdp.page();
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+  const all = (method, params) => cdp.send(method, params, sessionId);
+  await page.send('Runtime.evaluate', { expression: "document.body.innerHTML = '<p> </p><div>x</div>'" });
+  await page.send('DOM.enable');
+  await all('DOM.enable', { includeWhitespace: 'all' });
+  await all('DOM.enable');
+  const body = async send => {
+    const { root } = await send('DOM.getDocument', { depth: -1 });
+    return root.children.find(n => n.nodeName === 'HTML').children.find(n => n.nodeName === 'BODY');
+  };
+  await body(page.send);
+  const full = await body(all);
+  eq(full.children[0].childNodeCount, 1);
+  const { result } = await page.send('Runtime.evaluate', { expression: "document.querySelector('p').firstChild" });
+  const { nodeId } = await page.send('DOM.requestNode', { objectId: result.objectId });
+  const contains = (nodes, id) => nodes.some(n => n.nodeId === id || contains(n.children || [], id));
+  const published = id => cdp.events.some(e => e.sessionId === page.sessionId &&
+    e.method === 'DOM.setChildNodes' && contains(e.params.nodes, id));
+  ok(published(nodeId));
+  const { searchId } = await page.send('DOM.performSearch', { query: '//p/text()' });
+  const { nodeIds } = await page.send('DOM.getSearchResults', { searchId, fromIndex: 0, toIndex: 1 });
+  ok(published(nodeIds[0]));
+  const filtered = await body(page.send);
+  const edit = value => all('DOM.setNodeValue', { nodeId: full.children[1].children[0].nodeId, value });
+  const seen = (session, method) => cdp.events.find(e => e.sessionId === session && e.method === method);
+  cdp.events.length = 0;
+  await edit(' ');
+  await page.send('Runtime.evaluate', { expression: '0' });
+  eq(seen(page.sessionId, 'DOM.childNodeRemoved').params.parentNodeId, filtered.children[1].nodeId);
+  eq(seen(sessionId, 'DOM.characterDataModified').params.characterData, ' ');
+  await edit('new');
+  await page.send('Runtime.evaluate', { expression: '0' });
+  eq(seen(page.sessionId, 'DOM.childNodeInserted').params.node.nodeValue, 'new');
+});
+
 t('DOM.getDocument and queries', async ({ cdp, base, eq, ok }) => { const p = await cdp.page(base + '/'); await p.send('Page.enable'); for (let i = 0; i < 40 && (await p.send('Runtime.evaluate', { expression: 'location.href+document.readyState' })).result.value !== base + '/complete'; i++) await sleep(20); const { root } = await p.send('DOM.getDocument', { depth: -1 }); eq(root.nodeName, '#document'); const { nodeId } = await p.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#title' }); ok(nodeId); eq((await p.send('DOM.getOuterHTML', { nodeId })).outerHTML, '<h1 id="title">Hello</h1>'); eq((await p.send('DOM.getAttributes', { nodeId })).attributes, ['id', 'title']); eq((await p.send('DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'li' })).nodeIds.length, 3); });
 t('tracing answers rather than hangs', async ({ cdp, ok }) => { const p = await cdp.page(); await Promise.race([p.send('Tracing.start', {}).then(() => cdp.send('Tracing.end'), () => {}).catch(() => {}), sleep(3000).then(() => { throw new Error('hung'); })]); ok(true); });

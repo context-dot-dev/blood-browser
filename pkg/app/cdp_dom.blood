@@ -133,6 +133,13 @@ priv fn reveal(mut c: Cdp, h: web.Host, session: u32, matches: [base.NodeId]) {
         }
         let path: Vec<base.NodeId> = []
         for n in matches {
+            // XPath and remote handles can explicitly name a filtered text
+            // node. Publish it separately, not as a child of the visible tree.
+            if !tree_child(h, n, c.sess[i].dom_whitespace) {
+                let text = node_json(c, h, n, 0, true)
+                c.emit_to(session, "DOM.setChildNodes", "{\"parentId\":0,\"nodes\":[$text]}")
+                continue
+            }
             path.clear()
             let parent = h.doc.at(n).parent
             while parent.is_some() && c.sess[i].expanded.insert(node_number(h.at, parent)) {
@@ -266,11 +273,41 @@ priv fn edit_attributes(mut c: Cdp, mut rt: js.Runtime, a: NodeAt, method: str, 
     }
 }
 
+/// A text edit can change membership in one inspector's tree while
+/// remaining a plain character-data change for another.
+priv fn text_edited(mut c: Cdp, h: web.Host, n: base.NodeId, was_visible: bool) {
+    let visible = tree_child(h, n, false)
+    let id = node_number(h.at, n)
+    let parent = h.doc.at(n).parent
+    let home = c.home_of(c.frame_of_doc(h.at))
+    let changed = "{\"nodeId\":$id,\"characterData\":${q(h.doc.at(n).text)}}"
+    for i in 0..c.sess.len() {
+        if !c.sess[i].dom || (c.sess[i].worker != home && !(home != 0 && c.frames[home].remote && c.sess[i].whole)) { continue }
+        let session = c.sess[i].ix
+        if c.sess[i].dom_whitespace || (visible && was_visible) {
+            c.emit_to(session, "DOM.characterDataModified", changed)
+        } else if visible != was_visible && parent.is_some() {
+            let up = node_number(h.at, parent)
+            if visible {
+                let prev = h.doc.at(n).prev
+                while prev.is_some() && !tree_child(h, prev, false) { prev = h.doc.at(prev).prev }
+                let before = if prev.is_some() { node_number(h.at, prev) } else { 0 }
+                let node = node_json(c, h, n, 0, false)
+                c.emit_to(session, "DOM.childNodeInserted", "{\"parentNodeId\":$up,\"previousNodeId\":$before,\"node\":$node}")
+            } else {
+                c.emit_to(session, "DOM.childNodeRemoved", "{\"parentNodeId\":$up,\"nodeId\":$id}")
+            }
+        }
+    }
+}
+
 priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
     // Asking for the document implicitly enables DOM events, too.
     if method is "DOM.enable" | "DOM.disable" | "DOM.getDocument" | "DOM.getFlattenedDocument" {
         for s in mut c.sess {
             if s.ix != session { continue }
+            // Redundant enables leave the client's existing tree intact.
+            if method == "DOM.enable" && s.dom { continue }
             s.dom = method != "DOM.disable"
             if method is "DOM.enable" | "DOM.disable" {
                 s.dom_whitespace = s.dom && j_str(v, "includeWhitespace") == "all"
@@ -350,10 +387,12 @@ priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: s
             let value = j_at(v, "value").as_str() ?? fail cdp_params("Missing value")
             p.host.enter(a.doc)
             if !(p.host.doc.at(a.node).kind is .Text) { fail cdp_fail("Node is not text") }
+            let visible = tree_child(p.host, a.node, false)
             let h = p.open_heap(a.doc) ?? fail cdp_fail("No document")
             web.CharacterData_set_data(mut p.runtimes[h.ix], a.node, value)
             p.close_heap(h)
-            c.emit(.Dom, "DOM.characterDataModified", "{\"nodeId\":${node_number(a.doc, a.node)},\"characterData\":${q(value)}}")
+            p.host.enter(a.doc)
+            text_edited(mut c, p.host, a.node, visible)
         }
         "DOM.setAttributeValue" | "DOM.setAttributesAsText" | "DOM.removeAttribute" => {
             let a = node_param(c, mut p, v)?
