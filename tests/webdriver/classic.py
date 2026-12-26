@@ -83,6 +83,9 @@ try:
         """, host)
         refs = d.execute(Command.GET_ELEMENT_PROPERTY, {"id": host.id, "name": "refs"})["value"]
         assert refs == [root, root.find_element(By.CSS_SELECTOR, "b"), ["one", "two"]], refs
+        template = d.execute_script("return document.body.appendChild(document.createElement('template'))")
+        assert d.execute(Command.GET_ELEMENT_PROPERTY, {"id": template.id, "name": "content"})["value"] == {}
+        assert d.execute_script("return document.createDocumentFragment()") == {}
         try:
             d.execute_script("return true", {"frame-075b-4da1-b6ba-e579c2d3230a": d.current_window_handle})
             raise AssertionError("a top-level window was resolved as a frame")
