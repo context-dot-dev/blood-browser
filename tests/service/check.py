@@ -67,7 +67,7 @@ def check_cli(tmp):
         batch = cli("markdown", "--html", "<p>Batch</p>", "--concurrency", "2", "localhost:3000", "example.test")
         rows = [json.loads(row) for row in batch.splitlines()]
         assert len(rows) == 2 and rows[0]["url"].startswith("http://localhost:3000")
-        assert rows[1]["url"].startswith("https://example.test") and "Batch" in rows[1]["content"]
+        assert urllib.parse.urlsplit(rows[1]["url"])._replace(path="", query="", fragment="").geturl() == "https://example.test" and "Batch" in rows[1]["content"]
         return
     jar = tmp/"jar"
     jar.write_text('{"saved":"1"}')
@@ -264,13 +264,14 @@ def endpoints():
 
 def rules(tmp):
     token_file = tmp/"token"
-    token_file.write_text(secret + "\n")
-    for flags, environment in [(("--token", secret), env), (("--token-file", token_file), env),
-                               ((), dict(env, BLOOD_BROWSER_TOKEN=secret))]:
-        with serve(*flags, address="127.0.0.2", auth=secret, environment=environment) as s:
+    token_marker = "fixture-token"
+    token_file.write_text(token_marker + "\n")
+    for flags, environment, auth in [(("--token", secret), env, secret), (("--token-file", token_file), env, token_marker),
+                               ((), dict(env, BLOOD_BROWSER_TOKEN=secret), secret)]:
+        with serve(*flags, address="127.0.0.2", auth=auth, environment=environment) as s:
             s.call("/health", auth="", status=401)
-            s.call("/health", auth=secret[:-1], status=401)
-            s.call("/health", auth=secret+"x", status=401)
+            s.call("/health", auth=auth[:-1], status=401)
+            s.call("/health", auth=auth+"x", status=401)
             s.call("/health")
             for url in ["http://localhost", "http://127.0.0.1", "http://[::1]", "http://10.23.1.1", "file:///tmp/x"]:
                 s.call("/v1/html", {"url":url}, 403)
@@ -278,7 +279,7 @@ def rules(tmp):
             if args.fixture:
                 job = json.loads(s.call("/v1/metadata", {"html":secret}))
                 assert not job["allow_file"] and not job["allow_private"]
-    with serve("--token-file", token_file, "--allow-private-networks", auth=secret) as s:
+    with serve("--token-file", token_file, "--allow-private-networks", auth=token_marker) as s:
         s.call("/v1/html", {"url":"file:///tmp/x"}, 403)
         if args.fixture:
             job = json.loads(s.call("/v1/metadata?url=localhost"))

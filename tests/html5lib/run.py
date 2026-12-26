@@ -62,7 +62,7 @@ def unescape(s):
 
 def instructions(text):
     """Literal JS operations used by scripted fixtures. Never eval fixture code."""
-    for src in re.findall(r"<script>(.*?)</script>", text, re.S):
+    for src in re.findall(r"<script\b[^>]*>(.*?)</script\s*>", text, re.S | re.I):
         m = re.fullmatch(r"document\.write\((.*)\);?", src, re.S)
         if m:
             parts = re.split(r"""(?<=["'])\s*\+\s*(?=["'])""", m[1])

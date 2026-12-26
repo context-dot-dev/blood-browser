@@ -123,7 +123,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Length', str(len(data)))
         for k, v in headers.items():
-            self.send_header(k.replace('_', '-'), v)
+            name=k.replace('_', '-')
+            if not name.replace('-', '').isalnum() or not isinstance(v, str) or '\r' in v or '\n' in v:
+                raise ValueError('unsafe header')
+            self.send_header(name, v)
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(data)
