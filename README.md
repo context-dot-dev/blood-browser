@@ -200,7 +200,7 @@ It's early, and it's moving fast. Not there yet:
 - **Audio and video** don't play.
 - **Sites that block bots** will block this one too. It gives its own name and doesn't hide.
 - **Very heavy web apps** can be slow.
-- **Windows** has no version yet. Use WSL or Docker. Intel Macs too.
+- **Windows x64** has an experimental [single-page source build](#windows-x64). For the full CLI use WSL or Docker. Intel Macs can use Docker.
 - **It hasn't had a security audit.** Don't open pages you don't trust on a machine with secrets.
 
 [What works and what doesn't](docs/SUPPORT.md) · [How close it gets to Chrome](docs/CONFORMANCE.md)
@@ -210,6 +210,26 @@ It's early, and it's moving fast. Not there yet:
 [Commands](apps/web/content/docs/cli.mdx) · [HTTP](apps/web/content/docs/http-api.mdx) · [Playwright](apps/web/content/docs/playwright.mdx) · [Puppeteer](apps/web/content/docs/puppeteer.mdx) · [Selenium](apps/web/content/docs/selenium.mdx) · [MCP](apps/web/content/docs/mcp.mdx) · [AI agent](apps/web/content/docs/agent.mdx) · [Scraping guide](apps/web/content/docs/guides/scraping.mdx) · [Servers](apps/web/content/docs/server.mdx) · [Troubleshooting](apps/web/content/docs/about/troubleshooting.mdx)
 
 ## Build from source
+
+### Windows x64
+
+Use a Developer PowerShell with the x64 MSVC build tools, Windows SDK, LLVM
+(Clang 16 or later and lld-link) and the [Blood version pinned in the workspace](workspace.blood).
+From the repository root, run
+
+```powershell
+blood pkg fetch
+New-Item -ItemType Directory -Force out | Out-Null
+blood build app.main --dev -o out/blood-browser.exe
+./out/blood-browser.exe doctor
+./out/blood-browser.exe html example.com
+node tests/smoke/smoke.mjs out/blood-browser.exe --js
+```
+
+This preview renders one URL or inline document per invocation. The worker
+pool, servers, MCP, agent and saved scripts still need Unix process support.
+
+### Linux and macOS
 
 <details>
 <summary>Four lines and a coffee.</summary>
