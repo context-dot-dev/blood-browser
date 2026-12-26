@@ -27,6 +27,20 @@ try {
   // Chrome can reuse a numeric script ID in a different renderer.
   const other = await parent.send('Debugger.getScriptSource', { scriptId }).catch(() => null);
   assert.notEqual(other?.scriptSource, source);
+  await parent.send('Profiler.enable');
+  await parent.send('Profiler.startPreciseCoverage', { detailed: true });
+  await child.evaluate('1 + 1;\n//# sourceURL=child-work.js');
+  await page.evaluate('2 + 2;\n//# sourceURL=parent-work.js');
+  const { result } = await parent.send('Profiler.takePreciseCoverage');
+  assert.ok(result.some(s => s.url === 'parent-work.js'));
+  assert.ok(!result.some(s => s.url === 'child-work.js'));
+  await parent.send('Profiler.stopPreciseCoverage');
+  await parent.send('Page.enable');
+  await parent.send('Page.addScriptToEvaluateOnNewDocument', {
+    source: "eval('//# sourceURL=preload-eval.js')",
+  });
+  await page.goto(server.base + '/second');
+  assert.ok(replay.includes('preload-eval.js'));
   console.log('Isolated frame debugger received its own named empty eval');
 } finally {
   await browser.close();
