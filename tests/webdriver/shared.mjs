@@ -93,7 +93,12 @@ try {
   const blank = created(two).at(-1).context;
   assert.deepEqual(two.events.filter((e) => e.params.context === blank).map((e) => e.method), ['browsingContext.contextCreated']);
   await two.call(context, `()=>{const f=new FontFace('n','url(${near}/never)');document.fonts.add(f);void f.load()}`);
-  const began = Date.now(); assert.match((await two.send('browsingContext.print', { context })).data, /^JVBERi0/); assert.ok(Date.now() - began < 3000);
+  await two.call(context, `()=>{document.body.insertAdjacentHTML('beforeend','<h1>Print heading</h1>')}`);
+  const began = Date.now();
+  const pdf = (await two.send('browsingContext.print', { context })).data;
+  assert.ok(Date.now() - began < 3000);
+  assert.match(pdf, /^JVBERi0/);
+  assert.ok(/\/Outlines\s+\d+\s+0\s+R/.test(Buffer.from(pdf, 'base64').toString('latin1')), 'print retains bookmarks');
 
   // A window that hasn't said where it is yet shows its blank document.
   await two.call(context, `()=>{open('${near}/slow')}`);
