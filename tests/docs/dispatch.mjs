@@ -30,10 +30,22 @@ priv fn note(method: str) {
         _ => return
     }
 }
+priv fn guarded(method: str) fails { CdpError } {
+    if method == "Probe.first" {
+        one()
+    } else if method == "Probe.branch" {
+        two()
+    }
+    if method != "Probe.last" { fail unknown(method) }
+    three()
+}
 `);
   const methods = cdp(app);
   assert.equal(methods['Probe.resume'],'Handler');
   assert.equal(methods['Probe.reply'],'Handler');
+  assert.equal(methods['Probe.first'],'Handler');
+  assert.equal(methods['Probe.branch'],'Handler');
+  assert.equal(methods['Probe.last'],'Handler');
   assert(!('Probe.arrived' in methods));
 
   fs.writeFileSync(new URL('bidi_probe.blood',app),`
