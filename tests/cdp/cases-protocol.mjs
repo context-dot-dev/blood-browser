@@ -41,6 +41,38 @@ t('text that is not JSON', async ({ cdp, eq }) => { cdp.raw('{oops'); const m = 
 t('a command without an id', async ({ cdp, eq }) => { cdp.raw('{"method":"Browser.getVersion"}'); const m = await cdp.waitAny(m => m.error); eq(m.error.code, -32600); });
 t('missing parameters are errors', async ({ cdp, ok }) => { const p = await cdp.page(); for (const [m, a] of [['Runtime.getProperties', {}], ['DOM.describeNode', {}], ['Fetch.continueRequest', { requestId: 'x' }], ['Runtime.callFunctionOn', { functionDeclaration: '()=>1' }]]) { const e = await p.send(m, a).catch(e => e); ok(e instanceof Error, m); } });
 t('sessions attach and detach', async ({ cdp, eq, ok }) => { const p = await cdp.page(); const b = (await cdp.send('Target.attachToTarget', { targetId: p.targetId, flatten: true })).sessionId; ok(b !== p.sessionId); eq((await cdp.send('Runtime.evaluate', { expression: '1+1' }, b)).result.value, 2); await cdp.send('Target.detachFromTarget', { sessionId: b }); const e = await cdp.send('Page.enable', {}, b).catch(e => e); eq(e.code, -32001); eq((await p.send('Runtime.evaluate', { expression: '3' })).result.value, 3); });
+t('file chooser observation and interception are independent per session', async ({ cdp, eq }) => {
+  const page = await cdp.page();
+  const attach = async () => (await cdp.send('Target.attachToTarget',
+    { targetId: page.targetId, flatten: true })).sessionId;
+  const observer = await attach();
+  const other = await attach();
+  await page.send('Page.enable');
+  await cdp.send('Page.enable', { enableFileChooserOpenedEvent: true }, observer);
+  await cdp.send('Page.enable', {}, other);
+  const intercept = enabled => page.send('Page.setInterceptFileChooserDialog', { enabled });
+  const click = async expected => {
+    cdp.events.length = 0;
+    await page.send('Runtime.evaluate', {
+      expression: `document.body.innerHTML = '<input type=file multiple>'; document.querySelector('input').click()`,
+      userGesture: true,
+    });
+    // Round trip through the page after the synchronous click.
+    await page.send('Runtime.evaluate', { expression: '0' });
+    const events = cdp.events.filter(e => e.method === 'Page.fileChooserOpened');
+    eq(events.map(e => e.sessionId).sort(), expected.sort());
+    for (const e of events) eq(e.params.mode, 'selectMultiple');
+  };
+  await intercept(true);
+  await click([observer, page.sessionId]);
+  await intercept(false);
+  await click([observer]);
+  await cdp.send('Page.disable', {}, observer);
+  await cdp.send('Page.enable', {}, observer);
+  await intercept(true);
+  await click([page.sessionId]);
+});
+
 t('events go only to sessions that asked', async ({ cdp, eq }) => { const p = await cdp.page(); const b = (await cdp.send('Target.attachToTarget', { targetId: p.targetId, flatten: true })).sessionId; await p.send('Runtime.enable'); await p.send('Runtime.evaluate', { expression: 'console.log(1)' }); await p.wait('Runtime.consoleAPICalled'); eq(cdp.events.some(e => e.sessionId === b && e.method === 'Runtime.consoleAPICalled'), false); });
 t('discovery tells of targets', async ({ cdp, eq, ok }) => { await cdp.send('Target.setDiscoverTargets', { discover: true }); const p = await cdp.page(); ok(cdp.events.some(e => e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === p.targetId)); await cdp.send('Target.closeTarget', { targetId: p.targetId }); const d = await cdp.wait('Target.targetDestroyed'); eq(d.params.targetId, p.targetId); });
 t('auto-attach holds a page until it is let go', async ({ cdp, base, eq }) => { await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }); cdp.events.length = 0; const { targetId } = await cdp.send('Target.createTarget', { url: base + '/?held' }); const a = await cdp.waitAny(m => m.method === 'Target.attachedToTarget' && m.params.targetInfo.targetId === targetId); eq(a.params.waitingForDebugger, true); const s = a.params.sessionId; await sleep(100); await cdp.send('Runtime.runIfWaitingForDebugger', {}, s); let title; for (let i = 0; i < 100 && title !== 'Home'; i++) { await sleep(20); title = (await cdp.send('Runtime.evaluate', { expression: 'document.title' }, s).catch(() => ({ result: {} }))).result.value; } eq(title, 'Home'); });
@@ -55,10 +87,183 @@ t('remote objects and properties', async ({ cdp, eq }) => { const p = await cdp.
 t('kinds of remote objects', async ({ cdp, eq }) => { const p = await cdp.page(); const kinds = []; for (const x of ['undefined', 'null', '[1,2]', 'new Map([[1,2]])', '/a/g', 'new Error("m")', 'Promise.resolve()', 'new Uint8Array(3)', 'document.body', 'Symbol("s")', '12n', '()=>1', 'NaN', 'new Date(0)']) { const { result: r } = await p.send('Runtime.evaluate', { expression: '(' + x + ')' }); kinds.push([r.type, r.subtype ?? '', r.className ?? '', r.unserializableValue ?? ''].join('/')); } eq(kinds, ['undefined///', 'object/null//', 'object/array/Array/', 'object/map/Map/', 'object/regexp/RegExp/', 'object/error/Error/', 'object/promise/Promise/', 'object/typedarray/Uint8Array/', 'object/node/HTMLBodyElement/', 'symbol///', 'bigint///12n', 'function//Function/', 'number///NaN', 'object/date/Date/']); });
 t('exceptions carry a stack', async ({ cdp, eq, ok }) => { const p = await cdp.page(); await p.send('Runtime.enable'); const r = await p.send('Runtime.evaluate', { expression: 'function deep(){throw new RangeError("far")}\ndeep()\n//# sourceURL=mine.js' }); const x = r.exceptionDetails; eq([x.text, x.exception.className, x.exception.subtype], ['Uncaught', 'RangeError', 'error']); ok(x.exception.description.startsWith('RangeError: far\n'), x.exception.description); eq(x.stackTrace.callFrames[0].functionName, 'deep'); eq(x.stackTrace.callFrames[0].url, 'mine.js'); });
 t('a cycle cannot be returned by value', async ({ cdp, eq }) => { const p = await cdp.page(); const e = await p.send('Runtime.evaluate', { expression: 'a={};a.a=a', returnByValue: true }).catch(e => e); eq(e.message, 'Object reference chain is too long'); });
+t('buttonless mouse presses do not activate controls', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  const evaluate = async expression => (await send('Runtime.evaluate', { expression })).result.value;
+  await evaluate(`document.body.innerHTML = '<button style="width:100px;height:60px">Go</button>';
+    window.log = [];
+    for (const name of ['mousedown', 'mouseup', 'click', 'auxclick'])
+      document.addEventListener(name, () => log.push(name))`);
+  const error = await send('Input.dispatchMouseEvent',
+    { type: 'mousePressed', x: 25, y: 25, button: 'invalid' }).catch(e => e);
+  eq(error.message, 'Invalid mouse button');
+  for (const button of ['none', undefined, 'left']) {
+    for (const type of ['mousePressed', 'mouseReleased'])
+      await send('Input.dispatchMouseEvent', { type, x: 25, y: 25, button, clickCount: 1 });
+    eq(await evaluate('log.join()'), button === 'left' ? 'mousedown,mouseup,click' : '');
+  }
+});
+
+t('buttonless release clears a pending drag without clicking', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  await send('Runtime.evaluate', { expression: `document.body.innerHTML =
+    '<button draggable=true style="width:100px;height:60px">Go</button>';
+    window.log = [];
+    for (const name of ['mousedown', 'click', 'dragstart'])
+      document.addEventListener(name, () => log.push(name))` });
+  const mouse = params => send('Input.dispatchMouseEvent', { x: 25, y: 25, ...params });
+  await mouse({ type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1 });
+  await mouse({ type: 'mouseReleased', buttons: 0 });
+  await mouse({ type: 'mouseMoved', buttons: 0, x: 75 });
+  eq((await send('Runtime.evaluate', { expression: 'log.join()' })).result.value, 'mousedown');
+});
+
+t('buttonless mouse release leaves explicit touches alone', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  await send('Emulation.setEmitTouchEventsForMouse', { enabled: true });
+  await send('Runtime.evaluate', { expression: `window.touches = [];
+    for (const name of ['touchstart', 'touchend', 'touchcancel'])
+      document.addEventListener(name, () => touches.push(name))` });
+  await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 25, y: 25, id: 0 }] });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 25, y: 25, buttons: 0 });
+  await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  eq((await send('Runtime.evaluate', { expression: 'touches.join()' })).result.value, 'touchstart,touchend');
+});
+
 t('navigation tells its story in order', async ({ cdp, base, eq }) => { const p = await cdp.page(); await p.send('Page.enable'); await p.send('Page.setLifecycleEventsEnabled', { enabled: true }); await p.send('Runtime.enable'); await p.send('Network.enable'); await sleep(50); cdp.events.length = 0; const r = await p.send('Page.navigate', { url: base + '/' }); await cdp.waitAny(m => m.method === 'Page.lifecycleEvent' && m.params.name === 'load' && m.params.loaderId === r.loaderId); const want = ['Network.requestWillBeSent', 'Network.responseReceived', 'Runtime.executionContextsCleared', 'Page.frameNavigated', 'Runtime.executionContextCreated', 'Page.domContentEventFired', 'Page.loadEventFired']; const seen = []; for (const e of cdp.events) if (want.includes(e.method) && !seen.includes(e.method)) seen.push(e.method); eq(seen, want); const q = cdp.events.find(e => e.method === 'Network.requestWillBeSent').params; eq([q.requestId, q.type, q.frameId], [r.loaderId, 'Document', p.targetId]); });
+t('a link to this URL reloads without a same-document event', async ({ cdp, base, eq }) => {
+  const page = await cdp.page();
+  await page.send('Page.enable');
+  const url = base + '/history';
+  const { loaderId } = await page.send('Page.navigate', { url });
+  await page.wait('Page.loadEventFired');
+  cdp.events.length = 0;
+  await page.send('Runtime.evaluate', {
+    expression: "const link = document.querySelector('#hash'); link.href = location.href; link.click()",
+  });
+  const commit = await page.wait('Page.frameNavigated');
+  eq(commit.params.frame.url, url);
+  eq(commit.params.frame.loaderId !== loaderId, true);
+  eq(cdp.events.some(e => e.method === 'Page.navigatedWithinDocument'), false);
+  await page.wait('Page.loadEventFired');
+  await page.send('Runtime.evaluate', { expression: "document.querySelector('#hash').click()" });
+  eq((await page.wait('Page.navigatedWithinDocument')).params.url, url + '#part');
+});
+
 t('a large answer arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); const { result } = await p.send('Runtime.evaluate', { expression: '"x".repeat(8e6)' }); eq(result.value.length, 8e6); });
 t('a large command arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); eq((await p.send('Runtime.evaluate', { expression: JSON.stringify('y'.repeat(4e6)) + '.length' })).result.value, 4e6); });
 t('many commands at once keep their order', async ({ cdp, eq }) => { const p = await cdp.page(); const r = await Promise.all(Array.from({ length: 300 }, (_, i) => p.send('Runtime.evaluate', { expression: 'window.n=(window.n||0)+1' }))); eq(r.map(x => x.result.value), Array.from({ length: 300 }, (_, i) => i + 1)); });
 t('twenty pages at once', async ({ cdp, eq }) => { const ps = await Promise.all(Array.from({ length: 20 }, () => cdp.page())); eq((await Promise.all(ps.map((p, i) => p.send('Runtime.evaluate', { expression: String(i) })))).map(r => r.result.value), Array.from({ length: 20 }, (_, i) => i)); await Promise.all(ps.map(p => cdp.send('Target.closeTarget', { targetId: p.targetId }))); });
+t('DOM whitespace is a per-session tree option', async ({ cdp, eq }) => {
+  const page = await cdp.page();
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+  const all = (method, params) => cdp.send(method, params, sessionId);
+  await page.send('Runtime.evaluate', {
+    expression: `document.body.innerHTML = ' <p> </p>\\n<div> x </div>&nbsp;<b></b>\\u2003'`,
+  });
+  await page.send('DOM.enable');
+  await all('DOM.enable', { includeWhitespace: 'all' });
+  for (const [send, expected] of [[page.send, ['P', 'DIV', '\u00a0', 'B']], [all, [' ', 'P', '\n', 'DIV', '\u00a0', 'B', '\u2003']]]) {
+    const { root } = await send('DOM.getDocument', { depth: -1 });
+    const body = root.children.find(n => n.nodeName === 'HTML').children.find(n => n.nodeName === 'BODY');
+    eq(body.childNodeCount, expected.length);
+    eq(body.children.map(n => n.nodeValue || n.nodeName), expected);
+    eq(body.children.find(n => n.nodeName === 'P').childNodeCount, send === all ? 1 : 0);
+    eq(body.children.find(n => n.nodeName === 'DIV').children[0].nodeValue, ' x ');
+    const { node } = await send('DOM.describeNode', { nodeId: body.nodeId, depth: 1 });
+    eq(node.childNodeCount, expected.length);
+  }
+  eq((await page.send('Runtime.evaluate', { expression: 'document.body.childNodes.length' })).result.value, 7);
+});
+
+t('DOM whitespace: explicit text references and edits', async ({ cdp, eq, ok }) => {
+  const page = await cdp.page();
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+  const all = (method, params) => cdp.send(method, params, sessionId);
+  await page.send('Runtime.evaluate', { expression: "document.body.innerHTML = '<p> </p><div>x</div>'" });
+  await page.send('DOM.enable');
+  await all('DOM.enable', { includeWhitespace: 'all' });
+  await all('DOM.enable');
+  const body = async send => {
+    const { root } = await send('DOM.getDocument', { depth: -1 });
+    return root.children.find(n => n.nodeName === 'HTML').children.find(n => n.nodeName === 'BODY');
+  };
+  await body(page.send);
+  const full = await body(all);
+  eq(full.children[0].childNodeCount, 1);
+  const { result } = await page.send('Runtime.evaluate', { expression: "document.querySelector('p').firstChild" });
+  const { nodeId } = await page.send('DOM.requestNode', { objectId: result.objectId });
+  const contains = (nodes, id) => nodes.some(n => n.nodeId === id || contains(n.children || [], id));
+  const published = id => cdp.events.some(e => e.sessionId === page.sessionId &&
+    e.method === 'DOM.setChildNodes' && contains(e.params.nodes, id));
+  ok(published(nodeId));
+  const { searchId } = await page.send('DOM.performSearch', { query: '//p/text()' });
+  const { nodeIds } = await page.send('DOM.getSearchResults', { searchId, fromIndex: 0, toIndex: 1 });
+  ok(published(nodeIds[0]));
+  const filtered = await body(page.send);
+  const edit = value => all('DOM.setNodeValue', { nodeId: full.children[1].children[0].nodeId, value });
+  const seen = (session, method) => cdp.events.find(e => e.sessionId === session && e.method === method);
+  cdp.events.length = 0;
+  await edit(' ');
+  await page.send('Runtime.evaluate', { expression: '0' });
+  eq(seen(page.sessionId, 'DOM.childNodeRemoved').params.parentNodeId, filtered.children[1].nodeId);
+  eq(seen(sessionId, 'DOM.characterDataModified').params.characterData, ' ');
+  await edit('new');
+  await page.send('Runtime.evaluate', { expression: '0' });
+  eq(seen(page.sessionId, 'DOM.childNodeInserted').params.node.nodeValue, 'new');
+});
+
+t('collapsed DOM parents get child counts rather than unknown IDs', async ({ cdp, eq }) => {
+  const page = await cdp.page();
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+  const all = (method, params) => cdp.send(method, params, sessionId);
+  await page.send('Runtime.evaluate', { expression: "document.body.innerHTML = '<div><b></b>x</div>'" });
+  await page.send('DOM.enable');
+  await all('DOM.enable', { includeWhitespace: 'all' });
+  const div = async (send, depth) => {
+    const { root } = await send('DOM.getDocument', { depth });
+    return root.children.find(n => n.nodeName === 'HTML').children.find(n => n.nodeName === 'BODY').children[0];
+  };
+  const collapsed = await div(page.send, 3);
+  const text = (await div(all, -1)).children[1];
+  eq(collapsed.childNodeCount, 2);
+  eq(collapsed.children, undefined);
+  const edit = async value => {
+    cdp.events.length = 0;
+    await all('DOM.setNodeValue', { nodeId: text.nodeId, value });
+    await page.send('Runtime.evaluate', { expression: '0' });
+    return cdp.events.filter(e => e.sessionId === page.sessionId && e.method.startsWith('DOM.childNode'));
+  };
+  for (const [value, count] of [[' ', 1], ['new', 2]]) {
+    const events = await edit(value);
+    eq(events.map(e => e.method), ['DOM.childNodeCountUpdated']);
+    eq(events[0].params, { nodeId: collapsed.nodeId, childNodeCount: count });
+  }
+  await page.send('DOM.requestChildNodes', { nodeId: collapsed.nodeId });
+  eq((await edit(' ')).map(e => e.method), ['DOM.childNodeRemoved']);
+});
+
 t('DOM.getDocument and queries', async ({ cdp, base, eq, ok }) => { const p = await cdp.page(base + '/'); await p.send('Page.enable'); for (let i = 0; i < 40 && (await p.send('Runtime.evaluate', { expression: 'location.href+document.readyState' })).result.value !== base + '/complete'; i++) await sleep(20); const { root } = await p.send('DOM.getDocument', { depth: -1 }); eq(root.nodeName, '#document'); const { nodeId } = await p.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#title' }); ok(nodeId); eq((await p.send('DOM.getOuterHTML', { nodeId })).outerHTML, '<h1 id="title">Hello</h1>'); eq((await p.send('DOM.getAttributes', { nodeId })).attributes, ['id', 'title']); eq((await p.send('DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'li' })).nodeIds.length, 3); });
 t('tracing answers rather than hangs', async ({ cdp, ok }) => { const p = await cdp.page(); await Promise.race([p.send('Tracing.start', {}).then(() => cdp.send('Tracing.end'), () => {}).catch(() => {}), sleep(3000).then(() => { throw new Error('hung'); })]); ok(true); });
+
+t('Enter with a separate char event inserts one newline', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  const evaluate = async expression => (await send('Runtime.evaluate', { expression })).result.value;
+  await evaluate(`document.body.innerHTML = '<textarea></textarea>';
+    const box = document.querySelector('textarea'); box.focus();
+    const events = [];
+    for (const name of ['keydown', 'keypress', 'input', 'keyup'])
+      box.addEventListener(name, () => events.push(name))`);
+  const enter = (type, text = '') => send('Input.dispatchKeyEvent',
+    { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text });
+  await enter('keyDown');
+  eq(await evaluate('box.value'), '');
+  await enter('char', '\r');
+  await enter('keyUp');
+  eq(await evaluate('box.value'), '\n');
+  eq(await evaluate('events.join()'), 'keydown,keypress,input,keyup');
+  await enter('keyDown', '\r');
+  await enter('keyUp');
+  eq(await evaluate('box.value'), '\n\n');
+});

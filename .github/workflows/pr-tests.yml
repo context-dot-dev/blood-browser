@@ -18,12 +18,21 @@ permissions:
   contents: read
 
 jobs:
-  tests:
-    name: PR tests
-    runs-on: ubuntu-24.04
+  jog-access:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id
+    permissions:
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/jog-access.yml
+
+  integration:
+    needs: jog-access
+    if: ${{ !cancelled() }}
+    runs-on: ${{ (github.event_name == 'merge_group' || needs.jog-access.outputs.eligible == 'true') && 'jog-max-8vcpu' || 'ubuntu-24.04' }}
+    name: Build and integration tests
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -82,14 +91,6 @@ jobs:
           test -x "$HOME/.local/bin/blood-browser"
           "$HOME/.local/bin/blood-browser" version
 
-      - name: Unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
-          blood check
-          blood test --all-reaching
-
       - name: Browser smoke tests
         shell: bash
         run: |
@@ -112,3 +113,64 @@ jobs:
           docker buildx inspect --bootstrap
           ./packaging/docker/build.sh --x64 "$HOME/.local/bin/blood-browser"
           ./packaging/docker/test.sh blood-browser:test
+
+  validate:
+    needs: jog-access
+    if: ${{ !cancelled() }}
+    runs-on: ${{ (github.event_name == 'merge_group' || needs.jog-access.outputs.eligible == 'true') && 'jog-max-8vcpu' || 'ubuntu-24.04' }}
+    name: ${{ matrix.kind == 'check' && 'Workspace check' || 'Unit tests' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: check
+            command: blood check
+          - kind: unit
+            command: BLOOD_TEST_COHORT=1 BLOOD_TEST_VM=1 blood test --all-reaching
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Provision compiler memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          available_kb=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          size_gb=$(( available_kb / 1048576 - 6 ))
+          (( size_gb > 20 )) && size_gb=20
+          if (( size_gb >= 2 )); then
+            swapfile="$RUNNER_TEMP/blood-browser.swap"
+            sudo fallocate -l "${size_gb}G" "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count=$(( size_gb * 1024 )) status=none
+            sudo chmod 600 "$swapfile"
+            sudo mkswap "$swapfile" >/dev/null
+            sudo swapon "$swapfile" || echo "::warning::could not enable compiler swap"
+          fi
+      - name: Install compiler dependencies and Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation >/dev/null
+          ./install.sh toolchain
+      - name: ${{ matrix.kind == 'check' && 'Check workspace' || 'Run all reaching unit tests' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          ${{ matrix.command }}
+
+  required:
+    name: PR tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [integration, validate]
+    if: always()
+    steps:
+      - name: Require every test gate
+        env:
+          INTEGRATION: ${{ needs.integration.result }}
+          VALIDATE: ${{ needs.validate.result }}
+        run: |
+          test "$INTEGRATION" = success
+          test "$VALIDATE" = success

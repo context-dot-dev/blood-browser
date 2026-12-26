@@ -41,8 +41,10 @@ with webdriver.Chrome(service=Service(str(Path(sys.argv[1]).resolve())), options
     d.execute_script("document.querySelector('input').ondblclick=()=>window.twice=true")
     ActionChains(d).double_click(d.find_element(By.TAG_NAME, 'input')).perform()
     assert d.execute_script("return window.twice") is True
+    d.execute_script("document.body.insertAdjacentHTML('beforeend', '<h1>Print heading</h1>')")
     pdf = base64.b64decode(d.print_page())
     assert pdf.startswith(b"%PDF-")
+    assert b"/Outlines " in pdf
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{sock.getsockname()[1]}/"

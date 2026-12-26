@@ -2,7 +2,7 @@
 # Makes the files of a release from built programs:
 #   packaging/release.sh OUT_DIR linux-x64=PROGRAM [linux-arm64=PROGRAM] [macos-arm64=PROGRAM]
 #   packaging/release.sh PROGRAM OUT_DIR                        (Linux x86-64 only, as before)
-# Then, by hand:  gh release create vX.Y.Z OUT_DIR/*
+# The Publish workflow uploads these files after the release checks pass.
 set -eu
 usage() { sed -n '2,5p' "$0" >&2; exit 2; }
 test $# -ge 2 || usage

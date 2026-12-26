@@ -1,4 +1,4 @@
-// Run from the repo root, NODE_PATH pointing to cldr-core, cldr-misc-full and cldr-bcp47 48.0.0's parent.
+// Run from the repo root, NODE_PATH pointing to cldr-core, cldr-misc-full, cldr-numbers-full and cldr-bcp47 48.0.0's parent.
 // CLDR via ICU: use formatToParts to extract field order, affixes and spacing,
 // not a collection of formatted outputs. No JS or ICU at runtime.
 const fs = require("fs")
@@ -308,11 +308,30 @@ table("display_options",l=>Object.entries(display).flatMap(([type,s])=>{
 if(require("cldr-bcp47/package.json").version!=="48.0.0") throw Error("BCP47 pin")
 const likely=require("cldr-core/supplemental/likelySubtags.json").supplemental.likelySubtags
 const territories=Object.keys(require("cldr-core/supplemental/territoryInfo.json").supplemental.territoryInfo)
+// CLDR time data is keyed by region and sometimes by language-region.
+// Remove duplicate cycles differing only in the day-period marker.
+const cycles = {H:"h23", K:"h11", h:"h12", k:"h24"}
+fixed("HOUR_CYCLES",Object.entries(require("cldr-core/supplemental/timeData.json").supplemental.timeData).map(([k,v])=>{
+  const ids = [v._preferred,...v._allowed.split(" ")].map(t=>cycles[t[0]])
+  return k+":"+[...new Set(ids)].join(",")
+}))
+if(require("cldr-numbers-full/package.json").version!=="48.0.0") throw Error("CLDR numbers pin")
+fixed("OTHER_NUMBERS",locales.flatMap(l=>{
+  const tag = l==="zh-TW" ? "zh-Hant" : l==="zh-HK" ? "zh-Hant-HK" : l
+  const n = require("cldr-numbers-full/main/"+tag+"/numbers.json").main[tag].numbers
+  const ids = new Set([n.defaultNumberingSystem,...Object.values(n.otherNumberingSystems||{})])
+  ids.delete(n.defaultNumberingSystem)
+  const extra = [...ids].filter(s=>Intl.supportedValuesOf("numberingSystem").includes(s))
+  return extra.length ? [l+":"+extra.join(",")] : []
+}))
 fixed("LIKELY",Object.entries(likely).filter(([k])=>k.startsWith("und")||k.split("-")[0].length===2||k.includes("-")||k in languageAlias).map(([k,v])=>k+":"+v))
 fixed("SPECIAL",Object.entries(languageAlias).filter(([s])=>s.includes("-")).map(([s,v])=>s+":"+v._replacement))
 const subs=require("cldr-core/supplemental/aliases.json").supplemental.metadata.alias.subdivisionAlias
 fixed("SUB",Object.entries(subs).map(([k,v])=>k+":"+v._replacement.split(" ")[0].toLowerCase()))
-const tzNames=new Set,unicode=new Map()
+// Keep the identifier spelling separate from the key into the history tables.
+// ICU also preserves these four names but omits them from supportedValuesOf.
+const tzNames=new Set(["est5edt:EST5EDT,America/New_York","cst6cdt:CST6CDT,America/Chicago",
+  "mst7mdt:MST7MDT,America/Denver","pst8pdt:PST8PDT,America/Los_Angeles"]),unicode=new Map()
 for(const file of ["calendar","collation","timezone","measure","variant","number"]) {
   const input=require("cldr-bcp47/bcp47/"+file+".json").keyword.u
   for (const [key,terms] of Object.entries(input)){
@@ -324,7 +343,7 @@ for(const file of ["calendar","collation","timezone","measure","variant","number
           try{
             const primary=dt("en",{timeZone:alias}).resolvedOptions().timeZone
             if(alias!==primary&&(primary==="UTC"||zones.includes(primary)))
-              tzNames.add(alias.toLowerCase()+":"+primary)
+              tzNames.add(alias.toLowerCase()+":"+alias+","+primary)
           }catch{}
         }
         if(/^[a-zA-Z0-9-]{3,}$/.test(alias))unicode.set(key+"-"+alias.toLowerCase(),d._preferred||name)

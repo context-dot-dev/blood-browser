@@ -14,7 +14,7 @@ priv const TP_UNITS: [str; 10] = ["years","months","weeks","days","hours","minut
 priv const TP_SCALE: [i64; 10] = [0,0,604800000000000,86400000000000,3600000000000,60000000000,1000000000,1000000,1000,1]
 
 @derive(Copy)
-priv struct TpTime { day: i64 = 0, ns: i64 = 0, zone: Value = UNDEFINED }
+priv struct TpTime { day: i64 = 0, ns: i64 = 0, zone: Value = UNDEFINED, cal: u32 = 0 }
 
 priv fn install_temporal(mut rt: Runtime) {
     let m = rt.add_mod(NativeMod { f: tp_dispatch })
@@ -134,7 +134,7 @@ priv fn tp_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
 
 priv fn tp_balance(t: TpTime) -> TpTime {
     let ns = (t.ns % TP_DAY + TP_DAY) % TP_DAY
-    TpTime { day: t.day + (t.ns - ns) / TP_DAY, ns, zone: t.zone }
+    TpTime { day: t.day + (t.ns - ns) / TP_DAY, ns, ..t }
 }
 
 priv fn tp_ms(t: TpTime) -> i64 { t.day * 86400000 + t.ns / 1000000 }
@@ -163,17 +163,17 @@ priv fn tp_valid(mut rt: Runtime, t: TpTime, k: u32) -> TpTime fails { Throw } {
     let max: i64 = if k == 4 { 100000017 } else { 100000000 }
     if t.day < min || t.day > max || (instant && t.day == max && t.ns != 0)
         || (k == 3 && t.day == min && t.ns == 0) { fail rt.range_error("Temporal value outside supported range") }
-    TpTime { day: t.day, ns: if k == 1 || k == 4 || k == 5 { 0 } else { t.ns }, zone: if k == 6 { t.zone } else { UNDEFINED } }
+    TpTime { day: t.day, ns: if k == 1 || k == 4 || k == 5 { 0 } else { t.ns }, zone: if k == 6 { t.zone } else { UNDEFINED }, cal: if k == 0 { 0 } else { t.cal } }
 }
 
 priv fn tp_store(mut rt: Runtime, k: u32, t: TpTime, construct: bool) -> Value fails { Throw } {
     let u = tp_valid(mut rt, t, k)?
     let proto = if construct { rt.proto_from_new_target(TP_PROTO + k)? } else { rt.proto(TP_PROTO + k) }
-    rt.new_state_object(proto, TP_STATE + k, [Value.int(u.day.to_i32()), Value.uint(u.ns.to_u64()), u.zone])
+    rt.new_state_object(proto, TP_STATE + k, [Value.int(u.day.to_i32()), Value.uint(u.ns.to_u64()), u.zone, Value.uint(u.cal.to_u64())])
 }
 
 priv fn tp_load(rt: Runtime, v: Value) -> TpTime {
-    TpTime { day: rt.hidden(v, 1).as_int().to_i64(), ns: rt.hidden(v, 2).as_num().to_i64(), zone: rt.hidden(v, 3) }
+    TpTime { day: rt.hidden(v, 1).as_int().to_i64(), ns: rt.hidden(v, 2).as_num().to_i64(), zone: rt.hidden(v, 3), cal: rt.hidden(v, 4).ix() }
 }
 
 priv fn tp_offset(mut rt: Runtime, t: TpTime) -> i64 {
@@ -240,6 +240,7 @@ priv fn tp_call(mut rt: Runtime, k: u32, op: u32, a: Args) -> Value fails { Thro
     if op == 0 && rt.new_target.is_undefined() { fail rt.type_error("Temporal constructor requires new") }
     if op >= 5 && !rt.is_state(v, TP_STATE + k) { fail rt.type_error("Incompatible Temporal receiver") }
     if op == 8 { fail rt.type_error("Temporal objects have no primitive numeric value") }
+    if op == 7 && k <= 3 { return tp_locale_string(mut rt, k, v, x, y)? }
     if k == 7 { return tp_duration_call(mut rt, op, a)? }
     if op < 5 {
         let t = match op {
@@ -266,7 +267,7 @@ priv fn tp_call(mut rt: Runtime, k: u32, op: u32, a: Args) -> Value fails { Thro
     }
     if op == 9 {
         let other = tp_read(mut rt, k, x, UNDEFINED)?
-        return Value.bool(tp_cmp(t, other) == 0 && (k != 6 || rt.str_eq(t.zone, other.zone)))
+        return Value.bool(tp_cmp(t, other) == 0 && t.cal == other.cal && (k != 6 || rt.str_eq(t.zone, other.zone)))
     }
     if op >= 10 && op <= 14 { return tp_math(mut rt, k, op, t, x, y)? }
     if op == 15 {
@@ -275,8 +276,8 @@ priv fn tp_call(mut rt: Runtime, k: u32, op: u32, a: Args) -> Value fails { Thro
     }
     if op == 16 {
         if x.is_undefined() { fail rt.type_error("Expected a calendar") }
-        tp_calendar(mut rt, x)?
-        return tp_store(mut rt, k, t, false)?
+        let cal = tp_calendar(mut rt, x)?
+        return tp_store(mut rt, k, TpTime { cal, ..t }, false)?
     }
     if op == 17 || op == 27 {
         let ns = if op == 27 || x.is_undefined() { 0 } else { tp_read(mut rt, 2, x, UNDEFINED)?.ns }
@@ -291,19 +292,28 @@ priv fn tp_call(mut rt: Runtime, k: u32, op: u32, a: Args) -> Value fails { Thro
         let u = wall
         if op == 19 && (k == 4 || k == 5) {
             if !x.is_object() { fail rt.type_error("Expected a date field") }
-            let date = std.time.civil_from_days(t.day)
-            let field = rt.get_str(x, if k == 4 { "day" } else { "year" })?
-            if field.is_undefined() { fail rt.type_error("Missing field") }
-            let n = tp_number(mut rt, field)?
-            u.day = tp_civil(mut rt, if k == 4 { date.year.to_i64() } else { n }, date.month.to_i64(), if k == 4 { n } else { date.day.to_i64() }, true)?
+            let date = tp_date(t.cal, t.day)
+            let f = TpFields { code: tp_year_code(date.year, date.m), d: date.d }
+            if k == 4 {
+                let field = rt.get_str(x, "day")?
+                if field.is_undefined() { fail rt.type_error("Missing day") }
+                f.d = tp_number(mut rt, field)?
+                if f.d < 1 { fail rt.range_error("Invalid day") }
+                f.y = .Some(date.year.y)
+            } else {
+                if tp_has_era(t.cal) { tp_read_era(mut rt, x, mut f)? }
+                let year = rt.get_str(x, "year")?
+                if !year.is_undefined() { f.y = .Some(tp_number(mut rt, year)?) }
+            }
+            u.day = tp_resolve_date(mut rt, t.cal, 1, f, true)?
         }
         if op == 21 && k == 1 && !x.is_undefined() { u.ns = tp_read(mut rt, 2, x, UNDEFINED)?.ns }
         return tp_store(mut rt, op - 18, u, false)?
     }
     if op == 22 || op == 23 {
-        let d = std.time.civil_from_days(t.day)
-        let day = tp_day(if op == 22 { d.year.to_i64() } else { 1972 }, d.month.to_i64(), if op == 22 { 1 } else { d.day.to_i64() })
-        return tp_store(mut rt, op - 18, TpTime { day }, false)?
+        let d = tp_date(t.cal, t.day)
+        let day = if op == 22 { t.day - d.d + 1 } else { tp_reference(mut rt, t.cal, tp_year_code(d.year, d.m), d.d, true)? }
+        return tp_store(mut rt, op - 18, TpTime { day, cal: t.cal }, false)?
     }
     if op == 24 {
         let zone = x
@@ -315,7 +325,7 @@ priv fn tp_call(mut rt: Runtime, k: u32, op: u32, a: Args) -> Value fails { Thro
         }
         let name = tp_zone(mut rt, zone)?
         let dis = if k == 3 { tp_disambiguation(mut rt, y)? } else { "compatible" }
-        let z = tp_resolve(mut rt, TpTime { day: t.day, ns, zone: name }, .None, "ignore", dis)?
+        let z = tp_resolve(mut rt, TpTime { day: t.day, ns, zone: name, cal: t.cal }, .None, "ignore", dis)?
         return tp_store(mut rt, 6, z, false)?
     }
     if op == 26 { return tp_store(mut rt, 0, t, false)? }
@@ -340,24 +350,31 @@ priv fn tp_field(mut rt: Runtime, t: TpTime, op: u32) -> Value {
         let divisor = TP_SCALE[op - 46]
         return Value.int((t.ns / divisor % (if op == 50 { 24 } else if op <= 52 { 60 } else { 1000 })).to_i32())
     }
-    let d = std.time.civil_from_days(t.day)
-    let y = d.year.to_i64()
-    let m = d.month.to_i64()
+    if op == 60 { return rt.str(TP_CALS[t.cal]) }
+    let d = tp_date(t.cal, t.day)
+    let year = d.year
     match op {
-        60 => rt.str("iso8601")
-        61 => rt.str("M${tp_pad(m, 2)}")
-        62 => Value.int(d.day.to_i32())
-        63 => Value.int(d.year)
-        64 => Value.int(m.to_i32())
-        65 | 66 => UNDEFINED
-        67 => Value.int(tp_days(y, m).to_i32())
-        68 => Value.int(if std.time.is_leap(d.year) { 366 } else { 365 })
-        69 => Value.int(12)
-        70 => Value.bool(std.time.is_leap(d.year))
+        61 => {
+            let code = tp_year_code(year, d.m)
+            if code < 0 { rt.str("M${tp_pad(0 - code, 2)}L") } else { rt.str("M${tp_pad(code, 2)}") }
+        }
+        62 => Value.int(d.d.to_i32())
+        63 => Value.int(year.y.to_i32())
+        64 => Value.int(d.m.to_i32())
+        65 | 66 => {
+            if !tp_has_era(t.cal) { return UNDEFINED }
+            let era = tp_era(d)
+            if op == 65 { rt.str(era.0) } else { Value.int(era.1.to_i32()) }
+        }
+        67 => Value.int(tp_year_length(year, d.m).to_i32())
+        68 => Value.int(year.days.to_i32())
+        69 => Value.int(year.count.to_i32())
+        70 => Value.bool(year.days == 366 || (year.days == 355 && t.cal >= TP_CAL_CIVIL) || year.leap != 0)
         71 => Value.int(tp_weekday(t.day).to_i32())
-        72 => Value.int((t.day - tp_day(y, 1, 1) + 1).to_i32())
+        72 => Value.int((t.day - year.first + 1).to_i32())
         75 => Value.int(7)
         _ => {
+            if t.cal != 0 { return UNDEFINED }
             let thursday = t.day + 4 - tp_weekday(t.day)
             let year = std.time.civil_from_days(thursday).year
             if op == 74 { Value.int(year) } else { Value.int(((thursday - tp_day(year.to_i64(), 1, 1)) / 7 + 1).to_i32()) }
@@ -402,7 +419,8 @@ priv fn tp_format(mut rt: Runtime, k: u32, instant: TpTime, opts: Value) -> str 
     let time = k == 0 || k == 2 || k == 3 || k == 6
     let cal = if date { tp_option(mut rt, opts, "calendarName", "auto")? } else { "auto" }
     if cal != "never" && cal != "auto" && cal != "always" && cal != "critical" { fail rt.range_error("Invalid calendarName") }
-    let show_cal = cal == "always" || cal == "critical"
+    let show_cal = cal == "always" || cal == "critical" || (cal == "auto" && t.cal != 0)
+    let full_date = show_cal || t.cal != 0
     let count = if time { tp_precision(mut rt, opts)? } else { -1 }
     if time {
         let unit = tp_option(mut rt, opts, "smallestUnit", "")?
@@ -422,12 +440,12 @@ priv fn tp_format(mut rt: Runtime, k: u32, instant: TpTime, opts: Value) -> str 
     if k != 2 {
         let d = std.time.civil_from_days(wall.day)
         let y = d.year.to_i64()
-        if k != 5 || show_cal {
+        if k != 5 || full_date {
             if y < 0 { s.push("-${tp_pad(0 - y, 6)}") } else if y > 9999 { s.push("+${tp_pad(y, 6)}") } else { s.push(tp_pad(y, 4)) }
             s.push("-")
         }
         s.push(tp_pad(d.month.to_i64(), 2))
-        if k != 4 || show_cal { s.push("-${tp_pad(d.day.to_i64(), 2)}") }
+        if k != 4 || full_date { s.push("-${tp_pad(d.day.to_i64(), 2)}") }
         if time { s.push("T") }
     }
     if time {
@@ -448,7 +466,11 @@ priv fn tp_format(mut rt: Runtime, k: u32, instant: TpTime, opts: Value) -> str 
             } else if show != "never" { fail rt.range_error("Invalid timeZoneName") }
         }
     }
-    if show_cal { s.push(if cal == "critical" { "[!u-ca=iso8601]" } else { "[u-ca=iso8601]" }) }
+    if show_cal {
+        s.push(if cal == "critical" { "[!u-ca=" } else { "[u-ca=" })
+        s.push(TP_CALS[t.cal])
+        s.push("]")
+    }
     s
 }
 

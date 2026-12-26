@@ -19,9 +19,11 @@ class Page(http.server.BaseHTTPRequestHandler):
         self.server.hits+=1
         if self.path.startswith('/delay'): time.sleep(.025)
         self.send_response(200)
-        if self.path.startswith('/set/'): self.send_header('Set-Cookie','token='+self.path.split('/')[-1]+'; Path=/')
+        cookies = {'/set/plain': 'token=plain; Path=/', '/set/one': 'token=one; Path=/', '/set/two': 'token=two; Path=/'}
+        if self.path in cookies: self.send_header('Set-Cookie', cookies[self.path])
         if self.path.startswith('/cached'): self.send_header('Cache-Control','max-age=300')
-        body=('<h1>Small page</h1><p>'+self.headers.get('Cookie','none')+'</p>').encode()
+        cookie = self.headers.get('Cookie')
+        body=('<h1>Small page</h1><p>'+({'token=one': 'token=one', 'token=two': 'token=two', 'token=plain': 'token=plain'}.get(cookie, 'none'))+'</p>').encode()
         self.send_header('Content-Type','text/html');self.send_header('Content-Length',str(len(body)));self.end_headers()
         self.wfile.write(body)
 

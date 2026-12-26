@@ -53,7 +53,7 @@ pub fn base_of(d: dom.Document, doc: base.NodeId) -> str {
     let own = if d.more.get_view(doc.ix) is .Some(i) { i.url.clone() } else { "about:blank" }
     let b = d.find(doc, base.atom.BASE)
     if b.is_some() && d.attr(b, base.atom.HREF) is .Some(href) {
-        if (try std.url.resolve(own, href)).ok() is .Some(u) { return u.text.clone() }
+        if url_resolve(own,href) is .Some(u) { return u.text.clone() }
     }
     own
 }
@@ -63,16 +63,19 @@ pub fn Node_is_connected(d: dom.Document, this: base.NodeId) -> bool { d.is_conn
 pub fn Node_owner_document(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId {
     let d: view dom.Document = rt.host.doc
     if d.nodes[this.ix].kind is .Document { return base.NO_NODE }
-    // Contents of templates belong to a document of their own, where nothing loads or runs.
-    let top = d.root_of(if d.nodes[this.ix].kind is .Attribute && d.nodes[this.ix].host.is_some() { d.nodes[this.ix].host } else { this })
-    while d.nodes[top.ix].flags & dom.F_SHADOW_ROOT != 0 { top = d.root_of(d.nodes[top.ix].host) }
-    if d.nodes[top.ix].kind is .Fragment && d.nodes[top.ix].host.is_some() && d.nodes[top.ix].owner == dom.PAGE { return inert_document(mut rt) }
     d.nodes[this.ix].owner
 }
 
-priv fn inert_document(mut rt: js.Runtime) -> base.NodeId {
-    if rt.host.dom.inert.is_none() { rt.host.dom.inert = rt.host.doc.create_document(dom.DocInfo {}, 0) }
-    rt.host.dom.inert
+priv fn inert_document(mut rt: js.Runtime, owner: base.NodeId) -> base.NodeId {
+    // Nested templates use the same inert document.
+    if rt.host.doc.is_template_owner(owner) { return owner }
+    if rt.host.dom.inert.lookup(owner.ix) is .Some(doc) { return doc }
+    let html = rt.host.doc.is_html(owner)
+    let flags: u32 = if html { 0 } else { dom.F_XML }
+    let info = dom.DocInfo { template_owner: true, content_type: if html { "text/html" } else { "application/xml" } }
+    let doc = rt.host.doc.create_document(move info, flags)
+    rt.host.dom.inert.insert(owner.ix, doc)
+    doc
 }
 
 pub fn Node_get_root_node(d: dom.Document, this: base.NodeId, options: GetRootNodeOptions) -> base.NodeId {
@@ -347,8 +350,17 @@ pub fn Node_replace_child(mut rt: js.Runtime, this: base.NodeId, value: js.Value
     replace_node(mut rt, this, node, child)?
     child
 }
-pub fn Node_remove_child(mut rt: js.Runtime, this: base.NodeId, child: base.NodeId) -> base.NodeId fails { js.Throw } {
-    if rt.host.doc.nodes[child.ix].parent != this { fail dom_error(mut rt, "NotFoundError", "The node to be removed is not a child of this node.") }
+
+/// A node in another frame satisfies the Node argument type, but cannot
+/// already belong to this tree. Unlike insertion, never import or detach it.
+priv fn local_tree_node(mut rt: js.Runtime, value: js.Value) -> base.NodeId fails { js.Throw } {
+    if far_node(rt, value) is .Some(pair) && frame_access(rt.host, rt.host.at, pair.0) { return base.NO_NODE }
+    web.bind.to_node(mut rt, value, CLS_NODE, CLS_NODE_END)?
+}
+
+pub fn Node_remove_child(mut rt: js.Runtime, this: base.NodeId, value: js.Value) -> base.NodeId fails { js.Throw } {
+    let child = local_tree_node(mut rt, value)?
+    if child.is_none() || rt.host.doc.nodes[child.ix].parent != this { fail dom_error(mut rt, "NotFoundError", "The node to be removed is not a child of this node.") }
     remove_node(mut rt, child)
     child
 }
@@ -418,11 +430,16 @@ pub fn ParentNode_replace_children(mut rt: js.Runtime, this: base.NodeId, list: 
     replace_all(mut rt, this, n)
 }
 
-pub fn ParentNode_move_before(mut rt: js.Runtime, this: base.NodeId, node: base.NodeId, child: base.NodeId) fails { js.Throw } {
+pub fn ParentNode_move_before(mut rt: js.Runtime, this: base.NodeId, value: js.Value, before: js.Value) fails { js.Throw } {
+    // Convert both arguments before reporting any tree constraint.
+    let node = local_tree_node(mut rt, value)?
+    let child = if before.is_nullish() { base.NO_NODE } else { local_tree_node(mut rt, before)? }
+    if node.is_none() { fail cannot_insert(mut rt, "The node can't be moved here") }
     let d: view dom.Document = rt.host.doc
     let ok = d.is_connected(this) == d.is_connected(node) && Node_get_root_node(d, this, GetRootNodeOptions { composed: true }) == Node_get_root_node(d, node, GetRootNodeOptions { composed: true })
     if !ok || !(d.nodes[node.ix].kind is .Element | .Text | .Comment | .CData | .ProcessingInstruction) { fail cannot_insert(mut rt, "The node can't be moved here") }
-    check_insert(mut rt, this, node, child, false)?
+    let foreign_child = child.is_none() && !before.is_nullish()
+    check_place(mut rt, this, node, child, false, false, foreign_child)?
     move_node(mut rt, this, node, child)
 }
 

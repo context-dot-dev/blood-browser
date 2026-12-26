@@ -95,7 +95,7 @@ def stuck():
         r=subprocess.run([bin,'agent','--no-llm','--allow-private-networks','--task',f'/goto {{"url":"{base}/busy","timeoutMs":1500}}'],cwd=d,env={'HOME':d},capture_output=True,text=True,timeout=15)
         assert r.returncode,(r.stdout,r.stderr)
         r=subprocess.run([bin,'agent','--no-llm','--allow-private-networks','--url',base+'/bait','--task','/tree'],cwd=d,env={'HOME':d},capture_output=True,text=True,timeout=15)
-        assert not re.search('[\x00-\x08\x0b-\x1f\x7f-\x9f]',r.stdout)
+        assert not any((0 <= ord(ch) <= 8) or (11 <= ord(ch) <= 31) or (127 <= ord(ch) <= 159) for ch in r.stdout)
     print('loops and endless scripts end')
 
 def mcp():

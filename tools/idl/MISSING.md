@@ -70,4 +70,4 @@ Written by `tools/idl/gen.py`: members of `tools/idl/*.idl` with no Blood functi
 
 ## workers
 
-- **WorkerGlobalScope**: fonts, setTimeout(), clearTimeout(), setInterval(), clearInterval()
+- **WorkerGlobalScope**: setTimeout(), clearTimeout(), setInterval(), clearInterval()

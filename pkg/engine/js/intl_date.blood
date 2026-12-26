@@ -18,11 +18,18 @@ priv fn ic_date_options(mut rt: Runtime, o: Value, mut c: IC, tag: str, mode: u3
     let hc = ic_choose(mut rt,o,"hourCycle","h11 h12 h23 h24",ic_ext(tag,"hc"))?
     if !ic_in("h11 h12 h23 h24",hc) { hc = data[1].clone() }
     if !twelve.is_undefined() {
-        hc = if rt.truthy(twelve) { "h12" } else { "h23" }
+        let use12 = rt.truthy(twelve)
+        hc = if use12 { "h12" } else { "h23" }
+        // Use the locale that supplied the clock patterns. Unlike Locale
+        // queries, DateTimeFormat does not negotiate rg or sd extensions.
+        let matched = IC_LOCALES.split(" ")[c.id].clone()
+        for cycle in ic_hour_cycles(matched,ic_subtags(matched)).split(",") {
+            if use12 == (cycle == "h11" || cycle == "h12") { hc = cycle.clone(); break }
+        }
     }
-    let zone = ic_zone(mut rt,o)?
+    let zone = ic_zone_identifier(mut rt,o)?
     ic_put(mut c,"timeZone",zone)
-    ic_put(mut c,"_zone","${ic_zone_id(zone)}")
+    ic_put(mut c,"_zone","${ic_zone_id(ic_zone_target(zone))}")
     let fields = IC {}
     for i in 0..IC_FIELDS.len() {
         let k = IC_FIELDS[i]
@@ -52,6 +59,13 @@ priv fn ic_date_options(mut rt: Runtime, o: Value, mut c: IC, tag: str, mode: u3
     for i in 0..10u64 {
         if i != 1 && !(mode == 2 && i >= 5 || mode == 3 && i < 5) && fields.data.contains(IC_FIELDS[i]) { defaults = false }
     }
+    // Keep the requested widths separate from the matched Date pattern.
+    // Plain types can have different defaults or only use some fields.
+    if mode == 0 {
+        ic_put(mut c,"_hc",hc)
+        if defaults { ic_put(mut c,"_defaults","true") }
+        for k in fields.data.keys_view() { ic_put(mut c,"_$k",ic(fields,k)) }
+    }
     if defaults {
         if mode != 3 {
             for k in ["year","month","day"] { ic_put(mut fields,k,"numeric") }
@@ -60,16 +74,21 @@ priv fn ic_date_options(mut rt: Runtime, o: Value, mut c: IC, tag: str, mode: u3
             for k in ["hour","minute","second"] { ic_put(mut fields,k,"numeric") }
         }
     }
-    let h12 = hc == "h11" || hc == "h12"
-    if ts != "" || fields.data.contains("hour") {
-        ic_put(mut c,"hourCycle",hc)
-        ic_put(mut c,"hour12",if h12 { "true" } else { "false" })
-    }
     let ext = ""
     if ic_ext(tag,"ca") == cal { ext.push("-ca-$cal") }
     if ic_ext(tag,"hc") == hc && twelve.is_undefined() { ext.push("-hc-$hc") }
     if ic_ext(tag,"nu") == ic(c,"numberingSystem") { ext.push("-nu-${ic(c,"numberingSystem")}") }
     if ext != "" { ic_put(mut c,"locale","${ic_base(tag)}-u$ext") }
+    ic_date_pattern(mut c,mut fields,hc,ds,ts,data)
+}
+
+priv fn ic_date_pattern(mut c: IC, mut fields: IC, hc: str, ds: str, ts: str, data: Vec<str>) {
+    let cal = ic(c,"calendar")
+    let h12 = hc == "h11" || hc == "h12"
+    if ts != "" || fields.data.contains("hour") {
+        ic_put(mut c,"hourCycle",hc)
+        ic_put(mut c,"hour12",if h12 { "true" } else { "false" })
+    }
     let date = ""
     let time = ""
     let month = ic(fields,"month")
@@ -282,14 +301,99 @@ priv fn ic_date_range(c: IC, a: Vec<ICPart>, b: Vec<ICPart>) -> Vec<ICPart> {
     out
 }
 
+// Instant and the five Plain types are date-time formattable. Recognize
+// ZonedDateTime too so that we can reject it without invoking valueOf.
+priv const IC_LEGACY: u32 = 7
+
+priv fn ic_date_kind(rt: Runtime, x: Value) -> u32 {
+    if rt.class_of(x) == CLASS_STATE {
+        for k in 0u32..IC_LEGACY {
+            if rt.is_state(x,TP_STATE+k) { return k }
+        }
+    }
+    IC_LEGACY
+}
+
+priv fn ic_temporal_ms(mut rt: Runtime, c: IC, x: Value, k: u32) -> i64 fails { Throw } {
+    let t = tp_load(rt,x)
+    if k != 0 && k != 2 {
+        // Use the internal calendarId implementation, never a JS property.
+        let id = tp_field(mut rt,t,60)
+        let cal = rt.to_utf8(id)
+        if cal != ic(c,"calendar") && (cal != "iso8601" || k == 4 || k == 5) {
+            fail rt.range_error("Incompatible calendar")
+        }
+    }
+    tp_ms(t)
+}
+
+priv fn ic_temporal_pattern(mut rt: Runtime, c: IC, k: u32) -> IC fails { Throw } {
+    let result = IC { id:c.id }
+    for key in ["calendar","numberingSystem","timeZone","_zone"] { ic_put(mut result,key,ic(c,key)) }
+    // Plain values already contain wall fields, including skipped local dates.
+    if k != 0 { ic_put(mut result,"_zone","0") }
+    let date = k != 2
+    let time = k == 0 || k == 2 || k == 3
+    let ds = if date { ic(c,"dateStyle") } else { "" }
+    let ts = if time { ic(c,"timeStyle") } else { "" }
+    let fields = IC {}
+    let data = ic_skeletons(c.id).split("|")
+    if ds != "" && (k == 4 || k == 5) {
+        // Select a skeleton without the reference day or year.
+        let pattern = data[2+ic_index(IC_STYLE,ds)]
+        let month = if pattern.contains("%L") { "long" } else if pattern.contains("%b") { "short" }
+            else if pattern.contains("%M") { "2-digit" } else { "numeric" }
+        ic_put(mut fields,"month",month)
+        if k == 4 { ic_put(mut fields,"year",if pattern.contains("%Y") { "2-digit" } else { "numeric" }) }
+        else { ic_put(mut fields,"day",if pattern.contains("%D") { "2-digit" } else { "numeric" }) }
+        ds = ""
+    }
+    // The full and long clock styles include a zone; use the local
+    // hours-minutes-seconds pattern instead for PlainTime/PlainDateTime.
+    if k != 0 && (ts == "full" || ts == "long") { ts = "medium" }
+    let defaults = c.data.contains("_defaults")
+    for i in 0..IC_FIELDS.len() {
+        let allowed = match i {
+            0 => date && k != 4 && k != 5
+            1 | 2 => date && k != 5
+            3 => date
+            4 => date && k != 4
+            10 => k == 0
+            _ => time
+        }
+        if !allowed { continue }
+        let name = IC_FIELDS[i]
+        let width = ic(c,"_$name")
+        if defaults && (i >= 2 && i <= 4 || i >= 6 && i <= 8) { width = "numeric" }
+        ic_put(mut fields,name,width)
+    }
+    if fields.data.len() == 0 && ds == "" && ts == "" {
+        fail rt.type_error("No date/time fields match the Temporal value")
+    }
+    ic_date_pattern(mut result,mut fields,ic(c,"_hc"),ds,ts,data)
+    result
+}
+
 priv fn ic_format_date(mut rt: Runtime, c: IC, x: Value, y: Value, op: u32) -> Value fails { Throw } {
     let range = op == 5 || op == 6
     if range && (x.is_undefined() || y.is_undefined()) { fail rt.type_error("Missing range endpoint") }
-    let t = if x.is_undefined() { rt.host.io.now_ms() } else { rt.to_number(x)? }
-    let u = if range { rt.to_number(y)? } else { t }
+    // Coerce both ordinary endpoints before checking type agreement or
+    // applying TimeClip. Branded values never go through ToNumber.
+    let k = ic_date_kind(rt,x)
+    let other = if range { ic_date_kind(rt,y) } else { k }
+    let t = if x.is_undefined() { rt.host.io.now_ms() } else if k == IC_LEGACY { rt.to_number(x)? } else { 0.0 }
+    let u = if range && other == IC_LEGACY { rt.to_number(y)? } else { t }
+    if k != other || k == 6 { fail rt.type_error("Incompatible date/time value") }
     if !(t.abs() <= js.date.LIMIT && u.abs() <= js.date.LIMIT) { fail rt.range_error("Invalid time value") }
-    let left = t.to_i64()
-    let right = u.to_i64()
+    if k == IC_LEGACY { return ic_render_date(mut rt,c,t.to_i64(),u.to_i64(),op)? }
+    let left = ic_temporal_ms(mut rt,c,x,k)?
+    let right = if range { ic_temporal_ms(mut rt,c,y,k)? } else { left }
+    let pattern = ic_temporal_pattern(mut rt,c,k)?
+    ic_render_date(mut rt,pattern,left,right,op)?
+}
+
+priv fn ic_render_date(mut rt: Runtime, c: IC, left: i64, right: i64, op: u32) -> Value fails { Throw } {
+    let range = op == 5 || op == 6
     let parts = ic_date_parts(c,left)
     if range {
         let end = ic_date_parts(c,right)

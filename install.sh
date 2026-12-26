@@ -5,6 +5,7 @@
 #
 #   install     the finished program for Linux (x86-64, Arm64) or an Apple silicon Mac (default). No checkout, compiler or administrator
 #   build       compile it from this checkout: Linux and macOS, about 20 GB of memory, 5 to 20 minutes
+#   toolchain   install the pinned verified Blood toolchain and fetch packages
 #   doctor      say what building would still need
 #   update      install the newest version again; with `build` before it, pull and compile
 #   uninstall   remove the program
@@ -15,7 +16,7 @@ if test "$(id -u)" = 0; then prefix=${PREFIX:-/usr/local}; else prefix=${PREFIX:
 action=install release=latest from=
 while test $# -gt 0; do
     case $1 in
-        install|build|doctor|uninstall) action=$1 ;;
+        install|build|toolchain|doctor|uninstall) action=$1 ;;
         update) if test "$action" = build; then action=update-build; fi ;;
         --prefix|--version|--from) test $# -ge 2 || usage
             case $1 in --prefix) prefix=$2 ;; --version) release=$2 ;; --from) from=$2 ;; esac; shift ;;
@@ -193,8 +194,8 @@ test "$missing" = 0 || exit 1
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/blood-browser.XXXXXXXX")
 if ! blood --version 2>/dev/null | grep -Fq "blood $version "; then
-    curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
-        "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" >"$work/install"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 60 -o "$work/install" \
+        "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
     (
         cd "$work"
         echo '56f2d69efbca86a911f67daf073b426152a68a7cae29757f5aa83f20b8008a10  install' >digest
@@ -204,6 +205,9 @@ if ! blood --version 2>/dev/null | grep -Fq "blood $version "; then
 fi
 blood --version | grep -F "blood $version "
 bounded 300 blood pkg fetch
+if test "$action" = toolchain; then
+    exit 0
+fi
 # The disposable recipe was slower in both four-CPU comparisons.
 # Default to it only on a fresh install with at least eight
 # available Linux CPUs. Respect explicit choices and developer stores.
