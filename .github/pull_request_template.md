@@ -8,4 +8,8 @@
 
 ## Proof
 
-<!-- List the commands/tests you ran and their results. For speed or memory changes, include measurements and the Chrome version used for comparison. Add sanitized output or screenshots when they make the behavior clear; call out any remaining gaps or risks. -->
+<!--
+Which tests or commands did you run, and what did you observe?
+For speed or memory changes, include measurements and the Chrome version you compared against.
+Add sanitized output or screenshots where helpful. Flag any gaps or risks.
+-->
