@@ -88,6 +88,25 @@ try {
   }
   assert.equal((await ask('{}')).result.value, 'TypeError');
 
+  // Initial script URLs don't navigate. Their load notifications must
+  // not carry a made-up navigation ID. A later real commit does have one.
+  await two.call(context, `()=>{const f=document.createElement('iframe');f.id='scriptFrame';f.src='javascript:void(0)';document.body.append(f)}`);
+  const scriptFrame = created(two).at(-1).context;
+  const frameEvents = type => two.events.filter(e => e.params.context === scriptFrame && e.method === 'browsingContext.' + type);
+  const waitLoad = async count => {
+    for (let i=0; i<100 && frameEvents('load').length < count; ++i) await new Promise(r=>setTimeout(r,10));
+    assert.equal(frameEvents('load').length, count);
+  };
+  await waitLoad(1);
+  assert.equal(frameEvents('navigationCommitted').length, 0);
+  for (const type of ['domContentLoaded', 'load']) assert.equal(frameEvents(type)[0].params.navigation, null);
+  await two.call(context, `()=>{document.getElementById('scriptFrame').srcdoc='<p>next</p>'}`);
+  await waitLoad(2);
+  const navigation = frameEvents('navigationCommitted').at(-1).params.navigation;
+  assert.ok(navigation);
+  assert.equal(frameEvents('load')[1].params.navigation, navigation);
+  await two.call(context, `()=>document.getElementById('scriptFrame').remove()`);
+
   // A blank window went nowhere. Printing doesn't wait for a font that never comes.
   await two.call(context, `()=>{open('about:blank')}`); await two.call(context, '()=>new Promise(r=>setTimeout(r,100))');
   const blank = created(two).at(-1).context;
