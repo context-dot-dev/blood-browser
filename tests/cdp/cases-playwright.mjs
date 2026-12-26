@@ -6,6 +6,23 @@ const size = b => [b.readUInt32BE(16), b.readUInt32BE(20)];
 
 // Navigation
 t('goto and title', async ({ page, base, eq }) => { const r = await page.goto(base + '/'); eq(r.status(), 200); eq(await page.title(), 'Home'); eq(page.url(), base + '/'); });
+t('initial script URL attaches a frame without a blank navigation', async ({ context, page, eq }) => {
+  const session = await context.newCDPSession(page);
+  await session.send('Page.enable');
+  const navigations = [];
+  session.on('Page.frameNavigated', ({ frame }) => {
+    if (frame.parentId) navigations.push(frame.url);
+  });
+  await page.setContent('<iframe src="javascript:void(0)"></iframe>', { waitUntil: 'domcontentloaded' });
+  const child = page.frames()[1];
+  eq(await child.evaluate(() => location.href), 'about:blank');
+  await child.waitForLoadState('load', { timeout: 3000 });
+  eq(child.url(), '');
+  eq(navigations, []);
+  await page.evaluate(() => { document.querySelector('iframe').srcdoc = '<p>new</p>'; });
+  eq(await child.locator('p').textContent(), 'new');
+  eq(navigations, ['about:srcdoc']);
+});
 t('goto follows redirects', async ({ page, base, eq }) => { const r = await page.goto(base + '/redirect2'); eq(r.url(), base + '/second'); eq(r.request().redirectedFrom().url(), base + '/redirect'); });
 t('goto fails when nobody listens', async ({ page, ok }) => { const e = await page.goto('http://127.0.0.1:1/').catch(e => e); ok(/ERR_CONNECTION_REFUSED|ERR_UNSAFE_PORT/.test(e.message), e.message); });
 t('goto times out', async ({ page, base, ok }) => { const e = await page.goto(base + '/hang', { timeout: 300 }).catch(e => e); ok(/Timeout 300ms exceeded/.test(e.message), e.message); });
