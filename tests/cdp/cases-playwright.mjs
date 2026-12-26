@@ -208,6 +208,22 @@ t('pause on a dialog does not block other pages', async ({ page, context, base, 
 t('geolocation', async ({ browser, base, eq }) => { const c = await browser.newContext({ geolocation: { latitude: 10, longitude: 20 }, permissions: ['geolocation'] }); const p = await c.newPage(); await p.goto(base + '/'); eq(await p.evaluate(() => new Promise((y, n) => navigator.geolocation.getCurrentPosition(x => y([x.coords.latitude, x.coords.longitude]), e => y(e.message)))), [10, 20]); await c.close(); });
 t('beforeunload dialog', async ({ page, base, eq }) => { await page.goto(base + '/button'); await page.evaluate(() => { window.addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'x'; }); }); await page.click('#b'); const [d] = await Promise.all([page.waitForEvent('dialog'), page.close({ runBeforeUnload: true })]); eq(d.type(), 'beforeunload'); await d.accept(); });
 t('coverage', async ({ page, base, ok, eq }) => { await page.coverage.startJSCoverage(); await page.coverage.startCSSCoverage(); await page.goto(base + '/cover'); const [j, c] = [await page.coverage.stopJSCoverage(), await page.coverage.stopCSSCoverage()]; const f = j.find(x => x.url.endsWith('/cover.js')).functions; eq(f.map(x => [x.functionName, x.ranges[0].count]), [['', 1], ['ran', 1], ['idle', 0]]); ok(c[0].ranges.length >= 1); });
+t('debugger retains named empty eval scripts across sessions', async ({ context, page, eq }) => {
+  const session = await context.newCDPSession(page);
+  await session.send('Debugger.enable');
+  await page.coverage.startJSCoverage();
+  await page.coverage.stopJSCoverage();
+  const scripts = [];
+  session.on('Debugger.scriptParsed', event => scripts.push(event));
+  const source = '// comment only\n//# sourceURL=empty-eval.js';
+  eq(await page.evaluate(text => (0, eval)(text), source), undefined);
+  // Drain preceding events, including any queued during evaluation.
+  await session.send('Runtime.evaluate', { expression: '0' });
+  const named = scripts.filter(s => s.url.includes('empty-eval.js'));
+  eq(named.map(s => [s.url, s.hasSourceURL]), [['empty-eval.js', true]]);
+  const { scriptSource } = await session.send('Debugger.getScriptSource', { scriptId: named[0].scriptId });
+  eq(scriptSource, source);
+});
 t('browser.startTracing', async ({ browser, page, base, ok }) => { await browser.startTracing(page, { screenshots: true }); await page.goto(base + '/assets'); const t = JSON.parse((await browser.stopTracing()).toString()); ok(t.traceEvents.some(e => e.name === 'ResourceSendRequest')); });
 t('trace category toplevel reports timed tasks', async ({ browser, page, ok }) => {
   await browser.startTracing(page, { categories: ['-*', 'toplevel'] });
