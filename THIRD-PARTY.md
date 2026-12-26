@@ -10,6 +10,7 @@ The [MIT licence](LICENSE) covers our own code. What comes from others keeps its
 | Built-in fallback font, a renamed subset of Liberation Sans | `pkg/fonts/fallback_data.blood` | [SIL Open Font License 1.1](pkg/fonts/OFL.txt) |
 | Public Suffix List | `pkg/netio/suffixes.blood` | [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); that file stays under it |
 | Blood's standard library and packages, and cryptography adapted from its TLS package | the compiled program, `pkg/webcrypto` | MIT, copyright 2026 Anomaly ([text](pkg/webcrypto/LICENSE)); [Blood's own third-party notices](packaging/blood-notices.md) |
+| MinGW-w64 runtime | Windows executable | Public domain and ZPL-2.1 (notice below) |
 | Elementary functions after Sun's fdlibm | `pkg/engine/js/num_math.blood` | Free to use, with the notice kept in the file |
 | `pow` after Arm's optimized-routines | `pkg/engine/js/num_pow.blood` | MIT, copyright 2018 Arm Limited |
 | Numeric tables of the AV1 specification | `pkg/avif` | [Notice of the Alliance for Open Media](pkg/avif/NOTICE) |
@@ -72,3 +73,45 @@ DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR DOCUMENT.
 The name and trademarks of copyright holders may NOT be used in advertising or publicity
 pertaining to the work without specific, written prior permission. Title to copyright in this
 work will at all times remain with copyright holders.
+
+## MinGW-w64 runtime (Windows)
+
+Copyright: 2009-2016 the mingw-w64 project
+
+License: ZPL-2.1
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+   1. Redistributions in source code must retain the accompanying
+      copyright notice, this list of conditions, and the following
+      disclaimer.
+   2. Redistributions in binary form must reproduce the accompanying
+      copyright notice, this list of conditions, and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+   3. Names of the copyright holders must not be used to endorse or
+      promote products derived from this software without prior
+      written permission from the copyright holders.
+   4. The right to distribute this software or to use it for any
+      purpose does not give you the right to use Servicemarks (sm) or
+      Trademarks (tm) of the copyright holders.  Use of them is
+      covered by separate agreement with the copyright holders.
+   5. If any files are modified, you must cause the modified files to
+      carry prominent notices stating that you changed the files and
+      the date of any change.
+
+Disclaimer
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
+EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

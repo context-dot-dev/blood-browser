@@ -26,7 +26,7 @@ const SYSTEMS = {
   'linux-x64': { os: 'linux', cpu: 'x64', libc: 'glibc', magic: 'elf', machine: 62, label: 'Linux on x86-64 (AVX2), glibc 2.28 or later' },
   'linux-arm64': { os: 'linux', cpu: 'arm64', libc: 'glibc', magic: 'elf', machine: 183, label: 'Linux on Arm64 (Armv8.2 with dot product), glibc 2.28 or later' },
   'darwin-arm64': { os: 'darwin', cpu: 'arm64', magic: 'macho', machine: 0x0100000c, label: 'macOS 15 or later on Apple silicon' },
-  'win32-x64': { os: 'win32', cpu: 'x64', magic: 'pe', machine: 0x8664, label: 'Windows on x86-64', optional: true },
+  'win32-x64': { os: 'win32', cpu: 'x64', magic: 'pe', machine: 0x8664, label: 'Windows on x86-64 (AVX2)', optional: true },
 };
 
 function usage(message) {
