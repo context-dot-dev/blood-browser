@@ -42,6 +42,16 @@ def check(strict, first, second):
             except ElementNotInteractableException:
                 pass
             assert selection(hidden) == []
+            d.implicitly_wait(2)
+            d.execute_script("""
+                const [file, other] = arguments;
+                file.disabled = true;
+                file.onfocus = () => other.focus();
+                setTimeout(() => { file.disabled = false; }, 250);
+            """, multiple, single)
+            multiple.send_keys(first)
+            assert selection(multiple) == ["a.txt"]
+            assert d.switch_to.active_element == single
         else:
             hidden.send_keys(first)
             assert selection(hidden) == ["a.txt"]
