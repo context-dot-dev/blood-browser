@@ -166,7 +166,7 @@ for (const [system, program] of Object.entries(programs)) {
     preferUnplugged: true,
   };
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
-  sums.push(program.sha256 + '  ' + 'blood-browser-' + system);
+  sums.push(program.sha256 + '  blood-browser-' + system + '/' + bin);
   pack(dir);
 }
 

@@ -1,5 +1,6 @@
 // node packaging/npm/test/windows.mjs
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -37,6 +38,12 @@ try {
   fs.writeFileSync(input, pe);
   execFileSync(process.execPath, pack, { stdio: 'inherit' });
   const staged = path.join(dir, 'blood-browser-win32-x64');
+  const sums = fs.readFileSync(path.join(dir, 'SHA256SUMS'), 'utf8').trim().split('\n');
+  assert.equal(sums.length, 3);
+  for (const line of sums) {
+    const [hash, file] = line.split('  ');
+    assert.equal(hash, createHash('sha256').update(fs.readFileSync(path.join(dir, file))).digest('hex'));
+  }
   const pkg = manifest(staged);
   assert.equal(pkg.name, name);
   assert.deepEqual(pkg.os, ['win32']);
