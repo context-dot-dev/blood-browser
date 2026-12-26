@@ -153,27 +153,42 @@ priv fn tp_month_key(d: TpDate) -> i64 {
     if code < 0 { 1 - 2 * code } else { 2 * code }
 }
 
+// DifferenceZonedDateTime chooses a calendar endpoint before taking
+// the elapsed remainder. First back off if the starting wall clock
+// would pass the destination. Only then resolve gaps and folds. A gap
+// can require one more day of correction, but must never undo the first.
+priv fn tp_boundary(mut rt: Runtime, start: TpTime, end: TpTime) -> (TpTime,TpTime) {
+    let a = tp_wall(mut rt, start)
+    let b = tp_wall(mut rt, end)
+    if a.day == b.day { return (a, start) }
+    let sign: i64 = if tp_cmp(start, end) > 0 { -1 } else { 1 }
+    let day = b.day
+    if (a.ns - b.ns) * sign > 0 { day -= sign }
+    for i in 0..3 {
+        if day == a.day { return (a, start) }
+        let wall = TpTime { day, ..a }
+        let instant = tp_local(mut rt, wall)
+        if tp_cmp(instant, end).to_i64() * sign <= 0 { return (wall, instant) }
+        day -= sign
+    }
+    // No compatible intermediate day: keep the difference in time units.
+    (a, start)
+}
+
 priv fn tp_whole(mut rt: Runtime, from_time: TpTime, to_time: TpTime, include_years: bool, rounding: bool) -> (i64,i64) {
-    // Match tp_add: calendar boundaries are local, but elapsed order
-    // and the remainder after the anchor are on the instant timeline.
-    let sign: i64 = if tp_cmp(from_time,to_time) > 0 { -1 } else { 1 }
     let a = tp_wall(mut rt, from_time)
-    let b = tp_wall(mut rt, to_time)
+    let b = if a.zone.is_string() { tp_boundary(mut rt, from_time, to_time).0 } else { to_time }
+    tp_whole_wall(a, b, include_years, rounding)
+}
+
+priv fn tp_whole_wall(a: TpTime, b: TpTime, include_years: bool, rounding: bool) -> (i64,i64) {
+    let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
     let start = tp_date(a.cal, a.day)
     let end = tp_date(b.cal, b.day)
     let years: i64 = 0
     let last = tp_year_length(end.year, end.m)
     let compare_day = if rounding { std.num.min(start.d, last) } else { start.d }
     let past_day = (compare_day - end.d) * sign > 0 || (compare_day == end.d && (a.ns - b.ns) * sign > 0)
-    if a.zone.is_string() && compare_day <= last {
-        // The candidate for the destination month has the starting
-        // wall time. Resolve it just as tp_add would: a gap can move
-        // it past the destination, while a fold can do the opposite.
-        // Leave nonexistent days (e.g. Feb 30) as nominal comparisons.
-        let candidate = TpTime { day: b.day - end.d + compare_day, ..a }
-        let instant = tp_local(mut rt, candidate)
-        past_day = tp_cmp(instant, to_time).to_i64() * sign > 0
-    }
     if include_years {
         years = end.year.y - start.year.y
         let delta = (tp_month_key(start) - tp_month_key(end)) * sign
@@ -205,6 +220,35 @@ priv fn tp_away(mut rt: Runtime, fraction: f64, sign: i64, whole: i64, mode: str
 
 priv fn tp_diff(mut rt: Runtime, a: TpTime, b: TpTime, big: u32, small: u32, inc: i64, mode: str) -> TpDuration fails { Throw } {
     if big > small { fail rt.range_error("Invalid unit order") }
+    if a.zone.is_string() && big <= 3 && small > 3 {
+        let start = tp_wall(mut rt, a)
+        let boundary = tp_boundary(mut rt, a, b)
+        let wall = boundary.0
+        // Remaining time is elapsed time, not another calendar day:
+        // a repeated hour can leave 24 hours within a 25-hour day.
+        let step = TP_SCALE[small] * inc
+        let elapsed = tp_round_time(mut rt, tp_delta(boundary.1,b), step, mode, 7)?
+        if step > 1 && tp_cmp(a,b) != 0 {
+            let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
+            let adjacent = TpTime { day: wall.day + sign, ..wall }
+            let limit = tp_valid(mut rt, tp_local(mut rt, adjacent), 6)?
+            let length = tp_delta(boundary.1, limit)
+            if tp_cmp(elapsed, length).to_i64() * sign >= 0 {
+                wall = adjacent
+                elapsed = tp_round_time(mut rt, tp_delta(length, elapsed), step, mode, 7)?
+            }
+        }
+        let span = if big < 2 { tp_whole_wall(start, wall, big == 0, false) } else { (0i64,0i64) }
+        let anchor = if span.0 == 0 && span.1 == 0 { start.day }
+            else { tp_shift(mut rt, tp_date(a.cal, start.day), span.0, span.1, true)? }
+        let days = wall.day - anchor
+        let result = tp_split(elapsed, 4)
+        result.parts[0] = span.0.to_f64()
+        result.parts[1] = span.1.to_f64()
+        if big == 2 { result.parts[2] = (days / 7).to_f64(); days %= 7 }
+        result.parts[3] = days.to_f64()
+        return result
+    }
     if big >= 3 && (small > 3 || inc == 1) {
         let r = tp_round_time(mut rt, tp_delta(a,b), TP_SCALE[small] * inc, mode, 7)?
         return tp_split(r, big)
