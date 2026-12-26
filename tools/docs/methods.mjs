@@ -39,8 +39,8 @@ export function cdp(app = sourceDir) {
     }
     // A few switches dispatch before the main match. Ignore comparisons
     // inside a handler, such as a test for one of several DOM query modes.
-    for (const [,name] of source.matchAll(/else if method != "(\w+\.\w+)" \{ fail unknown\(method\)/g)) add(name,'Handler');
-    for (const [,test,body] of source.matchAll(/^\s*(?:else )?if (method (?:is|==) [^{\n]+)\{(.*)$/gm)) {
+    for (const [,name] of source.matchAll(/\bif method != "(\w+\.\w+)" \{ fail unknown\(method\)/g)) add(name,'Handler');
+    for (const [,test,body] of source.matchAll(/^\s*\}?\s*(?:else )?if (method (?:is|==) [^{\n]+)\{(.*)$/gm)) {
       for (const [,name] of test.matchAll(names)) {
         if (!methods.has(name) || name === 'Runtime.runIfWaitingForDebugger' || test.startsWith('method is '))
           add(name,body.includes('return .Some("{}")') ? 'Fixed reply' : 'Handler');
