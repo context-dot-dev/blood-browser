@@ -7,8 +7,29 @@ import { find } from './serve.mjs';
 const root = fileURLToPath(new URL('../out', import.meta.url));
 const pages = readdirSync(root, { recursive: true }).filter((f) => f.endsWith('.html')).map(String);
 const text = new Map();
-const inertMarkup = (html) => html.replace(/<!--[\s\S]*?-->/g, ' ')
-  .replace(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi, ' ');
+const inertMarkup = (html) => {
+  let out = '', at = 0;
+  while (at < html.length) {
+    const comment = html.indexOf('<!--', at);
+    const script = /<script(?=\s|\/?>)/ig; script.lastIndex = at;
+    const hit = script.exec(html), scriptAt = hit ? hit.index : -1;
+    if (comment < 0 && scriptAt < 0) return out + html.slice(at);
+    if (comment >= 0 && (scriptAt < 0 || comment < scriptAt)) {
+      const end = html.indexOf('-->', comment + 4);
+      out += html.slice(at, comment) + ' ';
+      at = end < 0 ? html.length : end + 3;
+    } else {
+      const openEnd = html.indexOf('>', scriptAt + 7);
+      if (openEnd < 0) return out + html.slice(at);
+      const closeAt = html.toLowerCase().indexOf('</script', openEnd + 1);
+      const closeEnd = html.indexOf('>', closeAt + 8);
+      if (closeAt < 0 || closeEnd < 0) return out + html.slice(at);
+      out += html.slice(at, scriptAt) + ' ';
+      at = closeEnd + 1;
+    }
+  }
+  return out;
+};
 const read = (f) => text.get(f) ?? text.set(f, inertMarkup(readFileSync(f, 'utf8'))).get(f);
 // Decode only the entities emitted by our static-site generator; URL parsing does
 // not require (or safely support) a general HTML entity decoder here.

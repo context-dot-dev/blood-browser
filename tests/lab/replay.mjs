@@ -29,8 +29,29 @@ export function localize(text, port) {
     // Protocol-relative addresses in markup and CSS.
     .replace(/((?:src|href|srcset|content|data-src|action|poster)\s*=\s*["']?|url\(\s*["']?|,\s*)\/\/((?:[a-z0-9-]+\.)+[a-z]{2,})(?=[/"'?])/gi, (m, a, host) => /\.localhost$/i.test(host) ? m : `${a}http://${host}.localhost:${port}`);
 }
-const inertMarkup = (html) => html.replace(/<!--[\s\S]*?-->/g, ' ')
-  .replace(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi, ' ');
+const inertMarkup = (html) => {
+  let out = '', at = 0;
+  while (at < html.length) {
+    const comment = html.indexOf('<!--', at);
+    const script = /<script(?=\s|\/?>)/ig; script.lastIndex = at;
+    const hit = script.exec(html), scriptAt = hit ? hit.index : -1;
+    if (comment < 0 && scriptAt < 0) return out + html.slice(at);
+    if (comment >= 0 && (scriptAt < 0 || comment < scriptAt)) {
+      const end = html.indexOf('-->', comment + 4);
+      out += html.slice(at, comment) + ' ';
+      at = end < 0 ? html.length : end + 3;
+    } else {
+      const openEnd = html.indexOf('>', scriptAt + 7);
+      if (openEnd < 0) return out + html.slice(at);
+      const closeAt = html.toLowerCase().indexOf('</script', openEnd + 1);
+      const closeEnd = html.indexOf('>', closeAt + 8);
+      if (closeAt < 0 || closeEnd < 0) return out + html.slice(at);
+      out += html.slice(at, scriptAt) + ' ';
+      at = closeEnd + 1;
+    }
+  }
+  return out;
+};
 const globalize = (s) => s.replace(/http(:|%3A)(\/\/|%2F%2F)([a-z0-9.-]+)\.localhost(:|%3A)\d+/gi, 'https$1$2$3');
 
 export async function replay(req, res, u, name) {

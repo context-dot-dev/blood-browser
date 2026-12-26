@@ -25,3 +25,10 @@ const clean = await shell('printf "$HOME|$INHERITED"',{env:{HOME:'/clean',PATH:p
 assert.equal(clean.stdout.toString(),'/clean|');
 const shellTimed = await shell('sleep 10',{timeout:20,children,env:{PATH:process.env.PATH}});
 assert(shellTimed.timedOut); assert.equal(children.size,0);
+
+// The replay sanitizer must not treat comment-looking text inside scripts as markup.
+const replaySource = await import('node:fs').then(fs => fs.readFileSync(new URL('./replay.mjs', import.meta.url), 'utf8'));
+const inert = Function(`${replaySource.match(/const inertMarkup = \(html\) => \{[\s\S]*?\n\};/)[0]}; return inertMarkup;`)();
+assert.equal(inert('<script>const marker = "<!--";</script><main>Visible</main><!-- end -->'), ' <main>Visible</main> ');
+assert.equal(inert('<!-- <script>bad()</script> --><main>Visible</main>'), ' <main>Visible</main>');
+assert.equal(inert('<script-custom>keep</script-custom><main>Visible</main>'), '<script-custom>keep</script-custom><main>Visible</main>');
