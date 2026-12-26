@@ -16,7 +16,7 @@ size_gib=$(( free_kb / 1048576 - 8 ))
 (( size_gib > 24 )) && size_gib=24
 if (( size_gib < 2 )); then echo '::error::too little disk for compiler swap'; exit 1; fi
 
-# RUNNER_TEMP is private to this job; avoid a predictable root-level swap path.
+# Use the selected filesystem and a private mktemp path, rather than a predictable shared swap filename.
 file=$(sudo mktemp "${best%/}/blood-swap.XXXXXXXX")
 retry_with_dd() {
   echo '::warning::fallocate swap failed; retrying with a fully allocated file'
@@ -25,7 +25,15 @@ retry_with_dd() {
   sudo mkswap "$file" >/dev/null || return
   sudo swapon "$file"
 }
-if ! sudo fallocate -l "${size_gib}G" "$file" || ! sudo chmod 600 "$file" || ! sudo mkswap "$file" >/dev/null || ! sudo swapon "$file"; then retry_with_dd; fi
+enable_swap() {
+  sudo fallocate -l "${size_gib}G" "$file" &&
+    sudo chmod 600 "$file" &&
+    sudo mkswap "$file" >/dev/null &&
+    sudo swapon "$file"
+}
+if ! enable_swap; then
+  retry_with_dd
+fi
 free -h
 have_kb=$(memory_kb)
 if (( have_kb < minimum_kb )); then
