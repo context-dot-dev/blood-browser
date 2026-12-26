@@ -1,7 +1,7 @@
 // Run the unedited guide with its own local server. A saved script is an
 // async body for the browser, not a Node module. No model or credentials.
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn,execFile} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +12,8 @@ import {opening} from './public-examples.mjs';
 
 const {values:{bin}}=parseArgs({options:{bin:{type:'string'}}});
 assert(bin,'supply --bin PATH');
+const executable=fs.realpathSync(bin);
+fs.accessSync(executable, fs.constants.X_OK);
 const dir=path.join(REPO,'apps/web/content/docs');
 const source=fs.readFileSync(path.join(dir,'saved-scripts.mdx'),'utf8');
 const blocks=[...source.matchAll(/^```(\w+)\n([\s\S]*?)^```$/gm)];
@@ -56,7 +58,7 @@ try {
   const realms=await shell('blood-browser run realms.js');
   assert.equal(realms.code,0,realms.stderr);
   assert.deepEqual(JSON.parse(realms.stdout),[Array(4).fill('undefined'),'object']);
-  const probe=await run('node',['tools/docs/scripts.mjs','--bin',path.resolve(bin)],{cwd:REPO,timeout:20000});
+  const probe=await run('node',['tools/docs/scripts.mjs','--bin',executable],{cwd:REPO,timeout:20000});
   assert.equal(probe.code,0,probe.stderr);
   console.log('4/4 script blocks: JSON, PNG, seven trace steps and blocked loopback without permission');
   console.log(probe.stdout.toString().trim());

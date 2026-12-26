@@ -62,8 +62,10 @@ async function compare() {
       if (r.exceptionDetails) throw Error(r.exceptionDetails.exception.description)
       return r.result.value
     }
-    const baselineFn = { objectId: 'globalThis', source: "function(names) { document.open(); document.write('<!doctype html><body><div></div>'); document.close(); const s=getComputedStyle(document.querySelector('div')); return names.map(n=>s.getPropertyValue(n)); }" }
-    const expectedFn = { objectId: 'globalThis', source: "function(html,names) { document.open(); document.write(html); document.close(); const s=getComputedStyle(document.querySelector('div')); return names.map(n=>s.getPropertyValue(n)); }" }
+    const global = await call('Runtime.evaluate',{expression:'globalThis'},sessionId);
+    if (global.exceptionDetails || !global.result.objectId) throw Error(global.exceptionDetails?.exception?.description || 'no global object');
+    const baselineFn = { objectId: global.result.objectId, source: "function(names) { document.open(); document.write('<!doctype html><body><div></div>'); document.close(); const s=getComputedStyle(document.querySelector('div')); return names.map(n=>s.getPropertyValue(n)); }" }
+    const expectedFn = { objectId: global.result.objectId, source: "function(html,names) { document.open(); document.write(html); document.close(); const s=getComputedStyle(document.querySelector('div')); return names.map(n=>s.getPropertyValue(n)); }" }
     const names=await evaluate('[...getComputedStyle(document.documentElement)]')
     const input=join(tmp,'cases')
     writeFileSync(input,[names.join(' '),...docs].join('\n'))

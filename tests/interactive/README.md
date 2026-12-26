@@ -147,3 +147,5 @@ plus 4.33 s to score. Mean visual agreement was 99.88%, minimum 99.44%;
 all measured rectangles were within one CSS pixel. The targeted Blood
 tests passed 132/132 and smoke with JS passed 36/36. This is coverage of
 the generated interactions only, not a Playwright compatibility claim.
+
+Filter grammar is deliberately restricted: literal text, `|`, and optional `^`/`$` anchors are supported (for example `^calendar-|^tabs-`); other regex operators are literals.

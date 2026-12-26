@@ -179,7 +179,7 @@ next page can try compiling from empty vectors.
     timeout 700 bench/memory/run --bin BEFORE --against AFTER --jobs 1 --reps 7 --modes screenshot,markdown --out /tmp/paired --only @paired
     python3 -B bench/memory/timing.py /tmp/paired
 
-The same named `@paired` selection is applied to both warm and cold trials. It is a fixed trusted predicate matching the documented site and representative generated IDs; arbitrary filter syntax and regular expressions are not accepted. Compare the sums of per-page medians, plus the 10th percentile, median
+The same named `@paired` selection is applied to both warm and cold trials. It is the fixed trusted regular expression shown in the historical command (site fixtures whose variant begins `0-`, plus the listed representative IDs); it never compiles operator input. Other `--only` values use the restricted literal filter grammar below. Compare the sums of per-page medians, plus the 10th percentile, median
 and 90th percentile of after/before for the individual pages. Lower is
 better. Sums of peaks aren't a throughput or concurrency estimate. The
 script reports no timing ratio if even one trial in the group failed or

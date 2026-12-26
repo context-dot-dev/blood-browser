@@ -63,19 +63,11 @@ export const filterRegex = (source, name = 'filter') => {
   return { test: value => choices.some(({text,start,end}) =>
     start && end ? value === text : start ? value.startsWith(text) : end ? value.endsWith(text) : value.includes(text)) };
 };
-/** The fixed generated-page subset used by the paired memory commands. */
-const PAIRED = new Set([
-  ...['site-shop', 'site-profile', 'site-product', 'site-pricing', 'site-article', 'site-news', 'site-wiki', 'site-email', 'site-login', 'site-changelog', 'site-kanban', 'site-api', 'site-landing', 'site-recipe', 'site-docs', 'site-invoice', 'site-dashboard', 'site-chat', 'site-gallery', 'site-gov', 'site-search', 'site-calendar', 'site-jobs', 'site-resume', 'site-notfound', 'site-forum'].map(name => `gen/${name}`),
-  'gen/text/font-liberation-sans-13', 'gen/cascade/rules-0', 'gen/grid/columns-1fr-1fr-1fr-n5',
-  'gen/image/format-photo1-jpg', 'gen/flex/justify-flex-start-row', 'gen/color/rebeccapurple',
-  'gen/svg/shapes', 'gen/table/collapse-auto-auto', 'gen/form/input-text', 'gen/i18n/en-article',
-  'gen/huge/paragraphs-20000', 'gen/huge/inline-elements', 'gen/huge/table-10000', 'gen/huge/log-page',
-]);
-/** Only `@paired` is accepted: it is a named, static selection rather than user regex. */
-export const pairedSelection = (source, name = 'filter') => {
-  if (source !== '@paired') throw Error(`${name} must be @paired`);
-  return { test: value => [...PAIRED].some(prefix => value === prefix || value.startsWith(prefix + '/')) };
-};
+/** The trusted, static selector from the paired-trials documentation. */
+const PAIRED = /^(gen\/site-[^/]+\/0-|gen\/(text\/font-liberation-sans-13|cascade\/rules-0|grid\/columns-1fr-1fr-1fr-n5|image\/format-photo1-jpg|flex\/justify-flex-start-row|color\/rebeccapurple|svg\/shapes|table\/collapse-auto-auto|form\/input-text|i18n\/en-article|huge\/(paragraphs-20000|inline-elements|table-10000|log-page))$)/;
+/** `@paired` selects the documented trusted regex; ordinary filters use the restricted literal grammar. */
+export const pairedSelection = (source, name = 'filter') =>
+  source === '@paired' ? PAIRED : filterRegex(source, name);
 export const mkdir = (d) => { fs.mkdirSync(d, { recursive: true }); return d; };
 export const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { if (dflt !== undefined) return dflt; throw e; } };
 export function writeFile(f, d) { mkdir(path.dirname(f)); const t = `${f}.${process.pid}.tmp`; fs.writeFileSync(t, d); fs.renameSync(t, f); }
