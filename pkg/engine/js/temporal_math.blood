@@ -33,12 +33,15 @@ priv fn tp_add(mut rt: Runtime, k: u32, t: TpTime, d: TpDuration, sign: i64, con
         for i in 0..4 { if d.parts[i] != 0.0 { fail rt.range_error("Cannot add date fields to Instant") } }
     }
     let result = t
+    if k == 4 {
+        for i in 2..10 { if d.parts[i] != 0.0 { fail rt.range_error("Expected only years and months") } }
+        result.day -= tp_date(t.cal, t.day).d - 1
+        let _ = tp_valid(mut rt, result, 1)?
+    }
     if k != 0 && k != 2 && (d.parts[0] != 0.0 || d.parts[1] != 0.0 || d.parts[2] != 0.0 || d.parts[3] != 0.0) {
         let local = tp_wall(mut rt, t)
         let old = tp_date(t.cal, local.day)
-        if k == 4 {
-            old.d = if sign * tp_sign(d).to_i64() < 0 { tp_year_length(old.year, old.m) } else { 1 }
-        }
+        if k == 4 { old.d = 1 }
         local.day = tp_shift(mut rt, old, sign * d.parts[0].to_i64(), sign * d.parts[1].to_i64(), constrain)?
             + sign * (d.parts[2].to_i64() * 7 + d.parts[3].to_i64())
         if local.day < -100000020 || local.day > 100000020 { fail rt.range_error("Date overflow") }
@@ -47,8 +50,7 @@ priv fn tp_add(mut rt: Runtime, k: u32, t: TpTime, d: TpDuration, sign: i64, con
     if k == 1 || k == 4 {
         result.day += sign * (time.day + (if time.day < 0 && time.ns != 0 { 1 } else { 0 }))
         if k == 4 {
-            if result.day < -100000020 || result.day > 100000050 { fail rt.range_error("Date overflow") }
-            result.day -= tp_date(t.cal, result.day).d - 1
+            let _ = tp_valid(mut rt, result, 1)?
         }
         return tp_valid(mut rt, result, k)?
     }
@@ -79,9 +81,11 @@ priv fn tp_math(mut rt: Runtime, k: u32, op: u32, t: TpTime, x: Value, opts: Val
     if t.cal != other.cal { fail rt.range_error("Incompatible calendars") }
     let a = t
     let b = other
-    if k == 4 {
+    if k == 4 && t.day != other.day {
         a.day -= tp_date(t.cal, a.day).d - 1
         b.day -= tp_date(t.cal, b.day).d - 1
+        let _ = tp_valid(mut rt, a, 1)?
+        let _ = tp_valid(mut rt, b, 1)?
     }
     let largest = tp_option(mut rt, opts, "largestUnit", "auto")?
     let inc = tp_read_inc(mut rt, opts)?
@@ -132,6 +136,9 @@ priv fn tp_anchor(mut rt: Runtime, a: TpTime, years: i64, months: i64) -> TpTime
     let d = TpDuration {}
     d.parts[0] = years.to_f64()
     d.parts[1] = months.to_f64()
+    // A PlainDate anchor can be at midnight of the minimum date,
+    // where a PlainDateTime cannot be constructed.
+    if a.zone.is_undefined() && a.ns == 0 { return tp_add(mut rt, 1, a, d, 1, true)? }
     tp_add(mut rt, 3, a, d, 1, true)?
 }
 
@@ -143,12 +150,13 @@ priv fn tp_month_key(d: TpDate) -> i64 {
     if code < 0 { 1 - 2 * code } else { 2 * code }
 }
 
-priv fn tp_whole(a: TpTime, b: TpTime, include_years: bool) -> (i64,i64) {
+priv fn tp_whole(a: TpTime, b: TpTime, include_years: bool, rounding: bool) -> (i64,i64) {
     let start = tp_date(a.cal, a.day)
     let end = tp_date(b.cal, b.day)
     let years: i64 = 0
     let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
-    let past_day = (start.d - end.d) * sign > 0 || (start.d == end.d && (a.ns - b.ns) * sign > 0)
+    let compare_day = if rounding { std.num.min(start.d, tp_year_length(end.year, end.m)) } else { start.d }
+    let past_day = (compare_day - end.d) * sign > 0 || (compare_day == end.d && (a.ns - b.ns) * sign > 0)
     if include_years {
         years = end.year.y - start.year.y
         let delta = (tp_month_key(start) - tp_month_key(end)) * sign
@@ -185,7 +193,7 @@ priv fn tp_diff(mut rt: Runtime, a: TpTime, b: TpTime, big: u32, small: u32, inc
         return tp_split(r, big)
     }
     let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
-    let span = if big < 2 { tp_whole(a, b, big == 0) } else { (0i64,0i64) }
+    let span = if big < 2 { tp_whole(a, b, big == 0, small < 2) } else { (0i64,0i64) }
     let years = span.0
     let months = span.1
     let result = TpDuration {}
@@ -193,13 +201,22 @@ priv fn tp_diff(mut rt: Runtime, a: TpTime, b: TpTime, big: u32, small: u32, inc
         if small == 0 { years = years / inc * inc; months = 0 }
         else { months = months / inc * inc }
         let base_time = tp_anchor(mut rt, a, years, months)?
-        if tp_cmp(base_time,b) != 0 {
+        if tp_cmp(base_time,b) != 0 || inc != 1 {
             let y = if small == 0 { years + sign * inc } else { years }
             let m = if small == 0 { 0 } else { months + sign * inc }
             let other = tp_anchor(mut rt, a, y, m)?
             let frac = tp_distance(base_time,b) / tp_distance(base_time,other)
             let whole = if small == 0 { years / inc } else { months / inc }
-            if tp_away(mut rt, frac, sign, whole, mode)? { years = y; months = m }
+            if tp_away(mut rt, frac, sign, whole, mode)? {
+                years = y
+                months = m
+                if big == 0 && small == 1 {
+                    // Carry across actual year boundaries, not every 12 months.
+                    let carried = tp_whole(a, other, true, true)
+                    years = carried.0
+                    months = carried.1
+                }
+            }
         }
     } else {
         let anchor = tp_anchor(mut rt, a, years, months)?
