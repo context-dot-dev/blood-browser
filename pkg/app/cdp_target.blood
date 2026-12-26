@@ -272,6 +272,26 @@ priv fn command_header(body: [u8]) -> Option<CommandHeader> fails { std.json.Bad
     .Some(move h)
 }
 
+/// Page processes record independently, so arbitrate before forwarding.
+/// The reservation includes starts whose reply has not arrived yet.
+priv fn trace_reserve(mut f: Front, s: u32, method: str, id: i64) fails { CdpError } {
+    if method == "Tracing.start" {
+        for owner in f.sessions {
+            if !owner.live || !owner.tracing || f.targets[owner.target].crashed { continue }
+            if !f.cfg.private_clients || owner.peer == f.sessions[s].peer || owner.target == f.sessions[s].target {
+                fail cdp_fail("Tracing has already been started (possibly in another tab).")
+            }
+        }
+        f.sessions[s].tracing = true
+        f.sessions[s].trace_start = .Some(id)
+    } else {
+        if !f.sessions[s].tracing || f.sessions[s].trace_end.is_some() {
+            fail cdp_fail("Tracing is not started in this session")
+        }
+        f.sessions[s].trace_end = .Some(id)
+    }
+}
+
 priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     let v = std.json.Value.Null
     let h = command_header(body) ?? .None
@@ -310,6 +330,18 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
             if method == "Page.close" { reply(mut f, peer, id, sid, .Ok("{}")); close_target(mut f, t.to_u32()) }
             else { reply(mut f, peer, id, sid, .Err(cdp_fail("Target crashed"))) }
             return
+        }
+        // The reply to a trace command decides the reservation. Don't let
+        // another in-flight page command share that request ID.
+        let tracing = method is "Tracing.start" | "Tracing.end"
+        if f.sessions[s].trace_start == .Some(id) || f.sessions[s].trace_end == .Some(id) || tracing && f.sessions[s].asked.contains(id) {
+            reply(mut f, peer, id, sid, .Err(cdp_params("Duplicate pending command id")))
+            return
+        }
+        if tracing {
+            trace_reserve(mut f, s, method, id) catch {
+                CdpError { code, message } => { reply(mut f, peer, id, sid, .Err(CdpError { code, message })); return }
+            }
         }
         f.sessions[s].asked.push(id)
         to_page(mut f, t, FRAME_CDP, s, body)
