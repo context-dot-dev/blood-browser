@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { plan, stamp } from './version.mjs';
 import { publishAll } from './npm/publish.mjs';
 
@@ -103,5 +104,23 @@ test('the npm entry point rejects forks, PRs and other refs before reading tarba
     });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /requires the main branch GitHub Actions OIDC job/);
+  }
+});
+
+test('pack.mjs rejects empty, truncated and unreadable programs with its own message', t => {
+  sandbox(t);
+  const pack = fileURLToPath(new URL('./npm/pack.mjs', import.meta.url));
+  for (const [system, bytes, message] of [
+    ['linux-x64', Buffer.alloc(0), /is not a 64-bit ELF program for linux-x64/],
+    ['linux-x64', Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2]), /is not a 64-bit ELF program for linux-x64/],
+    ['darwin-arm64', Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), /is not an arm64 Mach-O program/],
+    ['linux-x64', Buffer.from([0x1f, 0x8b, 0x08, 0x00]), /is not a readable gzip file/],
+  ]) {
+    writeFileSync('program', bytes);
+    const result = spawnSync(process.execPath, [pack, '--out', 'out', '--allow-missing', '--no-dry-run', '--' + system, 'program'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, message);
+    assert.match(result.stderr, /^pack\.mjs: /);
+    assert.doesNotMatch(result.stderr, /RangeError|ERR_BUFFER|ERR_OUT_OF_RANGE|pack\.mjs:\d+/);
   }
 });
