@@ -55,6 +55,16 @@ and JSON-LD, and `extract` with a [selector schema](extract.md) for precise
 fields. A clipped result starts with `nextOffset`; repeat with that byte
 offset and the same inputs. Reads are live, not a frozen snapshot.
 Repeating `evaluate` re-executes the expression, including its side effects.
+`userscripts` keeps Tampermonkey-style scripts in the browser. `add` takes
+the whole `source`, starting with a `// ==UserScript==` block with at
+least one `@match` or `@include`. The script runs at once on matching open
+pages and on every matching page loaded later, at its `@run-at` (default
+`document-idle`). With `@grant none`, or no grant, it shares the page's
+world. Any other grant runs it in an isolated world with `GM_info`,
+`GM_addStyle` and `unsafeWindow` (that world's window); no other `GM_*`
+API, `@require` or `@resource` is provided. `remove` stops it on pages
+loaded later. `--userscript FILE` adds one to every browser for the life
+of the server. Once a secret is used, `add` is refused like `evaluate`.
 `search` navigates to DuckDuckGo by default. Choose a search URL prefix
 ending in the query assignment with `--search-url`. Queries go to that
 provider. The tests use a local search endpoint, not a live provider.

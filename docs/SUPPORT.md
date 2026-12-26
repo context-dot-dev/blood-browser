@@ -15,6 +15,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **Agent.** Use explicit commands or ask a local model to read a page through llama.cpp or Ollama.
 - **Saved scripts.** Run JavaScript files with the page API without a model.
 - **MCP server.** Connect Claude Code, Codex or Cursor over standard I/O, or use Streamable HTTP.
+- **Userscripts.** Agents add and remove Tampermonkey-style scripts while they browse, or load them with `--userscript`.
 - **HTTP service.** Return several outputs from a single page load, with optional bearer authentication.
 
 ## Not yet

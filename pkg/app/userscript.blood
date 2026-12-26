@@ -1,0 +1,194 @@
+/// Tampermonkey-style userscripts for MCP browsers. Each one becomes a
+/// script for every new document, so the page process needs nothing new:
+/// the wrapper decides from the document's own address whether and when to run.
+namespace app
+
+priv const USERSCRIPT_LIMIT: u64 = 32
+priv const USERSCRIPT_BYTES: u64 = 524288
+/// Scripts that ask for any GM_* grant run apart from the page's own scripts.
+priv const USERSCRIPT_WORLD: str = "blood-userscripts"
+
+@derive(std.Json)
+priv struct Userscript {
+    id: str
+    name: str
+    run_at: str
+    /// Empty for the page's own world.
+    world: str
+    matches: Vec<str>
+    source: str
+}
+
+priv const USERSCRIPT_RUNTIME: str = r#"(cfg, body) => {
+  if (cfg.noframes && window.top !== window) return;
+  const seen = Symbol.for('blood-browser.userscripts');
+  if (!Object.hasOwn(window, seen)) Object.defineProperty(window, seen, { value: new Set() });
+  if (window[seen].has(cfg.id)) return;
+  const esc = (s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  const glob = (s) => new RegExp('^' + esc(s).replace(/\*/g, '.*') + '$', 'i');
+  const include = (s) => s.length > 2 && s[0] === '/' && s.endsWith('/') ? new RegExp(s.slice(1, -1), 'i') : glob(s);
+  const pattern = (p) => {
+    if (p === '<all_urls>') return /^(https?|file):/;
+    const m = /^(\*|https?|file):\/\/([^/]*)(\/.*)$/.exec(p);
+    if (!m) return /$^/;
+    const scheme = m[1] === '*' ? 'https?' : m[1];
+    const host = m[2] === '*' ? '[^/]*' : m[2].startsWith('*.') ? '(?:[^/]*\\.)?' + esc(m[2].slice(2)) : esc(m[2]);
+    const port = m[2].includes(':') ? '' : '(?::\\d+)?';
+    return new RegExp('^' + scheme + ':\\/\\/' + host + port + esc(m[3]).replace(/\*/g, '.*') + '$');
+  };
+  const url = location.href.split('#')[0];
+  const hit = (re) => re.test(url);
+  const wanted = cfg.match.map(pattern).some(hit) || cfg.include.map(include).some(hit);
+  if (!wanted || cfg.exclude.map(include).some(hit) || cfg.excludeMatch.map(pattern).some(hit)) return;
+  window[seen].add(cfg.id);
+  const GM_info = Object.freeze({
+    scriptHandler: 'Blood Browser',
+    script: Object.freeze({ name: cfg.name, version: cfg.version, matches: cfg.match, includes: cfg.include, excludes: cfg.exclude, runAt: cfg.runAt }),
+  });
+  const GM_addStyle = (css) => {
+    const style = document.createElement('style');
+    style.textContent = css;
+    const add = () => (document.head || document.documentElement).appendChild(style);
+    if (document.documentElement) add(); else document.addEventListener('DOMContentLoaded', add, { once: true });
+    return style;
+  };
+  const run = () => {
+    try { body.call(window, GM_info, GM_addStyle, window); }
+    catch (e) { console.error('Userscript ' + cfg.name + ' failed:', e); }
+  };
+  const later = cfg.runAt === 'document-idle' ? () => setTimeout(run) : run;
+  if (cfg.runAt === 'document-start') run();
+  else if (document.readyState !== 'loading') later();
+  else document.addEventListener('DOMContentLoaded', later, { once: true });
+}"#
+
+/// Reads the ==UserScript== block. The second value is why it was refused, or empty.
+priv fn read_userscript(text: str, id: str) -> (Userscript, str) {
+    let refused = Userscript { id: base.own(id), name: "", run_at: "", world: "", matches: [], source: "" }
+    if text.len() > USERSCRIPT_BYTES { return (refused, "Userscripts are limited to 512 KiB.") }
+    let name = ""
+    let version = ""
+    let run_at = "document-idle"
+    let noframes = false
+    let grants: Vec<str> = []
+    let matches: Vec<str> = []
+    let includes: Vec<str> = []
+    let excludes: Vec<str> = []
+    let exclude_matches: Vec<str> = []
+    let inside = false
+    let closed = for raw in text.lines() {
+        let line = raw.trim()
+        if !inside {
+            if line.starts_with("//") && line[2..].trim() == "==UserScript==" { inside = true }
+            continue
+        }
+        if !line.starts_with("//") { continue }
+        let entry = line[2..].trim()
+        if entry == "==/UserScript==" { break true }
+        if !entry.starts_with("@") { continue }
+        let cut = entry.find(" ") ?? entry.find("\t") ?? entry.len()
+        let key = entry[1..cut]
+        let value = base.own(entry[cut..].trim())
+        match key {
+            "name" => if name == "" { name = value }
+            "version" => version = value
+            "match" => matches.push(value)
+            "include" => includes.push(value)
+            "exclude" => excludes.push(value)
+            "exclude-match" => exclude_matches.push(value)
+            "run-at" => run_at = value
+            "grant" => grants.push(value)
+            "noframes" => noframes = true
+            _ => {}
+        }
+    } else { false }
+    if !closed { return (refused, "Start the source with a // ==UserScript== ... // ==/UserScript== block.") }
+    if matches.is_empty() && includes.is_empty() { return (refused, "Add a // @match line, such as // @match https://example.com/*.") }
+    if run_at == "document-body" { run_at = "document-end" }
+    if !(run_at is "document-start" | "document-end" | "document-idle") { return (refused, "Use @run-at document-start, document-end or document-idle.") }
+    if name == "" { name = base.own(id) }
+    let world = if grants.any({ g => g != "none" }) { USERSCRIPT_WORLD } else { "" }
+    let cfg = "{\"id\":${q(id)},\"name\":${q(name)},\"version\":${q(version)},\"runAt\":${q(run_at)},\"noframes\":$noframes,\"match\":${std.json.encode<Vec<str>>(matches)},\"include\":${std.json.encode<Vec<str>>(includes)},\"exclude\":${std.json.encode<Vec<str>>(excludes)},\"excludeMatch\":${std.json.encode<Vec<str>>(exclude_matches)}}"
+    let source = "($USERSCRIPT_RUNTIME)($cfg, function (GM_info, GM_addStyle, unsafeWindow) {\n$text\n});\n//# sourceURL=userscript:${tool_query(name)}\n"
+    for x in includes { matches.push(x.clone()) }
+    (Userscript { id: base.own(id), name, run_at, world: base.own(world), matches, source }, "")
+}
+
+priv fn userscript_line(u: Userscript) -> str {
+    let place = if u.world == "" { "page world" } else { "isolated world" }
+    "${u.id} ${u.name} (${u.run_at}, $place): ${std.text.join(u.matches, " ")}"
+}
+
+/// Tell one page every userscript that applies to its browser.
+priv fn userscript_config(mut f: Front, t: u64, always: bool) needs { std.sys.Poll, Sys } {
+    if !f.targets[t].live || f.targets[t].addon != "" || f.targets[t].inspected != "" { return }
+    let list: Vec<str> = []
+    for u in f.cfg.tool_policy.userscripts { list.push(std.json.encode<Userscript>(u)) }
+    if find_context(f, f.targets[t].ctx) is .Some(c) {
+        for u in f.contexts[c].userscripts { list.push(std.json.encode<Userscript>(u)) }
+    }
+    if list.is_empty() && !always { return }
+    control(mut f, t, "{\"op\":\"userscripts\",\"scripts\":[${std.text.join(list, ",")}]}")
+}
+
+priv fn userscript_tool(mut f: Front, c: u64, action: str, args: std.json.Value, masked: bool) -> ToolResult needs { std.sys.Random, std.sys.Poll, Sys } {
+    if action == "add" {
+        if masked { return tool_bad("Userscripts are disabled in a browser that used a secret. Start a clean session.") }
+        if !j_has(args, "source") { return tool_bad("Missing required argument: source.") }
+        if f.contexts[c].userscripts.len() >= USERSCRIPT_LIMIT { return tool_bad("At most 32 userscripts per browser. Remove one first.") }
+        let (u, why) = read_userscript(j_str(args, "source"), "u${lower_ascii(hex_id()[..8])}")
+        if why != "" { return tool_bad(why) }
+        let line = userscript_line(u)
+        f.contexts[c].userscripts.push(move u)
+        userscript_send(mut f, c)
+        return ToolResult { text: "Installed $line\nIt runs on matching open pages now and on every matching page this browser loads." }
+    }
+    if action == "remove" {
+        let id = j_str(args, "id")
+        let before = f.contexts[c].userscripts.len()
+        f.contexts[c].userscripts.retain { u => u.id != id }
+        if f.contexts[c].userscripts.len() == before {
+            let fixed = if f.cfg.tool_policy.userscripts.any({ u => u.id == id }) { " Scripts from --userscript can't be removed." } else { "" }
+            return tool_bad("No such userscript.$fixed Call userscripts with action list.")
+        }
+        userscript_send(mut f, c)
+        return ToolResult { text: "Removed $id. It won't run on pages loaded from now on; open pages keep what it changed." }
+    }
+    let text = ""
+    for u in f.cfg.tool_policy.userscripts { text.push("${userscript_line(u)} [--userscript]\n") }
+    for u in f.contexts[c].userscripts { text.push("${userscript_line(u)}\n") }
+    if text == "" { text = "No userscripts. Add one with action add and a source starting with // ==UserScript==." }
+    ToolResult { text: tool_slice(text, args) }
+}
+
+priv fn userscript_send(mut f: Front, c: u64) needs { std.sys.Poll, Sys } {
+    let ctx = f.contexts[c].id.clone()
+    for t in 0..f.targets.len() {
+        if f.targets[t].ctx == ctx { userscript_config(mut f, t, true) }
+    }
+}
+
+/// Page side: keep the list for every new document, and run new arrivals
+/// in what is already open. The wrapper skips a world that ran it already.
+priv fn apply_userscripts(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    let next = std.json.decode<Vec<Userscript>>(j_at(v, "scripts").encode()) ?? []
+    let fresh: Vec<Userscript> = []
+    for u in next { if !c.userscripts.any({ o => o.id == u.id }) { fresh.push(u.clone()) } }
+    c.userscripts = move next
+    sync_preload(c, mut p)
+    if fresh.is_empty() || p.host.tools.scripts_off { return }
+    for i in 0..c.frames.len() {
+        if !c.frames[i].live || c.frames[i].worker != 0 || !c.frames[i].seen.commit { continue }
+        let doc = c.frames[i].doc
+        for u in fresh {
+            let heap = if u.world == "" { p.open_heap(doc) } else { p.open_world(doc, u.world) }
+            let .Some(h) = heap else { continue }
+            p.runtimes[h.ix].set_deadline(web.deadline_in(3000))
+            let _ = p.runtimes[h.ix].eval_script(u.source, "") catch {
+                js.Throw { v: thrown } => { web.tools_exception(mut p.runtimes[h.ix], thrown, false); js.UNDEFINED }
+            }
+            p.close_heap(h)
+        }
+    }
+    p.host.enter(p.top)
+}
