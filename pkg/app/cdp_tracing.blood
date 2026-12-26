@@ -8,7 +8,8 @@ priv struct Trace {
     on: bool = false
     session: u32 = 0
     stream: bool = false
-    pictures: bool = false
+    categories: Vec<str> = []
+    config: str = ""
     /// Event objects, comma-separated.
     events: std.bytes.Bytes
     from: u64 = 0
@@ -16,14 +17,65 @@ priv struct Trace {
     before: Map<str, u64>
 }
 
-priv const TRACE_CATEGORIES: [str; 5] = ["devtools.timeline", "blink.user_timing", "loading", "v8.console", "disabled-by-default-devtools.screenshot"]
+priv const TRACE_CATEGORIES: [str; 6] = ["devtools.timeline", "blink.user_timing", "loading", "v8.console", "disabled-by-default-devtools.screenshot", "toplevel"]
 /// A trace that nobody stops must not fill memory.
 priv const TRACE_LIMIT: u64 = 268_435_456
 
-priv fn trace_event(mut t: Trace, name: str, cat: str, phase: str, args: str) {
-    if t.events.len() > TRACE_LIMIT { return }
+/// Compile the category filter once. Traces can receive many events and only
+/// a few categories are implemented. Keep the requested patterns (including
+/// unmatched ones) in trace-config, not as invented events.
+priv struct TraceFilter {
+    included: Vec<str> = []
+    excluded: Vec<str> = []
+}
+
+priv fn trace_filter(v: std.json.Value) -> TraceFilter fails { CdpError } {
+    let filter = TraceFilter {}
+    if j_has(v, "categories") && j_has(v, "traceConfig") { fail cdp_params("Specify either categories or traceConfig") }
+    let legacy = j_str(v, "categories")
+    if legacy.len() > 65536 { fail cdp_params("Category list too long") }
+    for raw in legacy.split(",") {
+        let pattern = raw.trim()
+        if pattern.starts_with("-") { filter.excluded.push(base.own(pattern[1..])) }
+        else if pattern != "" { filter.included.push(base.own(pattern)) }
+    }
+    let config = j_at(v, "traceConfig")
+    if !config.is_null() && !config.is_object() { fail cdp_params("Expected traceConfig object") }
+    for key in ["includedCategories", "excludedCategories"] {
+        if !j_has(config, key) { continue }
+        let list = j_at(config, key)
+        if !list.is_array() || list.len() > 4096 { fail cdp_params("Invalid $key") }
+        for i in 0..list.len() {
+            let item = list.at_view(i) ?? fail cdp_params("Invalid $key")
+            let pattern = item.as_str() ?? fail cdp_params("Invalid $key")
+            if pattern.len() > 1024 { fail cdp_params("Category pattern too long") }
+            if key == "includedCategories" { filter.included.push(base.own(pattern)) }
+            else { filter.excluded.push(base.own(pattern)) }
+        }
+    }
+    filter
+}
+
+priv fn trace_enabled(filter: TraceFilter, cat: str) -> bool {
+    // A named inclusion overrides -*. A specific exclusion overrides *.
+    if filter.included.contains(cat) { return true }
+    if filter.excluded.contains(cat) { return false }
+    // Wildcard recording alone must never turn on screenshots.
+    if cat.starts_with("disabled-by-default-") {
+        return filter.included.any({ p => p.starts_with("disabled-by-default-") && glob(p, cat) })
+    }
+    if filter.included.any({ p => p != "*" && glob(p, cat) }) { return true }
+    if filter.excluded.any({ p => glob(p, cat) }) { return false }
+    return filter.included.contains("*") || !filter.included.any({ p => !p.starts_with("disabled-by-default-") })
+}
+
+priv fn trace_event(mut t: Trace, name: str, cat: str, phase: str, args: str, start: u64 = 0) {
+    if !t.categories.contains(cat) || t.events.len() > TRACE_LIMIT { return }
     if t.events.len() > 0 { t.events.push_str(",\n") }
-    t.events.push_str("{\"name\":\"$name\",\"cat\":\"$cat\",\"ph\":\"$phase\",\"ts\":${std.perf.now_ns() / 1000},\"pid\":1,\"tid\":1,")
+    let now = std.perf.now_ns()
+    let stamp = if phase == "X" { start } else { now }
+    t.events.push_str("{\"name\":\"$name\",\"cat\":\"$cat\",\"ph\":\"$phase\",\"ts\":${stamp / 1000},\"pid\":1,\"tid\":1,")
+    if phase == "X" { t.events.push_str("\"dur\":${(now - start) / 1000},") }
     if phase == "I" { t.events.push_str("\"s\":\"t\",") }
     if phase == "O" { t.events.push_str("\"id\":\"0x1\",") }
     t.events.push_str("\"args\":$args}")
@@ -44,7 +96,7 @@ priv fn trace_note(mut t: Trace, method: str, params: str) {
 }
 
 priv fn trace_picture(mut c: Cdp, mut p: web.Page) needs { std.tasks.Tasks } {
-    if !c.trace.on || !c.trace.pictures { return }
+    if !c.trace.on || !c.trace.categories.contains(TRACE_CATEGORIES[4]) { return }
     let v = std.json.object()
     v.push("format", .Str("jpeg"))
     v.push("quality", std.json.Value.from_i64(50))
@@ -69,11 +121,12 @@ priv fn tracing_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, 
         }
         "Tracing.start" => {
             if c.trace.on { fail cdp_fail("Tracing has already been started (possibly in another tab).") }
-            let wanted = j_str(v, "categories")
-            let list = j_at(j_at(v, "traceConfig"), "includedCategories")
-            for i in 0..list.len() { if list.at_view(i) is .Some(x) { wanted.push(",${x.as_str() ?? ""}") } }
+            let filter = trace_filter(v)?
+            let categories: Vec<str> = []
+            for cat in TRACE_CATEGORIES { if trace_enabled(filter, cat) { categories.push(cat.clone()) } }
+            let config = "{\"included_categories\":${std.json.encode<Vec<str>>(filter.included)},\"excluded_categories\":${std.json.encode<Vec<str>>(filter.excluded)}}"
             c.trace = Trace {
-                on: true, session, stream: j_str(v, "transferMode") == "ReturnAsStream", pictures: wanted.contains("devtools.screenshot")
+                on: true, session, stream: j_str(v, "transferMode") == "ReturnAsStream", categories, config
                 events: std.bytes.Bytes.new(), from: std.perf.now_ns(), before: work_done(p)
             }
             trace_event(mut c.trace, "TracingStartedInBrowser", "devtools.timeline", "I", "{\"data\":{\"frames\":[{\"frame\":\"${c.frames[0].id}\",\"url\":${q(c.frames[0].url)},\"name\":\"\",\"processId\":1}]}}")
@@ -94,7 +147,7 @@ priv fn tracing_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, 
             if c.trace.stream {
                 c.next_stream += 1
                 let name = "${c.next_stream}"
-                c.streams.insert(name.clone(), std.bytes.of_str("{\"traceEvents\":[$body],\"metadata\":{\"product\":\"blood-browser $VERSION\"}}"))
+                c.streams.insert(name.clone(), std.bytes.of_str("{\"traceEvents\":[$body],\"metadata\":{\"product\":\"blood-browser $VERSION\",\"trace-config\":${q(c.trace.config)}}}"))
                 c.emit_to(to, "Tracing.tracingComplete", "{\"dataLossOccurred\":false,\"stream\":\"$name\",\"traceFormat\":\"json\",\"streamCompression\":\"none\"}")
             } else {
                 c.emit_to(to, "Tracing.dataCollected", "{\"value\":[$body]}")

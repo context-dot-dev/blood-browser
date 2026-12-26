@@ -209,6 +209,39 @@ t('geolocation', async ({ browser, base, eq }) => { const c = await browser.newC
 t('beforeunload dialog', async ({ page, base, eq }) => { await page.goto(base + '/button'); await page.evaluate(() => { window.addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'x'; }); }); await page.click('#b'); const [d] = await Promise.all([page.waitForEvent('dialog'), page.close({ runBeforeUnload: true })]); eq(d.type(), 'beforeunload'); await d.accept(); });
 t('coverage', async ({ page, base, ok, eq }) => { await page.coverage.startJSCoverage(); await page.coverage.startCSSCoverage(); await page.goto(base + '/cover'); const [j, c] = [await page.coverage.stopJSCoverage(), await page.coverage.stopCSSCoverage()]; const f = j.find(x => x.url.endsWith('/cover.js')).functions; eq(f.map(x => [x.functionName, x.ranges[0].count]), [['', 1], ['ran', 1], ['idle', 0]]); ok(c[0].ranges.length >= 1); });
 t('browser.startTracing', async ({ browser, page, base, ok }) => { await browser.startTracing(page, { screenshots: true }); await page.goto(base + '/assets'); const t = JSON.parse((await browser.stopTracing()).toString()); ok(t.traceEvents.some(e => e.name === 'ResourceSendRequest')); });
+t('trace category toplevel reports timed tasks', async ({ browser, page, ok }) => {
+  await browser.startTracing(page, { categories: ['-*', 'toplevel'] });
+  await page.evaluate(() => document.title = 'work');
+  const { traceEvents } = JSON.parse((await browser.stopTracing()).toString());
+  ok(traceEvents.some(e => e.cat === 'toplevel' && e.ph === 'X' && Number.isFinite(e.ts) && e.dur >= 0));
+});
+t('trace category filter in traceConfig', async ({ context, page, base, ok }) => {
+  const session = await context.newCDPSession(page);
+  const events = [];
+  session.on('Tracing.dataCollected', ({ value }) => events.push(...value));
+  await session.send('Tracing.start', {
+    traceConfig: { includedCategories: ['devtools.*'], excludedCategories: ['*'] },
+  });
+  await page.goto(base + '/assets');
+  const complete = new Promise(resolve => session.once('Tracing.tracingComplete', resolve));
+  await session.send('Tracing.end');
+  await complete;
+  const seen = new Set(events.map(e => e.cat));
+  ok(seen.has('devtools.timeline'), [...seen].join());
+  ok(!seen.has('blink.user_timing'));
+  ok(!seen.has('disabled-by-default-devtools.screenshot'));
+});
+t('trace category selection', async ({ browser, page, base, ok }) => {
+  for (const category of ['blink.user_timing', 'devtools.timeline']) {
+    await browser.startTracing(page, { categories: ['-*', category] });
+    await page.goto(base + '/assets');
+    const { traceEvents } = JSON.parse((await browser.stopTracing()).toString());
+    const seen = new Set(traceEvents.map(e => e.cat));
+    ok(seen.has(category), [...seen].join());
+    ok(!seen.has(category === 'blink.user_timing' ? 'devtools.timeline' : 'blink.user_timing'));
+    ok(!seen.has('disabled-by-default-devtools.screenshot'));
+  }
+});
 t('context tracing with snapshots', async ({ context, page, base, ok }) => { await context.tracing.start({ screenshots: true, snapshots: true }); await page.goto(base + '/button'); await page.click('#b'); await context.tracing.stop({ path: '/tmp/cdp-trace.zip' }); ok(fs.statSync('/tmp/cdp-trace.zip').size > 1000); });
 t('clock control', async ({ page, base, eq }) => { await page.clock.install({ time: new Date('2024-02-02T08:00:00Z') }); await page.goto(base + '/'); eq(await page.evaluate(() => new Date().getFullYear()), 2024); await page.evaluate(() => { window.n = 0; setInterval(() => window.n++, 1000); }); await page.clock.runFor(3500); eq(await page.evaluate(() => window.n), 3); });
 t('clipboard', async ({ browser, base, eq }) => { const c = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] }); const p = await c.newPage(); await p.goto(base + '/'); await p.evaluate(() => navigator.clipboard.writeText('copied')); eq(await p.evaluate(() => navigator.clipboard.readText()), 'copied'); await c.close(); });

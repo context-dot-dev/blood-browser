@@ -104,6 +104,11 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
 - **Workers** are targets: dedicated ones attach under the page's session or the worker's that made them, shared ones under the browser's. They accept `Runtime`, `Network`, `Fetch` and `Log`.
 - `HeapProfiler.collectGarbage` collects the live frame heaps. `takeHeapSnapshot` writes objects and the properties between them, without closures' variables, strings or retained sizes. Any unknown method answers `-32601`, as in Chrome.
 - **The accessibility tree** has Chrome's nodes, properties and ignored parts (`node tests/cdp/axtree.mjs PATH`). It leaves out the insides of media elements and of date and colour inputs.
+- **Tracing** filters the categories reported by `Tracing.getCategories` with
+  `categories` or `traceConfig.includedCategories` and `excludedCategories`.
+  Screenshots require an explicit disabled-by-default category. Streamed JSON
+  records the requested filters in `metadata["trace-config"]`, including
+  patterns that matched no supported category.
 - **Coverage** of scripts is by function: a function that ran counts whole, and counts are 0 or 1. Coverage of styles is by rule, with the conditions around used ones.
 - **A page that crashes** stays a target until somebody closes it. Its commands fail with `Target crashed`. It can't be navigated back to life.
 - **Files, frames and policies**: every `file:` address is an origin of its own for style sheets. Natives given a node of another frame run in that frame, but a node can't be moved from one frame's document to another's: that throws. The Content Security Policy is enforced ([how](../pkg/engine/web/csp.blood)) unless `Page.setBypassCSP` is on; reports aren't sent, and Trusted Types and `upgrade-insecure-requests` do nothing.
