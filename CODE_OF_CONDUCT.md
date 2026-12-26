@@ -59,9 +59,11 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the maintainers through GitHub's private vulnerability reporting for
-this repository: use the **Security** tab and choose **Report a vulnerability**.
-All complaints will be reviewed and investigated promptly and fairly.
+reported using GitHub's **Report content** option and selecting **Report to
+repository admins**, where that option is available. For incidents involving
+GitHub or where that option is unavailable, use GitHub's [Report abuse][report
+abuse] process. Do not use the repository's security-vulnerability reporting
+path for Code of Conduct reports.
 
 All community leaders are obligated to respect the privacy and security of the
 reporter of any incident.
@@ -117,9 +119,14 @@ community.
 This Code of Conduct is adapted from the [Contributor Covenant][homepage],
 version 2.1, available at
 <https://www.contributor-covenant.org/version/2/1/code_of_conduct.html>.
+For answers to common questions about this code of conduct, see the
+[Contributor Covenant FAQ][FAQ]. Translations are available at
+<https://www.contributor-covenant.org/translations>.
 
 Community Impact Guidelines were inspired by
 [Mozilla's code of conduct enforcement ladder][Mozilla CoC].
 
 [homepage]: https://www.contributor-covenant.org
+[FAQ]: https://www.contributor-covenant.org/faq
+[report abuse]: https://docs.github.com/en/site-policy/acceptable-use-policies/github-community-guidelines#reporting-violations-of-githubs-community-guidelines
 [Mozilla CoC]: https://github.com/mozilla/diversity
