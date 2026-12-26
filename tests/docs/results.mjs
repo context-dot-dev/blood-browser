@@ -10,6 +10,7 @@ const read = f=>fs.readFileSync(new URL('../../'+f,import.meta.url),'utf8');
 const log = read('docs/CONFORMANCE.md');
 const original = conformance(log);
 assert.equal(original.suites.length,4);
+assert.throws(()=>conformance(log.replace('Blood Browser pinned at','Blood Browser at')),/missing pin/);
 assert.throws(()=>conformance(log.replaceAll('| Suite | Passed / run','| Other | Passed / run')),/missing table/);
 assert.throws(()=>conformance(log.replaceAll('| WPT reftests |','| Reftests |')),/missing suite/);
 const wrongRate = log.replace(/(\| WPT reftests \| [\d, /]+\| )([\d.]+)%/,(_,row,rate)=>row+(Number(rate)+1)+'%');

@@ -62,7 +62,7 @@ export function conformance(log) {
     return match[1].slice(0,8);
   };
   return {
-    jsPin:pin('test262'), wptPin:pin('web-platform-tests'),
+    bloodPin:pin('Blood Browser'), jsPin:pin('test262'), wptPin:pin('web-platform-tests'),
     suites:Object.entries(names).map(([key,name])=>{ assert(found.has(key),'missing suite: '+key); return [name,found.get(key)]; })
   };
 }
@@ -89,15 +89,15 @@ export function results({make,table:rows,code}) {
   const log = read('docs/CONFORMANCE.md');
   const c = conformance(log);
   make('about/conformance','Conformance results','Check how Blood Browser does on public test suites.',[
-    'All numbers come from one complete run of version 0.1.1. Don’t combine pass rates across suites.','',
+    'These results are for Blood Browser revision '+code(c.bloodPin)+'. Don’t combine pass rates across suites.','',
     '## Language and web platform','',
     ...rows(['Test','Passed / run'],c.suites),'',
     'Test262 '+code(c.jsPin)+' counts strict and non-strict variants separately. The web platform run uses WPT '+code(c.wptPin)+'.',
     'A harness file passes only if every subtest passes. A reference test compares two renders by the same browser, not a screenshot against Chrome.','',
     '## Browser control','',
-    'The clients’ own test suites, each run once in full. Only tests that passed in Chrome enter the denominator.','',
+    'Each row counts tests that both browsers passed out of those that passed in Chrome for Testing.','',
     ...rows(['Suite','Both passed / Chrome passed'],control(log)),'',
-    'See '+link('docs/CONFORMANCE.md','docs/CONFORMANCE.md')+' for exclusions and reproduction commands.'
+    'See the '+link('client pass masks','tests/suites/history/'+c.bloodPin+'.json')+' and '+link('docs/CONFORMANCE.md','docs/CONFORMANCE.md')+' for exclusions and reproduction commands.'
   ]);
 
   benchmarks({make,table:rows,code});
