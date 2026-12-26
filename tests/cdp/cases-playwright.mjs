@@ -75,6 +75,26 @@ t('dispatchEvent', async ({ page, base, eq }) => { await page.goto(base + '/butt
 t('screenshot', async ({ page, base, eq }) => { await page.setViewportSize({ width: 400, height: 250 }); await page.goto(base + '/boxes'); eq(size(await page.screenshot()), [400, 250]); });
 t('full page and element screenshots', async ({ page, base, eq, ok }) => { await page.goto(base + '/tall'); const [, h] = size(await page.screenshot({ fullPage: true })); ok(h > 3000 && h < 3100, h); await page.goto(base + '/boxes'); eq(size(await page.locator('#box').screenshot()), [100, 50]); });
 t('clip and JPEG screenshots', async ({ page, base, eq }) => { await page.goto(base + '/boxes'); eq(size(await page.screenshot({ clip: { x: 0, y: 0, width: 50, height: 20 } })), [50, 20]); eq((await page.screenshot({ type: 'jpeg' })).subarray(0, 2).toString('hex'), 'ffd8'); });
+t('screencast updates do not consume child resize events', async ({ context, page, eq }) => {
+  await page.setContent('<iframe style="width:200px;height:80px"></iframe>');
+  const child = page.frames()[1];
+  await child.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const session = await context.newCDPSession(page);
+  // Queue the edit and start together: the very first cast can be due
+  // before the next rendering opportunity.
+  for (const width of [250, 280, 310]) {
+    const expression = `window.resized = new Promise(resolve => {
+      frames[0].addEventListener('resize', () => resolve(frames[0].innerWidth), { once: true });
+      document.querySelector('iframe').style.width = '${width}px';
+    }); void 0`;
+    await Promise.all([
+      session.send('Runtime.evaluate', { expression }),
+      session.send('Page.startScreencast', { format: 'png', maxWidth: 240 }),
+    ]);
+    try { eq(await page.evaluate(() => window.resized), width); }
+    finally { await session.send('Page.stopScreencast'); }
+  }
+});
 t('screencast updates layout without a screenshot or geometry read', async ({ context, page }) => {
   const { decode } = await import('../lab/png.mjs');
   await page.setViewportSize({ width: 240, height: 160 });
