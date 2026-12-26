@@ -3,9 +3,13 @@
 // Each case runs the launcher in a fresh Node with process.platform and process.arch replaced.
 'use strict';
 const { spawnSync } = require('node:child_process');
-const launcher = require('node:path').resolve(process.argv[2]);
+const path = require('node:path');
+const launcher = path.resolve(process.argv[2]);
+const packages = require(path.join(path.dirname(launcher), 'package.json')).optionalDependencies;
 const cases = [
-  ['win32', 'x64', /^blood-browser: there is no Windows program yet\. Use WSL .* or Docker: docker run/],
+  ['win32', 'x64', packages['@context-dot-dev/blood-browser-win32-x64']
+    ? /^blood-browser: the package @context-dot-dev\/blood-browser-win32-x64 is missing\./
+    : /^blood-browser: there is no Windows program yet\. Use WSL .* or Docker: docker run/],
   ['win32', 'arm64', /^blood-browser: there is no Windows program yet\./],
   ['darwin', 'x64', /^blood-browser: the Mac program needs Apple silicon\. On an Intel Mac use Docker/],
   ['freebsd', 'x64', /^blood-browser: there is no program for freebsd on x64\./],
