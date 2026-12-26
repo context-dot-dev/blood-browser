@@ -312,7 +312,10 @@ fixed("LIKELY",Object.entries(likely).filter(([k])=>k.startsWith("und")||k.split
 fixed("SPECIAL",Object.entries(languageAlias).filter(([s])=>s.includes("-")).map(([s,v])=>s+":"+v._replacement))
 const subs=require("cldr-core/supplemental/aliases.json").supplemental.metadata.alias.subdivisionAlias
 fixed("SUB",Object.entries(subs).map(([k,v])=>k+":"+v._replacement.split(" ")[0].toLowerCase()))
-const tzNames=new Set,unicode=new Map()
+// Keep the identifier spelling separate from the key into the history tables.
+// ICU also preserves these four names but omits them from supportedValuesOf.
+const tzNames=new Set(["est5edt:EST5EDT,America/New_York","cst6cdt:CST6CDT,America/Chicago",
+  "mst7mdt:MST7MDT,America/Denver","pst8pdt:PST8PDT,America/Los_Angeles"]),unicode=new Map()
 for(const file of ["calendar","collation","timezone","measure","variant","number"]) {
   const input=require("cldr-bcp47/bcp47/"+file+".json").keyword.u
   for (const [key,terms] of Object.entries(input)){
@@ -324,7 +327,7 @@ for(const file of ["calendar","collation","timezone","measure","variant","number
           try{
             const primary=dt("en",{timeZone:alias}).resolvedOptions().timeZone
             if(alias!==primary&&(primary==="UTC"||zones.includes(primary)))
-              tzNames.add(alias.toLowerCase()+":"+primary)
+              tzNames.add(alias.toLowerCase()+":"+alias+","+primary)
           }catch{}
         }
         if(/^[a-zA-Z0-9-]{3,}$/.test(alias))unicode.set(key+"-"+alias.toLowerCase(),d._preferred||name)
