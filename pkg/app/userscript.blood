@@ -1,0 +1,699 @@
+/// Tampermonkey-style userscripts. Each one becomes a script for every new
+/// document: the wrapper decides from the document's own address whether and
+/// when to run. Scripts with a GM_* grant run in an isolated world, where one
+/// binding reaches the page controller for stored values and requests.
+namespace app
+
+priv const USERSCRIPT_LIMIT: u64 = 32
+priv const USERSCRIPT_BYTES: u64 = 524288
+/// All that one script's @require and @resource lines may fetch.
+priv const USERSCRIPT_FETCHED: u64 = 4194304
+priv const USERSCRIPT_VALUES: u64 = 1048576
+priv const USERSCRIPT_REQUESTS: u64 = 16
+priv const USERSCRIPT_RESPONSE: u64 = 8388608
+priv const USERSCRIPT_WORLD: str = "blood-userscripts"
+priv const USERSCRIPT_BINDING: str = "__bloodUserscripts"
+
+@derive(std.Json)
+priv struct Userscript {
+    id: str
+    name: str
+    run_at: str
+    /// Empty for the page's own world.
+    world: str
+    matches: Vec<str>
+    connects: Vec<str> = []
+    required: Vec<str> = []
+    /// `name url` for each @resource.
+    resources: Vec<str> = []
+    /// The runtime's settings as a JSON object and the author's text, until
+    /// what @require and @resource name has been fetched.
+    cfg: str = ""
+    text: str = ""
+    source: str = ""
+}
+
+priv struct UserscriptFile { bytes: Vec<u8>, mime: str }
+
+/// A request a userscript made, or a file its installation needs.
+priv struct UserscriptRequest {
+    raw: u64
+    doc: u32 = 0
+    /// The page's request number, or the index of the file for an installation.
+    n: u64
+    install: bool = false
+    binary: bool = false
+    status: u16 = 0
+    status_text: str = ""
+    url: str = ""
+    headers: str = ""
+    mime: str = ""
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct UserscriptInstall {
+    script: Userscript
+    files: Vec<Option<UserscriptFile>>
+    failed: str = ""
+}
+
+priv const USERSCRIPT_RUNTIME: str = r#"(cfg, body) => {
+  if (cfg.noframes && window.top !== window) return;
+  const seen = Symbol.for('blood-browser.userscripts');
+  if (!Object.hasOwn(window, seen)) Object.defineProperty(window, seen, { value: new Set() });
+  if (window[seen].has(cfg.id)) return;
+  const esc = (s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  const glob = (s) => new RegExp('^' + esc(s).replace(/\*/g, '.*') + '$', 'i');
+  const include = (s) => s.length > 2 && s[0] === '/' && s.endsWith('/') ? new RegExp(s.slice(1, -1), 'i') : glob(s);
+  const pattern = (p) => {
+    if (p === '<all_urls>') return /^(https?|file):/;
+    const m = /^(\*|https?|file):\/\/([^/]*)(\/.*)$/.exec(p);
+    if (!m) return /$^/;
+    const scheme = m[1] === '*' ? 'https?' : m[1];
+    const host = m[2] === '*' ? '[^/]*' : m[2].startsWith('*.') ? '(?:[^/]*\\.)?' + esc(m[2].slice(2)) : esc(m[2]);
+    const port = m[2].includes(':') ? '' : '(?::\\d+)?';
+    return new RegExp('^' + scheme + ':\\/\\/' + host + port + esc(m[3]).replace(/\*/g, '.*') + '$');
+  };
+  const url = location.href.split('#')[0];
+  const hit = (re) => re.test(url);
+  const wanted = cfg.match.map(pattern).some(hit) || cfg.include.map(include).some(hit);
+  if (!wanted || cfg.exclude.map(include).some(hit) || cfg.excludeMatch.map(pattern).some(hit)) return;
+  window[seen].add(cfg.id);
+  const send = cfg.isolated && typeof globalThis.__bloodUserscripts === 'function' ? globalThis.__bloodUserscripts : null;
+  const GM_info = Object.freeze({
+    scriptHandler: 'Blood Browser',
+    script: Object.freeze({ name: cfg.name, version: cfg.version, matches: cfg.match, includes: cfg.include, excludes: cfg.exclude, runAt: cfg.runAt }),
+  });
+  const GM_addStyle = (css) => {
+    const style = document.createElement('style');
+    style.textContent = css;
+    const add = () => (document.head || document.documentElement).appendChild(style);
+    if (document.documentElement) add(); else document.addEventListener('DOMContentLoaded', add, { once: true });
+    return style;
+  };
+  const copy = (v) => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+  const values = Object.assign(Object.create(null), (globalThis[Symbol.for('blood-browser.userscript-values')] || {})[cfg.id]);
+  const save = () => { if (send) send(JSON.stringify({ op: 'values', id: cfg.id, values: JSON.stringify(values) })); };
+  const GM_setValue = (key, value) => { values[String(key)] = copy(value); save(); };
+  const GM_getValue = (key, fallback) => Object.hasOwn(values, String(key)) ? copy(values[String(key)]) : fallback;
+  const GM_deleteValue = (key) => { delete values[String(key)]; save(); };
+  const GM_listValues = () => Object.keys(values);
+  const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const resources = cfg.resources || {};
+  const GM_getResourceText = (name) => Object.hasOwn(resources, name) ? new TextDecoder().decode(bytes(resources[name].data)) : null;
+  const GM_getResourceURL = (name) => Object.hasOwn(resources, name) ? 'data:' + resources[name].type + ';base64,' + resources[name].data : null;
+  const replies = globalThis[Symbol.for('blood-browser.userscript-replies')] ||= new Map();
+  const counter = globalThis[Symbol.for('blood-browser.userscript-counter')] ||= { n: 0 };
+  const GM_xmlhttpRequest = (d) => {
+    const n = ++counter.n;
+    const type = d.responseType;
+    const done = (r) => {
+      replies.delete(n);
+      if (r.error) {
+        const e = { error: r.error, status: 0, statusText: '', finalUrl: String(d.url), readyState: 4, responseHeaders: '', responseText: '', context: d.context };
+        (r.timeout ? d.ontimeout || d.onerror : d.onerror)?.(e);
+        d.onloadend?.(e);
+        return;
+      }
+      let response = r.text;
+      if (type === 'json') { try { response = JSON.parse(r.text); } catch { response = undefined; } }
+      else if (type === 'arraybuffer') response = bytes(r.data).buffer;
+      else if (type === 'blob') response = new Blob([bytes(r.data)], { type: r.type });
+      const res = { status: r.status, statusText: r.statusText, finalUrl: r.finalUrl, responseHeaders: r.headers, responseText: r.text, response, readyState: 4, context: d.context };
+      d.onload?.(res);
+      d.onloadend?.(res);
+    };
+    if (!send) {
+      queueMicrotask(() => done({ error: 'GM_xmlhttpRequest needs a browser started with mcp, serve --mcp or serve --cdp, and a @grant other than none' }));
+      return { abort() {} };
+    }
+    replies.set(n, done);
+    send(JSON.stringify({
+      op: 'xhr', id: cfg.id, n, method: String(d.method || 'GET').toUpperCase(), url: new URL(d.url, location.href).href,
+      headers: d.headers || {}, data: d.data == null ? '' : String(d.data), anonymous: !!d.anonymous,
+      timeout: Number(d.timeout) || 0, binary: type === 'arraybuffer' || type === 'blob',
+    }));
+    return { abort() { if (replies.delete(n)) { send(JSON.stringify({ op: 'abort', n })); d.onabort?.({ context: d.context }); } } };
+  };
+  const later = (f) => (...a) => Promise.resolve().then(() => f(...a));
+  const GM = Object.freeze({
+    info: GM_info, addStyle: GM_addStyle, log: console.log.bind(console),
+    setValue: later(GM_setValue), getValue: later(GM_getValue), deleteValue: later(GM_deleteValue), listValues: later(GM_listValues),
+    getResourceText: later(GM_getResourceText), getResourceUrl: later(GM_getResourceURL),
+    xmlHttpRequest: (d) => new Promise((ok, no) => GM_xmlhttpRequest({
+      ...d,
+      onload: (r) => { d.onload?.(r); ok(r); },
+      onerror: (e) => { d.onerror?.(e); no(e); },
+      ontimeout: (e) => { d.ontimeout?.(e); no(e); },
+    })),
+  });
+  const granted = cfg.isolated
+    ? [GM, GM_info, GM_addStyle, GM_setValue, GM_getValue, GM_deleteValue, GM_listValues, GM_getResourceText, GM_getResourceURL, GM_xmlhttpRequest, GM.log]
+    : [undefined, GM_info, GM_addStyle];
+  const run = () => {
+    try { body.call(window, ...granted.concat(new Array(11 - granted.length)), window); }
+    catch (e) { console.error('Userscript ' + cfg.name + ' failed:', e); }
+  };
+  const ready = cfg.runAt === 'document-idle' ? () => setTimeout(run) : run;
+  if (cfg.runAt === 'document-start') run();
+  else if (document.readyState !== 'loading') ready();
+  else document.addEventListener('DOMContentLoaded', ready, { once: true });
+}"#
+
+priv const USERSCRIPT_PARAMS: str = "GM, GM_info, GM_addStyle, GM_setValue, GM_getValue, GM_deleteValue, GM_listValues, GM_getResourceText, GM_getResourceURL, GM_xmlhttpRequest, GM_log, unsafeWindow"
+
+priv fn userscript_url(text: str) -> bool {
+    let .Ok(u) = try std.url.parse(text) else { return false }
+    u.scheme is "http" | "https" && u.userinfo.is_empty()
+}
+
+/// Reads the ==UserScript== block. The second value is why it was refused,
+/// or empty. `source` stays empty while @require or @resource is unfetched.
+priv fn read_userscript(text: str, id: str) -> (Userscript, str) {
+    let refused = Userscript { id: base.own(id), name: "", run_at: "", world: "", matches: [] }
+    if text.len() > USERSCRIPT_BYTES { return (refused, "Userscripts are limited to 512 KiB.") }
+    let name = ""
+    let version = ""
+    let run_at = "document-idle"
+    let noframes = false
+    let grants: Vec<str> = []
+    let matches: Vec<str> = []
+    let includes: Vec<str> = []
+    let excludes: Vec<str> = []
+    let exclude_matches: Vec<str> = []
+    let connects: Vec<str> = []
+    let required: Vec<str> = []
+    let resources: Vec<str> = []
+    let inside = false
+    let closed = for raw in text.lines() {
+        let line = raw.trim()
+        if !inside {
+            if line.starts_with("//") && line[2..].trim() == "==UserScript==" { inside = true }
+            continue
+        }
+        if !line.starts_with("//") { continue }
+        let entry = line[2..].trim()
+        if entry == "==/UserScript==" { break true }
+        if !entry.starts_with("@") { continue }
+        let cut = entry.find(" ") ?? entry.find("\t") ?? entry.len()
+        let key = entry[1..cut]
+        let value = base.own(entry[cut..].trim())
+        match key {
+            "name" => if name == "" { name = value }
+            "version" => version = value
+            "match" => matches.push(value)
+            "include" => includes.push(value)
+            "exclude" => excludes.push(value)
+            "exclude-match" => exclude_matches.push(value)
+            "run-at" => run_at = value
+            "grant" => grants.push(value)
+            "connect" => connects.push(lower_ascii(value))
+            "require" => required.push(value)
+            "resource" => resources.push(value)
+            "noframes" => noframes = true
+            _ => {}
+        }
+    } else { false }
+    if !closed { return (refused, "Start the source with a // ==UserScript== ... // ==/UserScript== block.") }
+    if matches.is_empty() && includes.is_empty() { return (refused, "Add a // @match line, such as // @match https://example.com/*.") }
+    if run_at == "document-body" { run_at = "document-end" }
+    if !(run_at is "document-start" | "document-end" | "document-idle") { return (refused, "Use @run-at document-start, document-end or document-idle.") }
+    if required.len() + resources.len() > 16 { return (refused, "At most 16 @require and @resource lines.") }
+    for r in required { if !userscript_url(r) { return (refused, "@require needs an absolute HTTP(S) URL: $r") } }
+    let names: Vec<str> = []
+    for r in resources {
+        let parts = r.split(" ").filter { x => x != "" }
+        if parts.len() != 2 || !userscript_url(parts[1]) || names.contains(parts[0]) { return (refused, "Write @resource as a unique name and an absolute HTTP(S) URL: $r") }
+        names.push(parts[0].clone())
+    }
+    if name == "" { name = base.own(id) }
+    let isolated = grants.any({ g => g != "none" })
+    let cfg = "{\"id\":${q(id)},\"name\":${q(name)},\"version\":${q(version)},\"runAt\":${q(run_at)},\"noframes\":$noframes,\"isolated\":$isolated,\"match\":${std.json.encode<Vec<str>>(matches)},\"include\":${std.json.encode<Vec<str>>(includes)},\"exclude\":${std.json.encode<Vec<str>>(excludes)},\"excludeMatch\":${std.json.encode<Vec<str>>(exclude_matches)}}"
+    for x in includes { matches.push(x.clone()) }
+    let u = Userscript {
+        id: base.own(id), name, run_at, world: if isolated { USERSCRIPT_WORLD } else { "" }, matches
+        connects, required, resources, cfg, text: base.own(text)
+    }
+    if u.required.is_empty() && u.resources.is_empty() { let _ = finish_userscript(mut u, []) }
+    (u, "")
+}
+
+/// What installing needs fetched, in order: each @require, then each @resource.
+priv fn userscript_urls(u: Userscript) -> Vec<str> {
+    let urls = u.required.clone()
+    for r in u.resources { urls.push(r.split(" ").filter({ x => x != "" })[1].clone()) }
+    urls
+}
+
+/// A `#sha256=` (or `sha256-`) fragment, as Tampermonkey takes it, in hex or base64.
+priv fn userscript_intact(url: str, bytes: [u8]) -> bool {
+    let at = url.find("#") ?? return true
+    let digest = std.crypto.sha256(bytes)
+    let hex = ""
+    std.enc.push_hex(mut hex, digest, 32)
+    let b64 = std.enc.base64_str(digest, .Standard)
+    let checked = false
+    let tail = base.own(url[at + 1..])
+    for part in tail.split(",") {
+        let p = part.trim()
+        if !(p.starts_with("sha256=") || p.starts_with("sha256-")) { continue }
+        let want = p[7..]
+        if lower_ascii(want) == hex || want == b64 || want == b64.replace("=", "") { return true }
+        checked = true
+    }
+    !checked
+}
+
+priv fn userscript_fetch_url(url: str) -> str { base.own(url[..url.find("#") ?? url.len()]) }
+
+/// Puts what was fetched into the script. Empty, or why it can't be used.
+priv fn finish_userscript(mut u: Userscript, files: Vec<UserscriptFile>) -> str {
+    let urls = userscript_urls(u)
+    if files.len() != urls.len() { return "Missing @require or @resource." }
+    let total: u64 = 0
+    for i in 0..files.len() {
+        total += files[i].bytes.len()
+        if total > USERSCRIPT_FETCHED { return "@require and @resource may fetch at most 4 MiB." }
+        if !userscript_intact(urls[i], files[i].bytes) { return "The SHA-256 of ${userscript_fetch_url(urls[i])} doesn't match." }
+    }
+    let code = ""
+    for i in 0..u.required.len() { code.push("${std.text.from_utf8_lossy(files[i].bytes)}\n;\n") }
+    let named: Vec<str> = []
+    for i in 0..u.resources.len() {
+        let f: view UserscriptFile = files[u.required.len() + i]
+        let name = u.resources[i].split(" ").filter({ x => x != "" })[0].clone()
+        let mime = if f.mime == "" { "application/octet-stream" } else { f.mime.clone() }
+        named.push("${q(name)}:{\"type\":${q(mime)},\"data\":${q(std.enc.base64_str(f.bytes, .Standard))}}")
+    }
+    let cfg = "${u.cfg[..u.cfg.len() - 1]},\"resources\":{${std.text.join(named, ",")}}}"
+    u.source = "($USERSCRIPT_RUNTIME)($cfg, function ($USERSCRIPT_PARAMS) {\n$code${u.text}\n});\n//# sourceURL=userscript:${tool_query(u.name)}\n"
+    u.text = ""
+    ""
+}
+
+priv fn userscript_file(head: net.Head, bytes: [u8]) -> Option<UserscriptFile> {
+    if head.status < 200 || head.status >= 300 || bytes.len() > USERSCRIPT_FETCHED { return .None }
+    let mime = web.header(head, "content-type")
+    .Some(UserscriptFile { bytes: std.slice.to_vec(bytes), mime: base.own(mime[..mime.find(";") ?? mime.len()].trim()) })
+}
+
+priv fn userscript_request(url: str, referrer: str) -> net.Request {
+    net.Request { url: userscript_fetch_url(url), dest: .Other, mode: .NoCors, credentials: .Omit, redirect: .Follow, timeout_ms: 15000, referrer: base.own(referrer) }
+}
+
+/// Fetches on a handle nothing else uses, waiting for each file.
+priv fn resolve_userscript(mut io: net.Handle, mut u: Userscript) -> str {
+    let files: Vec<UserscriptFile> = []
+    for url in userscript_urls(u) {
+        let _ = io.start(userscript_request(url, ""))
+        let end = std.perf.now_ns() + 20_000_000_000
+        let head: Option<net.Head> = .None
+        let file: Option<UserscriptFile> = .None
+        loop {
+            let now = std.perf.now_ns()
+            if now >= end { break }
+            let event = io.next(end - now) ?? break
+            match move event {
+                .Head { head: h, .. } => head = .Some(h)
+                .Done { bytes, .. } => { if head is .Some(h) { file = userscript_file(h, bytes) }; break }
+                .Failed { .. } => break
+                _ => {}
+            }
+        }
+        let .Some(f) = file else { return "Could not fetch ${userscript_fetch_url(url)}." }
+        files.push(f)
+    }
+    finish_userscript(mut u, files)
+}
+
+/// `--userscript` files for `serve` and `mcp`, fetched once before serving.
+priv fn load_userscripts(mut cfg: CdpConfig) -> str needs { std.sys.Host, std.tasks.Tasks } {
+    for i in 0..cfg.userscript_files.len() {
+        let path = cfg.userscript_files[i].clone()
+        let text = std.sys.Fs.read_text(path) ?? return "cannot read userscript $path"
+        let (u, why) = read_userscript(text, "f${i + 1}")
+        if why != "" { return "$path: $why" }
+        cfg.userscripts.push(move u)
+    }
+    if !cfg.userscripts.any({ u => u.source == "" }) { return "" }
+    let job = Job { allow_private: cfg.page.private_networks, allow_file: false, user_agent: cfg.page.user_agent.clone(), proxy: cfg.page.proxy.clone() }
+    let settings = net_config(job) ?? return "invalid proxy for userscripts"
+    settings.allow_origins = cfg.page.allow_origins.clone()
+    net.with_io(settings, { move io =>
+        let why = ""
+        for i in 0..cfg.userscripts.len() {
+            if why == "" && cfg.userscripts[i].source == "" { why = resolve_userscript(mut io, mut cfg.userscripts[i]) }
+        }
+        io.close()
+        why
+    })
+}
+
+/// Userscripts of a one-shot job, ready before its page opens.
+priv fn job_userscripts(job: Job, mut io: net.Handle) -> (Vec<Userscript>, str) {
+    let list: Vec<Userscript> = []
+    for i in 0..job.userscripts.len() {
+        let (u, why) = read_userscript(job.userscripts[i], "j${i + 1}")
+        if why == "" && u.source == "" { why = resolve_userscript(mut io, mut u) }
+        if why != "" { return ([], "userscript ${i + 1}: $why") }
+        list.push(move u)
+    }
+    (list, "")
+}
+
+priv fn userscript_line(u: Userscript) -> str {
+    let place = if u.world == "" { "page world" } else { "isolated world" }
+    let reach = if u.connects.is_empty() { "" } else { "; connects to ${std.text.join(u.connects, " ")}" }
+    "${u.id} ${u.name} (${u.run_at}, $place): ${std.text.join(u.matches, " ")}$reach"
+}
+
+priv fn userscript_known(f: Front, c: u64, id: str) -> bool {
+    f.cfg.userscripts.any({ u => u.id == id }) || f.contexts[c].userscripts.any({ u => u.id == id })
+}
+
+/// Tell one page every userscript that applies to its browser, and what they stored.
+priv fn userscript_config(mut f: Front, t: u64, always: bool) needs { std.sys.Poll, Sys } {
+    if !f.targets[t].live || f.targets[t].addon != "" || f.targets[t].inspected != "" { return }
+    let list: Vec<str> = []
+    let values: Vec<str> = []
+    for u in f.cfg.userscripts { list.push(std.json.encode<Userscript>(u)) }
+    if find_context(f, f.targets[t].ctx) is .Some(c) {
+        for u in f.contexts[c].userscripts { list.push(std.json.encode<Userscript>(u)) }
+        f.contexts[c].userscript_values.for_each { id, v => values.push("${q(id)}:$v") }
+    }
+    if list.is_empty() && !always { return }
+    control(mut f, t, "{\"op\":\"userscripts\",\"scripts\":[${std.text.join(list, ",")}],\"values\":{${std.text.join(values, ",")}}}")
+}
+
+priv fn userscript_send(mut f: Front, c: u64) needs { std.sys.Poll, Sys } {
+    let ctx = f.contexts[c].id.clone()
+    for t in 0..f.targets.len() {
+        if f.targets[t].ctx == ctx { userscript_config(mut f, t, true) }
+    }
+}
+
+/// Some: the answer. None: `draft` goes to the tab to fetch @require and @resource first.
+priv fn userscript_tool(mut f: Front, c: u64, action: str, args: std.json.Value, masked: bool, mut draft: str) -> Option<ToolResult> needs { std.sys.Random, std.sys.Poll, Sys } {
+    if action == "add" {
+        if masked { return .Some(tool_bad("Userscripts are disabled in a browser that used a secret. Start a clean session.")) }
+        if !j_has(args, "source") { return .Some(tool_bad("Missing required argument: source.")) }
+        if f.contexts[c].userscripts.len() >= USERSCRIPT_LIMIT { return .Some(tool_bad("At most 32 userscripts per browser. Remove one first.")) }
+        let (u, why) = read_userscript(j_str(args, "source"), "u${lower_ascii(hex_id()[..8])}")
+        if why != "" { return .Some(tool_bad(why)) }
+        if u.source == "" { draft = std.json.encode<Userscript>(u); return .None }
+        let line = userscript_line(u)
+        f.contexts[c].userscripts.push(move u)
+        userscript_send(mut f, c)
+        return .Some(ToolResult { text: userscript_installed(line) })
+    }
+    if action == "remove" {
+        let id = j_str(args, "id")
+        let before = f.contexts[c].userscripts.len()
+        f.contexts[c].userscripts.retain { u => u.id != id }
+        if f.contexts[c].userscripts.len() == before {
+            let fixed = if f.cfg.userscripts.any({ u => u.id == id }) { " Scripts from --userscript can't be removed." } else { "" }
+            return .Some(tool_bad("No such userscript.$fixed Call userscripts with action list."))
+        }
+        let _ = f.contexts[c].userscript_values.remove(id)
+        userscript_send(mut f, c)
+        return .Some(ToolResult { text: "Removed $id and its stored values. It won't run on pages loaded from now on; open pages keep what it changed." })
+    }
+    let text = ""
+    for u in f.cfg.userscripts { text.push("${userscript_line(u)} [--userscript]\n") }
+    for u in f.contexts[c].userscripts { text.push("${userscript_line(u)}\n") }
+    if text == "" { text = "No userscripts. Add one with action add and a source starting with // ==UserScript==." }
+    .Some(ToolResult { text: tool_slice(text, args) })
+}
+
+priv fn userscript_installed(line: str) -> str {
+    "Installed $line\nIt runs on matching open pages now and on every matching page this browser loads."
+}
+
+/// The tab fetched what the script needs. Only the installation the front sent counts.
+priv fn userscript_fetched(mut f: Front, t: u64, v: std.json.Value) needs { std.sys.Poll, Sys } {
+    if !j_has(v, "userscript") { return }
+    let u = std.json.decode<Userscript>(j_at(v, "userscript").encode()) ?? return
+    if u.id == "" || f.targets[t].userscript_pending != u.id || u.source == "" { return }
+    f.targets[t].userscript_pending = ""
+    let c = find_context(f, f.targets[t].ctx) ?? return
+    if f.contexts[c].userscripts.len() >= USERSCRIPT_LIMIT { return }
+    f.contexts[c].userscripts.push(move u)
+    userscript_send(mut f, c)
+}
+
+/// A page saved a script's values: keep them for the browser and tell its other pages.
+priv fn userscript_values(mut f: Front, c: u64, t: u64, v: std.json.Value, body: [u8]) needs { std.sys.Poll, Sys } {
+    let id = j_str(v, "id")
+    let values = j_at(v, "values")
+    if !userscript_known(f, c, id) || !values.is_object() { return }
+    let text = values.encode()
+    if text.len() > USERSCRIPT_VALUES { return }
+    f.contexts[c].userscript_values.insert(id, text)
+    let msg = std.text.from_utf8_slice(body) ?? return
+    let from = host_of(f, t)
+    for i in 0..f.targets.len() {
+        if i != from && (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == f.contexts[c].id { to_page(mut f, i, FRAME_CTL, 0, msg) }
+    }
+}
+
+// -- In the page process --------------------------------------------------------------------------
+
+priv fn userscript_preload(c: Cdp, mut all: Vec<web.ToolScript>) {
+    if c.userscripts.any({ u => u.world != "" }) {
+        let values: Vec<str> = []
+        c.userscript_values.for_each { id, v => values.push("${q(id)}:$v") }
+        let source = "globalThis[Symbol.for('blood-browser.userscript-values')] = {${std.text.join(values, ",")}};"
+        all.push(web.ToolScript { window: c.window, world: USERSCRIPT_WORLD, source, inherit: true })
+    }
+    for u in c.userscripts { all.push(web.ToolScript { window: c.window, world: u.world.clone(), source: u.source.clone(), inherit: true }) }
+}
+
+priv fn userscript_bindings(c: Cdp, mut p: web.Page) {
+    if !c.userscripts.any({ u => u.world != "" }) { return }
+    p.host.tools.bindings.push(web.ToolBinding { window: c.window, name: USERSCRIPT_BINDING, world: .Some(USERSCRIPT_WORLD) })
+}
+
+/// Keep the list for every new document, and run new arrivals in what is
+/// already open. The wrapper skips a world that ran it already.
+priv fn apply_userscripts(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    let next = std.json.decode<Vec<Userscript>>(j_at(v, "scripts").encode()) ?? []
+    let fresh: Vec<Userscript> = []
+    for u in next { if !c.userscripts.any({ o => o.id == u.id }) { fresh.push(u.clone()) } }
+    c.userscripts = move next
+    let values = j_at(v, "values")
+    c.userscript_values = Map.new()
+    for k in j_keys(values) { c.userscript_values.insert(k.clone(), j_at(values, k).encode()) }
+    sync_preload(c, mut p)
+    if fresh.is_empty() || p.host.tools.scripts_off { return }
+    for i in 0..c.frames.len() {
+        if !c.frames[i].live || c.frames[i].worker != 0 || !c.frames[i].seen.commit { continue }
+        let doc = c.frames[i].doc
+        for u in fresh {
+            let heap = if u.world == "" { p.open_heap(doc) } else { p.open_world(doc, u.world) }
+            let .Some(h) = heap else { continue }
+            p.runtimes[h.ix].set_deadline(web.deadline_in(3000))
+            let _ = p.runtimes[h.ix].eval_script(u.source, "") catch {
+                js.Throw { v: thrown } => { web.tools_exception(mut p.runtimes[h.ix], thrown, false); js.UNDEFINED }
+            }
+            p.close_heap(h)
+        }
+    }
+    p.host.enter(p.top)
+}
+
+priv fn userscript_saved(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    let id = j_str(v, "id")
+    let values = j_at(v, "values")
+    if !values.is_object() { return }
+    c.userscript_values.insert(id, values.encode())
+    sync_preload(c, mut p)
+}
+
+/// Calls of the binding from the isolated world, which only userscripts share.
+priv fn userscript_events(mut c: Cdp, mut p: web.Page) {
+    if c.userscripts.is_empty() || p.host.tools.events.is_empty() { return }
+    let mine: Set<u32> = Set.new()
+    for e in p.host.tools.events {
+        if e is .Binding { doc, world, name, .. } && name == USERSCRIPT_BINDING && world == USERSCRIPT_WORLD && p.host.window_of(doc) == c.window { mine.insert(doc) }
+    }
+    if mine.len() == 0 { return }
+    let calls: Vec<(u32, str)> = []
+    p.host.tools.events.retain { e =>
+        let keep = true
+        if e is .Binding { doc, world, name, payload } && name == USERSCRIPT_BINDING && world == USERSCRIPT_WORLD && mine.contains(doc) {
+            calls.push((doc, payload.clone()))
+            keep = false
+        }
+        keep
+    }
+    for call in calls {
+        let v = std.json.Value.parse(call.1) ?? continue
+        match j_str(v, "op") {
+            "values" => userscript_store(mut c, mut p, v)
+            "xhr" => userscript_xhr(mut c, mut p, call.0, v)
+            "abort" => {
+                let n = j_num(v, "n", 0.0).to_u64()
+                if c.userscript_requests.find_index({ r => !r.install && r.doc == call.0 && r.n == n }) is .Some(i) {
+                    let id = net.ReqId { raw: c.userscript_requests[i].raw }
+                    p.host.io.drop_response(id)
+                    p.host.io.send(.Cancel(id))
+                    c.userscript_requests.retain { r => r.raw != id.raw }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn userscript_store(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    let id = j_str(v, "id")
+    if !c.userscripts.any({ u => u.id == id && u.world != "" }) { return }
+    let text = j_str(v, "values")
+    if text.len() > USERSCRIPT_VALUES { return }
+    let parsed = std.json.Value.parse(text) ?? return
+    if !parsed.is_object() { return }
+    c.userscript_values.insert(id.clone(), parsed.encode())
+    sync_preload(c, mut p)
+    c.tell_front("{\"op\":\"userscriptValues\",\"id\":${q(id)},\"values\":${parsed.encode()}}")
+}
+
+/// `@connect` as Tampermonkey reads it: a host and its subdomains, `self`, `localhost` or `*`.
+priv fn userscript_reaches(connects: Vec<str>, host: str, page: str) -> bool {
+    let h = lower_ascii(host)
+    for c in connects {
+        if c == "*" || c == h || h.ends_with(".$c") { return true }
+        if c == "self" && h == lower_ascii(page) { return true }
+        if c == "localhost" && is_loopback_name(h) { return true }
+    }
+    false
+}
+
+priv fn userscript_xhr(mut c: Cdp, mut p: web.Page, doc: u32, v: std.json.Value) {
+    let n = j_num(v, "n", 0.0).to_u64()
+    let id = j_str(v, "id")
+    let i = c.userscripts.find_index({ u => u.id == id && u.world != "" }) ?? return
+    let url = j_str(v, "url")
+    let .Ok(addr) = try std.url.parse(url) else { userscript_answer(mut c, mut p, doc, n, "{\"error\":\"Invalid URL\"}"); return }
+    if !(addr.scheme is "http" | "https") || !addr.userinfo.is_empty() { userscript_answer(mut c, mut p, doc, n, "{\"error\":\"Only HTTP(S) URLs without credentials\"}"); return }
+    let page = if c.frames.find_index({ f => f.live && f.doc == doc }) is .Some(k) { std.url.parse(c.frames[k].url) ?? addr } else { addr }
+    if !userscript_reaches(c.userscripts[i].connects, addr.host, page.host) {
+        userscript_answer(mut c, mut p, doc, n, "{\"error\":${q("Add // @connect ${addr.host} to the userscript.")}}")
+        return
+    }
+    if c.userscript_requests.len() >= USERSCRIPT_REQUESTS { userscript_answer(mut c, mut p, doc, n, "{\"error\":\"Too many requests at once\"}"); return }
+    let headers: Vec<net.Header> = []
+    let given = j_at(v, "headers")
+    for k in j_keys(given) {
+        let value = j_at(given, k)
+        headers.push(net.Header { name: lower_ascii(k), value: if value.as_str() is .Some(s) { base.own(s) } else { value.encode() } })
+    }
+    let timeout = j_num(v, "timeout", 0.0).to_u64()
+    let req = net.Request {
+        url: base.own(url), method: j_str(v, "method"), headers, body: std.bytes.of_str(j_str(v, "data")), dest: .Other, mode: .NoCors
+        credentials: if j_bool(v, "anonymous", false) { .Omit } else { .Include }, redirect: .Follow, referrer: page.text.clone()
+        timeout_ms: if timeout == 0 || timeout > 60000 { 60000 } else { timeout }
+    }
+    let started = p.host.io.start(move req)
+    c.userscript_requests.push(UserscriptRequest { raw: started.raw, doc, n, binary: j_bool(v, "binary", false), url: base.own(url) })
+    net_modes(mut c, mut p)
+}
+
+/// Run the reply in the userscripts' world of a document that is still there.
+priv fn userscript_answer(mut c: Cdp, mut p: web.Page, doc: u32, n: u64, json: str) {
+    if !c.frames.any({ f => f.live && f.doc == doc }) { return }
+    let h = p.open_world(doc, USERSCRIPT_WORLD) ?? return
+    p.runtimes[h.ix].set_deadline(web.deadline_in(3000))
+    let code = "globalThis[Symbol.for('blood-browser.userscript-replies')]?.get($n)?.($json)"
+    let _ = p.runtimes[h.ix].eval_script(code, "") catch {
+        js.Throw { v: thrown } => { web.tools_exception(mut p.runtimes[h.ix], thrown, false); js.UNDEFINED }
+    }
+    p.close_heap(h)
+    p.host.enter(p.top)
+}
+
+priv fn userscript_head(mut c: Cdp, raw: u64, head: net.Head) {
+    let i = c.userscript_requests.find_index({ r => r.raw == raw }) ?? return
+    c.userscript_requests[i].status = head.status
+    c.userscript_requests[i].status_text = head.status_text.clone()
+    c.userscript_requests[i].url = head.url.clone()
+    let mime = web.header(head, "content-type")
+    c.userscript_requests[i].mime = base.own(mime[..mime.find(";") ?? mime.len()].trim())
+    let lines = ""
+    for h in head.headers { lines.push("${h.name}: ${h.value}\r\n") }
+    c.userscript_requests[i].headers = lines
+}
+
+/// Bytes of a userscript's request. True when it was one.
+priv fn userscript_data(mut c: Cdp, mut p: web.Page, raw: u64, bytes: [u8], last: bool) -> bool {
+    let i = c.userscript_requests.find_index({ r => r.raw == raw }) ?? return false
+    c.userscript_requests[i].body.push_bytes(bytes)
+    let large = c.userscript_requests[i].body.len() > USERSCRIPT_RESPONSE
+    if !last && !large { return true }
+    let r = c.userscript_requests.remove(i) catch { NotFound {} => return true }
+    if c.userscript_requests.is_empty() { net_modes(mut c, mut p) }
+    if r.install {
+        let .Some(job) = std.mem.replace(mut c.userscript_install, .None) else { return true }
+        if large || r.status < 200 || r.status >= 300 { job.failed = "Could not fetch ${r.url} (HTTP ${r.status})." }
+        else if r.n < job.files.len() { job.files[r.n] = .Some(UserscriptFile { bytes: std.slice.to_vec(r.body.view_of()), mime: r.mime.clone() }) }
+        c.userscript_install = .Some(move job)
+        return true
+    }
+    if large { userscript_answer(mut c, mut p, r.doc, r.n, "{\"error\":\"Response larger than 8 MiB\"}"); return true }
+    let body = r.body.view_of()
+    let text = std.text.from_utf8_lossy(body)
+    let data = if r.binary { std.enc.base64_str(body, .Standard) } else { "" }
+    userscript_answer(mut c, mut p, r.doc, r.n, "{\"status\":${r.status},\"statusText\":${q(r.status_text)},\"finalUrl\":${q(r.url)},\"headers\":${q(r.headers)},\"type\":${q(r.mime)},\"text\":${q(text)},\"data\":${q(data)}}")
+    true
+}
+
+priv fn userscript_failed(mut c: Cdp, mut p: web.Page, raw: u64, kind: net.ErrorKind, message: str) {
+    let i = c.userscript_requests.find_index({ r => r.raw == raw }) ?? return
+    let r = c.userscript_requests.remove(i) catch { NotFound {} => return }
+    if c.userscript_requests.is_empty() { net_modes(mut c, mut p) }
+    if r.install {
+        let .Some(job) = std.mem.replace(mut c.userscript_install, .None) else { return }
+        if job.failed == "" { job.failed = "Could not fetch ${r.url}: $message." }
+        c.userscript_install = .Some(move job)
+        return
+    }
+    let timeout = kind is .Timeout
+    userscript_answer(mut c, mut p, r.doc, r.n, "{\"error\":${q(message)},\"timeout\":$timeout}")
+}
+
+/// The userscripts tool in a tab: fetch @require and @resource, then hand the
+/// finished script back to the front with the answer.
+priv fn userscript_install_step(mut c: Cdp, mut p: web.Page) -> Option<ToolResult> {
+    if c.userscript_install.is_none() {
+        let u = std.json.decode<Userscript>(j_at(c.tools.message, "userscript").encode()) ?? return .Some(tool_bad("Invalid userscript."))
+        let urls = userscript_urls(u)
+        let files: Vec<Option<UserscriptFile>> = []
+        for i in 0..urls.len() {
+            let started = p.host.io.start(userscript_request(urls[i], ""))
+            c.userscript_requests.push(UserscriptRequest { raw: started.raw, n: i, install: true, url: userscript_fetch_url(urls[i]) })
+            files.push(.None)
+        }
+        c.userscript_install = .Some(UserscriptInstall { script: move u, files })
+        net_modes(mut c, mut p)
+        return .None
+    }
+    let .Some(job) = std.mem.replace(mut c.userscript_install, .None) else { return .None }
+    if job.failed != "" { userscript_install_drop(mut c, mut p); return .Some(tool_bad(job.failed)) }
+    if job.files.any({ x => x.is_none() }) { c.userscript_install = .Some(move job); return .None }
+    let files: Vec<UserscriptFile> = []
+    for x in job.files { if x is .Some(file) { files.push(file.clone()) } }
+    let u = job.script.clone()
+    let why = finish_userscript(mut u, files)
+    if why != "" { return .Some(tool_bad(why)) }
+    .Some(ToolResult { text: userscript_installed(userscript_line(u)), userscript: std.json.encode<Userscript>(u) })
+}
+
+priv fn userscript_install_drop(mut c: Cdp, mut p: web.Page) {
+    c.userscript_install = .None
+    let ids: Vec<u64> = []
+    for r in c.userscript_requests { if r.install { ids.push(r.raw) } }
+    for raw in ids {
+        p.host.io.drop_response(net.ReqId { raw })
+        p.host.io.send(.Cancel(net.ReqId { raw }))
+    }
+    c.userscript_requests.retain { r => !r.install }
+}

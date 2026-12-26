@@ -15,6 +15,13 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Added
 
+- Userscripts: the MCP `userscripts` tool lists, adds and removes
+  Tampermonkey-style scripts while an agent browses. `--userscript FILE`
+  loads one into every browser of `mcp`, `serve --mcp` and `serve --cdp`, and
+  into one-shot commands such as `html` and `screenshot`; the HTTP API takes
+  a `userscripts` list. Granted scripts get `GM_setValue` and friends,
+  `GM_xmlhttpRequest` limited by `@connect`, and `@require` and `@resource`
+  with `#sha256=` checks. Popups inherit them.
 - GitHub community files: issue forms for bugs, features, and site
   compatibility; a Contributor Covenant Code of Conduct; CODEOWNERS;
   Dependabot configuration; and CI checks for repository metadata and the web

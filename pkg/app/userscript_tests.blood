@@ -1,0 +1,80 @@
+namespace app
+
+test "userscript metadata picks the world, timing and matches" {
+    let text = "// ==UserScript==\n// @name   Hide ads\n// @match  https://*.example.com/*\n// @include /shop\\.test/\n// @run-at document-start\n// @grant  GM_addStyle\n// ==/UserScript==\nGM_addStyle('.ad{display:none}')"
+    let (u, why) = read_userscript(text, "u1")
+    assert why == ""
+    assert u.name == "Hide ads" && u.run_at == "document-start" && u.world == USERSCRIPT_WORLD
+    assert u.matches.len() == 2 && u.matches[1] == "/shop\\.test/"
+    assert u.source.contains("\"runAt\":\"document-start\"") && u.source.contains("GM_addStyle('.ad{display:none}')")
+    assert u.source.ends_with("//# sourceURL=userscript:Hide%20ads\n")
+}
+
+test "userscripts default to the page world after DOMContentLoaded" {
+    let (u, why) = read_userscript("// ==UserScript==\n// @match https://a.test/*\n// @grant none\n// ==/UserScript==\n", "u2")
+    assert why == "" && u.world == "" && u.run_at == "document-idle" && u.name == "u2"
+    let (body, _) = read_userscript("// ==UserScript==\n// @match https://a.test/*\n// @run-at document-body\n// ==/UserScript==\n", "u3")
+    assert body.run_at == "document-end"
+}
+
+test "userscripts without a block, a match or a known timing are refused" {
+    let (_, none) = read_userscript("document.title = 'x'", "u4")
+    assert none.contains("==UserScript==")
+    let (_, open) = read_userscript("// ==UserScript==\n// @match https://a.test/*\n", "u5")
+    assert open.contains("==UserScript==")
+    let (_, nowhere) = read_userscript("// ==UserScript==\n// @name x\n// ==/UserScript==\n", "u6")
+    assert nowhere.contains("@match")
+    let (_, when) = read_userscript("// ==UserScript==\n// @match https://a.test/*\n// @run-at soon\n// ==/UserScript==\n", "u7")
+    assert when.contains("@run-at")
+}
+
+test "the userscripts tool accepts only its own actions" {
+    let t = tool_named("userscripts") ?? fail bad("userscripts missing")
+    assert tool_validate(t, std.json.Value.parse("{\"action\":\"add\",\"source\":\"x\"}")?) == ""
+    assert tool_validate(t, std.json.Value.parse("{\"action\":\"remove\",\"id\":\"u1\"}")?) == ""
+    assert tool_validate(t, std.json.Value.parse("{\"action\":\"clear\"}")?) != ""
+}
+
+test "userscripts with @require or @resource wait for their files" {
+    let text = "// ==UserScript==\n// @match https://a.test/*\n// @grant GM_getResourceText\n// @connect api.test\n// @require https://cdn.test/lib.js#sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n// @resource notes https://cdn.test/notes.txt\n// ==/UserScript==\nlib()"
+    let (u, why) = read_userscript(text, "u8")
+    assert why == "" && u.source == "" && u.connects == ["api.test"]
+    assert userscript_urls(u) == ["https://cdn.test/lib.js#sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "https://cdn.test/notes.txt"]
+    let wrong = finish_userscript(mut u.clone(), [UserscriptFile { bytes: std.bytes.of_str("abd"), mime: "" }, UserscriptFile { bytes: [], mime: "" }])
+    assert wrong.contains("SHA-256")
+    let files: Vec<UserscriptFile> = [UserscriptFile { bytes: std.bytes.of_str("abc"), mime: "text/javascript" }, UserscriptFile { bytes: std.bytes.of_str("hi"), mime: "text/plain" }]
+    assert finish_userscript(mut u, files) == ""
+    assert u.source.contains("abc\n;\n// ==UserScript==") && u.source.contains("lib()\n});") && u.source.contains("\"notes\":{\"type\":\"text/plain\",\"data\":\"aGk=\"}") && u.text == ""
+}
+
+test "bad @require and @resource lines are refused" {
+    let (_, relative) = read_userscript("// ==UserScript==\n// @match https://a.test/*\n// @require lib.js\n// ==/UserScript==\n", "u9")
+    assert relative.contains("@require")
+    let (_, unnamed) = read_userscript("// ==UserScript==\n// @match https://a.test/*\n// @resource https://cdn.test/x\n// ==/UserScript==\n", "u10")
+    assert unnamed.contains("@resource")
+}
+
+test "@connect allows a host, its subdomains, self, localhost or anything" {
+    assert userscript_reaches(["api.test"], "API.test", "a.test") && userscript_reaches(["api.test"], "v1.api.test", "a.test")
+    assert !userscript_reaches(["api.test"], "evilapi.test", "a.test")
+    assert userscript_reaches(["self"], "a.test", "a.test") && !userscript_reaches(["self"], "b.test", "a.test")
+    assert userscript_reaches(["localhost"], "127.0.0.1", "a.test") && userscript_reaches(["*"], "x.test", "a.test")
+    assert !userscript_reaches([], "a.test", "a.test")
+}
+
+test "--userscript is a serve --cdp option" {
+    let c = cdp_config(["serve", "--cdp", "--userscript", "a.user.js", "--userscript=b.user.js"], "")?
+    assert c.userscript_files == ["a.user.js", "b.user.js"]
+}
+
+test "one-shot jobs run userscripts in pages without scripts of their own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for when in ["document-start", "document-end", "document-idle"] {
+            let source = "// ==UserScript==\n// @match *://*/*\n// @run-at $when\n// ==/UserScript==\naddEventListener('load', () => {}); document.addEventListener('DOMContentLoaded', () => { document.title += ' (seen)'; }); window.ran = '$when';"
+            let o = render(Job { what: .Evaluate, html: .Some("<!doctype html><title>C</title><p>c</p>"), url: "https://a.test/", source: "window.ran", userscripts: [source] })
+            assert o.ok() && std.text.from_utf8_lossy(o.body).contains(when)
+            let page = render(Job { what: .Html, html: .Some("<!doctype html><title>C</title><p>c</p>"), url: "https://a.test/", userscripts: ["// ==UserScript==\n// @match *://*/*\n// @run-at $when\n// ==/UserScript==\ndocument.title += ' (us)';"] })
+            assert page.ok() && std.text.from_utf8_lossy(page.body).contains("<title>C (us)</title>")
+        }
+    }
+}
