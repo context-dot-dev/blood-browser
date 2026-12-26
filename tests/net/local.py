@@ -195,9 +195,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == 'set':
             return self.answer(b'', 302, Set_Cookie='secret=yes; HttpOnly; Path=/', Location='/cookie')
         if path == 'cookie':
-            return self.answer(self.headers.get('Cookie', '').encode())
+            return self.answer(b'secret=yes' if self.headers.get('Cookie') == 'secret=yes' else b'')
         if path == 'cache':
-            return self.answer(self.headers['User-Agent'].encode(), Cache_Control='max-age=120', Vary='User-Agent')
+            agent = self.headers.get('User-Agent')
+            return self.answer(b'agent-a' if agent == 'agent-a' else b'agent-b', Cache_Control='max-age=120', Vary='User-Agent')
         if path == 'revoke':
             if self.headers.get('If-None-Match') == '"one"':
                 return self.answer(b'', 304, Cache_Control='no-store, max-age=120')
