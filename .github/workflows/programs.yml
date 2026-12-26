@@ -60,8 +60,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: node packaging/version.mjs stamp "$VERSION"
       - name: Memory for the compiler
-        # A build peaks at about 17 GB. Hosted Linux runners have 16 GB (public repositories) or less, so make room on
-        # disk and add as much swap as fits, up to 24 GB. Never fails: without swap the build is tried all the same.
+        # A build peaks at about 17 GB. Smaller Linux runners must provide enough swap; fail before compiling rather than risking an OOM.
         # macOS grows its own swap; the macos-15 runner has 7 GB of memory and still builds.
         shell: bash
         run: |
@@ -75,8 +74,8 @@ jobs:
             /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google \
             /usr/lib/jvm /usr/local/julia* /opt/az /usr/local/aws-cli 2>/dev/null
           sudo docker image prune -af >/dev/null 2>&1
-          sudo swapoff -a 2>/dev/null
-          sudo rm -f /mnt/swapfile /swapfile 2>/dev/null
+          # Preserve any working runner swap.  A restricted VM can reject swapon;
+          # removing usable swap before the build turns that into an avoidable OOM.
           # The file system with the most room (/mnt exists on some runners only), keeping 8 GB for the build itself.
           best= free_kb=0
           for dir in / /mnt; do
@@ -89,22 +88,26 @@ jobs:
           echo "Most room: ${best:-none}, $(( free_kb / 1048576 )) GB free; swap of ${size_gb} GB"
           if (( size_gb >= 2 )); then
             file=${best%/}/blood-swap
-            if sudo fallocate -l "${size_gb}G" "$file" || sudo dd if=/dev/zero of="$file" bs=1M count=$(( size_gb * 1024 )) status=none; then
-              sudo chmod 600 "$file" && sudo mkswap "$file" >/dev/null && sudo swapon "$file" || echo "::warning::swap could not be enabled"
-            else
-              echo "::warning::no room for a swap file"
+            # Some filesystems accept fallocate but cannot back a swap file. Retry
+            # with a fully written file before declaring the runner under-provisioned.
+            if ! sudo fallocate -l "${size_gb}G" "$file" || ! sudo chmod 600 "$file" || ! sudo mkswap "$file" >/dev/null || ! sudo swapon "$file"; then
+              echo "::warning::fallocate swap failed; retrying with a fully allocated file"
+              sudo rm -f "$file"
+              sudo dd if=/dev/zero of="$file" bs=1M count=$(( size_gb * 1024 )) status=none
+              sudo chmod 600 "$file"
+              sudo mkswap "$file" >/dev/null
+              sudo swapon "$file"
             fi
           else
-            echo "::warning::too little disk for swap"
+            echo "::error::too little disk for compiler swap"
+            exit 1
           fi
           free -g
           total=$(awk '/^(MemTotal|SwapTotal):/ { n += $2 } END { print int(n / 1048576 + 0.5) }' /proc/meminfo)
           if (( total < 20 )); then
-            # install.sh would stop here; try anyway and let the log show whether memory ran out.
-            echo "::warning::memory and swap together are ${total} GB, under the 20 GB a build may need"
-            echo "BUILD_ANYWAY=1" >>"$GITHUB_ENV"
+            echo "::error::memory and swap together are ${total} GB, below the 20 GB required for this build"
+            exit 1
           fi
-          exit 0
       - name: Tools
         shell: bash
         run: |
