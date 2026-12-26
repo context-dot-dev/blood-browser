@@ -4,9 +4,10 @@ import sys
 import threading
 from pathlib import Path
 from selenium import webdriver
-from selenium.common.exceptions import (InvalidArgumentException, InvalidSelectorException, StaleElementReferenceException,
-                                        TimeoutException)
+from selenium.common.exceptions import (DetachedShadowRootException, InvalidArgumentException, InvalidSelectorException, StaleElementReferenceException,
+                                        NoSuchFrameException, TimeoutException)
 from selenium.webdriver.common.by import By
+from selenium.webdriver.remote.command import Command
 from selenium.webdriver.chrome.service import Service
 
 
@@ -73,6 +74,31 @@ try:
         assert d.execute_script("return window.answer") == "Ada"
         root = d.find_element(By.ID, "host").shadow_root
         assert root.find_element(By.CSS_SELECTOR, "b").text == "Hi"
+        # Issue Get Element Property directly: Selenium's get_property can fall back to a script.
+        host = d.find_element(By.ID, "host")
+        d.execute_script("""
+            const host = arguments[0];
+            host.className = 'one two';
+            host.refs = [host.shadowRoot, host.shadowRoot.firstChild, host.classList];
+        """, host)
+        refs = d.execute(Command.GET_ELEMENT_PROPERTY, {"id": host.id, "name": "refs"})["value"]
+        assert refs == [root, root.find_element(By.CSS_SELECTOR, "b"), ["one", "two"]], refs
+        template = d.execute_script("return document.body.appendChild(document.createElement('template'))")
+        assert d.execute(Command.GET_ELEMENT_PROPERTY, {"id": template.id, "name": "content"})["value"] == {}
+        assert d.execute_script("return document.createDocumentFragment()") == {}
+        try:
+            d.execute_script("return true", {"frame-075b-4da1-b6ba-e579c2d3230a": d.current_window_handle})
+            raise AssertionError("a top-level window was resolved as a frame")
+        except NoSuchFrameException:
+            pass
+        assert d.execute_script("return arguments", 3, 5) == [3, 5]
+        assert d.execute_async_script("arguments[1](arguments[0].classList)", host) == ["one", "two"]
+        assert d.execute_script("return {0: 'a', length: 1}") == {"0": "a", "length": 1}
+        try:
+            d.execute_script("arguments[0].remove(); return arguments[1]", host, root)
+            raise AssertionError("detached shadow root still live")
+        except DetachedShadowRootException:
+            pass
         d.implicitly_wait(1)
         d.execute_script("setTimeout(()=>document.body.appendChild(document.createElement('span')), 80)")
         assert d.find_element(By.TAG_NAME, "span").tag_name == "span"
@@ -101,6 +127,10 @@ try:
         except InvalidArgumentException:
             pass
         assert d.execute_script("return arguments[0].files.length", field) == 0
+        field.send_keys(str(Path(__file__).resolve()))
+        files = d.execute_script("return arguments[0].files", field)
+        assert len(files) == 1 and files[0]["name"] == Path(__file__).name
+        assert files[0]["size"] == Path(__file__).stat().st_size and "path" not in files[0]
         # Text that nobody sees isn't read, whatever hides it; what only assistive technology skips is.
         d.execute_script("document.body.insertAdjacentHTML('beforeend','<div hidden><i>1</i></div><div style=opacity:0><i>2</i></div>"
                          "<div aria-hidden=true><i>3</i></div><i style=visibility:hidden>4<u style=visibility:visible>5</u></i>')")
