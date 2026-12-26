@@ -119,5 +119,35 @@ t('DOM whitespace: explicit text references and edits', async ({ cdp, eq, ok }) 
   eq(seen(page.sessionId, 'DOM.childNodeInserted').params.node.nodeValue, 'new');
 });
 
+t('collapsed DOM parents get child counts rather than unknown IDs', async ({ cdp, eq }) => {
+  const page = await cdp.page();
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+  const all = (method, params) => cdp.send(method, params, sessionId);
+  await page.send('Runtime.evaluate', { expression: "document.body.innerHTML = '<div><b></b>x</div>'" });
+  await page.send('DOM.enable');
+  await all('DOM.enable', { includeWhitespace: 'all' });
+  const div = async (send, depth) => {
+    const { root } = await send('DOM.getDocument', { depth });
+    return root.children.find(n => n.nodeName === 'HTML').children.find(n => n.nodeName === 'BODY').children[0];
+  };
+  const collapsed = await div(page.send, 3);
+  const text = (await div(all, -1)).children[1];
+  eq(collapsed.childNodeCount, 2);
+  eq(collapsed.children, undefined);
+  const edit = async value => {
+    cdp.events.length = 0;
+    await all('DOM.setNodeValue', { nodeId: text.nodeId, value });
+    await page.send('Runtime.evaluate', { expression: '0' });
+    return cdp.events.filter(e => e.sessionId === page.sessionId && e.method.startsWith('DOM.childNode'));
+  };
+  for (const [value, count] of [[' ', 1], ['new', 2]]) {
+    const events = await edit(value);
+    eq(events.map(e => e.method), ['DOM.childNodeCountUpdated']);
+    eq(events[0].params, { nodeId: collapsed.nodeId, childNodeCount: count });
+  }
+  await page.send('DOM.requestChildNodes', { nodeId: collapsed.nodeId });
+  eq((await edit(' ')).map(e => e.method), ['DOM.childNodeRemoved']);
+});
+
 t('DOM.getDocument and queries', async ({ cdp, base, eq, ok }) => { const p = await cdp.page(base + '/'); await p.send('Page.enable'); for (let i = 0; i < 40 && (await p.send('Runtime.evaluate', { expression: 'location.href+document.readyState' })).result.value !== base + '/complete'; i++) await sleep(20); const { root } = await p.send('DOM.getDocument', { depth: -1 }); eq(root.nodeName, '#document'); const { nodeId } = await p.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#title' }); ok(nodeId); eq((await p.send('DOM.getOuterHTML', { nodeId })).outerHTML, '<h1 id="title">Hello</h1>'); eq((await p.send('DOM.getAttributes', { nodeId })).attributes, ['id', 'title']); eq((await p.send('DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'li' })).nodeIds.length, 3); });
 t('tracing answers rather than hangs', async ({ cdp, ok }) => { const p = await cdp.page(); await Promise.race([p.send('Tracing.start', {}).then(() => cdp.send('Tracing.end'), () => {}).catch(() => {}), sleep(3000).then(() => { throw new Error('hung'); })]); ok(true); });
