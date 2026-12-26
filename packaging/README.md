@@ -14,8 +14,48 @@
 - `docker/`: the image `ghcr.io/context-dot-dev/blood-browser` from built programs: `build.sh`, `test.sh`.
 - `mcp/` and `claude-plugin/`: `server.json` for the MCP registry, Cursor and VS Code install links, a Claude Code plugin.
 - [MAC.md](MAC.md): the Mac program's signature, notarization, and building it on a Mac by hand.
-- Workflows (all by hand, none publishes unless told): **Programs** (three native builds, also on `programs-*` tags),
-  **Release archive**, **Docker image** (`publish: true` pushes).
+- **Programs** and **Release archive** also run manually for testing. Neither can publish on its own.
+
+## Publishing from main
+
+A push to `main` in `context-dot-dev/blood-browser`, including a merged PR, starts
+[Publish](../.github/workflows/publish.yml). Pull requests and forks only run checks.
+GitHub runs one release at a time. If several merges arrive during a build, GitHub keeps the newest
+pending run, which includes the earlier merges.
+
+The workflow increments the patch of the latest stable GitHub release. For example, after `v0.1.1` it builds
+`0.1.2`. It stamps the CLI, Blood package and MCP version in the build checkout. The tag points to the
+merged commit and there is no version commit on `main`. To reproduce a tagged binary from source, run
+`node packaging/version.mjs stamp 0.1.2` in a disposable checkout of that tag before building.
+
+1. CI, three native builds, unit and smoke tests, checksum verification, npm packing and an offline
+   launcher test must pass before the workflow creates the GitHub release. This updates `install.sh` downloads.
+2. npm receives the three platform packages before the launcher. The workflow verifies their integrity
+   against the public registry. The MCP publisher waits for that exact npm version.
+3. In parallel with npm, Docker tests both Linux platforms from the GitHub release and pushes the version
+   and `latest` tags to `ghcr.io/context-dot-dev/blood-browser`.
+
+### Maintainer setup
+
+Keep `main` protected and review workflow and packaging changes as release code. Restrict the GitHub
+Actions environment `npm` to the `main` **branch**. In npm settings for each package below, configure
+GitHub Actions as a trusted publisher with repository `context-dot-dev/blood-browser`, workflow filename
+`publish.yml`, environment `npm` and **Allow npm publish**. No separate dist-tag permission is needed. Complete the first publish before the validation deadline shown by npm.
+
+- `@context-dot-dev/blood-browser`
+- `@context-dot-dev/blood-browser-linux-x64`
+- `@context-dot-dev/blood-browser-linux-arm64`
+- `@context-dot-dev/blood-browser-darwin-arm64`
+
+npm and the MCP registry use GitHub OIDC. GitHub Releases and GHCR use the job's GitHub token.
+Keep the repository's write access to the linked GHCR package. No long-lived registry secrets are needed.
+
+### Recovery
+
+In the affected **Publish** run choose **Re-run failed jobs**. A full rerun of the current release
+reuses its GitHub binaries. Only identical npm tarballs and identical active MCP versions can be skipped.
+If a newer release is already live, retry that release or merge a fix. Never move an old tag to a new commit.
+Run `node --test packaging/publish.test.mjs` to exercise version selection and retries offline.
 
 ## Building
 
