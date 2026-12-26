@@ -153,6 +153,17 @@ t('a link to this URL reloads without a same-document event', async ({ cdp, base
 
 t('a large answer arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); const { result } = await p.send('Runtime.evaluate', { expression: '"x".repeat(8e6)' }); eq(result.value.length, 8e6); });
 t('a large command arrives whole', async ({ cdp, eq }) => { const p = await cdp.page(); eq((await p.send('Runtime.evaluate', { expression: JSON.stringify('y'.repeat(4e6)) + '.length' })).result.value, 4e6); });
+t('a large reply can cross a large command', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  const text = 'x'.repeat(256 * 1024);
+  const expression = JSON.stringify(text);
+  const [reply, command] = await Promise.all([
+    p.send('Runtime.evaluate', { expression }),
+    p.send('Runtime.evaluate', { expression: expression + '.length' }),
+  ]);
+  eq(reply.result.value, text);
+  eq(command.result.value, text.length);
+});
 t('many commands at once keep their order', async ({ cdp, eq }) => { const p = await cdp.page(); const r = await Promise.all(Array.from({ length: 300 }, (_, i) => p.send('Runtime.evaluate', { expression: 'window.n=(window.n||0)+1' }))); eq(r.map(x => x.result.value), Array.from({ length: 300 }, (_, i) => i + 1)); });
 t('twenty pages at once', async ({ cdp, eq }) => { const ps = await Promise.all(Array.from({ length: 20 }, () => cdp.page())); eq((await Promise.all(ps.map((p, i) => p.send('Runtime.evaluate', { expression: String(i) })))).map(r => r.result.value), Array.from({ length: 20 }, (_, i) => i)); await Promise.all(ps.map(p => cdp.send('Target.closeTarget', { targetId: p.targetId }))); });
 t('DOM whitespace is a per-session tree option', async ({ cdp, eq }) => {

@@ -15,6 +15,13 @@ const FONT_WAIT_NS: u64 = 5_000_000_000
 /// The name of the saved index in the I/O thread's cache.
 const FONT_CACHE: str = "fonts.idx"
 
+/// Names and metrics often follow the outlines. Read both ends for the
+/// index and leave the large glyph data on disk until layout needs it.
+priv const FONT_HEAD: u64 = 1_048_576
+priv const FONT_TAIL: u64 = 524_288
+@derive(Copy)
+pub struct FontRead { pub ix: u32, pub sampled: bool }
+
 /// At most one reusable system index per worker. ListFonts must verify
 /// *all* source files again before even one entry can be used.
 pub struct WorkerFonts {
@@ -152,7 +159,10 @@ pub fn Host.fonts_listed(mut h: Host, move files: Vec<net.FontFile>, move watch:
         return
     }
     for i in 0..h.font.files.len() {
-        if !h.db.has_file(h.font.files[i].path) { read_font_file(mut h, i.to_u32()) }
+        if !h.db.has_file(h.font.files[i].path) {
+            let sample = h.font.files[i].size > FONT_HEAD + FONT_TAIL
+            read_font_file(mut h, i.to_u32(), sample)
+        }
     }
     if h.font.reading == 0 { h.font.phase = .Ready }
 }
@@ -177,19 +187,30 @@ priv fn is_font_path(path: str) -> bool {
     p.ends_with(".ttf") || p.ends_with(".otf") || p.ends_with(".ttc") || p.ends_with(".otc") || p.ends_with(".dfont")
 }
 
-priv fn read_font_file(mut h: Host, ix: u32) {
+priv fn read_font_file(mut h: Host, ix: u32, sampled: bool = false) {
     let id = h.io.fresh_id()
-    h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(ix) })
+    h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(FontRead { ix, sampled }) })
     h.font.reading += 1
-    h.io.send(.ReadFile { id, path: h.font.files[ix].path.clone() })
+    let sample: Option<net.FileSample> = if sampled {
+        .Some(net.FileSample { size: h.font.files[ix].size, head: FONT_HEAD, tail: FONT_TAIL })
+    } else { .None }
+    h.io.send(.ReadFile { id, path: h.font.files[ix].path.clone(), sample })
 }
 
-pub fn Host.font_file_arrived(mut h: Host, ix: u32, move bytes: Option<Vec<u8>>) {
+pub fn Host.font_file_arrived(mut h: Host, read: FontRead, move bytes: Option<Vec<u8>>) {
     if h.font.reading > 0 { h.font.reading -= 1 }
+    let ix = read.ix
     let data = (move bytes).unwrap_or([])
-    if h.font.phase is .Indexing {
-        h.db.index_file(h.font.files[ix].path, h.font.files[ix].size, h.font.files[ix].mtime, data)
-        if h.font.reading == 0 { save_fonts(mut h) }
+    if read.sampled || h.font.phase is .Indexing {
+        let head = if read.sampled { FONT_HEAD } else { 0 }
+        h.db.index_file(h.font.files[ix].path, h.font.files[ix].size, h.font.files[ix].mtime, data, head)
+        if !h.db.has_file(h.font.files[ix].path) {
+            // A table fell in the gap or the file changed since listing.
+            // Retry once with the full file before giving up on this path.
+            if read.sampled { read_font_file(mut h, ix) }
+            else { h.font.watch.clear() }
+        }
+        if h.font.reading == 0 && h.font.phase is .Indexing { save_fonts(mut h) }
     } else {
         // Empty bytes mark the file as unusable, so it isn't asked for again.
         h.db.add_file(h.font.files[ix].path, move data)
@@ -216,6 +237,9 @@ priv fn wait_fonts(mut h: Host, indexing: bool) {
         let t = std.perf.now_ns()
         if t >= until {
             h.note("gave up waiting for system fonts")
+            // Late retries can finish out of order without the path-order
+            // rebuild in save_fonts. Don't carry that index to another page.
+            if indexing { h.font.watch.clear() }
             h.font.phase = .Ready
             return
         }

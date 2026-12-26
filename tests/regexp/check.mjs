@@ -3,8 +3,21 @@ import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 
 const out = 'out/regexp/'
+const stressFixtures = JSON.parse(readFileSync(new URL('./stress.json', import.meta.url), 'utf8'))
 const cases = []
+const fixedExpected = new Set()
 const add = (p, f, x = '', start = 0, reps = 0) => cases.push({ p, f, x, start, reps })
+const addFixedExpected = (c) => {
+  assert.equal(typeof c.expected, 'string', 'fixed expectation missing')
+  const test = { p: c.pattern, f: c.flags, x: c.input.repeat(c.repeat) + c.suffix, start: 0, reps: 0, expected: c.expected }
+  fixedExpected.add(test)
+  cases.push(test)
+}
+const addEngineOnly = ({ pattern, flags, input, repeat }) => {
+  const x = input.repeat(repeat) + '!'
+  assert.equal(x, 'a'.repeat(5000) + '!')
+  cases.push({ p: pattern, f: flags, x, start: 0, reps: 0 })
+}
 function execute() {
   const buffers = cases.map(({ p, f, x, start, reps }) => {
     const b = Buffer.alloc(20 + 2 * (p.length + x.length + f.length))
@@ -37,6 +50,10 @@ function reference({ p, f, x, start }) {
 }
 
 function difficult() {
+  // Fixed-oracle cases are declarative and never reach the Node reference engine.
+  for (const c of stressFixtures.fixedExpectationCases) {
+    addFixedExpected(c)
+  }
   for (const [p, f, x, start] of [
     ['(?<=([ab]+)([bc]+))$', '', 'abc'],
     ['(?<=\\1(\\w+))r', '', 'hodor'],
@@ -45,7 +62,6 @@ function difficult() {
     ['(z)((a+)?(b+)?(c))*', '', 'zaacbbbcac'],
     ['(a*)*', '', 'aaa'], ['(a*){2,3}', '', 'aaa'], ['((a)?b){2,4}?', '', 'abb'],
     ['(?:|a){2,}a$', '', 'aa'], ['(a|ab)+?b\\1', '', 'aaba'],
-    ['(a|aa)+$', '', 'a'.repeat(22) + '!aa'],
     ['(?:(?<x>a)|(?<x>b))+\\k<x>', '', 'abb'], ['(?<x>a)|(?<x>b)', '', 'b'],
     ['(?<a>x)(?<a>y)', ''], ['(?:(?<a>a)|b)(?<a>c)', ''],
     ['(?<\\u{10400}>x)\\k<𐐀>', '', 'xx'], ['(?<é>.)\\k<é>', 'iu', 'σς'],
@@ -178,7 +194,7 @@ else {
   const actual = execute()
   let bad = 0, errors = 0, matched = 0
   cases.forEach((c, i) => {
-    const want = reference(c)
+    const want = fixedExpected.has(c) ? c.expected : reference(c)
     if (want === 'E') errors++
     if (want.startsWith('M')) matched++
     if (want !== actual[i] && ++bad <= 25) console.log(i, JSON.stringify(c), 'expected', want, 'got', actual[i])
@@ -204,9 +220,9 @@ function fuzz(n) {
       add(open.repeat(n) + 'a' + close.repeat(n), 'v', 'a')
     }
   }
-  for (const p of ['(a+)+$', '(a+)+\\1$', '((a|aa)+)+$', '(a?){999999999999}', '(?=(a+)+$)', '(?:[\\q{a|aa|aaa}])+$', '(?:a+?)+$', '(?:aa)+$', '(?:(a?){1048576}){1048576}']) {
-    add(p, 'v', 'a'.repeat(5000) + '!')
-  }
+  // Deliberately costly vectors are declarative engine-only data. Do not pass
+  // them to the Node reference engine: this mode verifies Blood's bounded path.
+  for (const stress of stressFixtures.engineOnlyFuzzCases) addEngineOnly(stress)
   add('a'.repeat(1048577), '', 'a')
   add('()'.repeat(65536), 'u', '')
   const results = execute()
