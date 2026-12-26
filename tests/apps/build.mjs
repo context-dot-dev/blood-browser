@@ -75,6 +75,8 @@ for(const [tool,text,lib,expr] of [
 }
 
 const kit=page('kit','SvelteKit','Hydrated');
+// A prior SvelteKit 2 build leaves this unsupported config behind in reused labs.
+fs.rmSync('kit/svelte.config.js',{force:true});
 put('kit/package.json',JSON.stringify({type:'module',private:true}));
 put('kit/vite.config.js',`import adapter from '@sveltejs/adapter-static';import {sveltekit} from '@sveltejs/kit/vite';export default {plugins:[sveltekit({adapter:adapter(),paths:{base:'/tmp/kit'}})]};`);
 put('kit/src/app.html','<!doctype html><html><head>%sveltekit.head%</head><body><div>%sveltekit.body%</div></body></html>');
