@@ -8,7 +8,6 @@ if (( $(memory_kb) >= minimum_kb )); then free -h; exit 0; fi
 
 best= free_kb=0
 for dir in / /mnt; do
-  [[ -d $dir ]] || continue
   kb=$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }') || continue
   if [[ -n $kb ]] && (( kb > free_kb )); then best=$dir free_kb=$kb; fi
 done
