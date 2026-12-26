@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {parseArgs} from 'node:util';
 import {REPO,run,sleep} from '../lab/util.mjs';
+import {shell as runShell} from '../lab/sh.mjs';
 import {decode} from '../lab/png.mjs';
 import {opening} from './public-examples.mjs';
 
@@ -31,7 +32,7 @@ const stop=()=>{try {process.kill(-child.pid,'SIGKILL');} catch {}};
 process.on('exit',stop);
 for(const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>process.exit(130));
 const file=name=>fs.readFileSync(path.join(cwd,name),'utf8');
-const shell=cmd=>run('env',['-i','HOME='+cwd,'PATH='+env.PATH,'/bin/sh','-ec',cmd],{cwd,timeout:15000});
+const shell=cmd=>runShell(cmd,{cwd,timeout:15000,env:{HOME:cwd,PATH:env.PATH}});
 try {
   for(let i=0;i<100 && !line.includes('\n') && child.exitCode===null;i++) await sleep(30);
   const url='http://127.0.0.1:18371';

@@ -18,7 +18,7 @@ let repeated=0;
 let failed=0, matched=0, next=0;
 const script='JSON.stringify(Array.from(document.links,a=>[a.href,a.textContent]))';
 async function output(bin,args) {
-  const r=await run('/bin/sh',['-c','ulimit -d 4194304; exec "$@"','render',bin,...args],
+  const r=await run(new URL('./limit-data.sh',import.meta.url),[bin,...args],
     {cap:256<<20,timeout:90000});
   if(r.code!==0||r.signal||r.timedOut)throw Error();
   return r.stdout;

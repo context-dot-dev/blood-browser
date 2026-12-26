@@ -78,11 +78,12 @@ export const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '
 export const quantile = (xs, q) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(q * s.length))]; };
 
 /** Runs a program with a hard time limit. Kills its whole process group, and keeps at most `cap` bytes of output. */
-export function run(cmd, argv, { timeout = 30000, cap = 32 << 20, env, cwd, input } = {}) {
+export function run(cmd, argv, { timeout = 30000, cap = 32 << 20, env, cwd, input, children } = {}) {
   return new Promise((resolve) => {
     if (typeof cmd !== 'string' || !cmd || !Array.isArray(argv)) throw Error('invalid command');
     const t0 = performance.now();
     const c = spawn(cmd, argv, { detached: true, env: env ? { ...process.env, ...env } : process.env, cwd, shell: false, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+    if (children instanceof Set && c.pid) children.add(c);
     const out = [], err = []; let no = 0, ne = 0, timedOut = false, done = false;
     const kill = () => { try { process.kill(-c.pid, 'SIGKILL'); } catch {} };
     const t = setTimeout(() => { timedOut = true; kill(); }, timeout);
@@ -90,7 +91,7 @@ export function run(cmd, argv, { timeout = 30000, cap = 32 << 20, env, cwd, inpu
     c.stderr.on('data', (d) => { if (ne < cap) err.push(d); ne += d.length; });
     if (input !== undefined) { c.stdin.on('error', () => {}); c.stdin.end(input); }
     const end = (code, signal, error) => {
-      if (done) return; done = true; clearTimeout(t);
+      if (done) return; done = true; clearTimeout(t); children?.delete(c);
       resolve({ code, signal, error, timedOut, ms: performance.now() - t0, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString('utf8') });
     };
     c.on('error', (e) => end(null, null, String(e)));

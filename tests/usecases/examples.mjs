@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {pixels} from './pictures.mjs';
 import {decode} from '../lab/png.mjs';
+import {shell} from '../lab/sh.mjs';
 
 const quote = s => "'"+s.replaceAll("'","'\\''")+"'";
 const json = value => b => assert.deepEqual(JSON.parse(b),value);
@@ -93,7 +94,7 @@ export function examples({add,tmp,bin,run,serviceURL}) {
   if (bin.includes('/')) fs.symlinkSync(bin,tmp+'/blood-browser');
   a.forEach(({cmd,check,file},i)=>add('examples/'+(i+1),async()=>{
     const env = {PATH:tmp+':'+process.env.PATH,BB:serviceURL()};
-    const c = await run('/bin/sh',['-ec',cmd],{env,cwd:tmp,timeout:10000});
+    const c = await shell(cmd,{env,cwd:tmp,timeout:10000});
     assert.equal(c.code,0,c.stderr);
     check(file?fs.readFileSync(tmp+'/'+file):c.stdout);
   }));

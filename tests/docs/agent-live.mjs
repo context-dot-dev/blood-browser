@@ -6,12 +6,14 @@ import path from 'node:path';
 import os from 'node:os';
 import {parseArgs} from 'node:util';
 import {REPO,run} from '../lab/util.mjs';
+import {shell} from '../lab/sh.mjs';
 import {shop} from './shop.mjs';
 import {opening} from './public-examples.mjs';
 import {provider} from './provider.mjs';
 
 const {values:{bin}}=parseArgs({options:{bin:{type:'string'}}});
 assert(bin,'supply --bin PATH');
+const executable=fs.realpathSync(bin); fs.accessSync(executable,fs.constants.X_OK);
 const dir=path.join(REPO,'apps/web/content/docs');
 function blocks(slug,count) {
   const page=fs.readFileSync(path.join(dir,slug+'.mdx'),'utf8');
@@ -27,8 +29,7 @@ const site=await shop();
 const model=await provider();
 const visits=()=>site.hits.filter(url=>url==='/product/mint').length;
 async function execute(code,success=true) {
-  const result=await run('env',['-i','HOME='+cwd,'PATH='+cwd+':'+process.env.PATH,
-    'SHOP_URL='+site.url,'MODEL_BASE='+model.url,'MODEL_ID=docs-local','/bin/sh','-es'],{cwd,timeout:14000,input:code});
+  const result=await shell(code,{cwd,timeout:14000,env:{HOME:cwd,PATH:cwd+':'+process.env.PATH,SHOP_URL:site.url,MODEL_BASE:model.url,MODEL_ID:'docs-local'}});
   assert.equal(result.code===0,success,result.stderr||result.signal||result.error);
   return {out:result.stdout.toString().trim(),err:result.stderr};
 }
@@ -74,7 +75,7 @@ try {
   assert.equal(site.hits.filter(u=>u==='/search?q=mint%20tea').length,1);
   const negative=await execute("blood-browser agent --no-llm --task '/click #missing'",false);
   assert(negative.err.length>0);
-  const check=await run('node',['tools/docs/agent.mjs','--bin',path.resolve(bin)],{cwd:REPO,timeout:30000});
+  const check=await run('node',['tools/docs/agent.mjs','--bin',executable],{cwd:REPO,timeout:30000});
   assert.equal(check.code,0,check.stderr);
   console.log(check.stdout.toString().trim());
   console.log('10/10 agent blocks: form, local search, provider tool round trip, extraction, interactive session, verification, replay and action recording');

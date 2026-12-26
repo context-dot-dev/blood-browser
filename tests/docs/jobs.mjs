@@ -41,7 +41,7 @@ function stop() {
 process.on('exit',stop);
 for(const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>process.exit(130));
 async function execute(exe,args,timeout=15000) {
-  const result=await run(exe,args,{cwd:tmp,timeout});
+  const result=await run(exe,args,{cwd:tmp,timeout,children});
   assert.equal(result.code,0,result.stderr||result.stdout.toString()||result.error||result.signal);
   return result.stdout.toString();
 }
@@ -121,7 +121,7 @@ async function behindProxy() {
     const mdx=fs.readFileSync(path.join(REPO,'apps/web/content/docs/server.mdx'),'utf8');
     const [sample]=mdx.matchAll(/^```python\n([\s\S]*?)^```$/gm);
     fs.writeFileSync(path.join(tmp,'verify.py'),sample[1]);
-    const result=await run('python3',['verify.py'],{cwd:tmp,timeout:25000,
+    const result=await run('python3',['verify.py'],{cwd:tmp,timeout:25000,children,
       env:{PROXY_PORT:String(gateway.address().port)}});
     assert.equal(result.code,0,result.stderr);
     assert.equal(result.stdout.toString(),'# Invoice 701\n');
