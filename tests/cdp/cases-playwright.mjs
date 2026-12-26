@@ -16,6 +16,7 @@ t('initial script URL attaches a frame without a blank navigation', async ({ con
   await page.setContent('<iframe src="javascript:void(0)"></iframe>', { waitUntil: 'domcontentloaded' });
   const child = page.frames()[1];
   eq(await child.evaluate(() => location.href), 'about:blank');
+  await child.waitForLoadState('load', { timeout: 3000 });
   eq(child.url(), '');
   eq(navigations, []);
   await page.evaluate(() => { document.querySelector('iframe').srcdoc = '<p>new</p>'; });
