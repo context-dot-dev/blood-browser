@@ -427,7 +427,9 @@ priv fn build_document(mut h: Host) {
                 // Not well-formed: show what the HTML parser makes of it.
                 h.note("The document is not well-formed XML")
                 h.view.malformed = true
-                begin_parse(mut h, h.view.charset.clone())
+                // Keep XML's decoding decision. In particular, do not
+                // inherit a same-origin parent's HTML encoding here.
+                begin_parse(mut h, h.doc.encoding.clone())
                 feed_doc(mut h, body)
                 end_input(mut h)
                 return
@@ -435,9 +437,16 @@ priv fn build_document(mut h: Host) {
         }
         .Image => image_document(mut h, std.bytes.Bytes.into_vec(move body))
         _ => {
-            // JSON is always UTF-8. Other text is guessed at like a page.
-            let label = if !h.view.charset.is_empty() { h.view.charset.clone() } else if h.doc.content_type.contains("json") { "utf-8" } else { encoding_around(h) }
-            if label.is_empty() {
+            let mime = h.doc.content_type.clone()
+            let json = mime is "application/json" | "text/json" || mime.ends_with("+json")
+            let label = if !h.view.charset.is_empty() { h.view.charset.clone() } else { encoding_around(h) }
+            if json {
+                // A JSON MIME type always uses UTF-8, even with a
+                // conflicting charset parameter or a legacy parent.
+                h.doc.encoding = "UTF-8"
+                h.doc.encoding_named = true
+                text_document(mut h, fetch_utf8(body))
+            } else if label.is_empty() {
                 let made = html.decode_guessed(body, guess_for(h.doc.url))
                 h.doc.encoding = made.1.clone()
                 text_document(mut h, made.0)
@@ -455,7 +464,6 @@ priv fn build_document(mut h: Host) {
 
 /// The encoding an XML declaration names, or UTF-8.
 priv fn xml_encoding(bytes: [u8]) -> str {
-    if bytes.len() > 1 && ((bytes[0] == 0xFE && bytes[1] == 0xFF) || (bytes[0] == 0xFF && bytes[1] == 0xFE)) { return "utf-16" }
     let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 200)])
     let end = head.find("?>") ?? 0
     let at = (head.find("encoding") ?? end) + 8
@@ -467,8 +475,13 @@ priv fn xml_encoding(bytes: [u8]) -> str {
 /// Build the current document from XML; false when it isn't well-formed. Its scripts run in order
 /// once it's all there.
 priv fn xml_document(mut h: Host, bytes: [u8]) -> bool {
-    let label = if h.view.charset.is_empty() { xml_encoding(bytes) } else { h.view.charset.clone() }
-    let parsed = html.parse_xml_checked(html.decode(bytes, label)) catch { html.XmlError { .. } => return false }
+    let label = if starts(bytes,b"\xFE\xFF") { "utf-16be" }
+        else if starts(bytes,b"\xFF\xFE") { "utf-16le" }
+        else if starts(bytes,b"\xEF\xBB\xBF") { "utf-8" }
+        else if h.view.charset.is_empty() { xml_encoding(bytes) }
+        else { h.view.charset.clone() }
+    h.doc.encoding = html.encoding_name(label) ?? "UTF-8"
+    let parsed = html.parse_xml_checked(html.decode(bytes, h.doc.encoding)) catch { html.XmlError { .. } => return false }
     h.doc.quirks = .No
     if h.view.parent == NO_SLOT && unstyled_xml(parsed) { xml_source(mut h, parsed); return true }
     let root = h.doc.root
