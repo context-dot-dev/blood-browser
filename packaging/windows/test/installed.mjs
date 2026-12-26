@@ -19,6 +19,11 @@ assert.equal(run('eval', '--html', '<title>A</title><script>document.title += "B
   '--script', 'document.title'), '"AB"');
 const pages = run('text', '-j', '2', 'data:text/html,first', 'data:text/html,second');
 assert.deepEqual(pages.split(/\r?\n/).map(line => JSON.parse(line).content), ['first', 'second']);
+const late = spawnSync(process.execPath, [launcher, 'screenshot', '--timeout', '1',
+  '--viewport', '1920x1080', 'data:text/html,one', 'data:text/html,two'], { encoding: 'utf8', timeout: 15000 });
+assert.equal(late.status, 5, late.stderr);
+assert.match(late.stderr, /page 1: timeout/);
+assert.match(late.stderr, /page 2: timeout/);
 const unsupported = spawnSync(process.execPath, [launcher, 'serve'], { encoding: 'utf8', timeout: 5000 });
 assert.equal(unsupported.status, 2);
 assert.match(unsupported.stderr, /not available/);

@@ -145,8 +145,19 @@ const relay = (signal) => {
 for (const signal of forwarded) process.on(signal, relay);
 // Orphaned: whoever started this has gone without a word (a killed npx). Stop the program as it would have been.
 const parent = process.ppid;
+function parentGone() {
+  if (process.platform !== 'win32') return process.ppid !== parent;
+  // Windows keeps the original parent ID even after exit. Signal 0 only probes liveness.
+  if (parent <= 0) return false;
+  try {
+    process.kill(parent, 0);
+    return false;
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+}
 const watch = setInterval(() => {
-  if (process.ppid !== parent) {
+  if (parentGone()) {
     clearInterval(watch);
     relay('SIGTERM');
   }
