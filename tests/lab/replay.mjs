@@ -29,7 +29,7 @@ export function localize(text, port) {
     .replace(/((?:src|href|srcset|content|data-src|action|poster)\s*=\s*["']?|url\(\s*["']?|,\s*)\/\/((?:[a-z0-9-]+\.)+[a-z]{2,})(?=[/"'?])/gi, (m, a, host) => /\.localhost$/i.test(host) ? m : `${a}http://${host}.localhost:${port}`);
 }
 const inertMarkup = (html) => html.replace(/<!--[\s\S]*?-->/g, ' ')
-  .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ');
+  .replace(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi, ' ');
 const globalize = (s) => s.replace(/http(:|%3A)(\/\/|%2F%2F)([a-z0-9.-]+)\.localhost(:|%3A)\d+/gi, 'https$1$2$3');
 
 export async function replay(req, res, u, name) {
@@ -40,10 +40,14 @@ export async function replay(req, res, u, name) {
   const h = { 'content-security-policy': "default-src 'none'; img-src http://*.localhost:* data:; style-src http://*.localhost:* 'unsafe-inline'; font-src http://*.localhost:* data:; base-uri 'none'; form-action 'none'",
     'content-type': r.type || 'application/octet-stream', 'cache-control': 'max-age=600' };
   const origin = req.headers.origin;
-  const expectedOrigin = `http://${name}:${port}`;
-  if (origin === expectedOrigin) {
-    h['access-control-allow-origin'] = expectedOrigin;
-    h['access-control-allow-credentials'] = 'true';
+  // Recorded fixtures use multiple local hosts. Permit only known recorded origins
+  // on this replay port, and do not grant credentials to public fixture bodies.
+  if (origin) {
+    let source; try { source = new URL(origin); } catch {}
+    if (source?.protocol === 'http:' && source.port === port && table.loose.has(`${source.hostname.replace(/\.localhost$/i, '')}/`)) {
+      h['access-control-allow-origin'] = origin;
+      h.vary = 'Origin';
+    }
   }
   if (r.location) { h.location = localize(new URL(r.location, r.url).href, port); res.writeHead(r.status, h); res.end(); return true; }
   let b; try { b = fs.readFileSync(path.join(r.dir, r.body)); } catch { res.writeHead(404); res.end(); return true; }

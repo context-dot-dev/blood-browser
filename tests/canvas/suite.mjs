@@ -60,7 +60,7 @@ function _addTest(f,attrs) { f(canvas,canvas.getContext("2d",attrs)); if(!_defer
 `
 
 const inertMarkup = (html) => html.replace(/<!--[\s\S]*?-->/g, ' ')
-  .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ');
+  .replace(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi, ' ');
 function wpt(area) {
   const dir = join(root,'html/canvas',area)
   const helpers = fs.readFileSync(join(root,'html/canvas/resources/canvas-tests.js'),'utf8')

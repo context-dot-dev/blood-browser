@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL('../out', import.meta.url));
 const pages = readdirSync(root, { recursive: true }).filter((f) => f.endsWith('.html')).map(String);
 const text = new Map();
 const inertMarkup = (html) => html.replace(/<!--[\s\S]*?-->/g, ' ')
-  .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ');
+  .replace(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi, ' ');
 const read = (f) => text.get(f) ?? text.set(f, inertMarkup(readFileSync(f, 'utf8'))).get(f);
 // Decode only the entities emitted by our static-site generator; URL parsing does
 // not require (or safely support) a general HTML entity decoder here.

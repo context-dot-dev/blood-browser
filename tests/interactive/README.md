@@ -8,7 +8,7 @@ NODE_ENV=production node tests/interactive/generate.mjs
 timeout 240 node tests/interactive/run.mjs chrome
 blood build app.main -o /tmp/bb
 timeout 240 node tests/interactive/run.mjs blood /tmp/bb candidate
-node tests/interactive/run.mjs score - candidate '^(calendar|tabs)-'
+node tests/interactive/run.mjs score - candidate '^calendar-|^tabs-'
 ```
 
 Everything generated goes under out/interactive/. Regenerate **and** recapture

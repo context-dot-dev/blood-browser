@@ -176,10 +176,10 @@ next page can try compiling from empty vectors.
 
 ## Alternating trials
 
-    timeout 700 bench/memory/run --bin BEFORE --against AFTER --jobs 1 --reps 7 --modes screenshot,markdown --out /tmp/paired --only '^(gen/site-[^/]+/0-|gen/(text/font-liberation-sans-13|cascade/rules-0|grid/columns-1fr-1fr-1fr-n5|image/format-photo1-jpg|flex/justify-flex-start-row|color/rebeccapurple|svg/shapes|table/collapse-auto-auto|form/input-text|i18n/en-article|huge/(paragraphs-20000|inline-elements|table-10000|log-page))$)'
+    timeout 700 bench/memory/run --bin BEFORE --against AFTER --jobs 1 --reps 7 --modes screenshot,markdown --out /tmp/paired --only '^gen/site-|^gen/text/font-liberation-sans-13$|^gen/cascade/rules-0$|^gen/grid/columns-1fr-1fr-1fr-n5$|^gen/image/format-photo1-jpg$|^gen/flex/justify-flex-start-row$|^gen/color/rebeccapurple$|^gen/svg/shapes$|^gen/table/collapse-auto-auto$|^gen/form/input-text$|^gen/i18n/en-article$|^gen/huge/paragraphs-20000$|^gen/huge/inline-elements$|^gen/huge/table-10000$|^gen/huge/log-page$'
     python3 -B bench/memory/timing.py /tmp/paired
 
-Compare the sums of per-page medians, plus the 10th percentile, median
+The same restricted filter is applied to both warm and cold trials: it supports literal alternatives (`|`), `^`/`$` anchors, and `.*`; other regex operators are literal. Compare the sums of per-page medians, plus the 10th percentile, median
 and 90th percentile of after/before for the individual pages. Lower is
 better. Sums of peaks aren't a throughput or concurrency estimate. The
 script reports no timing ratio if even one trial in the group failed or
