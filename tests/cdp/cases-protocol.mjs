@@ -267,3 +267,5 @@ t('Enter with a separate char event inserts one newline', async ({ cdp, eq }) =>
   await enter('keyUp');
   eq(await evaluate('box.value'), '\n\n');
 });
+
+t('a synchronous request waits out emulated latency without Network.enable', async ({ cdp, base, eq }) => { const p = await cdp.page(base + '/'); await p.send('Page.enable'); await sleep(300); await p.send('Network.emulateNetworkConditions', { offline: false, latency: 100, downloadThroughput: -1, uploadThroughput: -1 }); const r = await p.send('Runtime.evaluate', { returnByValue: true, expression: `(() => { const x = new XMLHttpRequest(); x.open('GET', '/api/echo', false); try { x.send(); return x.status; } catch (e) { return e.name; } })()` }); eq(r.result.value, 200); });
