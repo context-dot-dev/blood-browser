@@ -9,6 +9,8 @@ pub struct ToolResult {
     pub failed: bool = false
     pub png: str = ""
     pub replay: str = ""
+    /// A userscript the tab finished installing, as JSON for the front.
+    pub userscript: str = ""
 }
 
 priv fn tool_bad(why:str) -> ToolResult { ToolResult { text:base.own(why),failed:true } }
@@ -32,11 +34,15 @@ priv fn tool_query(s:str) -> str {
 }
 
 /// Per-consumer browser state. Not a transport, RPC session or JS object.
-/// Create on Front, call once per turn, dispose_context(browser.context) at end.
+/// Create on Front, call once per turn, dispose_browser at end.
 priv struct ToolBrowser {
     context: str
+    /// Contexts of branches forked from it. Dispose with dispose_browser.
+    forks: Vec<str> = []
     tab: str = ""
     active: str = ""
+    /// The tool the page is answering.
+    call: str = ""
     masks: Vec<str> = []
 }
 
@@ -73,8 +79,11 @@ priv fn tool_output(browser:ToolBrowser,result:ToolResult) -> ToolResult {
 /// Some: answer immediately. None: match the "tool" control frame by
 /// browser.active and seq. Call tool_output on either result before use.
 priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:std.json.Value) -> Option<ToolResult> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
-    let ctx = browser.context.clone()
+    let owned = browser_contexts(browser)
     let tab = browser.tab.clone()
+    // A branch's tab acts on the branch's cookies, storage and userscripts.
+    let ctx = browser.context.clone()
+    if find_target(f,tab) is .Some(i) && owned.contains(f.targets[i].ctx) { ctx = f.targets[i].ctx.clone() }
     let tool = tool_named(name) ?? return .Some(tool_bad("Unknown tool. Request the tool list."))
     if !f.cfg.tool_policy.allow.is_empty() && !f.cfg.tool_policy.allow.contains(name) { return .Some(tool_bad("Tool not exposed.")) }
     let why = tool_validate(tool,args)
@@ -94,7 +103,21 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
             return .Some(ToolResult { text:tool_slice(tool_mask(text,browser.masks),args) })
         }
     }
-    if name == "tabs" {
+    let draft = ""
+    if name == "userscripts" {
+        let c = find_context(f,ctx) ?? return .Some(tool_bad("Browser closed. Open a new one."))
+        if userscript_tool(mut f,c,action,args,!browser.masks.is_empty(),mut draft) is .Some(r) { return .Some(r) }
+    }
+    if name == "branches" {
+        if action == "keep" { return .Some(branch_keep(mut f,mut browser)) }
+        if action == "fork" {
+            if !browser.masks.is_empty() { return .Some(tool_bad("Forking is disabled in a browser that used a secret. Start a clean session.")) }
+            let t = find_target(f,tab) ?? return .Some(tool_bad("Open a page with goto or search first."))
+            if f.targets[t].checkpoint.is_none() { return .Some(tool_bad("Fork a tab you opened with goto or search.")) }
+            if owned.len() + j_num(args,"count",2.0).to_u64() > BRANCH_MAX + 1 { return .Some(tool_bad("At most 8 branches. Keep one first.")) }
+        }
+    }
+    if name == "tabs" || (name == "branches" && action != "fork") {
         let replay = ""
         if action == "switch" || action == "close" {
             let which = if j_has(args,"tab") { j_str(args,"tab") } else { tab.clone() }
@@ -103,7 +126,7 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
             let index = if which.starts_with("@") { std.num.parse_u64(which[1..]) ?? 0 } else { 0 }
             let pos:u64 = 0
             for x in f.targets {
-                if !x.live || x.ctx != ctx { continue }
+                if !x.live || !owned.contains(x.ctx) { continue }
                 pos += 1
                 if x.id == which || pos == index {
                     which = x.id.clone()
@@ -112,7 +135,7 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
                 }
             }
             let t = find_target(f,which) ?? std.u32.MAX
-            if t >= f.targets.len() || f.targets[t].ctx != ctx {
+            if t >= f.targets.len() || !owned.contains(f.targets[t].ctx) {
                 return .Some(tool_bad("No such tab. Call tabs with action list."))
             }
             if action == "switch" { tab = which }
@@ -130,17 +153,18 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
         }
         let text = ""
         for x in f.targets {
-            if !x.live || x.ctx != ctx { continue }
+            if !x.live || !owned.contains(x.ctx) { continue }
             if tab == "" { tab = x.id.clone() }
             let mark = if tab == x.id { "*" } else { "-" }
-            text.push("$mark ${x.id} ${x.url} ${x.title}\n")
+            let status = if x.branch != "" { " [branch: ${x.branch}]" } else { "" }
+            text.push("$mark ${x.id} ${x.url} ${x.title}$status\n")
         }
         browser.tab = tab
         if text == "" { text = "No tabs. Use goto or tabs open." }
         return .Some(ToolResult { text:tool_slice(tool_mask(text,browser.masks),args),replay })
     }
     let t = find_target(f,tab) ?? std.u32.MAX
-    if t >= f.targets.len() || f.targets[t].ctx != ctx {
+    if t >= f.targets.len() || !owned.contains(f.targets[t].ctx) {
         t = open_target(mut f,ctx,"about:blank","") ?? std.u32.MAX
         if t >= f.targets.len() { return .Some(tool_bad("Cannot open a tab. Try again.")) }
         browser.tab = f.targets[t].id.clone()
@@ -149,6 +173,10 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
     if name is "goto" | "search" && !f.cfg.page.allow_origins.is_empty() && !f.cfg.page.allow_origins.contains(origin_of(url)) {
         return .Some(tool_bad("Blocked by --allow-origin. Choose an allowed site."))
     }
+    if name is "goto" | "search" && find_context(f,f.targets[t].ctx) is .Some(c) {
+        f.targets[t].checkpoint = .Some(Checkpoint { cookies:f.contexts[c].cookies.clone(), storage:f.contexts[c].storage.clone() })
+    }
+    browser.call = base.own(name)
     let credential = ""
     if name == "fill" && j_has(args,"secret") {
         let env = j_str(args,"secret")
@@ -164,8 +192,13 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
     if !browser.masks.is_empty() && name is "screenshot" | "evaluate" {
         return .Some(tool_bad("Images and arbitrary scripts are disabled in a browser that used a secret. Start a clean session."))
     }
+    let script = ""
+    if draft != "" {
+        f.targets[t].userscript_pending = j_str(std.json.Value.parse(draft) ?? return .Some(tool_bad("Invalid userscript.")),"id")
+        script = ",\"userscript\":$draft"
+    }
     browser.active = f.targets[t].id.clone()
-    let msg = "{\"seq\":$seq,\"name\":${q(name)},\"url\":${q(url)},\"timeout\":$timeout,\"args\":${args.encode()}$credential}"
+    let msg = "{\"seq\":$seq,\"name\":${q(name)},\"url\":${q(url)},\"timeout\":$timeout,\"args\":${args.encode()}$credential$script}"
     to_page(mut f,t.to_u64(),FRAME_TOOL,f.targets[t].win,msg)
     .None
 }

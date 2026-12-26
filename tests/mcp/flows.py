@@ -108,6 +108,8 @@ async def run(base,directory,mode):
         assert 'local test' in await call('markdown')
         await call('tabs',action='switch',tab=first)
         await call('tabs',action='close',tab=second)
+        assert 'No userscripts' in await call('userscripts')
+        assert first in await call('branches')
         await call('fill',role='textbox',name='User',value='test')
         await call('fill',selector='#pw',secret='NOT_GRANTED',fail=True)
         await call('fill',selector='#pw',secret='SHOP_PASSWORD')
@@ -121,6 +123,8 @@ async def run(base,directory,mode):
         assert 'account' in await call('cookies')
         await call('click',ref=ref,fail=True)
         await call('evaluate',expression='document.body.innerText',fail=True)
+        await call('userscripts',action='add',source='// ==UserScript==\n// @match http://127.0.0.1/*\n// ==/UserScript==\n',fail=True)
+        await call('branches',action='fork',fail=True)
         assert seen==set(schemas),set(schemas)-seen
         print(len(seen),'tools passed',flush=True)
 
