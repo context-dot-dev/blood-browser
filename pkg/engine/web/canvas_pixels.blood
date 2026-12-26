@@ -54,19 +54,21 @@ pub fn CanvasImageData_create_image_data_2(mut rt: js.Runtime, data: Handle) -> 
     cv_data(mut rt, d.w, d.h, d.format, d.space)?
 }
 
-priv fn cv_write(mut bytes: [u8], i: u64, x: u8, half: bool) {
-    if !half { bytes[i] = x; return }
-    let b = js.num.to_f16_bits(x.to_f64() / 255.0)
+priv fn cv_write(mut bytes: [u8], i: u64, x: f32, half: bool) {
+    if !half { bytes[i] = cv_byte(x); return }
+    let b = x.to_f16().to_bits()
     bytes[i * 2] = b.to_u8()
     bytes[i * 2 + 1] = (b >> 8).to_u8()
 }
-priv fn cv_read(bytes: [u8], i: u64, half: bool) -> u8 {
-    if !half { return bytes[i] }
+priv fn cv_read(bytes: [u8], i: u64, half: bool) -> f32 {
+    if !half { return bytes[i].to_f32() / 255.0 }
     let b = bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8)
-    (js.num.from_f16_bits(b) * 255.0).round().to_u8()
+    std.f16.from_bits(b).to_f32()
 }
 
-priv fn cv_readback(b: raster.Bitmap, x: i64, y: i64, w: u32, h: u32, mut bytes: [u8], half: bool, from: PredefinedColorSpace, to: PredefinedColorSpace) {
+priv fn cv_readback(surface: raster.Canvas, x: i64, y: i64, w: u32, h: u32, mut bytes: [u8], half: bool, from: PredefinedColorSpace, to: PredefinedColorSpace) {
+    let b: view raster.Bitmap = surface.pixels()
+    let fp: view Vec<f16> = surface.half_pixels()
     let left = std.num.max(0i64, -x)
     let right = std.num.min(w.to_i64(), b.w.to_i64() - x)
     if right <= left { return }
@@ -74,19 +76,16 @@ priv fn cv_readback(b: raster.Bitmap, x: i64, y: i64, w: u32, h: u32, mut bytes:
         for i in left..right {
             let at = ((j + y) * b.w.to_i64() + x + i).to_u64() * 4
             let dst = (j * w.to_i64() + i).to_u64() * 4
-            let a = b.px[at + 3].to_u32()
-            if a == 0 { continue }
+            let a = if fp.is_empty() { b.px[at+3].to_f32()/255.0 } else { fp[at+3].to_f32() }
+            if a == 0.0 { continue }
             let channels: [f32;3] = [0.0;3]
-            for k in 0u64..3 { channels[k] = b.px[at+k].to_f32()/a.to_f32() }
-            let converted = css.convert(css.WideColor { space:cv_space(from),c:channels,a:1.0 },cv_space(to))
             for k in 0u64..3 {
-                if half {
-                    let bits = js.num.to_f16_bits(converted.c[k].to_f64())
-                    bytes[2*(dst+k)] = bits.to_u8()
-                    bytes[2*(dst+k)+1] = (bits >> 8).to_u8()
-                } else { bytes[dst+k] = cv_byte(converted.c[k]) }
+                channels[k] = if fp.is_empty() { b.px[at+k].to_f32()/b.px[at+3].to_f32() }
+                    else { fp[at+k].to_f32()/a }
             }
-            cv_write(mut bytes, dst + 3, a.to_u8(), half)
+            let converted = css.convert(css.WideColor { space:cv_space(from),c:channels,a:1.0 },cv_space(to))
+            for k in 0u64..3 { cv_write(mut bytes,dst+k,converted.c[k],half) }
+            cv_write(mut bytes,dst+3,a,half)
         }
     }
 }
@@ -104,9 +103,9 @@ pub fn CanvasImageData_get_image_data(mut rt: js.Runtime, this: Ref, sx: i32, sy
     let w = cv_abs(sw)
     let h = cv_abs(sh)
     if this.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
-        cv_readback(rt.host.slots.canvas_rendering_context2_d.at[this.ix].ctx.surface.pixels(), x, y, w, h, mut rt.buffers[s.index][s.off..s.off + s.bytes], s.half,from,to)
+        cv_readback(rt.host.slots.canvas_rendering_context2_d.at[this.ix].ctx.surface, x, y, w, h, mut rt.buffers[s.index][s.off..s.off + s.bytes], s.half,from,to)
     } else {
-        cv_readback(rt.host.slots.offscreen_canvas_rendering_context2_d.at[this.ix].ctx.surface.pixels(), x, y, w, h, mut rt.buffers[s.index][s.off..s.off + s.bytes], s.half,from,to)
+        cv_readback(rt.host.slots.offscreen_canvas_rendering_context2_d.at[this.ix].ctx.surface, x, y, w, h, mut rt.buffers[s.index][s.off..s.off + s.bytes], s.half,from,to)
     }
     data
 }
@@ -123,20 +122,21 @@ priv fn cv_upload(mut b: raster.Canvas, opaque: bool, bytes: [u8], half: bool, f
     let y1 = std.num.min(std.num.min(h, b.h.to_i64() - dy), std.num.max(rect.y, rect.y + rect.h))
     if x0 >= x1 || y0 >= y1 { return }
     let stride = b.w.to_i64()
-    b.edit_pixels { mut px =>
+    b.edit_channels { mut px, mut fp =>
         for j in y0..y1 {
             for i in x0..x1 {
                 let at = (j * w + i).to_u64() * 4
                 let dst = ((dy + j) * stride + dx + i).to_u64() * 4
-                let a = if opaque { 255u8 } else { cv_read(bytes, at + 3, half) }
+                let alpha = if opaque { 1.0f32 } else { cv_read(bytes, at+3, half) }
+                let a = cv_byte(alpha)
                 let channels: [f32;3] = [0.0;3]
-                for k in 0u64..3 {
-                    let off = 2*(at+k)
-                    channels[k] = if half {
-                        js.num.from_f16_bits(bytes[off].to_u16() | (bytes[off+1].to_u16()<<8)).to_f32()
-                    } else { bytes[at+k].to_f32()/255.0 }
-                }
+                for k in 0u64..3 { channels[k] = cv_read(bytes, at+k, half) }
                 let converted = css.convert(css.WideColor { space:cv_space(from),c:channels,a:1.0 },cv_space(to))
+                if !fp.is_empty() {
+                    let opacity = if alpha > 0.0 { std.f32.min(alpha,1.0) } else { 0.0f32 }
+                    for k in 0u64..3 { fp[dst+k] = (converted.c[k]*opacity).to_f16() }
+                    fp[dst+3] = opacity.to_f16()
+                }
                 for k in 0u64..3 { px[dst+k] = ((cv_byte(converted.c[k]).to_u32()*a.to_u32()+127)/255).to_u8() }
                 px[dst + 3] = a
             }
