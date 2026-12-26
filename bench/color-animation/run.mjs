@@ -148,13 +148,14 @@ async function trial(browser, engine, mode, unique) {
         mobile: false,
       }),
     ]);
-    await p.send("Page.navigate", {
+    const navigation = await p.send("Page.navigate", {
       url: `http://127.0.0.1:${fixturePort}/react-color-animation.html?mode=${mode}&unique=${+unique}&count=${count}&duration=${duration}&warmup=${warmup}`,
     });
+    if (navigation.errorText) throw Error(`${engine} navigation failed: ${navigation.errorText}`);
     let raw = "";
     const began = performance.now();
-    while (!(raw = await p.eval('document.body.dataset.result||""'))) {
-      if (performance.now() - began > duration + 20000)
+    while (!(raw = await p.eval('document.body?.dataset.result ?? ""'))) {
+      if (performance.now() - began > warmup + duration + 20000)
         throw Error(`${engine} timeout`);
       await sleep(25);
     }
