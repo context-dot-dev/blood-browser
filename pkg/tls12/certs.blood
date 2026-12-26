@@ -39,15 +39,7 @@ priv fn on_certificate(mut c: Conn, cl: Client, msg: [u8]) fails { Error } {
         c.key = .Some(cert.key)
         c.not_after = cert.not_after
     } else {
-        let v = verify(cl, msg, certs, c.name, c.host, c.now) catch {
-            err => {
-                if std.os.target() is .Windows && (err.kind is .UnknownIssuer | .MissingIntermediate) {
-                    let last = certs[certs.len() - 1]
-                    if last.len <= 65536 { c.chain_tip = std.slice.to_vec(msg[last.off.to_u64()..last.off.to_u64() + last.len.to_u64()]) }
-                }
-                fail err
-            }
-        }
+        let v = verify(cl, msg, certs, c.name, c.host, c.now)?
         c.key = .Some(v.leaf.key)
         c.not_after = v.leaf.not_after
     }
@@ -338,30 +330,48 @@ priv fn explain(e: tls.CertRejected, src: [u8], certs: Vec<std.bytes.Span>, host
 /// Walk from the leaf as far as the certificates reach, to tell a missing one from an untrusted one.
 priv fn no_issuer(src: [u8], certs: Vec<std.bytes.Span>, leaf: Peek, host: str, answer: u8) -> Error {
     let top = leaf
+    let chain: Vec<std.bytes.Span> = [certs[0]]
     for _ in 0..8 {
         let next: Option<Peek> = .None
+        let tip = certs[0]
         for i in 1u64..certs.len() {
-            if peek(src, reader_of(certs[i])) is .Some(p) && std.bytes.eq(of(src, p.subject), of(src, top.issuer)) { next = .Some(p) }
+            if peek(src, reader_of(certs[i])) is .Some(p) && std.bytes.eq(of(src, p.subject), of(src, top.issuer)) { next = .Some(p); tip = certs[i] }
         }
         let .Some(p) = next else {
+            let untrusted_chain = windows_chain(src, chain)
             let who = dn_text(src, top.issuer)
             let url = issuer_url(src, top)
             if url.is_empty() {
-                return Error { kind: .UnknownIssuer, message: "The certificate of $host leads to \"$who\", which isn't a trusted authority. The server may have omitted an intermediate certificate.", answer }
+                return Error { kind: .UnknownIssuer, untrusted_chain, message: "The certificate of $host leads to \"$who\", which isn't a trusted authority. The server may have omitted an intermediate certificate.", answer }
             }
             return Error {
                 kind: .MissingIntermediate
                 message: "The server of $host doesn't send the certificate of \"$who\", which signed its own, and it isn't a known authority. The server's certificate chain is incomplete."
-                issuer_url: url
+                issuer_url: url, untrusted_chain
                 answer
             }
         }
+        chain.push(tip)
         if std.bytes.eq(of(src, p.issuer), of(src, p.subject)) {
-            return Error { kind: .UnknownIssuer, message: "The certificate of $host was issued by \"${dn_text(src, p.subject)}\", which isn't a trusted authority.", answer }
+            return Error { kind: .UnknownIssuer, untrusted_chain: windows_chain(src, chain), message: "The certificate of $host was issued by \"${dn_text(src, p.subject)}\", which isn't a trusted authority.", answer }
         }
         top = p
     }
     Error { kind: .UnknownIssuer, message: "The certificate of $host leads to no trusted authority.", answer }
+}
+
+/// Encode only the attempted chain, including any issuer added by the browser's
+/// intermediate fetch. The Windows helper treats the entire chain as untrusted.
+priv fn windows_chain(src: [u8], spans: Vec<std.bytes.Span>) -> Vec<u8> {
+    if !(std.os.target() is .Windows) { return [] }
+    let out: Vec<u8> = []
+    for span in spans {
+        if out.len() + 4 + span.len.to_u64() > 16384 { return [] }
+        let start = span.off.to_u64()
+        out.push_u32_be(span.len)
+        out.push_bytes(src[start..start + span.len.to_u64()])
+    }
+    move out
 }
 
 priv fn fault_text(f: tls.CertError) -> str {
