@@ -123,7 +123,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Length', str(len(data)))
         for k, v in headers.items():
-            self.send_header(k.replace('_', '-'), v)
+            name=k.replace('_', '-')
+            if not name.replace('-', '').isalnum() or not isinstance(v, str) or '\r' in v or '\n' in v:
+                raise ValueError('unsafe header')
+            self.send_header(name, v)
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(data)
@@ -152,11 +155,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path[1:]
-        if path in ENC:
-            return self.answer(ENC[path](HELLO), Content_Encoding=path)
-        if path.startswith('bomb-'):
-            coding = path[5:]
-            return self.answer(ENC[coding](b'x' * 32768), Content_Encoding=coding)
+        for coding, encoder in ENC.items():
+            if path == coding:
+                return self.answer(encoder(HELLO), Content_Encoding=coding)
+            if path == 'bomb-' + coding:
+                return self.answer(encoder(b'x' * 32768), Content_Encoding=coding)
         if path == 'bighead':
             return self.raw(b'HTTP/1.1 200 OK\r\nX-Large: ' + b'x' * 270000 + b'\r\n\r\n')
         if path == 'truncated':

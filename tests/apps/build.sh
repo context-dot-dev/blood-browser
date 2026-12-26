@@ -2,6 +2,13 @@
 set -eu
 cd "$(dirname "$0")"
 export BB_LAB=$(realpath -m "${BB_LAB:-$HOME/.cache/bb-lab}")
+legacy=${BB_APPS_SVELTE4_LAB:-}
+if [[ -n $legacy ]]; then
+  legacy=$(realpath -m "$legacy")
+  case "$BB_LAB/" in "$legacy/"*) echo "tests/apps/build.sh: BB_APPS_SVELTE4_LAB must be a separate trusted lab, not BB_LAB or its parent" >&2; exit 2;; esac
+  case "$legacy/" in "$BB_LAB/"*) echo "tests/apps/build.sh: BB_APPS_SVELTE4_LAB must be a separate trusted lab, not inside BB_LAB" >&2; exit 2;; esac
+  export BB_APPS_SVELTE4_LAB="$legacy"
+fi
 reuse=${1:-}
 if [[ $reuse != --reuse ]]; then
   ../corpus/apps/build.sh

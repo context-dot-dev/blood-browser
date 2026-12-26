@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a test sink alongside the real parser; compare observable tokens/trees, not diagnostics."""
 import argparse
+from html.parser import HTMLParser
 import ast
 import json
 from pathlib import Path
@@ -60,9 +61,22 @@ def unescape(s):
     return re.sub(r"\\u([a-fA-F0-9]{4})", lambda m: chr(int(m[1], 16)), s)
 
 
+class Scripts(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.items = []; self.current = None
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "script": self.current = []
+    def handle_data(self, data):
+        if self.current is not None: self.current.append(data)
+    def handle_endtag(self, tag):
+        if tag.lower() == "script" and self.current is not None:
+            self.items.append("".join(self.current)); self.current = None
+
+
 def instructions(text):
     """Literal JS operations used by scripted fixtures. Never eval fixture code."""
-    for src in re.findall(r"<script>(.*?)</script>", text, re.S):
+    parser = Scripts(); parser.feed(text)
+    for src in parser.items:
         m = re.fullmatch(r"document\.write\((.*)\);?", src, re.S)
         if m:
             parts = re.split(r"""(?<=["'])\s*\+\s*(?=["'])""", m[1])
