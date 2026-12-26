@@ -4,7 +4,7 @@ import sys
 import tempfile
 
 from selenium import webdriver
-from selenium.common.exceptions import ElementNotInteractableException, InvalidArgumentException
+from selenium.common.exceptions import ElementNotInteractableException, InvalidArgumentException, StaleElementReferenceException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 
@@ -52,6 +52,32 @@ def check(strict, first, second):
             multiple.send_keys(first)
             assert selection(multiple) == ["a.txt"]
             assert d.switch_to.active_element == single
+
+            d.implicitly_wait(0.1)
+            skipped = d.execute_script("""
+                const box = document.createElement('div');
+                box.style.contentVisibility = 'hidden';
+                box.innerHTML = '<input type=file>';
+                document.body.append(box);
+                return box.firstChild;
+            """)
+            try:
+                skipped.send_keys(first)
+                raise AssertionError("strict selection accepted skipped subtree")
+            except ElementNotInteractableException:
+                pass
+            assert selection(skipped) == []
+
+            d.execute_script("""
+                window.picker = arguments[0];
+                picker.onfocus = () => queueMicrotask(() => picker.remove());
+            """, multiple)
+            try:
+                multiple.send_keys(second)
+                raise AssertionError("selection succeeded on a detached file input")
+            except StaleElementReferenceException:
+                pass
+            assert d.execute_script("return picker.files.length") == 1
         else:
             hidden.send_keys(first)
             assert selection(hidden) == ["a.txt"]
