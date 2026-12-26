@@ -1,11 +1,27 @@
 """Issue a blocking navigation, fulfill it over the same BiDi connection, read the body."""
 import base64
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 from pathlib import Path
 import sys
 import websocket
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == '/echo':
+            self.server.sent = self.headers.get('Cookie')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html')
+        self.end_headers()
+        self.wfile.write(b'<title>ok</title>')
+
 
 opts = webdriver.ChromeOptions()
 opts.add_argument('--headless')
@@ -61,6 +77,32 @@ with webdriver.Chrome(service=Service(str(Path(sys.argv[1]).resolve())), options
         assert any(e['method'] == 'network.responseCompleted' for e in events)
         send(7, 'network.removeIntercept', intercept=intercept)
         wait(7)
+        # Request headers describe the wire; the cookie list describes the matching store entries.
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                origin = f'http://127.0.0.1:{server.server_port}'
+                d.get(origin + '/')
+                d.execute_script("document.cookie='kept=stored'; document.cookie='removed=old'")
+                echo = origin + '/echo'
+                send(8, 'network.addIntercept', phases=['beforeRequestSent'], urlPatterns=[dict(type='string', pattern=echo)])
+                rule = wait(8)['intercept']
+                send(9, 'browsingContext.navigate', context=tab, url=echo, wait='complete')
+                while not any(rule in e['params'].get('intercepts', []) for e in events):
+                    read()
+                paused = next(e['params'] for e in events if rule in e['params'].get('intercepts', []))
+                key = paused['request']['request']
+                send(10, 'network.continueRequest', request=key, cookies=[
+                    dict(name=name, value=dict(type='string', value='wire')) for name in ['new', 'kept']])
+                wait(10)
+                wait(9)
+                assert {pair.strip() for pair in server.sent.split(';')} == {'new=wire', 'kept=wire'}, server.sent
+                completed = next(e['params']['request'] for e in events
+                                 if e['method'] == 'network.responseCompleted' and e['params']['request']['request'] == key)
+                assert [(c['name'], c['value']['value']) for c in completed['cookies']] == [('kept', 'stored')], completed
+                assert {pair.strip() for pair in d.execute_script('return document.cookie').split(';')} == {'kept=stored', 'removed=old'}
+            finally:
+                server.shutdown()
         print('BiDi network: passed')
     finally:
         ws.close()
