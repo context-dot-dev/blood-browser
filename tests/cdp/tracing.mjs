@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { serve } from './server.mjs';
 import { Cdp } from './cases-protocol.mjs';
 
 async function run(flags, check) {
@@ -42,6 +43,24 @@ await run(['--remote-debugging-port=0', '--no-first-page'], async (a, b) => {
   const worker = (await first.wait('Target.attachedToTarget')).params;
   assert.equal(worker.targetInfo.type, 'worker');
   await assert.rejects(a.send('Tracing.start', {}, worker.sessionId), { code: -32601 });
+  // The registration survives navigation; its target can be asleep.
+  const server = await serve();
+  try {
+    await other.send('Page.enable');
+    await other.send('Page.navigate', { url: server.base + '/sw-app/' });
+    await other.wait('Page.loadEventFired');
+    const registration = await other.send('Runtime.evaluate', {
+      expression: "navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready)",
+      awaitPromise: true,
+    });
+    assert.ok(!registration.exceptionDetails);
+    const { targetInfos } = await a.send('Target.getTargets');
+    const sw = targetInfos.find(t => t.type === 'service_worker');
+    assert.ok(sw);
+    const attached = await a.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true });
+    await other.send('Page.navigate', { url: 'about:blank' });
+    await assert.rejects(a.send('Tracing.start', {}, attached.sessionId), { code: -32601 });
+  } finally { server.close(); }
   // An unsupported target must not take the reservation.
   const pending = start(first);
   await assert.rejects(start(other), /already been started/);
