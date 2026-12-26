@@ -12,7 +12,7 @@ import {control} from '../../tools/docs/results.mjs';
 
 const {values:{bin,web,chrome}} = parseArgs({options:{
   bin:{type:'string',default:'blood-browser'},web:{type:'string',default:'apps/web'},
-  chrome:{type:'string',default:'/usr/bin/google-chrome'}
+  chrome:{type:'string',default:process.env.CHROME ?? '/usr/bin/google-chrome'}
 }});
 const {chromium} = createRequire(new URL('../cdp/package.json',import.meta.url))('playwright-core');
 const {serve} = await import(pathToFileURL(path.resolve(web,'scripts/serve.mjs')));
@@ -23,19 +23,25 @@ function probe() {
   const selector = location.pathname === '/' ? 'h1,h2,#support h3,#support li' : 'article h1,article h2,article h3,article tr,article pre';
   return Array.from(document.querySelectorAll(selector), el => {
     const box = el.getBoundingClientRect();
-    return [el.tagName,el.textContent,box.width > 0 && box.height > 0];
+    // textContent joins adjacent cells without a separator.
+    const content = el.tagName === 'TR' ? Array.from(el.cells, cell => cell.textContent) : el.textContent;
+    return [el.tagName,content,box.width > 0 && box.height > 0];
   });
 }
 // The landing page reads these lists at build time. Catch dropped rows,
 // malformed Markdown, reordered claims and a stale build in both browsers.
-const support=fs.readFileSync(path.join(REPO,'docs/SUPPORT.md'),'utf8')
-  .split('\n').filter(line=>/^(## |- )/.test(line)).map(line=>{
-    if (line.startsWith('## ')) return ['H3',line.slice(3),true];
+const sections=fs.readFileSync(path.join(REPO,'docs/SUPPORT.md'),'utf8').split(/^## /m);
+const support=['Works','Not yet'].flatMap(title=>{
+  const matches=sections.filter(section=>section.startsWith(title+'\n'));
+  assert.equal(matches.length,1,'expected one support section: '+title);
+  const items=matches[0].split('\n').filter(line=>line.startsWith('- ')).map(line=>{
     const row=line.match(/^- \*\*(.+?)\.\*\* (.+)$/);
     assert(row,'malformed support item: '+line);
     return ['LI',row[1]+' '+row[2],true];
   });
-assert.deepEqual(support.filter(([tag])=>tag==='H3').map(([,name])=>name),['Works','Not yet']);
+  assert(items.length,'empty support section: '+title);
+  return [['H3',title,true],...items];
+});
 const start = performance.now();
 const host = await serve();
 let browser, passed=0;
@@ -106,9 +112,9 @@ try {
           // visible rows and Markdown against the measured comparisons too.
           const report=fs.readFileSync(path.join(REPO,'docs/CONFORMANCE.md'),'utf8');
           for(const [name,ratio] of control(report)) {
-            const rows=reference.filter(([tag,text,visible])=>tag==='TR' && visible && text.trim().split(/\t|\n/)[0].trim()===name);
+            const rows=reference.filter(([tag,cells,visible])=>tag==='TR' && visible && cells[0]===name);
             assert.equal(rows.length,1,name+' must appear once');
-            assert(rows[0][1].includes(ratio),'stale rendered row: '+name);
+            assert.deepEqual(rows[0][1],[name,ratio],'stale rendered row: '+name);
             assert(md.includes('| '+name+' | '+ratio+' |'),'stale Markdown row: '+name);
           }
         }
