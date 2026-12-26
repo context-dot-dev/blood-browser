@@ -1,5 +1,4 @@
 // node pkg/css/proof/compare.mjs [--bench [--paired]]. No browser dependencies beyond Chrome.
-import {jsLiteral} from '../../../tests/lab/util.mjs';
 import {spawn,spawnSync,execFileSync} from 'node:child_process'
 import {mkdtempSync,cpSync,writeFileSync,mkdirSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -58,6 +57,13 @@ async function compare() {
       if(r.exceptionDetails) throw Error(r.exceptionDetails.exception.description)
       return r.result.value
     }
+    const apply = async (declaration, args) => {
+      const r = await call('Runtime.callFunctionOn', { objectId: declaration.objectId, functionDeclaration: declaration.source, arguments: args.map(value => ({ value })), returnByValue: true }, sessionId)
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception.description)
+      return r.result.value
+    }
+    const baselineFn = { objectId: 'globalThis', source: "function(names) { document.open(); document.write('<!doctype html><body><div></div>'); document.close(); const s=getComputedStyle(document.querySelector('div')); return names.map(n=>s.getPropertyValue(n)); }" }
+    const expectedFn = { objectId: 'globalThis', source: "function(html,names) { document.open(); document.write(html); document.close(); const s=getComputedStyle(document.querySelector('div')); return names.map(n=>s.getPropertyValue(n)); }" }
     const names=await evaluate('[...getComputedStyle(document.documentElement)]')
     const input=join(tmp,'cases')
     writeFileSync(input,[names.join(' '),...docs].join('\n'))
@@ -65,9 +71,9 @@ async function compare() {
     if(rows.length!==docs.length) throw Error('row count')
     let ok=0, total=0,changed=0,same=0
     const misses=new Map()
-    const baseline=await evaluate(`(names=>{document.open();document.write('<!doctype html><body><div></div>');document.close();const s=getComputedStyle(document.querySelector('div'));return names.map(n=>s.getPropertyValue(n))})(${jsLiteral(names)})`)
+    const baseline=await apply(baselineFn, [names])
     for(let i=0;i<docs.length;i++){
-      const expected=await evaluate(`((html,names)=>{document.open();document.write(html);document.close();const s=getComputedStyle(document.querySelector('div'));return names.map(n=>s.getPropertyValue(n))})(${jsLiteral('<!doctype html><style>'+docs[i]+'</style><body><div id="target"></div>')},${jsLiteral(names)})`)
+      const expected=await apply(expectedFn, ['<!doctype html><style>'+docs[i]+'</style><body><div id="target"></div>', names])
       names.forEach((name,j)=>{
         total++
         const match=expected[j]===rows[i][j]
