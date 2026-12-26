@@ -16,7 +16,7 @@ priv fn same_but_fragment(a: str, b: str) -> bool {
 
 /// Start going somewhere. The old document stays until the new one's response is here. Gives the
 /// answer to `Page.navigate` when there is one already.
-priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: str, session: u32, cmd: i64) -> Option<str> fails { CdpError } {
+priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: str, session: u32, cmd: i64, force_load: bool = false) -> Option<str> fails { CdpError } {
     // A client's own navigation adds to the history, whatever a script had begun.
     if session != 0 { let doc = c.frames[frame].doc; p.host.view_at(doc) { v => v.arrival = .Auto } }
     let u = std.url.parse(url) catch { std.Malformed { .. } => fail cdp_fail("Cannot navigate to invalid URL") }
@@ -25,7 +25,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
     if frame == 0 && cmd != 0 && target is "chrome://crash" | "chrome://crash/" { assert false }
     let fid = c.frames[frame].id.clone()
     if frame != 0 {
-        if !same_but_fragment(c.frames[frame].url,target) && !control_leave(c,mut p,frame) {
+        if (force_load || !same_but_fragment(c.frames[frame].url,target)) && !control_leave(c,mut p,frame) {
             return .Some("{\"frameId\":\"$fid\",\"errorText\":\"net::ERR_ABORTED\"}")
         }
         let loader = c.fresh_id()
@@ -53,7 +53,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
     }
     // Clients hear that it starts before the page may object to leaving.
     let loader = c.fresh_id()
-    let said = !same_but_fragment(c.frames[0].url, target)
+    let said = force_load || !same_but_fragment(c.frames[0].url, target)
     if said {
         if cmd == 0 && c.form is .Some(req) {
             let reason = if req.method == "POST" { "formSubmissionPost" } else { "anchorClick" }
@@ -88,11 +88,13 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
             c.committed(p, 0)
             c.restoring = false
             sync_frames(mut c, mut p)
+            // Cached child views may have outlived their debug sessions.
+            refresh_debug(c, mut p)
             p.transition("pageshow", true)
             return .Some("{\"frameId\":\"$fid\",\"loaderId\":\"$saved\"}")
         }
     }
-    if same_but_fragment(c.frames[0].url, target) && !(p.host.view.arrival is .Reload | .Traverse) {
+    if !force_load && same_but_fragment(c.frames[0].url, target) && !(p.host.view.arrival is .Reload | .Traverse) {
         if p.open_heap(p.top) is .Some(h) {
             let location = web.Window_location(mut p.runtimes[h.ix])
             let handle = web.Handle { ix: web.unwrap(p.runtimes[h.ix], location).ix }
@@ -162,6 +164,8 @@ priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str) {
     c.window = p.host.window_of(p.top)
     p.host.tools.names.insert(c.window, c.id.clone())
     sync_preload(c, mut p)
+    // The new document's preload scripts can run before the next settle.
+    refresh_debug(c, mut p)
     c.frames[0].url = base.own(url)
     c.frames[0].loader = base.own(loader)
     c.frames[0].seen = Steps {}
@@ -290,10 +294,11 @@ pub fn Cdp.committed(mut c: Cdp, p: web.Page, frame: u32) {
     c.lifecycle(frame, "init")
     let kind = if c.restoring && frame == 0 { "BackForwardCacheRestore" } else { "Navigation" }
     let text = "{\"frame\":${frame_json(c, p, frame)},\"type\":\"$kind\"}"
+    c.frames[frame].reported_loader = c.frames[frame].loader.clone()
     c.emit_in(frame, .Page, "Page.frameNavigated", text)
     // The top-level frame must be known before clients invalidate their node tree.
     if frame == 0 || c.frames[frame].remote {
-        for s in mut c.sess { if s.worker == frame { s.expanded = []; s.tree_depth = 0; s.searches = Map.new() } }
+        for s in mut c.sess { if s.worker == frame { s.expanded = []; s.dom_sent = Map.new(); s.tree_depth = 0; s.searches = Map.new() } }
         c.emit_in(frame, .Dom, "DOM.documentUpdated", "{}")
     }
     c.lifecycle(frame, "commit")
@@ -448,10 +453,12 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) {
             // document's location writes.
             if i == 0 && c.nav is .Some(active) && active.cmd != 0 { continue }
             let url = req.url.clone()
-            if url == c.frames[i].url { c.frames[i].url = "" }
+            // Force a real load for a repeated request without clearing the
+            // committed URL: sync_phases would see a spurious history change.
+            let repeat = url == c.frames[i].url
             c.form = .Some(req.clone())
             let from = req.referrer.clone()
-            let _ = try navigate(mut c, mut p, i.to_u32(), url, from, 0, 0)
+            let _ = try navigate(mut c, mut p, i.to_u32(), url, from, 0, 0, repeat)
             c.form = .None
             continue
         }
@@ -461,8 +468,8 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) {
             c.frames[i].go = .None
             if i == 0 && c.nav is .Some(active) && active.cmd != 0 { continue }
             let from = c.frames[i].url.clone()
-            if url == from { c.frames[i].url = "" }
-            let _ = try navigate(mut c, mut p, i.to_u32(), url, from, 0, 0)
+            let repeat = url == from
+            let _ = try navigate(mut c, mut p, i.to_u32(), url, from, 0, 0, repeat)
         }
     }
 }

@@ -6,6 +6,23 @@ const size = b => [b.readUInt32BE(16), b.readUInt32BE(20)];
 
 // Navigation
 t('goto and title', async ({ page, base, eq }) => { const r = await page.goto(base + '/'); eq(r.status(), 200); eq(await page.title(), 'Home'); eq(page.url(), base + '/'); });
+t('initial script URL attaches a frame without a blank navigation', async ({ context, page, eq }) => {
+  const session = await context.newCDPSession(page);
+  await session.send('Page.enable');
+  const navigations = [];
+  session.on('Page.frameNavigated', ({ frame }) => {
+    if (frame.parentId) navigations.push(frame.url);
+  });
+  await page.setContent('<iframe src="javascript:void(0)"></iframe>', { waitUntil: 'domcontentloaded' });
+  const child = page.frames()[1];
+  eq(await child.evaluate(() => location.href), 'about:blank');
+  await child.waitForLoadState('load', { timeout: 3000 });
+  eq(child.url(), '');
+  eq(navigations, []);
+  await page.evaluate(() => { document.querySelector('iframe').srcdoc = '<p>new</p>'; });
+  eq(await child.locator('p').textContent(), 'new');
+  eq(navigations, ['about:srcdoc']);
+});
 t('goto follows redirects', async ({ page, base, eq }) => { const r = await page.goto(base + '/redirect2'); eq(r.url(), base + '/second'); eq(r.request().redirectedFrom().url(), base + '/redirect'); });
 t('goto fails when nobody listens', async ({ page, ok }) => { const e = await page.goto('http://127.0.0.1:1/').catch(e => e); ok(/ERR_CONNECTION_REFUSED|ERR_UNSAFE_PORT/.test(e.message), e.message); });
 t('goto times out', async ({ page, base, ok }) => { const e = await page.goto(base + '/hang', { timeout: 300 }).catch(e => e); ok(/Timeout 300ms exceeded/.test(e.message), e.message); });
@@ -75,8 +92,63 @@ t('dispatchEvent', async ({ page, base, eq }) => { await page.goto(base + '/butt
 t('screenshot', async ({ page, base, eq }) => { await page.setViewportSize({ width: 400, height: 250 }); await page.goto(base + '/boxes'); eq(size(await page.screenshot()), [400, 250]); });
 t('full page and element screenshots', async ({ page, base, eq, ok }) => { await page.goto(base + '/tall'); const [, h] = size(await page.screenshot({ fullPage: true })); ok(h > 3000 && h < 3100, h); await page.goto(base + '/boxes'); eq(size(await page.locator('#box').screenshot()), [100, 50]); });
 t('clip and JPEG screenshots', async ({ page, base, eq }) => { await page.goto(base + '/boxes'); eq(size(await page.screenshot({ clip: { x: 0, y: 0, width: 50, height: 20 } })), [50, 20]); eq((await page.screenshot({ type: 'jpeg' })).subarray(0, 2).toString('hex'), 'ffd8'); });
+t('screencast updates do not consume child resize events', async ({ context, page, eq }) => {
+  await page.setContent('<iframe style="width:200px;height:80px"></iframe>');
+  const child = page.frames()[1];
+  await child.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const session = await context.newCDPSession(page);
+  // Queue the edit and start together: the very first cast can be due
+  // before the next rendering opportunity.
+  for (const width of [250, 280, 310]) {
+    const expression = `window.resized = new Promise(resolve => {
+      frames[0].addEventListener('resize', () => resolve(frames[0].innerWidth), { once: true });
+      document.querySelector('iframe').style.width = '${width}px';
+    }); void 0`;
+    await Promise.all([
+      session.send('Runtime.evaluate', { expression }),
+      session.send('Page.startScreencast', { format: 'png', maxWidth: 240 }),
+    ]);
+    try { eq(await page.evaluate(() => window.resized), width); }
+    finally { await session.send('Page.stopScreencast'); }
+  }
+});
+t('screencast updates layout without a screenshot or geometry read', async ({ context, page }) => {
+  const { decode } = await import('../lab/png.mjs');
+  await page.setViewportSize({ width: 240, height: 160 });
+  await page.setContent('<div style="position:absolute;top:0;left:0;background:blue;width:80px;height:80px"></div>');
+  const session = await context.newCDPSession(page);
+  const nextPaint = x => new Promise((resolve, reject) => {
+    const listener = ({ data, sessionId }) => {
+      session.send('Page.screencastFrameAck', { sessionId }).catch(reject);
+      const image = decode(Buffer.from(data, 'base64'));
+      const i = (40 * image.w + x) * 4;
+      if (image.data[i] === 0 && image.data[i + 2] === 255) {
+        session.off('Page.screencastFrame', listener);
+        resolve();
+      }
+    };
+    session.on('Page.screencastFrame', listener);
+  });
+  const first = nextPaint(40);
+  await session.send('Page.startScreencast', { format: 'png' });
+  try {
+    await first;
+    const second = nextPaint(180);
+    await page.evaluate(() => { document.querySelector('div').style.left = '140px'; });
+    await second;
+  } finally { await session.send('Page.stopScreencast'); }
+});
 t('screenshot with a mask', async ({ page, base, eq }) => { await page.goto(base + '/boxes'); eq((await page.screenshot({ mask: [page.locator('#box')] })).subarray(1, 4).toString(), 'PNG'); });
 t('pdf', async ({ page, base, eq }) => { await page.goto(base + '/'); eq((await page.pdf()).subarray(0, 5).toString(), '%PDF-'); });
+t('pdf outline is opt-in per print', async ({ page, context, eq }) => {
+  await page.setContent('<h1>Introduction</h1><h2>Details</h2>');
+  const session = await context.newCDPSession(page);
+  for (const options of [{}, { generateDocumentOutline: true }, { generateDocumentOutline: false }]) {
+    const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true, ...options });
+    const pdf = Buffer.from(data, 'base64').toString('latin1');
+    eq(/\/Outlines\s+\d+\s+0\s+R/.test(pdf), !!options.generateDocumentOutline);
+  }
+});
 
 // Network
 t('request and response events', async ({ page, base, ok }) => { const q = [], r = []; page.on('request', x => q.push(x.resourceType())); page.on('response', x => r.push(x.status())); await page.goto(base + '/assets'); for (const k of ['document', 'stylesheet', 'script', 'image']) ok(q.includes(k), q.join()); ok(r.every(s => s === 200), r.join()); });
@@ -153,7 +225,56 @@ t('pause on a dialog does not block other pages', async ({ page, context, base, 
 t('geolocation', async ({ browser, base, eq }) => { const c = await browser.newContext({ geolocation: { latitude: 10, longitude: 20 }, permissions: ['geolocation'] }); const p = await c.newPage(); await p.goto(base + '/'); eq(await p.evaluate(() => new Promise((y, n) => navigator.geolocation.getCurrentPosition(x => y([x.coords.latitude, x.coords.longitude]), e => y(e.message)))), [10, 20]); await c.close(); });
 t('beforeunload dialog', async ({ page, base, eq }) => { await page.goto(base + '/button'); await page.evaluate(() => { window.addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'x'; }); }); await page.click('#b'); const [d] = await Promise.all([page.waitForEvent('dialog'), page.close({ runBeforeUnload: true })]); eq(d.type(), 'beforeunload'); await d.accept(); });
 t('coverage', async ({ page, base, ok, eq }) => { await page.coverage.startJSCoverage(); await page.coverage.startCSSCoverage(); await page.goto(base + '/cover'); const [j, c] = [await page.coverage.stopJSCoverage(), await page.coverage.stopCSSCoverage()]; const f = j.find(x => x.url.endsWith('/cover.js')).functions; eq(f.map(x => [x.functionName, x.ranges[0].count]), [['', 1], ['ran', 1], ['idle', 0]]); ok(c[0].ranges.length >= 1); });
+t('debugger retains named empty eval scripts across sessions', async ({ context, page, eq }) => {
+  const session = await context.newCDPSession(page);
+  await session.send('Debugger.enable');
+  await page.coverage.startJSCoverage();
+  await page.coverage.stopJSCoverage();
+  const scripts = [];
+  session.on('Debugger.scriptParsed', event => scripts.push(event));
+  const source = '// comment only\n//# sourceURL=empty-eval.js';
+  eq(await page.evaluate(text => (0, eval)(text), source), undefined);
+  // Drain preceding events, including any queued during evaluation.
+  await session.send('Runtime.evaluate', { expression: '0' });
+  const named = scripts.filter(s => s.url.includes('empty-eval.js'));
+  eq(named.map(s => [s.url, s.hasSourceURL]), [['empty-eval.js', true]]);
+  const { scriptSource } = await session.send('Debugger.getScriptSource', { scriptId: named[0].scriptId });
+  eq(scriptSource, source);
+});
 t('browser.startTracing', async ({ browser, page, base, ok }) => { await browser.startTracing(page, { screenshots: true }); await page.goto(base + '/assets'); const t = JSON.parse((await browser.stopTracing()).toString()); ok(t.traceEvents.some(e => e.name === 'ResourceSendRequest')); });
+t('trace category toplevel reports timed tasks', async ({ browser, page, ok }) => {
+  await browser.startTracing(page, { categories: ['-*', 'toplevel'] });
+  await page.evaluate(() => document.title = 'work');
+  const { traceEvents } = JSON.parse((await browser.stopTracing()).toString());
+  ok(traceEvents.some(e => e.cat === 'toplevel' && e.ph === 'X' && Number.isFinite(e.ts) && e.dur >= 0));
+});
+t('trace category filter in traceConfig', async ({ context, page, base, ok }) => {
+  const session = await context.newCDPSession(page);
+  const events = [];
+  session.on('Tracing.dataCollected', ({ value }) => events.push(...value));
+  await session.send('Tracing.start', {
+    traceConfig: { includedCategories: ['devtools.*'], excludedCategories: ['*'] },
+  });
+  await page.goto(base + '/assets');
+  const complete = new Promise(resolve => session.once('Tracing.tracingComplete', resolve));
+  await session.send('Tracing.end');
+  await complete;
+  const seen = new Set(events.map(e => e.cat));
+  ok(seen.has('devtools.timeline'), [...seen].join());
+  ok(!seen.has('blink.user_timing'));
+  ok(!seen.has('disabled-by-default-devtools.screenshot'));
+});
+t('trace category selection', async ({ browser, page, base, ok }) => {
+  for (const category of ['blink.user_timing', 'devtools.timeline']) {
+    await browser.startTracing(page, { categories: ['-*', category] });
+    await page.goto(base + '/assets');
+    const { traceEvents } = JSON.parse((await browser.stopTracing()).toString());
+    const seen = new Set(traceEvents.map(e => e.cat));
+    ok(seen.has(category), [...seen].join());
+    ok(!seen.has(category === 'blink.user_timing' ? 'devtools.timeline' : 'blink.user_timing'));
+    ok(!seen.has('disabled-by-default-devtools.screenshot'));
+  }
+});
 t('context tracing with snapshots', async ({ context, page, base, ok }) => { await context.tracing.start({ screenshots: true, snapshots: true }); await page.goto(base + '/button'); await page.click('#b'); await context.tracing.stop({ path: '/tmp/cdp-trace.zip' }); ok(fs.statSync('/tmp/cdp-trace.zip').size > 1000); });
 t('clock control', async ({ page, base, eq }) => { await page.clock.install({ time: new Date('2024-02-02T08:00:00Z') }); await page.goto(base + '/'); eq(await page.evaluate(() => new Date().getFullYear()), 2024); await page.evaluate(() => { window.n = 0; setInterval(() => window.n++, 1000); }); await page.clock.runFor(3500); eq(await page.evaluate(() => window.n), 3); });
 t('clipboard', async ({ browser, base, eq }) => { const c = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] }); const p = await c.newPage(); await p.goto(base + '/'); await p.evaluate(() => navigator.clipboard.writeText('copied')); eq(await p.evaluate(() => navigator.clipboard.readText()), 'copied'); await c.close(); });

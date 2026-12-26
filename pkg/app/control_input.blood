@@ -81,21 +81,114 @@ priv fn element_center(mut p: web.Page, a: NodeAt) -> base.Point fails { DriverE
     base.Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }
 }
 
+/// A pointer over a shadow descendant can click the host, too.
+priv fn click_contains(d: dom.Document, root: base.NodeId, target: base.NodeId) -> bool {
+    let at = target
+    while at.is_some() {
+        if at == root { return true }
+        at = web.flat_parent(d, at)
+    }
+    false
+}
+
+/// Check the intended frame path, not just the innermost hit. A covering
+/// iframe in any of these documents is an overlay, not a frame to enter.
+priv fn click_reachable(mut p: web.Page, a: NodeAt, center: base.Point) -> bool fails { DriverError } {
+    defer { p.host.enter(p.top) }
+    let path: Vec<NodeAt> = [a]
+    let doc = a.doc
+    while doc != p.top {
+        if path.len() > 32 { return false }
+        p.host.enter(doc)
+        doc = p.host.view.parent
+        if doc == web.NO_SLOT { return false }
+        path.push(NodeAt { doc, node: p.host.view.owner })
+    }
+    let local = center
+    let covered = false
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let expected = path[i]
+        p.host.enter(expected.doc)
+        let target = web.pointer_hit(mut p.host, local.x, local.y)
+        if !click_contains(p.host.doc, expected.node, target) {
+            // A modal and its backdrop suppress all lower hits.
+            let underneath = false
+            let at = target
+            while at.is_some() {
+                if p.host.doc.at(at).flags & dom.F_MODAL != 0 && !click_contains(p.host.doc, at, expected.node) {
+                    underneath = true
+                    break
+                }
+                at = web.flat_parent(p.host.doc, at)
+            }
+            if !underneath {
+                for n in web.hit_list(mut p.host, local.x, local.y) {
+                    if click_contains(p.host.doc, expected.node, n) { underneath = true; break }
+                }
+            }
+            if !underneath { return false }
+            covered = true
+        }
+        // Even a covered frame may have a clipped target inside it. Give
+        // scrolling a chance to expose that target before reporting an overlay.
+        if i != 0 { local = web.into_frame(mut p.host, expected.node, local) ?? return false }
+    }
+    if covered { fail wd_error("element click intercepted", "Another element covers the center") }
+    true
+}
+
+/// Intersecting the viewport isn't enough: an ancestor's scrollport can
+/// still clip the target. Recompute the center after scrolling.
+priv fn click_center(mut p: web.Page, a: NodeAt) -> base.Point fails { DriverError } {
+    for attempt in 0..2 {
+        if attempt != 0 { control_scroll(mut p, a) }
+        let .Some(center) = (try element_center(mut p, a)).ok() else { continue }
+        if click_reachable(mut p, a, center)? { return center }
+    }
+    fail inactive()
+}
+
 priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: std.json.Value) -> str fails { DriverError } {
     let n = a.node
     p.host.enter(a.doc)
     let tag = tag_of(p.host.doc, n)
-    let file = tag == "input" && attr_text(p.host.doc, n, "type") == "file"
+    let file = tag == "input" && lower_ascii(attr_text(p.host.doc, n, "type")) == "file"
     let disabled = web.control_disabled(p.host.doc,n)
     let kind = lower_ascii(attr_text(p.host.doc,n,"type"))
     let cannot_clear = tag == "input" && kind is "button" | "hidden" | "submit" | "image" | "checkbox" | "radio" | "reset"
     let readonly = attr_of(p.host.doc, n, "readonly").is_some()
     if action == "click" && tag == "option" { p.host.enter(p.top); option_click(mut p,a)?; return "null" }
-    control_scroll(mut p,a)
+    if action != "click" { control_scroll(mut p,a) }
     p.host.enter(p.top)
     if file && action == "click" { fail invalid_arg("Cannot click a file input") }
+    // A pending file selection must never type the path into a control
+    // whose type changed while waiting for keyboard interactability.
+    if c.driver.retry_file && !file { fail invalid_arg("Not a file input") }
     if file && action == "value" {
         let files = wd_string(v, "text")?.split("\n")
+        if c.driver.strict_files || c.driver.retry_file {
+            p.host.enter(a.doc)
+            // Skipped subtrees have no boxes. A keyboard target need not
+            // intersect the viewport, unlike a pointer target.
+            let ready = !disabled && web.user_focusable(mut p.host, n) && !web.node_boxes(mut p.host, n).is_empty()
+            p.host.enter(p.top)
+            if !ready {
+                fail DriverError { code: "element not interactable", message: "File input is not focusable", retry_file: true }
+            }
+            follow_focus(mut p, a.doc)
+            let h = p.open_heap(a.doc) ?? fail no_window()
+            // Focus listeners can legitimately hand focus to another control.
+            web.user_focus(mut p.runtimes[h.ix], n)
+            p.close_heap(h)
+            // Closing the heap runs jobs queued by the focus listeners.
+            if a.doc >= p.host.documents() { fail stale() }
+            p.host.enter(a.doc)
+            let connected = !p.host.view.gone && n.ix < p.host.doc.nodes.len() && p.host.doc.is_connected(n)
+            p.host.enter(p.top)
+            if !connected { fail stale() }
+        }
         set_files(mut p, a, files, c.config.files, true) catch { e => fail invalid_arg(e.message) }
         return "null"
     }
@@ -106,19 +199,15 @@ priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: st
         yes
     } else { false }
     if action == "clear" && (cannot_clear || disabled || readonly || !(tag is "input" | "textarea") && !editable) { fail wd_error("invalid element state", "Not editable") }
-    let center = element_center(mut p, a)?
     if action == "click" {
-        let target = hit(mut p, center.x, center.y)
-        p.host.enter(a.doc)
-        let inside = target.doc == a.doc && target.node.is_some() && p.host.doc.is_inclusive_ancestor(n, target.node)
-        p.host.enter(p.top)
-        if !inside { fail wd_error("element click intercepted", "Another element covers the center") }
+        let center = click_center(mut p, a)?
         for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
             let msg = "{\"type\":\"$kind\",\"x\":${num(center.x.to_f64())},\"y\":${num(center.y.to_f64())},\"button\":\"left\",\"clickCount\":1}"
             mouse_command(mut c, mut p, std.json.Value.parse(msg) ?? .Null) ?? fail inactive()
         }
         return "null"
     }
+    let _ = element_center(mut p, a)?
     if disabled { fail inactive() }
     let text = if action == "value" { wd_string(v, "text")? } else { "" }
     follow_focus(mut p, a.doc)
