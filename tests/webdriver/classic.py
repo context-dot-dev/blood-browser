@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 from selenium import webdriver
 from selenium.common.exceptions import (DetachedShadowRootException, InvalidArgumentException, InvalidSelectorException, StaleElementReferenceException,
-                                        TimeoutException)
+                                        NoSuchFrameException, TimeoutException)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.command import Command
 from selenium.webdriver.chrome.service import Service
@@ -83,6 +83,11 @@ try:
         """, host)
         refs = d.execute(Command.GET_ELEMENT_PROPERTY, {"id": host.id, "name": "refs"})["value"]
         assert refs == [root, root.find_element(By.CSS_SELECTOR, "b"), ["one", "two"]], refs
+        try:
+            d.execute_script("return true", {"frame-075b-4da1-b6ba-e579c2d3230a": d.current_window_handle})
+            raise AssertionError("a top-level window was resolved as a frame")
+        except NoSuchFrameException:
+            pass
         assert d.execute_script("return arguments", 3, 5) == [3, 5]
         assert d.execute_async_script("arguments[1](arguments[0].classList)", host) == ["one", "two"]
         assert d.execute_script("return {0: 'a', length: 1}") == {"0": "a", "length": 1}
