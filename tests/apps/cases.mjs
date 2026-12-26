@@ -24,13 +24,13 @@ export function cases(add) {
     function Album(){return <h2>Album {useParams().id}</h2>}
     createRoot(root).render(<MemoryRouter><Routes><Route path="/" element={<Navigate to="/music/72"/>}/>
       <Route path="/music/:id" element={<Album/>}/></Routes></MemoryRouter>);`);
-  add('inventory','Vue 2','2 pears',`
-    import Vue from 'vue';
-    new Vue({data:{n:1},mounted(){this.n++},render(h){return h('b',this.n+' pears')}}).$mount('#item')`,
+  add('inventory','Vue 3','2 pears',`
+    import {createApp,h} from 'vue';
+    createApp({data(){return {n:1}},mounted(){this.n++},render(){return h('b',this.n+' pears')}}).mount('#item')`,
     '<span id=item></span>');
-  add('tasks','Vue 2','washdry',`
-    import Vue from 'vue/dist/vue.esm.js';
-    new Vue({el:'#list',data:{tasks:['wash']},created(){this.tasks.push('dry')}})`,
+  add('tasks','Vue 3','washdry',`
+    import {createApp} from 'vue/dist/vue.esm-bundler.js';
+    createApp({data(){return {tasks:['wash']}},created(){this.tasks.push('dry')}}).mount('#list')`,
     '<ul id=list><li v-for="name in tasks">{{name}}</li></ul>');
   add('thermometer','Svelte 4','21 C',`
     <script>import {onMount} from 'svelte'; let t=19; onMount(()=>{t+=2})</script><b>{t} C</b>`);

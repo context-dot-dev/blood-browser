@@ -60,7 +60,7 @@ priv fn generator_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bo
     let g = rt.this(a)
     let x = rt.arg(a, 0)
     let v = try {
-        if id >= P_GENERATOR_FUNCTION { dynamic_resumable(mut rt, id, a)? }
+        if id >= P_GENERATOR_FUNCTION { dynamic_function(mut rt, id, a)? }
         else if id >= 3 { enqueue_generator(mut rt, g, id - 3, x)? }
         else { generator_step(mut rt, g, id, x)? }
     } catch { Throw { v } => { return rt.threw(v) } }
@@ -68,41 +68,46 @@ priv fn generator_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bo
     true
 }
 
-priv fn dynamic_resumable(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
-    let src = if id == P_GENERATOR_FUNCTION { "(function* " } else if id == P_ASYNC_FUNCTION { "(async function " } else { "(async function* " }
+priv fn dynamic_function(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let src = if id == P_FUNCTION { "(function " } else if id == P_GENERATOR_FUNCTION { "(function* " } else if id == P_ASYNC_FUNCTION { "(async function " } else { "(async function* " }
     src.push("anonymous(")
     for i in 1u32..a.argc {
         if i > 1 { src.push(",") }
         let arg = rt.arg(a, i - 1)
         src.push(rt.to_text(arg)?)
     }
+    let params_end = src.len() + 1
     src.push("\n) {\n")
-    let body = if a.argc == 0 { "" } else {
-        let arg = rt.arg(a, a.argc - 1)
-        rt.to_text(arg)?
+    if a.argc > 0 {
+        let body = rt.arg(a, a.argc - 1)
+        src.push(rt.to_text(body)?)
     }
-    if a.argc > 1 {
-        let _ = parse_resumable(mut rt, "${src}\n})", id)?
-    }
-    src.push(body)
     src.push("\n})")
+    let safe = a.argc > 0
+    for i in 0..a.argc { if !web.is_trusted_script(rt, rt.arg(a, i)) { safe = false } }
+    web.function_code(mut rt, src[1..src.len() - 1], safe)?
     may_eval(mut rt)?
-    let tree = parse_resumable(mut rt, src, id)?
-    let proto = rt.proto_from_new_target(id)?
-    let first = link_unit(mut rt, move tree, "<Function>")
-    let f = closure(mut rt, first + 1, rt.realms[rt.realm].lexical)
-    if proto != rt.proto(id) { rt.change_proto(f.ix(), proto.ix()) }
-    f
-}
-
-priv fn parse_resumable(mut rt: Runtime, src: str, id: u32) -> js.ast.Program fails { Throw } {
-    let t = js.parse.parse(src, .Script, js.parse.Options {}) catch {
+    rt.poll()?
+    if src.len() > rt.heap_limit {
+        rt.terminated = true
+        fail rt.range_error("JavaScript source exceeds heap limit")
+    }
+    // Parse before consulting newTarget.prototype. Require the generated
+    // delimiters to close the parameters and function respectively.
+    let options = js.parse.Options { dynamic_params_end: params_end, web_compat: id == P_FUNCTION && rt.host.o.scripts }
+    let tree = js.parse.parse(src, .Script, move options) catch {
         js.ast.SyntaxError { message, .. } => fail rt.syntax_error(message)
     }
-    if t.funcs.len() < 2 || function_proto(t.funcs[1]) != id || t.funcs[1].to.to_u64() + 1 != src.len() {
+    if tree.funcs.len() < 2 || function_proto(tree.funcs[1]) != id || tree.funcs[1].to.to_u64() + 1 != src.len() {
         fail rt.syntax_error("Invalid function source")
     }
-    move t
+    let proto = rt.proto_from_new_target(id)?
+    // Evaluate the validated single function expression, not its body.
+    // Compiling the script root lets GC shed the lazy syntax and retire
+    // the tree once the generated function has also been compiled.
+    let f = rt.eval_program(move tree, "<Function>")?
+    if proto != rt.proto(id) { rt.change_proto(f.ix(), proto.ix()) }
+    f
 }
 
 priv fn start_generator(mut rt: Runtime, frame: Frame, pc: u32, live: u32) -> Value fails { Throw } {

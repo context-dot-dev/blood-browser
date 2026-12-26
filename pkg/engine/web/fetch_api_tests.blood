@@ -191,6 +191,56 @@ test "XHR synchronous reads object URLs" {
         ""","200:hello:text/plain")?
 }
 
+test "XHR synchronous options are restricted on Window but not in workers" {
+    check_web("""
+        let x = new XMLHttpRequest(), errors = [];
+        x.open('GET', '/', false);
+        try { x.timeout = 100 } catch (e) { errors.push(e.name) }
+        try { x.responseType = 'json' } catch (e) { errors.push(e.name) }
+        errors.join(',')
+        ""","InvalidAccessError,InvalidAccessError")?
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var answer, worker = new Worker(URL.createObjectURL(new Blob([`
+            const x = new XMLHttpRequest();
+            x.responseType = 'text';
+            x.timeout = 1000;
+            x.open('GET', URL.createObjectURL(new Blob(['42'])), false);
+            x.timeout = 2000;
+            x.responseType = 'json';
+            x.send();
+            x.responseType = 'document';
+            postMessage([x.responseType, x.timeout, x.response]);
+        `])));
+        worker.onmessage = e => answer = e.data;
+        """)?
+    p.wait(.Function("answer && answer[0]==='json' && answer[1]===2000 && answer[2]===42"),1000)?
+}
+
+test "Synchronous XHR distinguishes its own deadline from an early transport timeout" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    for expired in [false,true] {
+        let h = XMLHttpRequest_new(mut rt)
+        let id = rt.host.io.fresh_id()
+        rt.host.slots.xml_http_request.at[h.ix].sync = true
+        rt.host.slots.xml_http_request.at[h.ix].sent = true
+        rt.host.slots.xml_http_request.at[h.ix].id = id.raw
+        if expired { rt.host.backlog.push(.Done { id, bytes:[42] }) }
+        else { rt.host.backlog.push(.Failed { id, kind:.Timeout, message:"connection timed out" }) }
+        let deadline = if expired { 0 } else { deadline_in(5000) }
+        let name = try {
+            xhr_sync(mut rt,h,id.raw,deadline)?
+            "no error"
+        } catch { js.Throw { v } => { let prop = rt.get_str(v,"name")?; rt.to_text(prop)? } }
+        assert name == (if expired { "TimeoutError" } else { "NetworkError" })
+        assert XMLHttpRequest_ready_state(rt,h) == 4
+    }
+}
+
 test "XHR asynchronous progress, JSON response and event order" {
     let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
     defer p.close()
@@ -476,6 +526,22 @@ test "local fetch with streaming body need not wait for transport credits" {
     assert rt.to_text(rt.eval_script("log","check")?)? == "ok"
 }
 
+test "Fetch and XHR reject shared BodyInit buffers and views without starting a request" {
+    check_web("""
+        const shared = new WebAssembly.Memory({initial:1,maximum:1,shared:true}).buffer;
+        const x = new XMLHttpRequest();
+        x.open('POST','/test');
+        let count = 0;
+        for (const body of [shared, new Uint8Array(shared), new DataView(shared)]) {
+            for (const use of [b => new Request('/test',{method:'POST',body:b}),
+                               b => new Response(b), b => x.send(b)]) {
+                try { use(body) } catch (e) { if (e instanceof TypeError) ++count; }
+            }
+        }
+        count + ':' + x.readyState
+        ""","9:1")?
+}
+
 test "RequestInit distinguishes omitted signal and explicit null" {
     check_web("""
         let c=new AbortController();
@@ -525,6 +591,28 @@ test "XHR keeps overrideMimeType through open and reconciles UTF-8 request heade
         x.send();
         x.responseText
         ""","é")?
+}
+
+test "XHR upload listeners only force preflight for an actual asynchronous body" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("""
+        function start(method, body) {
+            const x = new XMLHttpRequest();
+            x.open(method, 'https://other.test/upload');
+            x.upload.addEventListener('progress', () => {});
+            x.send(body);
+        }
+        start('POST', null);
+        start('GET', 'ignored');
+        start('POST', '');
+        """)?
+    assert p.host.io.tap.held.len() == 3
+    assert !p.host.io.tap.held[0].1.force_preflight
+    assert !p.host.io.tap.held[1].1.force_preflight
+    assert p.host.io.tap.held[2].1.force_preflight
 }
 
 test "upload events are disabled if listeners were absent at send" {

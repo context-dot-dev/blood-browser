@@ -60,9 +60,10 @@ No fixture sources or external bundles are checked in.
   Unbounded compositing modes use a raster layer covering the entire clip.
   Canvas shadows and sources composite separately. Pixel transfers operate
   on checked view slices without consulting JS properties or drawing state.
-* Raster uses premultiplied RGBA8. Float16Array ImageData is supported at the
-  API boundary but float16 canvas storage, HDR and extended-range fidelity are
-  not. Encoders export sRGB. Video has only the page's available picture, not
+* Raster defaults to premultiplied RGBA8. Float16 contexts retain half channels
+  for solid ink, compositing and ImageData transfers. Layers, filters, shadows,
+  gradients, bitmap sources and presentation still use byte intermediates.
+  Encoders export sRGB. Video has only the page's available picture, not
   a live decoder. Advanced tentative CanvasFilter objects and extended text
   selection/glyph APIs are outside the current IDL. Font loading, animated
   images and cross-origin decisions depend on the page and loader packages.

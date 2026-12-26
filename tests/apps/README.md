@@ -18,8 +18,8 @@ data; it includes the body and, where rendered, the author. All comparisons
 are exact textContent arrays in document order. No baselining from Blood.
 The 66 additional cases live in cases.mjs and build.mjs. The build uses
 `../corpus/apps/build.sh`, then a separate lock (including a compatible Lezer
-for Parcel) so React 18, Vue 2 and Svelte 4 can coexist with the newer
-versions. `build.sh --reuse` only regenerates these 66 with installed deps.
+for Parcel) so React 18, Vue 3 and Svelte 4 can coexist with the newer
+versions. `build.sh --reuse` only regenerates these 66 with matching installed dependencies; it rejects a stale or missing lab before changing files and tells you to run without `--reuse`.
 Use `--suite corpus` or `--suite extra` to run a subset. Also: `--filter REGEX`, `--jobs N`, `--shard 1/4`, `--out FILE`. Use `--table` to print per-framework results. Default report:
 `$BB_LAB/script-MODE.json`. Nonzero exit on any failure.
 
