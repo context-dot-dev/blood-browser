@@ -135,3 +135,52 @@ node axtree.mjs ../../out/blood-browser              # accessibility trees recor
 node run.mjs --browser ../../out/blood-browser       # then ours; --how launch lets the library start it
 node record.mjs --target http://127.0.0.1:9222 --out trace.jsonl   # see what a library sends
 ```
+
+## Observe an action and explore a branch
+
+These experimental commands extend CDP on a page session. Use one session
+throughout. A checkpoint is optional.
+
+```js
+const c = await page.context().newCDPSession(page)
+await c.send('Blood.checkpoint')
+await c.send('Blood.begin')
+await c.send('Blood.evaluate', {
+  action: 1, expression: "document.querySelector('#load').click()"
+})
+await page.waitForSelector('#results li')
+const { entries, truncated } = await c.send('Blood.end')
+await c.send('Blood.restore')
+await c.detach()
+```
+
+- `Blood.evaluate` tags a synchronous expression with an unsigned 32-bit
+  action number greater than zero. Check the Runtime result for exceptions.
+  Use ordinary page commands to wait for asynchronous effects. Pending
+  promise reactions, timers and fetch/XHR callbacks carry execution context.
+- `Blood.drain` consumes new entries. `Blood.end` drains and stops. Each
+  batch holds up to 512 entries. Check `truncated` for dropped events,
+  oversized values or exhausted string tracking. Treat captured URLs and
+  DOM text as private. Detaching or replacing the document ends observation.
+- Request entries carry `id`, `url`, `method` and `action`. Scripted DOM
+  writes report `insert`, `remove`, `attribute`, `removeAttribute` or `text`,
+  a document-local backend node number, related child number, target HTML ID
+  when available, name and value. This is a mutation stream, not a screenshot
+  diff. It doesn't include computed style or every native form state change.
+- A write's `response` identifies execution ancestry. `valueResponse` identifies
+  the request that supplied an unchanged string from fetch JSON or text
+  through supported text setters. Equal literals do not count. Transformed
+  values, single UTF-16 units and numeric conversions can lose provenance.
+  Zero means unknown. Request IDs are decimal strings. Keep earlier batches
+  to resolve references from later ones.
+- `Blood.checkpoint` keeps one in-memory copy of a settled single document,
+  including the JS heap, DOM, listeners and timers. `Blood.restore` can
+  return to that point repeatedly. Finish observation before either command.
+  A different document, new execution world, workers or pending external
+  work can prevent restore. Detach to release the slot. Use fresh locators
+  after restore. Network effects, cookies, persistent storage, elapsed time
+  and changes on a server are outside the checkpoint. Never use restore to
+  undo a transaction.
+
+Run `node tests/cdp/observation.mjs BIN` and `node tests/cdp/checkpoint.mjs BIN`
+with Playwright Core installed to print the evidence from local fixtures.
