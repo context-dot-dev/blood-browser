@@ -201,11 +201,15 @@ if (process.argv.includes('--js')) {
     const s = document.querySelector('select');
     s.value = 'B';
     const copy = s.cloneNode(true);
-    [s.value, s.querySelector('selectedcontent').textContent,
+    const live = [s.value, s.querySelector('selectedcontent').textContent];
+    s.value = 'A';
+    s.options[0].textContent = 'Updated';
+    const edited = s.cloneNode(true);
+    [live, edited.value, edited.querySelector('selectedcontent').textContent,
      copy.value, copy.querySelector('selectedcontent').textContent]
   `);
   check('js: cloned selectedcontent reflects the default, not the live choice',
-    display.out.toString().trim() === '["B","B","A","A"]', display.out + display.err);
+    display.out.toString().trim() === '[["B","B"],"Updated","Updated","A","A"]', display.out + display.err);
   const labels = await run('eval', '--html',
     '<select><button><selectedcontent></selectedcontent></button><option><x-label>A</x-label><option>B</select>', '--script', `
     const s = document.querySelector('select'), made = [];
