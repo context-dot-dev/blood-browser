@@ -33,9 +33,10 @@ async function run(env) {
     for (let i = 0; i < 3; i++) await check(small, 20000);
     assert.ok((await send('Runtime.getHeapUsage')).usedSize < 1e7);
 
-    // The two strings stay rooted. Reserving another copy must still fail.
-    await check('(globalThis.keep = "x".repeat(3e8)).length', 3e8);
-    await check('(globalThis.more = "y".repeat(3e8)).length', 3e8);
+    // Materialize both strings: repeat alone can leave compact ropes.
+    await check('(globalThis.keep = "x".repeat(3e8).toUpperCase()).length', 3e8);
+    await check('(globalThis.more = "y".repeat(3e8).toUpperCase()).length', 3e8);
+    assert.ok((await send('Runtime.getHeapUsage')).usedSize >= 6e8);
     const { exceptionDetails } = await evaluate('JSON.stringify(keep).length');
     assert.match(exceptionDetails.exception.description, /^RangeError: Page memory limit exceeded/);
     console.log('page memory: temporary allocations reclaimed, live allocation guarded');
