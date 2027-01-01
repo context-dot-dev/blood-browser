@@ -494,7 +494,27 @@ priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
     if ins & 127 == RET { pc - (if ins & 128 == 0 { 1 } else { 4 }) } else { target }
 }
 
-/// Every instruction and every case of it. `dispatch` in hot.blood comes here with what its loop leaves.
+/// With permission to run generated code the driver takes turns with the loop below. Without it, there is only the
+/// loop, and nothing of the tier in it: `enabled` is a constant of the provider, and each has its own instance.
+priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if jsjit.RunGenerated.enabled() {
+        let fi = rt.frames.len() - 1
+        let pc = rt.frames[fi].pc
+        if !(heat_event(mut rt.funcs[rt.frames[fi].func], true) && tier_check(mut rt, fi, pc, true)) {
+            let v = interpret(mut rt, entry)?
+            if !v.is_empty() { return v }
+        }
+        return tier_dispatch(mut rt, entry)?
+    }
+    interpret(mut rt, entry)?
+}
+
+/// Set for a private build to count what is interpreted, and why, in profile mode: a test at every instruction.
+priv const COUNT_FETCHES: bool = false
+
+/// Runs until the activation at `entry` returns, or gives EMPTY when a call, a return or a backedge comes to a place
+/// that has generated code. Anything tested at every instruction costs all of them 1% per machine instruction, and a
+/// type parameter is no way around that: a large program gets one body for all types with the test at run time.
 ///
 /// Register and PC offsets are VM-generated, bounded by the stack and
 /// code buffers; keep indexing checked but don't separately trap on
@@ -502,14 +522,16 @@ priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
 @inline(never)
 @overflow(wrap)
 priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let cold = jsjit.RunGenerated.enabled()
     let fi = rt.frames.len() - 1
     let frame = rt.frames[fi]
     let base = frame.base
     let pc = frame.pc
-    // dispatch has already tried the fast loop. Start with one full
+    // interpret has already tried the fast loop. Start with one full
     // instruction; a break from its arm goes to the fast-loop check
     // below, just like falling through. No first-turn flag on the back edge.
     loop { loop {
+        if COUNT_FETCHES { profile_cold(mut rt, frame) }
         let ins = rt.code[pc]
         pc += 1
         let op = ins & 127
@@ -626,6 +648,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     rt.frames[fi].pc = pc
                     if binary(mut rt, 16, left, right)? == TRUE { pc = b }
                 }
+                if cold && pc == b && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
             }
             STEP_LOCAL => {
                 let x = rt.stack[dst]
@@ -648,6 +671,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 rt.top = if frame.window == NIL { base } else { frame.window }
                 rt.frames.truncate(fi)
                 let p = rt.hidden(g, G_PROMISE)
+                if cold && fi == entry && p.is_empty() { fail rt.syntax_error("Missing async promise") }
                 if fi == entry { return p }
                 rt.stack[frame.dst] = p
                 fi -= 1
@@ -655,6 +679,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 rt.realm = frame.realm
                 base = frame.base
                 pc = frame.pc
+                if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
             }
             REJECT_ASYNC => {
                 let g = frame.new_target
@@ -666,6 +691,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
             PAUSE | PAUSE_DELEGATE => {
                 if frame.flags & FRAME_RESUMED == 0 { fail rt.syntax_error("Invalid suspension") }
                 save_frame(mut rt, frame, frame.new_target, if op == PAUSE { G_YIELD } else { G_DELEGATE }, pc, a, b, c)
+                if cold && rt.stack[dst].is_empty() { fail rt.syntax_error("Empty yield") }
                 return rt.stack[dst]
             }
             MOV => { rt.stack[dst] = rt.stack[base + b] }
@@ -691,6 +717,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             rt.refuel()
                         }
                     }
+                    if cold && b < pc && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, b, true) { return EMPTY }
                     pc = b
                 }
             }
@@ -767,6 +794,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             rt.stack[base + ((c >> 8) & 255)] = limit
                             rt.fuel -= 1
                             pc = if next < limit.as_int() { b + 5 } else { rt.code[b + 3] }
+                            if cold && next < limit.as_int() && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                         }
                     }
                     break
@@ -796,6 +824,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.frames[fi].pc = pc
                         if binary(mut rt, 18, left, right)? == TRUE { pc = b }
                     }
+                    if cold && pc == b && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                     break
                 }
                 if (ins >> 8) & 255 == SWITCH {
@@ -1108,6 +1137,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             fi += 1
                             base = top
                             pc = frame.pc
+                            if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                             break
                         }
                         push_frame(mut rt, args, c, target, dst)?
@@ -1116,6 +1146,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     frame = rt.frames[fi]
                     base = frame.base
                     pc = frame.pc
+                    if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                 } else if kind == CLASS_NATIVE {
                     if op != NEW {
                         let q = quick_number(rt, f)
@@ -1161,6 +1192,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         frame = rt.frames[fi]
                         base = frame.base
                         pc = frame.pc
+                        if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                     } else {
                         let result = native_window(mut rt, f, base + b + 2, c, target)?
                         rt.stack[dst] = result
@@ -1187,6 +1219,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.realm = frame.realm
                         base = frame.base
                         pc = frame.pc
+                        if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
                         break
                     }
                     if frame.flags == FRAME_CONSTRUCT && rt.funcs[frame.func].kind != js.ast.FuncKind.DerivedConstructor {
@@ -1199,6 +1232,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.realm = frame.realm
                         base = frame.base
                         pc = frame.pc
+                        if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
                         break
                     }
                 }
@@ -1266,6 +1300,8 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 rt.handlers.truncate(frame.handler.to_u64())
                 rt.top = if frame.window == NIL { base } else { frame.window }
                 rt.frames.truncate(fi)
+                // Only a handoff with a live target can return EMPTY to the driver.
+                if cold && fi == entry && v.is_empty() { fail rt.syntax_error("Empty return") }
                 if fi == entry { return v }
                 if frame.flags == FRAME_ACCESSOR { rt.tick()? }
                 rt.stack[frame.dst] = v
@@ -1274,6 +1310,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 rt.realm = frame.realm
                 base = frame.base
                 pc = frame.pc
+                if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
             }
             RAISE => {
                 if b == 1 { fail rt.reference_error("Invalid left-hand side in assignment") }
@@ -1296,10 +1333,15 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
         }
         break
     }
-        if rt.top - base <= WINDOW && !rt.host.tools.recording_coverage && rt.fuel > 1 {
+        if !COUNT_FETCHES && rt.top - base <= WINDOW && !rt.host.tools.recording_coverage && rt.fuel > 1 {
             // The usual cases of the frequent instructions: see hot.blood. It hands back what it can't finish.
             pc = hot_run(mut rt, pc, entry)?
-            if pc == HOT_DONE { return std.mem.replace(mut rt.ret, UNDEFINED) }
+            if pc == HOT_DONE {
+                let result = std.mem.replace(mut rt.ret, UNDEFINED)
+                if cold && result.is_empty() { fail rt.syntax_error("Empty activation result") }
+                return result
+            }
+            if cold && pc == HOT_CODE { return EMPTY }
             fi = rt.frames.len() - 1
             frame = rt.frames[fi]
             base = frame.base

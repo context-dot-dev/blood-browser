@@ -13,6 +13,8 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Changed
 
+- Added an opt-in JavaScript compiler on Linux x86-64 (`BLOOD_JS_JIT=baseline`).
+  The existing numeric worker remains automatic when the variable is unset.
 - Made ordinary JavaScript run with about a quarter fewer instructions on a React
   application: the interpreter executes frequent instructions in a loop of their own.
 - Made scripts called by built-ins and browser functions start with less work:
