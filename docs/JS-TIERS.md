@@ -304,6 +304,9 @@ property that exists, typed array elements (their bytes are outside the
 heap), text that has to be compared or converted, growth of a list, class
 construction, generators and async functions.
 
+A callee whose first_site is -1 is a built-in with internal text (JS-SELFHOST.md): a tail site pushes a frame for
+it, so error stacks keep the caller. Instructions from 144 on are its own and are lowered in selfhost.blood.
+
 ## Checks against a changed entry
 
 Compiled code may read the native stack up to the length of wide text at rsp+56 (one word further inside a routine) and
@@ -313,7 +316,7 @@ compiled code ran.
 
 The regions of the control row end where the last compiled function needed them. A function number or bytecode position
 that does not come from code that just ran is compared with TW_FUNCS or TW_TARGETS before it is an index: `descriptor`
-and `target_word` in the driver, and both stubs.
+and `target_word` in the driver, both stubs, and `selfhost_published`.
 
 ## Still needed
 

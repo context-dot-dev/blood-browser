@@ -1,0 +1,1304 @@
+/// Built-in functions written in JavaScript, for the compiled tier.
+///
+/// A native that calls back enters the engine again for every element. The same loop in bytecode is
+/// compiled like any function, and its call of the callback is an ordinary call. So with the tier on the
+/// methods below run from the source here. Without it they stay the natives they are installed as.
+///
+/// Nothing is made for them with a realm. Their natives' cells have the size of a closure, and the first
+/// call that is worth it turns the cell into one: same object, same properties, other class. Where such a
+/// function runs and the tier doesn't (a caller that turned it off, coverage, a retired trial), it hands
+/// its arguments to the native, whose place in the module tables it remembers.
+///
+/// # The language
+///
+/// Strict JavaScript that reaches nothing by name but its own variables, and these. They are instructions,
+/// chosen when the source is compiled: no lookup happens that a page could see or change.
+///
+/// | | |
+/// |---|---|
+/// | `$call(f, receiver, ...args)` | Call |
+/// | `$object(v)` | ToObject |
+/// | `$length(o)` | LengthOfArrayLike |
+/// | `$callable(v)` | IsCallable |
+/// | `$array(v)` | IsArray |
+/// | `$argc()` | the number of arguments of this call |
+/// | `$element(o, k)` | Get(o, k) if HasProperty(o, k), else nothing: only for `$absent` |
+/// | `$absent(v)` | whether that was nothing; a condition of `if` or `while` |
+/// | `$create(o, k, v)` | CreateDataPropertyOrThrow |
+/// | `$map(v)`, `$set(v)` | `v`, or a TypeError if it isn't a Map or a Set |
+/// | `$next(m, at)` | the place of the first entry of a Map or Set from `at` on, or nothing: for `$absent`. Places are the entries' serials, so they survive whatever a callback does |
+/// | `$key(m, at)`, `$value(m, at)` | of the entry at a place just given |
+/// | `$species(o, n)` | ArraySpeciesCreate |
+/// | `$type_error(text)` | throws one of the function's realm |
+/// | `$native()` | the result of the native, or nothing to go on here |
+/// | `$begin()` | the same for a function without a callback: goes on only in compiled code |
+/// | `$native_only()` | always the result of the native |
+/// | `$plain(o)` | whether ArraySpeciesCreate for `o` makes an ordinary array, asked without running anything |
+/// | `$int(v)` | whether `v` is stored as an int32 |
+/// | `$sort()` | the same for sorting: goes on only for ordinary arrays with a comparator worth it |
+/// | `$going(f)` | whether calls of `f` run compiled, or may soon |
+/// | `$finish(f, a, state)` | let the native end a sort of the private `a` |
+/// | `$list(n)` | a private array of `n` times undefined |
+/// | `$number(v)` | ToNumber |
+/// | `$store(o, a, n)` | give array `o` the first `n` elements of the private `a`, and holes for the rest |
+/// | `name(...)` | a call of another function of the same text |
+///
+/// Such a function has no property sites, and `Func.first_site` is NIL to say so. That is also how the
+/// rest of the engine knows it: it's in no stack, script list or coverage.
+namespace js
+
+/// `on` is the intrinsic that has the method.
+/// The first function of the text, and of `more`, is the built-in; they call the others by name.
+priv struct Selfhosted { name: str, len: u32, on: u32 = P_ARRAY, text: str, more: str = "" }
+
+priv const TIM_SORT: str = r#"
+    // The steps of `tim_sort`, in lib_sort.blood, which says why.
+    function tim(compare, a, n) {
+        if (n < 2) return;
+        if (n < 16) { insert(compare, a, 0, 0, n); return; }
+        // What is sorted and waits to be merged. Its borders get deeper, so there are few.
+        const base = $list(64), length = $list(64), border = $list(64);
+        let runs = 0, win = 7, shift = 0, rest = 0, low = 0;
+        while (n >> shift >= 64) shift++;
+        while (low < n) {
+            if (!$going(compare)) { leave(compare, a, n, runs, win, shift, rest, low, base, length, border); return; }
+            rest += n;
+            const least = rest >> shift;
+            rest -= least << shift;
+            let m = count(compare, a, low, n);
+            if (m < least) {
+                const left = n - low, force = least < left ? least : left;
+                insert(compare, a, low, low + m, low + force);
+                m = force;
+            }
+            if (runs > 0) {
+                const depth = deep($at(base, runs - 1), $at(length, runs - 1), m, n);
+                while (runs > 1 && $at(border, runs - 2) > depth) {
+                    win = merge(compare, a, base, length, border, runs, runs - 2, win);
+                    runs--;
+                }
+                $put(border, runs - 1, depth);
+            }
+            $put(base, runs, low); $put(length, runs, m); $put(border, runs, 0);
+            runs++;
+            low += m;
+        }
+        while (runs > 1) {
+            if (!$going(compare)) { leave(compare, a, n, runs, win, shift, rest, low, base, length, border); return; }
+            let i = runs - 2;
+            if (i > 0 && $at(length, i - 1) < $at(length, i + 1)) i--;
+            win = merge(compare, a, base, length, border, runs, i, win);
+            runs--;
+        }
+    }
+    // The comparator isn't compiled after all. The native goes on from here.
+    function leave(compare, a, n, runs, win, shift, rest, low, base, length, border) {
+        const state = $list(9);
+        $put(state, 0, n); $put(state, 1, runs); $put(state, 2, win); $put(state, 3, shift); $put(state, 4, rest); $put(state, 5, low);
+        $put(state, 6, base); $put(state, 7, length); $put(state, 8, border);
+        $finish(compare, a, state);
+    }
+    function deep(start, len, next, n) {
+        let l = 2 * start + len, r = l + len + next, depth = 0;
+        while (true) {
+            depth++;
+            if (l >= n) { l -= n; r -= n; } else if (r >= n) return depth;
+            l += l;
+            r += r;
+        }
+    }
+    function count(compare, a, low, high) {
+        if (low + 1 === high) return 1;
+        let at = low + 2;
+        if ($number($call(compare, void 0, $at(a, low + 1), $at(a, low))) < 0) {
+            while (at < high && $number($call(compare, void 0, $at(a, at), $at(a, at - 1))) < 0) at++;
+            for (let l = low, r = at - 1; l < r; l++) { const v = $at(a, l); $put(a, l, $at(a, r)); $put(a, r, v); r--; }
+        } else {
+            while (at < high && !($number($call(compare, void 0, $at(a, at), $at(a, at - 1))) < 0)) at++;
+        }
+        return at - low;
+    }
+    function insert(compare, a, low, start, high) {
+        for (let i = start === low ? start + 1 : start; i < high; i++) {
+            const pivot = $at(a, i);
+            let l = low, r = i;
+            while (l < r) {
+                const mid = l + (r - l >> 1);
+                if ($number($call(compare, void 0, pivot, $at(a, mid))) < 0) r = mid; else l = mid + 1;
+            }
+            $shift(a, l, i);
+            $put(a, l, pivot);
+        }
+    }
+    function before(compare, x, key, left) {
+        if (left) { if ($number($call(compare, void 0, x, key)) < 0) return true; return false; }
+        if ($number($call(compare, void 0, key, x)) < 0) return false;
+        return true;
+    }
+    function gallop(compare, a, key, base, len, hint, left) {
+        let last = 0, offset = 1;
+        if (before(compare, $at(a, base + hint), key, left)) {
+            const most = len - hint;
+            while (offset < most && before(compare, $at(a, base + hint + offset), key, left)) {
+                last = offset;
+                offset = offset * 2 + 1;
+                if (offset > most) offset = most;
+            }
+            if (offset > most) offset = most;
+            offset += hint;
+            last += hint + 1;
+        } else {
+            const most = hint + 1;
+            while (offset < most && !before(compare, $at(a, base + hint - offset), key, left)) {
+                last = offset;
+                offset = offset * 2 + 1;
+                if (offset > most) offset = most;
+            }
+            if (offset > most) offset = most;
+            const from = hint + 1 - offset;
+            offset = hint - last;
+            last = from;
+        }
+        while (last < offset) {
+            const mid = last + (offset - last >> 1);
+            if (before(compare, $at(a, base + mid), key, left)) last = mid + 1; else offset = mid;
+        }
+        return offset;
+    }
+    function merge(compare, a, bases, lengths, borders, runs, at, win) {
+        let from = $at(bases, at), la = $at(lengths, at), lb = $at(lengths, at + 1);
+        const base = $at(bases, at + 1);
+        $put(lengths, at, la + lb);
+        $put(borders, at, $at(borders, at + 1));
+        for (let k = at + 1; k < runs - 1; k++) { $put(bases, k, $at(bases, k + 1)); $put(lengths, k, $at(lengths, k + 1)); $put(borders, k, $at(borders, k + 1)); }
+        const skip = gallop(compare, a, $at(a, base), from, la, 0, false);
+        from += skip;
+        la -= skip;
+        if (la === 0) return win;
+        lb = gallop(compare, a, $at(a, from + la - 1), base, lb, lb - 1, true);
+        if (lb === 0) return win;
+        if (la <= lb) return rising(compare, a, from, la, base, lb, win);
+        return falling(compare, a, from, la, base, lb, win);
+    }
+    function piece(a, from, n) {
+        const out = $list(n);
+        for (let i = 0; i < n; i++) $put(out, i, $at(a, from + i));
+        return out;
+    }
+    function rising(compare, a, from, la, base, lb, win) {
+        const temp = piece(a, from, la);
+        let dest = from, i = 0, j = base, wins = 0, losses = 0, galloping = false, again = false;
+        $put(a, dest, $at(a, j));
+        dest++; j++; lb--;
+        while (lb > 0 && la > 1) {
+            if (!galloping) {
+                let x = $at(temp, i), y = $at(a, j);
+                while (true) {
+                    if ($number($call(compare, void 0, y, x)) < 0) {
+                        $put(a, dest, y); dest++; j++; lb--; losses++; wins = 0;
+                        if (lb === 0 || losses >= win) break;
+                        y = $at(a, j);
+                    } else {
+                        $put(a, dest, x); dest++; i++; la--; wins++; losses = 0;
+                        if (la <= 1 || wins >= win) break;
+                        x = $at(temp, i);
+                    }
+                }
+                if (lb > 0 && la > 1) { galloping = true; again = true; win++; }
+                continue;
+            }
+            if (!again && wins < 7 && losses < 7) { win++; galloping = false; wins = 0; losses = 0; continue; }
+            again = false;
+            win = win > 2 ? win - 1 : 1;
+            wins = gallop(compare, temp, $at(a, j), i, la, 0, false);
+            for (let k = 0; k < wins; k++) $put(a, dest + k, $at(temp, i + k));
+            dest += wins; i += wins; la -= wins;
+            if (la <= 1) break;
+            $put(a, dest, $at(a, j));
+            dest++; j++; lb--;
+            if (lb === 0) break;
+            losses = gallop(compare, a, $at(temp, i), j, lb, 0, true);
+            for (let k = 0; k < losses; k++) $put(a, dest + k, $at(a, j + k));
+            dest += losses; j += losses; lb -= losses;
+            if (lb === 0) break;
+            $put(a, dest, $at(temp, i));
+            dest++; i++; la--;
+        }
+        if (lb === 0 || la === 0) { for (let k = 0; k < la; k++) $put(a, dest + k, $at(temp, i + k)); }
+        else {
+            for (let k = 0; k < lb; k++) $put(a, dest + k, $at(a, j + k));
+            $put(a, dest + lb, $at(temp, i));
+        }
+        return win;
+    }
+    function falling(compare, a, from, la, base, lb, win) {
+        const temp = piece(a, base, lb);
+        let dest = base + lb - 1, i = from + la - 1, j = lb, wins = 0, losses = 0, galloping = false, again = false;
+        $put(a, dest, $at(a, i));
+        la--;
+        while (la > 0 && lb > 1) {
+            if (!galloping) {
+                let x = $at(a, i - 1), y = $at(temp, j - 1);
+                while (true) {
+                    dest--;
+                    if ($number($call(compare, void 0, y, x)) < 0) {
+                        $put(a, dest, x); i--; la--; wins++; losses = 0;
+                        if (la === 0 || wins >= win) break;
+                        x = $at(a, i - 1);
+                    } else {
+                        $put(a, dest, y); j--; lb--; losses++; wins = 0;
+                        if (lb <= 1 || losses >= win) break;
+                        y = $at(temp, j - 1);
+                    }
+                }
+                if (la > 0 && lb > 1) { galloping = true; again = true; win++; }
+                continue;
+            }
+            if (!again && wins < 7 && losses < 7) { win++; galloping = false; wins = 0; losses = 0; continue; }
+            again = false;
+            win = win > 2 ? win - 1 : 1;
+            wins = la - gallop(compare, a, $at(temp, j - 1), from, la, la - 1, false);
+            for (let k = 0; k < wins; k++) { dest--; i--; $put(a, dest, $at(a, i)); }
+            la -= wins;
+            if (la === 0) break;
+            dest--; j--;
+            $put(a, dest, $at(temp, j));
+            lb--;
+            if (lb === 1) break;
+            losses = lb - gallop(compare, temp, $at(a, i - 1), 0, lb, lb - 1, true);
+            for (let k = 0; k < losses; k++) { dest--; j--; $put(a, dest, $at(temp, j)); }
+            lb -= losses;
+            if (lb <= 1) break;
+            dest--; i--;
+            $put(a, dest, $at(a, i));
+            la--;
+        }
+        if (la === 0 || lb === 0) { for (let k = 0; k < lb; k++) { dest--; j--; $put(a, dest, $at(temp, j)); } }
+        else {
+            for (let k = 0; k < la; k++) { dest--; i--; $put(a, dest, $at(a, i)); }
+            $put(a, dest - 1, $at(temp, j - 1));
+        }
+        return win;
+    }"#
+
+priv const SELFHOSTED: [Selfhosted; 20] = [
+    Selfhosted { name: "forEach", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        for (let i = 0; i < n; i++) {
+            const v = $element(o, i);
+            if (!$absent(v)) $call(callback, receiver, v, i, o);
+        }
+    }"# }
+    Selfhosted { name: "map", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        const out = $species(o, n);
+        for (let i = 0; i < n; i++) {
+            const v = $element(o, i);
+            if (!$absent(v)) { const x = $call(callback, receiver, v, i, o); $create(out, i, x); }
+        }
+        return out;
+    }"# }
+    Selfhosted { name: "filter", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        const out = $species(o, 0);
+        let to = 0;
+        for (let i = 0; i < n; i++) {
+            const v = $element(o, i);
+            if (!$absent(v)) if ($call(callback, receiver, v, i, o)) { $create(out, to, v); to++; }
+        }
+        return out;
+    }"# }
+    Selfhosted { name: "some", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        for (let i = 0; i < n; i++) {
+            const v = $element(o, i);
+            if (!$absent(v)) if ($call(callback, receiver, v, i, o)) return true;
+        }
+        return false;
+    }"# }
+    Selfhosted { name: "every", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        for (let i = 0; i < n; i++) {
+            const v = $element(o, i);
+            if (!$absent(v)) if (!$call(callback, receiver, v, i, o)) return false;
+        }
+        return true;
+    }"# }
+    Selfhosted { name: "find", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        for (let i = 0; i < n; i++) {
+            const v = o[i];
+            if ($call(callback, receiver, v, i, o)) return v;
+        }
+    }"# }
+    Selfhosted { name: "findIndex", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        for (let i = 0; i < n; i++) {
+            const v = o[i];
+            if ($call(callback, receiver, v, i, o)) return i;
+        }
+        return -1;
+    }"# }
+    Selfhosted { name: "findLast", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        for (let i = n - 1; i > -1; i--) {
+            const v = o[i];
+            if ($call(callback, receiver, v, i, o)) return v;
+        }
+    }"# }
+    Selfhosted { name: "findLastIndex", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        for (let i = n - 1; i > -1; i--) {
+            const v = o[i];
+            if ($call(callback, receiver, v, i, o)) return i;
+        }
+        return -1;
+    }"# }
+    Selfhosted { name: "reduce", len: 1, text: r#"function f(callback, initial) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        let i = 0, sum = initial;
+        if ($argc() < 2) {
+            if (i >= n) $type_error('Reduce of empty array with no initial value');
+            sum = $element(o, i);
+            i++;
+            while ($absent(sum)) {
+                if (i >= n) $type_error('Reduce of empty array with no initial value');
+                sum = $element(o, i);
+                i++;
+            }
+        }
+        for (; i < n; i++) {
+            const v = $element(o, i);
+            if (!$absent(v)) sum = $call(callback, void 0, sum, v, i, o);
+        }
+        return sum;
+    }"# }
+    Selfhosted { name: "reduceRight", len: 1, text: r#"function f(callback, initial) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Invalid callback');
+        let i = n - 1, sum = initial;
+        if ($argc() < 2) {
+            if (i < 0) $type_error('Reduce of empty array with no initial value');
+            sum = $element(o, i);
+            i--;
+            while ($absent(sum)) {
+                if (i < 0) $type_error('Reduce of empty array with no initial value');
+                sum = $element(o, i);
+                i--;
+            }
+        }
+        for (; i > -1; i--) {
+            const v = $element(o, i);
+            if (!$absent(v)) sum = $call(callback, void 0, sum, v, i, o);
+        }
+        return sum;
+    }"# }
+    Selfhosted { name: "flatMap", len: 1, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $object(this), n = $length(o);
+        if (!$callable(callback)) $type_error('Mapper must be a function');
+        const out = $species(o, 0);
+        let to = 0;
+        for (let i = 0; i < n; i++) {
+            const v = $element(o, i);
+            if (!$absent(v)) {
+                const x = $call(callback, receiver, v, i, o);
+                if ($array(x)) {
+                    const m = $length(x);
+                    for (let j = 0; j < m; j++) {
+                        const y = $element(x, j);
+                        if (!$absent(y)) {
+                            if (to >= 9007199254740991) $type_error('Too many flattened elements');
+                            $create(out, to, y);
+                            to++;
+                        }
+                    }
+                } else {
+                    if (to >= 9007199254740991) $type_error('Too many flattened elements');
+                    $create(out, to, x);
+                    to++;
+                }
+            }
+        }
+        return out;
+    }"# }
+    Selfhosted { name: "forEach", len: 1, on: P_MAP, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $map(this);
+        if (!$callable(callback)) $type_error('Callback is not callable');
+        for (let at = 0; ; at++) {
+            at = $next(o, at);
+            if ($absent(at)) return;
+            const k = $key(o, at), v = $value(o, at);
+            $call(callback, receiver, v, k, o);
+        }
+    }"# }
+    Selfhosted { name: "forEach", len: 1, on: P_SET, text: r#"function f(callback, receiver) {
+        const native = $native(); if (!$absent(native)) return native;
+        const o = $set(this);
+        if (!$callable(callback)) $type_error('Callback is not callable');
+        for (let at = 0; ; at++) {
+            at = $next(o, at);
+            if ($absent(at)) return;
+            const k = $key(o, at), v = $value(o, at);
+            $call(callback, receiver, v, k, o);
+        }
+    }"# }
+    Selfhosted { name: "sort", len: 1, text: r#"function f(compare) {
+        const native = $sort(); if (!$absent(native)) return native;
+        const n = $length(this), a = $list(n);
+        let size = 0, rest = 0;
+        for (let i = 0; i < n; i++) {
+            const v = $element(this, i);
+            if (!$absent(v)) if (v === void 0) rest++; else { a[size] = v; size++; }
+        }
+        tim(compare, a, size);
+        // Past the sorted ones, the list still has the undefined it was made of.
+        $store(this, a, size + rest);
+        return this;
+    }"#, more: TIM_SORT }
+    Selfhosted { name: "toSorted", len: 1, text: r#"function f(compare) {
+        const native = $sort(); if (!$absent(native)) return native;
+        const n = $length(this), a = $list(n);
+        let size = 0;
+        for (let i = 0; i < n; i++) {
+            const v = this[i];
+            if (v !== void 0) { a[size] = v; size++; }
+        }
+        tim(compare, a, size);
+        return a;
+    }"#, more: TIM_SORT }
+    Selfhosted { name: "slice", len: 2, text: r#"function f(start, end) {
+        const native = $begin(); if (!$absent(native)) return native;
+        if (!$plain(this)) return $native_only();
+        const n = $length(this);
+        let from = 0, to = n;
+        if (start !== void 0) {
+            if (!$int(start)) return $native_only();
+            from = start;
+            if (from < 0) { from += n; if (from < 0) from = 0; }
+        }
+        if (end !== void 0) {
+            if (!$int(end)) return $native_only();
+            if (end < 0) to = n + end; else if (end < n) to = end;
+        }
+        const count = to > from ? to - from : 0;
+        if (count > 48) return $native_only();
+        const out = $species(this, count);
+        for (let i = 0; i < count; i++) {
+            const v = $element(this, from + i);
+            if (!$absent(v)) $create(out, i, v);
+        }
+        return out;
+    }"# }
+    Selfhosted { name: "indexOf", len: 1, text: r#"function f(wanted) {
+        const native = $begin(); if (!$absent(native)) return native;
+        if ($argc() > 1) return $native_only();
+        const o = $object(this), n = $length(o);
+        if (n > 32 && $plain(this)) return $native_only();
+        for (let i = 0; i < n; i++) {
+            const v = $element(o, i);
+            if (!$absent(v)) if (v === wanted) return i;
+        }
+        return -1;
+    }"# }
+    Selfhosted { name: "includes", len: 1, text: r#"function f(wanted) {
+        const native = $begin(); if (!$absent(native)) return native;
+        if ($argc() > 1 || wanted !== wanted) return $native_only();
+        const o = $object(this), n = $length(o);
+        if (n > 32 && $plain(this)) return $native_only();
+        for (let i = 0; i < n; i++) if (o[i] === wanted) return true;
+        return false;
+    }"# }
+    Selfhosted { name: "at", len: 1, text: r#"function f(index) {
+        const native = $begin(); if (!$absent(native)) return native;
+        if (!$int(index)) return $native_only();
+        const o = $object(this), n = $length(o), i = index < 0 ? n + index : index;
+        if (i < 0 || i >= n) return void 0;
+        return o[i];
+    }"# }
+]
+
+/// In `rt.quick`, natives with a number from here on have text at that place of `SELFHOSTED`. The older tiers
+/// know four of them by name.
+priv const Q_SELFHOSTED: u8 = 64
+
+/// The same methods in the same order, for every new realm. Reading a name out of `SELFHOSTED` copies its text.
+priv const SELFHOST_NAMES: [(str, u32); 20] = [
+    ("forEach", P_ARRAY)
+    ("map", P_ARRAY)
+    ("filter", P_ARRAY)
+    ("some", P_ARRAY)
+    ("every", P_ARRAY)
+    ("find", P_ARRAY)
+    ("findIndex", P_ARRAY)
+    ("findLast", P_ARRAY)
+    ("findLastIndex", P_ARRAY)
+    ("reduce", P_ARRAY)
+    ("reduceRight", P_ARRAY)
+    ("flatMap", P_ARRAY)
+    ("forEach", P_MAP)
+    ("forEach", P_SET)
+    ("sort", P_ARRAY)
+    ("toSorted", P_ARRAY)
+    ("slice", P_ARRAY)
+    ("indexOf", P_ARRAY)
+    ("includes", P_ARRAY)
+    ("at", P_ARRAY)
+]
+
+priv fn number_selfhosted(mut rt: Runtime) needs { jsjit.RunGenerated } {
+    let q = Q_SELFHOSTED
+    for x in SELFHOST_NAMES {
+        let f = rt.get(rt.proto(x.1), rt.key(x.0)) ?? UNDEFINED
+        note_quick(mut rt, f, q)
+        q += 1
+    }
+}
+
+priv const SH_NATIVE: u32 = 144
+priv const SH_OBJECT: u32 = 145
+priv const SH_LENGTH: u32 = 146
+priv const SH_CALLABLE: u32 = 147
+priv const SH_ARRAY: u32 = 148
+priv const SH_ARGC: u32 = 149
+priv const SH_ELEMENT: u32 = 150
+priv const SH_CREATE: u32 = 151
+priv const SH_SPECIES: u32 = 152
+priv const SH_THROW: u32 = 153
+priv const SH_CLASS: u32 = 154
+priv const SH_NEXT: u32 = 155
+priv const SH_KEY: u32 = 156
+priv const SH_VALUE: u32 = 157
+priv const SH_SORT: u32 = 158
+priv const SH_LIST: u32 = 159
+priv const SH_NUMBER: u32 = 160
+priv const SH_STORE: u32 = 161
+priv const SH_GOING: u32 = 162
+priv const SH_FINISH: u32 = 163
+priv const SH_BEGIN: u32 = 164
+priv const SH_ONLY: u32 = 165
+priv const SH_PLAIN: u32 = 166
+priv const SH_INT: u32 = 167
+/// A list of the text's own: nothing else has it, so it is an array without holes or anything out of the ordinary.
+priv const SH_AT: u32 = 168
+priv const SH_PUT: u32 = 169
+/// Move the elements from one place up to another by one.
+priv const SH_SHIFT: u32 = 170
+
+/// Whether function `n` has its text here.
+@inline
+priv fn is_selfhosted(rt: Runtime, n: u32) -> bool { rt.funcs[n].first_site == NIL }
+
+/// Whether a unit is the text of one of these functions, which no list of scripts shows.
+pub fn Runtime.selfhosted_unit(rt: Runtime, unit: u32) -> bool { is_selfhosted(rt, rt.units[unit].first) }
+
+/// The innermost frame that runs a page's script, as position + 1. 0 if there is none.
+pub fn Runtime.script_frame(rt: Runtime) -> u64 {
+    let i = rt.frames.len()
+    while i > 0 && is_selfhosted(rt, rt.frames[i - 1].func) { i -= 1 }
+    i
+}
+
+/// How often a native is called before its text is compiled, unless there is a long list to go through.
+priv const SELFHOST_CALLS: u64 = 3
+priv const SELFHOST_LENGTH: u32 = 64
+
+/// Whether `f`, a native, is now a closure over its text.
+@inline(never)
+priv fn selfhost(mut rt: Runtime, f: Value, this: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    if !jsjit.RunGenerated.enabled() || rt.host.tools.recording_coverage || rt.host.jit.is_some() || rt.class_of(f) != CLASS_NATIVE { return false }
+    let q = quick_number(rt, f)
+    let o = f.ix()
+    if q < Q_SELFHOSTED || rt.shapes[rt.shape_of(o)].hidden != 6 { return false }
+    let at = (q - Q_SELFHOSTED).to_u64()
+    let raw = rt.hidden(f, 0)
+    let realm = (raw.bits >> 40).to_u32() & 255
+    if realm != rt.realm { return false }
+    let calls = rt.hidden(f, 5)
+    let count = if calls.is_undefined() { 1u64 } else { calls.bits + 1 }
+    let class = rt.class_of(this)
+    let length = if class == CLASS_ARRAY { rt.array_len(this.ix()) } else if class == CLASS_MAP || class == CLASS_SET { ordered_size(rt, this) } else { 0 }
+    if count < SELFHOST_CALLS && length < SELFHOST_LENGTH {
+        rt.set_hidden(f, 5, Value.raw(count))
+        return false
+    }
+    let tree = js.parse.parse("${SELFHOSTED[at].text}${SELFHOSTED[at].more}", .Script, js.parse.Options { strict: true }) catch {
+        js.ast.SyntaxError { message, .. } => { fail rt.syntax_error(message) }
+    }
+    // What `length` says. The optional parameter doesn't count.
+    tree.funcs[1].arity = SELFHOSTED[at].len
+    let first = link_unit(mut rt, move tree, "native code")
+    let n = first + 1
+    let unit = rt.funcs[n].unit
+    let last = first + rt.units[unit].tree.funcs.len().to_u32()
+    for i in first..last {
+        rt.funcs[i].first_site = NIL
+        rt.funcs[i].ctor = false
+        rt.funcs[i].kind = .Method
+    }
+    // The top level never runs, so the syntax can go as soon as the functions are compiled. The others are
+    // constants of the text: their names stand for them.
+    rt.units[unit].compiled = 1
+    for i in n + 1..last {
+        let helper = closure(mut rt, i, rt.realms[rt.realm].lexical)
+        rt.units[unit].names[rt.units[unit].tree.funcs[i - first].name] = helper
+    }
+    compile(mut rt, n)?
+    let name = rt.hidden(f, 1)
+    rt.shape_changes(o)
+    let old = rt.shape_of(o)
+    let s = rt.shapes[old]
+    let to = if s.flags & SF_DICT != 0 { rt.shapes[old].class = CLASS_FUNCTION; old }
+        else if s.count == 0 && s.flags == 0 { rt.root_shape(s.proto, CLASS_FUNCTION, 6, 0) }
+        else { add_shape(mut rt, Shape { class: CLASS_FUNCTION, marked: false, ..s }) }
+    rt.heap[o] = (rt.heap[o] & 0xFFFF_FF00_0000_0000) | (CLASS_FUNCTION.to_u64() << 32) | to.to_u64()
+    rt.set_hidden(f, 0, Value.raw(n.to_u64()))
+    rt.set_hidden(f, 1, rt.realms[rt.realm].lexical)
+    rt.set_hidden(f, 2, UNDEFINED)
+    rt.set_hidden(f, 3, UNDEFINED)
+    rt.set_hidden(f, 4, name)
+    rt.set_hidden(f, 5, raw)
+    true
+}
+
+/// A call of native `f` with its window at `at`: true when a frame for its text has been pushed.
+@inline(never)
+priv fn selfhost_call(mut rt: Runtime, f: Value, at: u32, argc: u32, dst: u32) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    if !selfhost(mut rt, f, rt.stack[at + 1])? { return false }
+    push_frame(mut rt, at, argc, UNDEFINED, dst)?
+    true
+}
+
+/// Whether function `n` was compiled and given up, for some time.
+priv fn given_up(rt: Runtime, n: u32) -> bool needs { jsjit.RunGenerated } {
+    let left = rt.funcs[n].heat
+    left < HEAT_NEVER && left.to_u64() > jsjit.RunGenerated.tuning().heat
+}
+
+/// Whether calls of callback `f` run as compiled code, or may soon. If not, the loop would leave compiled
+/// code for each, and the native is faster.
+priv fn selfhost_suits(rt: Runtime, f: Value) -> bool needs { jsjit.RunGenerated } {
+    if rt.class_of(f) != CLASS_FUNCTION { return !rt.is_callable(f) }
+    let n = rt.hidden(f, 0).ix()
+    let info = rt.funcs[n]
+    if info.async_fn || info.generator || rt.units[info.unit].realm != rt.realm || given_up(rt, n) { return false }
+    // DONE: its turn has come, and it was compiled or refused.
+    info.heat != HEAT_DONE || tier_callable(rt, n)
+}
+
+/// Shorter arrays don't make up for the ways in and out of the compiled sort.
+priv const SORT_COMPILED: u32 = 32
+
+/// Whether the text sorts `o`: an array of some length, but nothing that needs care, and no comparator the
+/// native has a shortcut for. `f` is a function.
+priv fn sorts_here(rt: Runtime, o: Value, f: Value) -> bool {
+    if rt.class_of(o) != CLASS_ARRAY || rt.class_of(f) != CLASS_FUNCTION { return false }
+    let n = rt.array_len(o.ix())
+    if n < SORT_COMPILED || n > 1_000_000 { return false }
+    let info = rt.funcs[rt.hidden(f, 0).ix()]
+    if info.leaf != 0 { return false }
+    // Two fields and their difference, while both are small integers: `sort_order` reads them without a call.
+    if !info.callback || info.prefix != 2 { return true }
+    let .Some(sites) = compare_sites(rt, info.start + 2, info.end, info.first_site) else { return true }
+    let list = rt.elems(o.ix())
+    if rt.list_cap(list) < 2 { return true }
+    let x = field_slot(rt, rt.list_get(list, 0), sites.0)
+    let y = field_slot(rt, rt.list_get(list, 1), sites.1)
+    x == 0 || y == 0 || !rt.val(x).is_int() || !rt.val(y).is_int()
+}
+
+/// `$native()`. Compiled code goes on by itself if the callback is compiled. The interpreter goes on only
+/// where the loop will soon be compiled code again: on its own it is slower than the native.
+priv fn selfhost_native(mut rt: Runtime, frame: Frame, op: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let n = frame.func.to_u64()
+    // The native finds its receiver and itself in the caller's window. A compiled call of a plain name hands over an
+    // undefined receiver in a register and leaves the window's place for it as it was: the frame has both.
+    rt.stack[frame.args - 2] = rt.stack[frame.base + 3]
+    rt.stack[frame.args - 1] = rt.stack[frame.base + 2]
+    // Without a callback only compiled code is faster than the native, and that goes on by itself.
+    if op != SH_ONLY && op != SH_BEGIN && jsjit.RunGenerated.enabled() && !rt.host.tools.recording_coverage && !given_up(rt, n.to_u32()) {
+        let sort = op == SH_SORT
+        let callback = if frame.argc > 0 { rt.stack[frame.args] } else { UNDEFINED }
+        if selfhost_suits(rt, callback) && (!sort || sorts_here(rt, rt.stack[frame.args - 1], callback)) { return EMPTY }
+    }
+    let f = rt.stack[frame.base + 3]
+    native_window(mut rt, f, frame.args, frame.argc, UNDEFINED, .Text)?
+}
+
+/// The instructions, where compiled code doesn't do them itself.
+priv fn selfhost_op(mut rt: Runtime, frame: Frame, op: u32, x: Value, b: u32, c: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let base = frame.base
+    if op is SH_NATIVE | SH_SORT | SH_BEGIN | SH_ONLY { return selfhost_native(mut rt, frame, op)? }
+    if op == SH_ARGC { return Value.uint(frame.argc.to_u64()) }
+    let o = rt.stack[base + b]
+    match op {
+        SH_OBJECT => rt.to_object(o)?
+        SH_LENGTH => Value.uint(rt.length_of(o)?)
+        SH_CALLABLE => Value.bool(rt.is_callable(o))
+        SH_ARRAY => Value.bool(rt.is_array(o)?)
+        SH_ELEMENT => {
+            let i = rt.stack[base + c]
+            if i.is_int() && rt.class_of(o) == CLASS_ARRAY {
+                let list = rt.elems(o.ix())
+                if i.ix() < rt.list_cap(list) {
+                    let v = rt.list_get(list, i.ix())
+                    if !v.is_empty() { return v }
+                }
+            }
+            let k = rt.key_at(i.as_num().to_u64())
+            if rt.has(o, k)? { rt.get(o, k)? } else { EMPTY }
+        }
+        SH_CREATE => {
+            rt.create(o, rt.key_at(rt.stack[base + c].as_num().to_u64()), x)?
+            x
+        }
+        SH_SPECIES => {
+            let ctor = array_species_ctor(mut rt, o)?
+            array_alloc(mut rt, ctor, rt.stack[base + c].as_num().to_u64())?
+        }
+        SH_THROW => { fail rt.type_error(rt.to_utf8(o)) }
+        SH_LIST => {
+            let n = o.ix()
+            let v = rt.new_array_sized(n)
+            // Longer than arrays get a list for at once, it still needs one.
+            if n > 0 && rt.elems(v.ix()) == 0 { let list = rt.new_list(n); set_elems(mut rt, v.ix(), list) }
+            let list = rt.elems(v.ix())
+            for i in 0u32..n { rt.list_set(list, i, UNDEFINED) }
+            v
+        }
+        SH_NUMBER => Value.num(rt.to_number(o)?)
+        SH_GOING => Value.bool(selfhost_suits(rt, o))
+        SH_PLAIN => Value.bool(plain_species(rt, o))
+        SH_INT => Value.bool(o.is_int())
+        SH_AT => rt.list_get(rt.elems(o.ix()), rt.stack[base + c].ix())
+        SH_PUT => { rt.list_set(rt.elems(o.ix()), rt.stack[base + c].ix(), x); x }
+        SH_SHIFT => {
+            let list = rt.elems(o.ix())
+            let low = rt.stack[base + c].ix()
+            let k = x.ix()
+            while k > low { rt.list_set(list, k, rt.list_get(list, k - 1)); k -= 1 }
+            x
+        }
+        SH_FINISH => { finish_sort(mut rt, o, rt.stack[base + c], x)?; x }
+        SH_STORE => {
+            let a = rt.stack[base + c]
+            let n = rt.array_len(a.ix())
+            let size = x.ix()
+            let list = free_list(rt, o, n.to_u64())
+            for i in 0u32..n {
+                let v = if i < size { rt.list_get(rt.elems(a.ix()), i) } else { EMPTY }
+                if list != 0 { rt.list_set(list, i, v); continue }
+                if i % 256 == 0 { rt.poll()? }
+                if i < size { rt.set(o, Key.index(i), v)? } else { delete_required(mut rt, o, Key.index(i))? }
+            }
+            x
+        }
+        SH_CLASS => {
+            if rt.class_of(o).to_u32() != c { fail rt.type_error("Incompatible collection receiver") }
+            o
+        }
+        SH_NEXT | SH_KEY | SH_VALUE => {
+            // Past the end, the hint makes `ordered_next` search for the serial.
+            let cursor = OrderedCursor { index: rt.hidden(o, 2).ix() + 1, serial: rt.stack[base + c].as_num().to_u64() }
+            let p = ordered_next(rt, o, mut cursor)
+            if p == 0 { EMPTY } else if op == SH_NEXT { Value.uint(rt.heap[p + 2]) } else { rt.val(p + (if op == SH_KEY { 0 } else { 1 })) }
+        }
+        _ => { fail rt.syntax_error("Unknown instruction") }
+    }
+}
+
+/// The end of a sort by the native, from the state that `leave` in `TIM_SORT` packs.
+priv fn finish_sort(mut rt: Runtime, f: Value, a: Value, state: Value) needs { jsjit.RunGenerated } fails { Throw } {
+    let s = rt.elems(state.ix())
+    let n = rt.list_get(s, 0).ix()
+    let t = Tim { f: sort_callback(rt, f), gallop: rt.list_get(s, 2).ix().to_u64() }
+    for i in 0u32..rt.list_get(s, 1).ix() {
+        let place = (rt.list_get(rt.elems(rt.list_get(s, 6).ix()), i).ix().to_u64(), rt.list_get(rt.elems(rt.list_get(s, 7).ix()), i).ix().to_u64()
+            rt.list_get(rt.elems(rt.list_get(s, 8).ix()), i).ix().to_u64())
+        t.runs.push(place)
+    }
+    let shift = rt.list_get(s, 3).ix().to_u64()
+    let rest = rt.list_get(s, 4).ix().to_u64()
+    let low = rt.list_get(s, 5).ix().to_u64()
+    // `a` holds them for the collector meanwhile: sorting only moves them about.
+    let items: Vec<Value> = Vec.with_capacity(n.to_u64())
+    for i in 0u32..n { items.push(rt.list_get(rt.elems(a.ix()), i)) }
+    rt.no_gc += 1
+    let done = try tim_runs(mut rt, mut t, mut items, shift, rest, low)
+    rt.no_gc -= 1
+    done?
+    for i in 0u32..n { rt.list_set(rt.elems(a.ix()), i, items[i]) }
+}
+
+// -- Compiling the names ---------------------------------------------------------------------------
+
+priv fn selfhost_register(mut b: Builder, u: Unit, id: u32) -> u32 {
+    let local = local_read(b, u, u.tree.nodes[id])
+    if local != NIL { return local }
+    let r = b.reg()
+    expr(mut b, u, id, r)
+    r
+}
+
+/// The name of the instruction or function that a call in internal text asks for.
+priv fn selfhost_name(u: Unit, n: js.ast.Node) -> str {
+    let callee = u.tree.nodes[n.a]
+    if !(n.op is .Call) || !(callee.op is .Ident) { return "" }
+    std.text.from_utf8_lossy(u.tree.str(callee.a))
+}
+
+/// A call in internal text. There is no other kind than of these names.
+priv fn selfhost_expr(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) {
+    let name = selfhost_name(u, n)
+    let args = u.tree.list(n.b)
+    if name == "$$call" {
+        let f = b.reg()
+        let this = b.reg()
+        expr(mut b, u, args[0], f)
+        expr(mut b, u, args[1], this)
+        for i in 2..args.len() { let r = b.reg(); expr(mut b, u, args[i], r) }
+        b.emit(CALL, dst, f, args.len().to_u32() - 2)
+        return
+    }
+    if !name.starts_with("$$") {
+        let f = b.reg()
+        let _ = b.reg()
+        b.load(f, u.names[u.tree.nodes[n.a].a])
+        for x in args { let r = b.reg(); expr(mut b, u, x, r) }
+        b.emit(BARE_CALL, dst, f, args.len().to_u32())
+        return
+    }
+    let regs: [u32; 3] = [0; 3]
+    if args.len() > 3 { b.error = "Too many operands"; return }
+    for i in 0..args.len() { regs[i] = selfhost_register(mut b, u, args[i]) }
+    if name is "$$map" | "$$set" { b.emit(SH_CLASS, dst, regs[0], (if name == "$$map" { CLASS_MAP } else { CLASS_SET }).to_u32()); return }
+    if name == "$$create" { b.emit(SH_CREATE, regs[2], regs[0], regs[1]); return }
+    if name == "$$finish" { b.emit(SH_FINISH, regs[2], regs[0], regs[1]); return }
+    if name == "$$store" { b.emit(SH_STORE, regs[2], regs[0], regs[1]); return }
+    if name == "$$put" { b.emit(SH_PUT, regs[2], regs[0], regs[1]); return }
+    if name == "$$shift" { b.emit(SH_SHIFT, regs[2], regs[0], regs[1]); return }
+    let op = match name {
+        "$$at" => SH_AT
+        "$$sort" => SH_SORT
+        "$$begin" => SH_BEGIN
+        "$$native_only" => SH_ONLY
+        "$$plain" => SH_PLAIN
+        "$$int" => SH_INT
+        "$$list" => SH_LIST
+        "$$going" => SH_GOING
+        "$$number" => SH_NUMBER
+        "$$native" => SH_NATIVE
+        "$$object" => SH_OBJECT
+        "$$length" => SH_LENGTH
+        "$$callable" => SH_CALLABLE
+        "$$array" => SH_ARRAY
+        "$$argc" => SH_ARGC
+        "$$element" => SH_ELEMENT
+        "$$species" => SH_SPECIES
+        "$$type_error" => SH_THROW
+        "$$next" => SH_NEXT
+        "$$key" => SH_KEY
+        "$$value" => SH_VALUE
+        _ => { b.error = "No such internal function: $name"; return }
+    }
+    b.emit(op, dst, regs[0], regs[1])
+}
+
+/// `$absent(v)` as a condition: a jump, when `when` says that nothing is the case to jump for.
+priv fn selfhost_branch(mut b: Builder, u: Unit, n: js.ast.Node, when: bool, mut to: Vec<u32>) -> bool {
+    if selfhost_name(u, n) != "$$absent" { return false }
+    let r = selfhost_register(mut b, u, u.tree.list(n.b)[0])
+    if when { to.push(b.jump(JEMPTY, r)); return true }
+    let past = b.jump(JEMPTY, r)
+    to.push(b.jump(JMP, 0))
+    b.patch(past)
+    true
+}
+
+// -- In compiled code -----------------------------------------------------------------------------
+
+/// Leave unless the callback in a register is compiled. Its number is in the function's cell, and its descriptor
+/// has a mode if a call can go straight to its code: see the call stub.
+priv fn selfhost_published(mut c: Lower, callback: u32) {
+    let miss = c.out()
+    c.object(callback, miss)
+    c.m.cmp_byte(cell(RAX, 4), CLASS_FUNCTION)
+    c.m.jump(NOT_EQUAL, miss)
+    c.m.load(false, RSI, cell(RAX, 16))
+    // Descriptors are a region of the control slice, as for the call stub.
+    c.m.alu_load(jsjit.CMP, true, RSI, control(TW_FUNCS.to_u32()))
+    c.m.jump(NOT_BELOW, miss)
+    c.m.load(true, R10, control(TW_FUNCS_AT.to_u32()))
+    c.m.lea(R10, jsjit.indexed(R10, RSI, 0))
+    c.m.alu_mem(jsjit.CMP, false, jsjit.indexed(R9, R10, (TD_REALM_MODE * 8 + 4).to_u32()), 0)
+    c.m.jump(EQUAL, miss)
+}
+
+priv fn selfhost_constant(mut c: Lower, dst: u32, bits: u64) {
+    c.constant(RAX, bits)
+    c.m.slot(false, RAX, dst)
+}
+
+/// RAX: the cell before the element that register `at` says, of a list of the text's own in register `list`.
+priv fn selfhost_cell(mut c: Lower, list: u32, at: u32) {
+    let miss = c.out()
+    c.m.load(false, RAX, low(list))
+    c.m.load(false, RAX, cell(RAX, 8))
+    c.m.load(false, RSI, low(at))
+    c.m.alu_load(jsjit.CMP, false, RSI, cell(RAX, 0))
+    c.m.jump(NOT_BELOW, miss)
+    c.m.alu(jsjit.ADD, true, RAX, RSI)
+}
+
+/// The usual case of each instruction, guarded; the rest leaves for `selfhost_op`. The answer is the
+/// kind of exit, as for the instructions of scripts. RAX, RSI, R10 and R11 are free.
+priv fn selfhost_lower(mut c: Lower, rt: Runtime, f: Func, d: BaselineOp) -> u32 {
+    let a = d.a
+    if d.b >= f.regs || (d.op != SH_CLASS && d.c >= f.regs) { return 1 }
+    match d.op {
+        SH_NATIVE => {
+            // The callback is the first parameter, copied to register 5 on entry.
+            if f.prefix == 0 { return 1 }
+            selfhost_published(mut c, 5)
+            selfhost_constant(mut c, a, EMPTY.bits)
+        }
+        SH_BEGIN => selfhost_constant(mut c, a, EMPTY.bits)
+        SH_INT => {
+            c.m.cmp_id(high(d.b), INT_HI)
+            c.finish(EQUAL, a, 0)
+        }
+        SH_PLAIN => {
+            if !species_checks(mut c, rt, d.b) { return 1 }
+            selfhost_constant(mut c, a, TRUE.bits)
+        }
+        SH_GOING => {
+            selfhost_published(mut c, d.b)
+            selfhost_constant(mut c, a, TRUE.bits)
+        }
+        SH_OBJECT => {
+            let miss = c.out()
+            c.want(d.b, OBJECT_HI, miss)
+            c.m.slot(true, RAX, d.b)
+            c.m.slot(false, RAX, a)
+        }
+        SH_NUMBER => {
+            let miss = c.out()
+            c.m.cmp_id(high(d.b), SPECIAL_HI)
+            c.m.jump(NOT_BELOW, miss)
+            if a != d.b { c.m.slot(true, RAX, d.b); c.m.slot(false, RAX, a) }
+        }
+        SH_LENGTH => {
+            let miss = c.out()
+            c.object(d.b, miss)
+            c.m.cmp_byte(cell(RAX, 4), CLASS_ARRAY)
+            c.m.jump(NOT_EQUAL, miss)
+            c.m.load(true, RSI, cell(RAX, 16))
+            c.m.slot(false, RSI, a)
+        }
+        SH_CALLABLE => {
+            let miss = c.out()
+            let yes = c.m.label()
+            c.object(d.b, miss)
+            c.m.cmp_byte(cell(RAX, 4), CLASS_FUNCTION)
+            c.m.hop(EQUAL, yes)
+            c.m.cmp_byte(cell(RAX, 4), CLASS_NATIVE)
+            c.m.jump(NOT_EQUAL, miss)
+            c.m.bind(yes)
+            selfhost_constant(mut c, a, TRUE.bits)
+        }
+        SH_ARRAY => {
+            // A proxy may stand for an array.
+            let miss = c.out()
+            let no = c.m.label()
+            c.want(d.b, OBJECT_HI, no)
+            c.m.load(false, RAX, low(d.b))
+            c.inside(RAX, miss)
+            c.m.cmp_byte(cell(RAX, 4), CLASS_PROXY)
+            c.m.jump(EQUAL, miss)
+            c.m.cmp_byte(cell(RAX, 4), CLASS_ARRAY)
+            c.m.bind(no)
+            c.finish(EQUAL, a, 0)
+        }
+        SH_ARGC => {
+            // The frame that runs is the last of the suffix: its argc is at 28 of 56 bytes.
+            c.m.load(true, RAX, control(3))
+            c.m.mul_imm(true, RAX, RAX, 56)
+            c.m.alu_load(jsjit.ADD, true, RAX, jsjit.at(RSP, 16))
+            c.m.load(false, RAX, jsjit.at(RAX, 0xffff_ffe4))
+            c.store_int(a)
+        }
+        SH_AT | SH_PUT => {
+            selfhost_cell(mut c, d.b, d.c)
+            if d.op == SH_AT { c.m.load(true, RSI, cell(RAX, 8)); c.m.slot(false, RSI, a) }
+            else { c.m.slot(true, RSI, a); c.m.store(true, cell(RAX, 8), RSI) }
+            return 3
+        }
+        SH_SHIFT => {
+            // A is the last place, C the first.
+            let next = c.m.label()
+            let done = c.m.label()
+            selfhost_cell(mut c, d.b, a)
+            c.m.load(false, R10, low(a))
+            c.m.load(false, R11, low(d.c))
+            c.m.bind(next)
+            c.m.alu(jsjit.CMP, false, R10, R11)
+            c.m.hop(NOT_GREATER, done)
+            c.m.load(true, RSI, cell(RAX, 0))
+            c.m.store(true, cell(RAX, 8), RSI)
+            c.m.dec(true, RAX)
+            c.m.dec(false, R10)
+            c.m.hop(ALWAYS, next)
+            c.m.bind(done)
+            return 3
+        }
+        // A hole can stand for an inherited element, so it leaves too.
+        SH_ELEMENT => {
+            let miss = c.out()
+            c.want(d.c, INT_HI, miss)
+            c.object(d.b, miss)
+            c.m.cmp_byte(cell(RAX, 4), CLASS_ARRAY)
+            c.m.jump(NOT_EQUAL, miss)
+            c.m.load(false, RAX, cell(RAX, 8))
+            c.m.load(false, RSI, low(d.c))
+            c.m.alu_load(jsjit.CMP, false, RSI, cell(RAX, 0))
+            c.m.jump(NOT_BELOW, miss)
+            c.m.alu(jsjit.ADD, true, RAX, RSI)
+            let empty = c.pooled(POOL_EMPTY)
+            c.m.load(true, RSI, cell(RAX, 8))
+            c.m.alu_load(jsjit.CMP, true, RSI, empty)
+            c.m.jump(EQUAL, miss)
+            c.m.slot(false, RSI, a)
+            return 3
+        }
+        SH_CREATE => { return if selfhost_create(mut c, rt, a, d.b, d.c) { 3 } else { 1 } }
+        SH_SPECIES => { return if selfhost_species(mut c, rt, a, d.b, d.c) { 3 } else { 1 } }
+        SH_CLASS => {
+            let miss = c.out()
+            c.object(d.b, miss)
+            c.m.cmp_byte(cell(RAX, 4), d.c.to_u8())
+            c.m.jump(NOT_EQUAL, miss)
+            c.m.slot(true, RAX, d.b)
+            c.m.slot(false, RAX, a)
+        }
+        SH_NEXT | SH_KEY | SH_VALUE => { selfhost_entry(mut c, d.op, a, d.b, d.c); return 3 }
+        _ => { return 1 }
+    }
+    2
+}
+
+/// Leave unless the heap has `bits` at `at`.
+priv fn selfhost_same(mut c: Lower, at: u32, bits: u64) {
+    let miss = c.out()
+    c.constant(RSI, bits)
+    let word = c.word_at(at)
+    c.m.alu_store(jsjit.CMP, true, word, RSI)
+    c.m.jump(NOT_EQUAL, miss)
+}
+
+/// Leave unless the object at `at` has this shape.
+priv fn selfhost_shape(mut c: Lower, at: u32, shape: u32) {
+    let miss = c.out()
+    let head = c.word_at(at)
+    c.m.cmp_id(head, shape)
+    c.m.jump(NOT_EQUAL, miss)
+}
+
+/// The first shape of the realm's arrays, or 0.
+priv fn plain_array_shape(rt: Runtime) -> u32 {
+    find_transition(rt, rt.proto(P_ARRAY).ix() | 0x8000_0000, 0, (4 << 16) | (1 << 8) | CLASS_ARRAY.to_u32())
+}
+
+/// ArraySpeciesCreate of a short array for an array without properties of its own, while `Array.prototype`
+/// still has the constructor it was made with and that the species it was made with. Shapes that aren't
+/// dictionaries never change, so they say where both are; what is there is compared each time. The realm
+/// holds both objects, so their places name nothing else.
+priv fn species_checks(mut c: Lower, rt: Runtime, object: u32) -> bool {
+    let shape = plain_array_shape(rt)
+    let proto = rt.proto(P_ARRAY).ix()
+    let ctor = rt.proto(F_ARRAY)
+    let s = rt.shape_of(proto)
+    let t = rt.shape_of(ctor.ix())
+    if shape == 0 || (rt.shapes[s].flags | rt.shapes[t].flags) & SF_DICT != 0 { return false }
+    let i = rt.find_prop(s, js.sym.CONSTRUCTOR)
+    let j = rt.find_prop(t, js.sym.AT_SPECIES)
+    if i == NIL || j == NIL || rt.prop_at(s, i).flags & ACCESSOR != 0 || rt.prop_at(t, j).flags & ACCESSOR == 0 { return false }
+    let at = rt.slot_at(proto, s, rt.prop_at(s, i).slot)
+    let species = rt.slot_at(ctor.ix(), t, rt.prop_at(t, j).slot)
+    let pair = rt.val(species)
+    let get = rt.val(pair.ix() + 1)
+    if rt.val(at) != ctor || rt.class_of(get) != CLASS_NATIVE || quick_number(rt, get) != Q_ARRAY_SPECIES { return false }
+    let miss = c.out()
+    c.object(object, miss)
+    c.m.cmp_id(cell(RAX, 0), shape)
+    c.m.jump(NOT_EQUAL, miss)
+    selfhost_shape(mut c, proto, s)
+    selfhost_same(mut c, at, ctor.bits)
+    selfhost_shape(mut c, ctor.ix(), t)
+    // The slot and shape can stay the same when the accessor is replaced.
+    // Keep the pair (and therefore the getter) alive while code compares them.
+    if !c.built.contains(pair.bits) { c.built.push(pair.bits) }
+    selfhost_same(mut c, species, pair.bits)
+    selfhost_same(mut c, pair.ix() + 1, get.bits)
+    true
+}
+
+priv fn selfhost_species(mut c: Lower, rt: Runtime, dst: u32, object: u32, length: u32) -> bool {
+    let miss = c.out()
+    c.want(length, INT_HI, miss)
+    if !species_checks(mut c, rt, object) { return false }
+    let shape = plain_array_shape(rt)
+    c.m.load(false, RSI, low(length))
+    c.m.alu_imm(jsjit.CMP, false, RSI, 64)
+    c.m.jump(ABOVE, miss)
+    // Room in the list: an odd number, and some for an array that is going to grow.
+    let some = c.m.label()
+    c.m.mov(false, R10, RSI)
+    c.m.test(false, R10, R10)
+    c.m.hop(NOT_EQUAL, some)
+    c.m.imm32(R10, 7)
+    c.m.bind(some)
+    c.m.alu_imm(jsjit.OR, false, R10, 1)
+    // Four words for the array, then the list with its header.
+    c.m.load(false, RAX, control(18))
+    c.m.mov(true, R11, RAX)
+    c.m.alu(jsjit.ADD, true, R11, R10)
+    c.m.alu_imm(jsjit.ADD, true, R11, 5)
+    c.m.alu_load(jsjit.CMP, true, R11, control(19))
+    c.m.jump(ABOVE, miss)
+    c.inside_end(R11, miss)
+    c.m.store(true, control(18), R11)
+    let int = c.pooled(POOL_INT)
+    c.m.alu_load(jsjit.OR, true, RSI, int)
+    c.m.store(true, cell(RAX, 16), RSI)
+    c.m.imm(RSI, head(CLASS_ARRAY, shape, 4))
+    c.m.store(true, cell(RAX, 0), RSI)
+    c.m.lea(RSI, jsjit.at(RAX, 4))
+    c.m.store(true, cell(RAX, 8), RSI)
+    c.constant(RSI, UNDEFINED.bits)
+    c.m.store(true, cell(RAX, 24), RSI)
+    c.m.imm(RSI, KIND_LIST.to_u64() << 32)
+    c.m.alu(jsjit.OR, true, RSI, R10)
+    c.m.store(true, cell(RAX, 32), RSI)
+    c.constant(RSI, EMPTY.bits)
+    let fill = c.m.label()
+    c.m.bind(fill)
+    c.m.dec(true, R11)
+    c.m.store(true, cell(R11, 0), RSI)
+    c.m.dec(false, R10)
+    c.m.hop(NOT_EQUAL, fill)
+    let tag = c.pooled(7)
+    c.m.alu_load(jsjit.OR, true, RAX, tag)
+    c.m.slot(false, RAX, dst)
+    true
+}
+
+/// An entry of a Map or Set by its serial. Serials in the log count up by one, also over deleted entries,
+/// until it is written anew; so the distance from the first one is nearly always the place. If not, or if
+/// the entry was deleted, leave.
+priv fn selfhost_entry(mut c: Lower, op: u32, dst: u32, object: u32, serial: u32) {
+    let miss = c.out()
+    let end = c.m.label()
+    let done = c.m.label()
+    let known = c.m.label()
+    c.want(serial, INT_HI, miss)
+    c.object(object, miss)
+    c.m.cmp_byte(cell(RAX, 4), CLASS_MAP)
+    c.m.hop(EQUAL, known)
+    c.m.cmp_byte(cell(RAX, 4), CLASS_SET)
+    c.m.jump(NOT_EQUAL, miss)
+    c.m.bind(known)
+    c.m.load(false, RSI, low(serial))
+    // The log is behind the list's buckets. RSI and R10 are whole words from here on.
+    c.m.load(false, R11, cell(RAX, 16))
+    c.m.load(false, R10, cell(RAX, 24))
+    c.m.alu(jsjit.ADD, true, R11, R10)
+    c.m.alu_imm(jsjit.ADD, true, R11, 1)
+    c.m.load(false, R10, cell(RAX, 32))
+    if op == SH_NEXT {
+        // At the end once the last serial is below this one.
+        c.m.test(false, R10, R10)
+        c.m.jump(EQUAL, end)
+        c.m.mul_imm(true, R10, R10, 3)
+        c.m.alu(jsjit.ADD, true, R10, R11)
+        c.m.alu_store(jsjit.CMP, true, cell(R10, 0xffff_fff8), RSI)
+        c.m.jump(BELOW, end)
+        c.m.load(false, R10, cell(RAX, 32))
+    } else {
+        // An empty Map has no log to look into.
+        c.m.test(false, R10, R10)
+        c.m.jump(EQUAL, miss)
+    }
+    c.m.alu_load(jsjit.SUB, true, RSI, cell(R11, 16))
+    c.m.alu(jsjit.CMP, true, RSI, R10)
+    c.m.jump(NOT_BELOW, miss)
+    c.m.mul_imm(true, RSI, RSI, 3)
+    c.m.alu(jsjit.ADD, true, R11, RSI)
+    c.m.load(false, RSI, low(serial))
+    c.m.alu_store(jsjit.CMP, true, cell(R11, 16), RSI)
+    c.m.jump(NOT_EQUAL, miss)
+    let empty = c.pooled(POOL_EMPTY)
+    c.m.load(true, RSI, cell(R11, 0))
+    c.m.alu_load(jsjit.CMP, true, RSI, empty)
+    c.m.jump(EQUAL, miss)
+    if op == SH_NEXT { c.m.slot(true, RSI, serial) }
+    else if op == SH_VALUE { c.m.load(true, RSI, cell(R11, 8)) }
+    if op == SH_NEXT {
+        c.m.hop(ALWAYS, done)
+        c.m.bind(end)
+        c.constant(RSI, EMPTY.bits)
+        c.m.bind(done)
+    }
+    c.m.slot(false, RSI, dst)
+}
+
+/// CreateDataProperty of an element that the list of an array has room for. The first shape of arrays
+/// says that there are no elements among the properties.
+priv fn selfhost_create(mut c: Lower, rt: Runtime, value: u32, object: u32, key: u32) -> bool {
+    let shape = plain_array_shape(rt)
+    if shape == 0 { return false }
+    let miss = c.out()
+    c.want(key, INT_HI, miss)
+    c.object(object, miss)
+    c.m.cmp_id(cell(RAX, 0), shape)
+    c.m.jump(NOT_EQUAL, miss)
+    c.m.test_byte(cell(RAX, 5), ((HF_PROTO | HF_FROZEN_ELEMS | HF_SEALED_ELEMS | HF_NO_EXTEND | HF_FIXED_LENGTH) >> 40).to_u8())
+    c.m.jump(NOT_EQUAL, miss)
+    c.m.cmp_id(cell(RAX, 20), INT_HI)
+    c.m.jump(NOT_EQUAL, miss)
+    c.m.load(false, R11, cell(RAX, 8))
+    c.m.load(false, RSI, low(key))
+    c.m.alu_load(jsjit.CMP, false, RSI, cell(R11, 0))
+    c.m.jump(NOT_BELOW, miss)
+    c.m.alu(jsjit.ADD, true, R11, RSI)
+    let inside = c.m.label()
+    c.m.alu_load(jsjit.CMP, false, RSI, cell(RAX, 16))
+    c.m.hop(BELOW, inside)
+    c.m.inc(false, RSI)
+    c.m.store(false, cell(RAX, 16), RSI)
+    c.m.bind(inside)
+    c.m.slot(true, RSI, value)
+    c.m.store(true, cell(R11, 8), RSI)
+    true
+}
