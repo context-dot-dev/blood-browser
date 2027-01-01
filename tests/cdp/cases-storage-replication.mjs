@@ -125,8 +125,11 @@ t('a queued peer cookie snapshot cannot erase a newer local cookie', async ({ pa
     const peer = await context.newPage();
     await page.goto(origin); await peer.goto(origin);
     const writing = page.evaluate(async () => {
-      window.deleted = [];
-      cookieStore.addEventListener('change', e => deleted.push(...e.deleted.map(c => c.name)));
+      window.transitions = [];
+      cookieStore.addEventListener('change', e => {
+        for (const c of e.changed) if (c.name === 'temp') transitions.push('+' + c.name);
+        for (const c of e.deleted) transitions.push('-' + c.name);
+      });
       const request = new XMLHttpRequest();
       request.open('GET', '/gate', false); request.send();
       document.cookie = 'mine=1';
@@ -134,13 +137,17 @@ t('a queued peer cookie snapshot cannot erase a newer local cookie', async ({ pa
       return document.cookie.includes('mine=1');
     });
     await waiting;
+    // Separate tasks force separate snapshots while the writer is blocked.
+    await peer.evaluate(() => { document.cookie = 'temp=1'; });
+    await peer.evaluate(() => { document.cookie = 'temp=; Max-Age=0'; });
     await peer.evaluate(() => { document.cookie = 'peer=2'; });
     release(); release = null;
     eq(await writing, true);
     for (const p of [page, peer]) {
       await p.waitForFunction(() => document.cookie.includes('mine=1') && document.cookie.includes('peer=2'));
     }
-    eq(await page.evaluate(() => deleted), []);
+    await page.waitForFunction(() => transitions.length >= 2, null, { timeout: 2000 });
+    eq(await page.evaluate(() => transitions), ['+temp', '-temp']);
   } finally {
     release?.();
     site.closeAllConnections();
