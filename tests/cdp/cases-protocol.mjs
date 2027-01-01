@@ -628,7 +628,7 @@ t('a worker session cannot clear the focus of its page', async ({ cdp, eq }) => 
 });
 
 t('closing either window during a dialog leaves its peer responsive', async ({ cdp, eq }) => {
-  for (const closeOpener of [true, false]) {
+  for (const closeOpener of [true, false]) for (const count of [1, 4]) {
     const opener = await cdp.page();
     await opener.send('Runtime.evaluate', { expression: "window.open('about:blank');0", userGesture: true });
     const popup = (await cdp.send('Target.getTargets')).targetInfos.find(t => t.openerId === opener.targetId);
@@ -636,10 +636,35 @@ t('closing either window during a dialog leaves its peer responsive', async ({ c
     const owner = closeOpener ? opener.sessionId : sessionId;
     const peer = closeOpener ? sessionId : opener.sessionId;
     await cdp.send('Page.enable', {}, owner);
-    cdp.send('Runtime.evaluate', { expression: "alert('hi')" }, owner).catch(() => {});
+    cdp.send('Runtime.evaluate', { expression: "alert('hi');".repeat(count) }, owner).catch(() => {});
     await cdp.wait('Page.javascriptDialogOpening', owner);
     await cdp.send('Target.closeTarget', { targetId: closeOpener ? opener.targetId : popup.targetId });
     eq((await cdp.send('Runtime.evaluate', { expression: '6 * 7' }, peer)).result.value, 42);
     await cdp.send('Target.closeTarget', { targetId: closeOpener ? popup.targetId : opener.targetId });
   }
+});
+
+t('closing a standalone page during an alert still runs pagehide', async ({ cdp, eq }) => {
+  const site = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    res.end('<title>Ready</title>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const owner = await cdp.page(), peer = await cdp.page();
+    for (const p of [owner, peer]) {
+      await p.send('Page.enable');
+      await p.send('Page.navigate', { url: 'http://127.0.0.1:' + site.address().port + '/' });
+      await p.wait('Page.loadEventFired');
+    }
+    owner.send('Runtime.evaluate', { expression: "addEventListener('pagehide',()=>localStorage.left='yes');alert('hi')" }).catch(() => {});
+    await owner.wait('Page.javascriptDialogOpening');
+    await cdp.send('Target.closeTarget', { targetId: owner.targetId });
+    let saved;
+    for (let i = 0; i < 50 && !saved; i++) {
+      await sleep(20);
+      saved = (await peer.send('Runtime.evaluate', { expression: 'localStorage.left' })).result.value;
+    }
+    eq(saved, 'yes');
+  } finally { site.closeAllConnections(); site.close(); }
 });
