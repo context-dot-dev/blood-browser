@@ -567,6 +567,62 @@ t('focus emulation updates the frame tree and ends with its session', async ({ c
   await cdp.send('Target.closeTarget', {targetId:other.targetId});
 });
 
+t('window.stop cancels an outstanding location navigation after a redirect', async ({ cdp, eq, ok }) => {
+  let requested;
+  const held = new Promise(resolve => { requested = resolve; });
+  const site = http.createServer((req, res) => {
+    if (req.url === '/via') return res.writeHead(302, { location: '/next' }).end();
+    if (req.url === '/next') return requested(res);
+    res.setHeader('content-type', 'text/html');
+    res.end('<title>First</title>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const p = await cdp.page();
+    const url = 'http://127.0.0.1:' + site.address().port + '/';
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url });
+    await p.wait('Page.loadEventFired');
+    const evaluate = async expression => (await p.send('Runtime.evaluate', { expression })).result.value;
+    await evaluate("location.href='/via';1");
+    const response = await held;
+    await evaluate('window.stop();1');
+    for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
+    ok(response.destroyed);
+    eq(await evaluate('location.href'), url);
+    await evaluate("location.href='/later';1");
+    for (let i = 0; i < 50 && await evaluate('location.pathname') !== '/later'; i++) await sleep(20);
+    eq(await evaluate('location.pathname'), '/later');
+  } finally { site.closeAllConnections(); site.close(); }
+});
+
+t('window.stop cancels only the requesting child frame navigation', async ({ cdp, eq, ok }) => {
+  let requested;
+  const held = new Promise(resolve => { requested = resolve; });
+  const site = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    if (req.url === '/held') return requested(res);
+    res.end(req.url === '/' ? '<iframe id=f src="/first"></iframe><iframe id=g src="/other"></iframe>' : '<title>Loaded</title>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const p = await cdp.page();
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url: 'http://127.0.0.1:' + site.address().port + '/' });
+    await p.wait('Page.loadEventFired');
+    const evaluate = async expression => (await p.send('Runtime.evaluate', { expression })).result.value;
+    await evaluate("f.contentWindow.location.href='/held';1");
+    const response = await held;
+    await evaluate('g.contentWindow.stop();1');
+    await sleep(50);
+    eq(response.destroyed, false);
+    await evaluate('f.contentWindow.stop();1');
+    for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
+    ok(response.destroyed);
+    eq(await evaluate('f.contentWindow.location.pathname'), '/first');
+  } finally { site.closeAllConnections(); site.close(); }
+});
+
 t('opener and popup have separate focus emulation', async ({ cdp, eq }) => {
   const p = await cdp.page();
   await p.send('Runtime.evaluate', {expression:"window.pop=open('about:blank','sample');true",userGesture:true});
@@ -625,33 +681,4 @@ t('a worker session cannot clear the focus of its page', async ({ cdp, eq }) => 
   await p.send('Emulation.setFocusEmulationEnabled', {enabled:false});
   eq(await state(), [true,false]);
   await cdp.send('Target.closeTarget', {targetId:other.targetId});
-});
-
-t('window.stop cancels an outstanding location navigation after a redirect', async ({ cdp, eq, ok }) => {
-  let requested;
-  const held = new Promise(resolve => { requested = resolve; });
-  const site = http.createServer((req, res) => {
-    if (req.url === '/via') return res.writeHead(302, { location: '/next' }).end();
-    if (req.url === '/next') return requested(res);
-    res.setHeader('content-type', 'text/html');
-    res.end('<title>First</title>');
-  });
-  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
-  try {
-    const p = await cdp.page();
-    const url = 'http://127.0.0.1:' + site.address().port + '/';
-    await p.send('Page.enable');
-    await p.send('Page.navigate', { url });
-    await p.wait('Page.loadEventFired');
-    const evaluate = async expression => (await p.send('Runtime.evaluate', { expression })).result.value;
-    await evaluate("location.href='/via';1");
-    const response = await held;
-    await evaluate('window.stop();1');
-    for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
-    ok(response.destroyed);
-    eq(await evaluate('location.href'), url);
-    await evaluate("location.href='/later';1");
-    for (let i = 0; i < 50 && await evaluate('location.pathname') !== '/later'; i++) await sleep(20);
-    eq(await evaluate('location.pathname'), '/later');
-  } finally { site.closeAllConnections(); site.close(); }
 });
