@@ -86,18 +86,17 @@ priv const TD_CTOR_SPILL:u64 = 4
 priv const TD_CTOR_PROTO:u64 = 5
 priv const TD_CTOR_HEAD:u64 = 6
 priv const TD_FLAGS:u64 = 7
-/// It has called a script function through the driver.
-priv const TD_CALLS:u64 = 1
 /// A constructor whose object is there before it runs.
 priv const TD_PLAIN_CTOR:u64 = 2
 
 /// `Func.heat` counts down to compilation, from Tuning.heat at the first
-/// event. Compiled and refused functions stop: only a function that is DONE
-/// can have code in the current generation.
+/// event. The two published states stop counting. SPARES means a
+/// script call went through the driver and should get room next time.
 priv const HEAT_DONE:u32 = 0xffff_ffff
+priv const HEAT_SPARES:u32 = 0xffff_fffe
 /// Never compiled: activations of this function are resumed or cannot start
 /// in generated code.
-priv const HEAT_NEVER:u32 = 0xffff_fffe
+priv const HEAT_NEVER:u32 = 0xffff_fffd
 /// Machine instructions that a native call and its return save over the
 /// interpreter's, for the function called.
 priv const CALL_SAVES:u64 = 700
@@ -278,7 +277,7 @@ pub fn forget_tier(mut rt:Runtime) {
     if rt.tier.is_empty() { return }
     rt.tier[ROW_CONTROL][TW_ATTEMPTS] = tier_attempts(rt)
     for i in 0..rt.funcs.len() {
-        if rt.funcs[i].heat == HEAT_DONE { rt.funcs[i].heat = 1 }
+        if rt.funcs[i].heat >= HEAT_SPARES { rt.funcs[i].heat = 1 }
     }
     for i in TW_FUNCTIONS..rt.tier[ROW_CONTROL].len() { rt.tier[ROW_CONTROL][i] = 0 }
     for i in 0..rt.tier[ROW_TRIAL_NS].len() { rt.tier[ROW_TRIAL_NS][i] = 0 }
@@ -439,7 +438,7 @@ priv fn tier_event(mut frame:Frame,mut funcs:Vec<Func>,pc:u32,heat:bool) -> bool
 @overflow(wrap)
 priv fn heat_event(mut f:Func,heat:bool) -> bool {
     let left = f.heat
-    if !heat { return left == HEAT_DONE }
+    if !heat { return left >= HEAT_SPARES }
     if left-2 < HEAT_NEVER-2 { f.heat = left-1; return false }
     left != HEAT_NEVER
 }
@@ -451,7 +450,7 @@ priv fn heat_event(mut f:Func,heat:bool) -> bool {
 priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit.RunGenerated } {
     if rt.tier.is_empty() { init_tier(mut rt) }
     let n = rt.frames[fi].func
-    // Code that is there: a function that is DONE was found fit before.
+    // Code that is there: a published function was found fit before.
     if rt.tier[ROW_CONTROL][TW_GENERATION] == jsjit.RunGenerated.generation() && tier_target(rt,pc) != 0 &&
         rt.frames[fi].flags & FRAME_RESUMED == 0 && rt.realm == rt.units[rt.funcs[n].unit].realm &&
         !rt.host.tools.recording_coverage {
@@ -469,7 +468,7 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
         if first > 1 { return false }
     }
     let _ = tier_current(mut rt)
-    let due = rt.funcs[n].heat != HEAT_DONE
+    let due = rt.funcs[n].heat < HEAT_SPARES
     if rt.frames[fi].flags & FRAME_RESUMED != 0 || rt.host.tools.recording_coverage ||
         rt.realm != rt.units[info.unit].realm || pc < info.start || pc >= info.end {
         return false
@@ -717,17 +716,15 @@ priv fn tier_callable(rt:Runtime,n:u32) -> bool {
     !rt.tier.is_empty() && descriptor(rt.tier[ROW_CONTROL],n,TD_REALM_MODE)>>32 != 0
 }
 
-/// Function `n`, which runs compiled, has called a script function through
-/// the driver.
-@overflow(wrap)
-priv fn note_calls(mut c:[u64],n:u32) {
-    if n < c[TW_FUNCS] { c[c[TW_FUNCS_AT]+n.to_u64()*TD_WORDS+TD_FLAGS] |= TD_CALLS }
+/// Keep the spare-frame hint in the same word that the interpreter
+/// already reads. A step after retirement must not revive the function.
+@inline(always)
+priv fn note_calls(mut f:Func) {
+    if f.heat == HEAT_DONE { f.heat = HEAT_SPARES }
 }
 
-/// Whether function `n` calls script functions, and so needs spare frames.
-/// Most calls of many functions are of built-ins, which need none.
-@inline
-priv fn tier_calls(rt:Runtime,n:u32) -> bool { descriptor(rt.tier[ROW_CONTROL],n,TD_FLAGS) & TD_CALLS != 0 }
+@inline(always)
+priv fn tier_calls(rt:Runtime,n:u32) -> bool { rt.funcs[n].heat == HEAT_SPARES }
 
 /// Up to two handlers opened natively become the interpreter's, the outer
 /// first. The outer word is only used while the inner one is.
