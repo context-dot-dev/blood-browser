@@ -9,10 +9,14 @@ async function site() {
     const script = req.url.endsWith('.js');
     res.setHeader('content-type', script ? 'text/javascript' : 'text/html');
     res.end(script ? `
-      let count = 0;
+      let count = 0, first;
       onconnect = e => {
         const port = e.ports[0], id = ++count;
-        port.onmessage = m => port.postMessage([id, m.data]);
+        first ??= port;
+        port.onmessage = m => {
+          if (m.data === 'departed') first.postMessage('departed');
+          else port.postMessage([id, m.data]);
+        };
         port.postMessage(id);
       };
     ` : '<!doctype html><title>shared</title>');
@@ -87,6 +91,18 @@ try {
     await send('Target.closeTarget', { targetId: targets.get(third) });
     await until(m => m.method === 'Target.detachedFromTarget' && m.params.sessionId === third, 'host closed');
     assert.deepEqual(await connect(await tab(origin), '/pool.js'), expected(1));
+    // Departure runs before the client scheduler is reset. A disconnect
+    // must not cancel the message already on its way to the host.
+    await send('Runtime.evaluate', { expression: `
+      window.departure = new Promise(resolve => workers[0].port.onmessage = e => resolve(e.data));
+      void 0
+    ` }, sessionId);
+    await send('Runtime.evaluate', { expression: `
+      addEventListener('pagehide', () => workers[0].port.postMessage('departed'));
+    ` }, second);
+    await send('Page.navigate', { url: origin + '/next' }, second);
+    const departed = await send('Runtime.evaluate', { expression: 'departure', awaitPromise: true }, sessionId);
+    assert.equal(departed.result.value, 'departed');
     console.log('SharedWorker cross-tab connections and isolation OK');
   });
 } finally {
