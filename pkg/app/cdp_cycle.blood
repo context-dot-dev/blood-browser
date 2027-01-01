@@ -3,8 +3,8 @@
 /// nor a poller is reused. Keep all authority outside the page loop.
 namespace app
 
-priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
-    fn send(bytes: [u8]) -> bool { write_full(bytes) }
+priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll, std.sys.Net } {
+    fn send(wire: i32, bytes: [u8]) -> bool { write_full(wire, bytes) }
     fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) { line_read(mut line, rest, mut wire) }
     fn wait(mut line: Line, rest: std.sync.Channel<Vec<u8>>, io: net.Handle, until: u64, mut wire: Vec<Vec<u8>>) {
         line.events.clear()
@@ -25,22 +25,23 @@ priv const LINE_BELL: u64 = 2
 /// The page thread's end of the wire to the front process, and where it waits between tasks. It
 /// belongs to the process and holds nothing of a page.
 priv linear struct Line {
+    wire: i32
     poller: std.sys.Poller
     bell: net.Bell
     events: Vec<std.sys.PollEvent>
     buf: std.bytes.Bytes
 }
 
-priv fn Line.open() -> Line needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn Line.open(wire: i32) -> Line needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
-    match move (try line_bell(mut poller)) {
-        .Ok(bell) => Line { poller: move poller, bell: move bell, events: [], buf: std.bytes.Bytes.zeroed(16384) }
+    match move (try line_bell(mut poller, wire)) {
+        .Ok(bell) => Line { wire, poller: move poller, bell: move bell, events: [], buf: std.bytes.Bytes.zeroed(16384) }
         .Err(e) => { let _ = try std.sys.Poll.close(mut poller); fail e }
     }
 }
 
-priv fn line_bell(mut poller: std.sys.Poller) -> net.Bell needs { std.sys.Poll } fails { std.sys.IoError } {
-    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: LINE_WIRE }, std.sys.Interest.of(.Readable))?
+priv fn line_bell(mut poller: std.sys.Poller, wire: i32) -> net.Bell needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poller, wire, std.sys.Token { raw: LINE_WIRE }, std.sys.Interest.of(.Readable))?
     net.Bell.new(poller.waker(std.sys.Token { raw: LINE_BELL })?)
 }
 
@@ -55,21 +56,32 @@ priv fn begun_command(rest: std.sync.Channel<Vec<u8>>) -> Vec<u8> { match move r
 /// Take the commands that have come, without waiting. `rest` holds the beginning of a command whose end
 /// is still on its way: nothing here may block for it, and when a script sends something in between, the
 /// reader thread goes on from there. An empty frame means the front process has gone.
-priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) needs { Sys } {
+priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) needs { Sys, std.sys.Net, std.sys.Poll } {
     let begun = std.bytes.Bytes.from_vec(begun_command(rest))
     // One read takes what a client sends at once. Only a long command is worth asking again.
     loop {
-        let got = Sys.recv(0, mut line.buf.slice_mut(0, 16384), MSG_DONTWAIT) catch {
-            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { break } else { 0 }
+        // The page shares this socket with a blocking reader and writer. On Windows
+        // test readiness without changing the socket mode for either thread.
+        let got = if std.os.target() is .Windows {
+            line.events.clear()
+            if (try std.sys.Poll.wait(mut line.poller, mut line.events, .Some(0))).is_err() { wire.push([]); return }
+            if !line.events.any({ e => e.token.raw == LINE_WIRE }) { break }
+            chan_recv_block(line.wire, mut line.buf.slice_mut(0, 16384))
+        } else { chan_recv_some(line.wire, mut line.buf.slice_mut(0, 16384), 16384) }
+        if got < 0 {
+            if std.os.target() is .Windows || got == -2 { wire.push([]); return }
+            break
         }
-        if got <= 0 { wire.push([]); return }
+        if got == 0 { wire.push([]); return }
         let n = got.to_u64()
         if begun.is_empty() {
-            let used = wire_commands(line.buf.view_range(0, n), mut wire) ?? { wire.push([]); return }
+            let view = if n == line.buf.len() { line.buf.view_of() } else { line.buf.view_range(0, n) }
+            let used = wire_commands(view, mut wire) ?? { wire.push([]); return }
             if used == n { return }
             begun.push_bytes(line.buf.view_range(used, n))
         } else {
-            begun.push_bytes(line.buf.view_range(0, n))
+            let view = if n == line.buf.len() { line.buf.view_of() } else { line.buf.view_range(0, n) }
+            begun.push_bytes(view)
             let used = wire_commands(begun, mut wire) ?? { wire.push([]); return }
             if used == begun.len() { return }
             begun.consume(used)
@@ -95,17 +107,17 @@ priv fn wire_commands(data: [u8], mut wire: Vec<Vec<u8>>) -> Option<u64> {
 }
 
 /// Wait for the end of a command that `line_read` had begun.
-priv fn finish_command(begun: [u8]) -> Option<Vec<u8>> needs { Sys } {
+priv fn finish_command(begun: [u8], wire: i32) -> Option<Vec<u8>> needs { Sys , std.sys.Net} {
     let head: [u8; 4] = [0; 4]
     let have = std.num.min(begun.len(), 4)
     for i in 0..have { head[i] = begun[i] }
-    if have < 4 && !read_full(mut head[have..]) { return .None }
+    if have < 4 && !read_full(wire, mut head[have..]) { return .None }
     let n = std.bytes.load_u32_le(head, 0).to_u64()
     let got = begun.len() - have
     if n < 5 || n > MAX_FRAME || got >= n { return .None }
     let body = std.bytes.Bytes.zeroed(n)
     body.copy_from_slice(0, begun, have, got)
-    if !read_full(mut body.slice_mut(got, n)) { return .None }
+    if !read_full(wire, mut body.slice_mut(got, n)) { return .None }
     .Some(std.bytes.Bytes.into_vec(move body))
 }
 
@@ -143,10 +155,10 @@ priv fn network_thread(starts: std.sync.Channel<NetworkTurn>, boots: std.sync.Ch
 /// (typically a header and its body, sometimes several commands) in a
 /// single syscall. Complete split frames exactly; reject extra bytes at
 /// the retirement barrier instead of saving them for the next client.
-priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { Sys } {
+priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8], wire: i32) -> u64 needs { std.sys.Net, Sys } {
     if !begun.is_empty() {
         // A ticket comes in one piece, so this is a command.
-        let first = finish_command(begun)
+        let first = finish_command(begun, wire)
         let gone = first.is_none()
         let _ = to.send(.WsMessage { id: net.WIRE, text: false, bytes: first ?? [] })
         if gone { return 0 }
@@ -156,9 +168,7 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { 
     let size: u64 = 0
     loop {
         if at == size {
-            let got = Sys.read(0, mut buf.slice_mut(0, 16384)) catch {
-                std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 }
-            }
+            let got = chan_recv_block(wire, mut buf.slice_mut(0, 16384))
             if got == -2 { continue }
             if got <= 0 { break }
             size = got.to_u64()
@@ -166,7 +176,7 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { 
         }
         if size - at < 4 {
             buf.copy_within(0, at, size - at)
-            if !read_full(mut buf.slice_mut(size - at, 4)) { break }
+            if !read_full(wire, mut buf.slice_mut(size - at, 4)) { break }
             at = 0
             size = 4
         }
@@ -177,7 +187,7 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { 
         let bytes = if have == n { std.slice.to_vec(buf.view_range(at, at + n)) } else {
             let body = std.bytes.Bytes.zeroed(n)
             body.copy_from_slice(0, buf, at, have)
-            if !read_full(mut body.slice_mut(have, n)) { break }
+            if !read_full(wire, mut body.slice_mut(have, n)) { break }
             std.bytes.Bytes.into_vec(move body)
         }
         at += have
@@ -191,9 +201,9 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { 
     0
 }
 
-priv fn command_thread(sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, done: std.sync.Channel<u64>) needs { Sys } {
+priv fn command_thread(sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, done: std.sync.Channel<u64>, wire: i32) needs { Sys , std.sys.Net} {
     while move (try sinks.recv()) is .Ok(to) {
-        let ticket = read_commands(to, begun_command(rest))
+        let ticket = read_commands(to, begun_command(rest), wire)
         to.release()
         let _ = done.send(ticket)
         if ticket == 0 { return }
@@ -236,13 +246,13 @@ priv fn set_network(mut job: Job, config: CdpPageConfig) {
 /// Return the ticket only after the page, its popups, workers and heaps
 /// have been destroyed and both input threads have dropped their handles.
 priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut direct: bool) -> u64
-    needs { jsjit.RunGenerated, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Sys, jsjit.Native } {
+    needs { jsjit.RunGenerated, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, std.sys.Net, Sys, jsjit.Native } {
     let head: [u8; 4] = [0; 4]
-    if !read_full(mut head) { return 0 }
+    if !read_full(line.wire, mut head) { return 0 }
     let n = std.bytes.load_u32_le(head, 0).to_u64()
     if n < 5 || n > MAX_FRAME { return 0 }
     let first = std.bytes.Bytes.zeroed(n)
-    if !read_full(mut first.slice_mut(0, n)) || first.view_of()[0] != FRAME_CTL { return 0 }
+    if !read_full(line.wire, mut first.slice_mut(0, n)) || first.view_of()[0] != FRAME_CTL { return 0 }
     let v = std.json.decode_value_bytes(first.view_range(5, n), 64) ?? return 0
     if !(j_str(v, "op") is "open" | "install") { return 0 }
     let config = std.json.decode<CdpPageConfig>(j_at(v, "config").encode()) ?? return 0
@@ -312,9 +322,9 @@ priv fn at_baseline(q: Crew, baseline: Vec<str>) -> bool needs { std.sys.Fs } {
     !baseline.is_empty() && open_descriptors() == baseline
 }
 
-priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
+priv fn page_with_seed(mut seed: web.WindowSeed, wire: i32) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
     worker_limits(0)
-    let line = Line.open() ?? return 1
+    let line = Line.open(wire) ?? return 1
     let baseline = open_descriptors()
     let q = Crew {
         starts: std.sync.Channel.unbounded(), boots: std.sync.Channel.unbounded(), stopped: std.sync.Channel.unbounded()
@@ -332,12 +342,13 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
     boots: std.sync.Channel<net.Boot>, stopped: std.sync.Channel<bool>)
     needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
     let out = writes.sink()
+    let wire = line.wire
     // Each page holds a sender and drops it. Without one of ours the channel would close behind the first
     // page, and the reader thread with it.
     let hold = sinks.sink()
     scope {
-        let r = fork { command_thread(sinks, rest, read) }
-        let w = fork { wire_writer(writes) }
+        let r = fork { command_thread(sinks, rest, read, wire) }
+        let w = fork { wire_writer(writes, wire) }
         let net_task = fork { network_thread(starts, boots, stopped) }
         for i in 0..PAGE_TURNS {
             let direct = false
@@ -347,7 +358,7 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
             // write. No producer of an old-page frame is still running.
             let marker = turn_marker(ticket, FRAME_READY)
             // This thread wrote everything there was, or the writer has the rest.
-            if direct { if !write_full(marker) { break } } else { let _ = out.send(std.bytes.Bytes.into_vec(move marker)) }
+            if direct { if !write_full(wire, marker) { break } } else { let _ = out.send(std.bytes.Bytes.into_vec(move marker)) }
         }
         q.out.close()
         q.sinks.close()
@@ -355,7 +366,7 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
         // A window can close itself before a retirement request. Deliver
         // its final close notice before shutting down the reader socket.
         std.tasks.Task.join_ok(move w)
-        let _ = Sys.shutdown(0, 2)
+        chan_shutdown_write(wire)
         std.tasks.Task.join_ok(move r)
         std.tasks.Task.join_ok(move net_task)
     }

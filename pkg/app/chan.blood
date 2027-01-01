@@ -1,0 +1,175 @@
+/// Byte streams between processes. On Unix a socket pair is descriptor 0 for a page
+/// process and a pool socket for the supervisor. On Windows a page process connects to the
+/// supervisor's loopback listener and authenticates with the token in BLOOD_BROWSER_LINK.
+namespace app
+
+pub const LINK_ENV: str = "BLOOD_BROWSER_LINK"
+
+const CHAN_DONTWAIT: i32 = if std.os.target() is .MacOs { 0x80 } else { 0x40 }
+const CHAN_NOSIGNAL: i32 = if std.os.target() is .MacOs { 0x80000 } else { std.os.MSG_NOSIGNAL }
+
+/// The page end of a Windows link, or descriptor 0 on Unix.
+pub fn chan_connect_env() -> i32 needs { std.sys.Env, std.sys.Net, Sys } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let link = std.sys.Env.var(LINK_ENV) ?? ""
+    let parts = link.split(":")
+    if parts.len() < 2 { return -1 }
+    let port = std.num.parse_u16(parts[0]) ?? return -1
+    let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", port) ?? return -1
+    let conn: std.os.Fd = std.sys.Net.connect(addr, .None) catch { std.sys.IoError { .. } => return -1 }
+    let raw = std.os.into_raw(move conn)
+    let token: [u8] = parts[1]
+    if !chan_write_all(raw, token) { return -1 }
+    raw
+}
+
+/// Reads until `into` is full. False at end of input or on error.
+pub fn chan_read_full(fd: i32, mut into: [u8]) -> bool needs { std.sys.Net, Sys } {
+    if std.os.target() is .Windows {
+        let f: std.os.Fd = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move f) }
+        let got: u64 = 0
+        while got < into.len() {
+            let tmp = std.bytes.Bytes.new()
+            let want = into.len() - got
+            let n = try { std.sys.Net.recv_upto(f, mut tmp, want)? } catch { std.sys.IoError { .. } => return false }
+            if n == 0 { return false }
+            let view = if n == tmp.len() { tmp.view_of() } else { tmp.view_range(0, n) }
+            for i in 0..n { into[got + i] = view[i] }
+            got += n
+        }
+        return true
+    }
+    let at: u64 = 0
+    while at < into.len() {
+        let n: i64 = try { Sys.read(fd, mut into[at..])? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+        if n == -2 { continue }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Writes all of `bytes`. False on error.
+pub fn chan_write_all(fd: i32, bytes: [u8]) -> bool needs { std.sys.Net, Sys } {
+    if std.os.target() is .Windows {
+        let f: std.os.Fd = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move f) }
+        return try { std.sys.Net.send(f, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n: i64 = try { Sys.send(fd, bytes[at..], CHAN_NOSIGNAL)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+        if n == -2 { continue }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// One nonblocking read into `out`: bytes read (> 0), 0 at end, -1 would block, -2 error.
+pub fn chan_recv_some(fd: i32, mut out: [u8], want: u64) -> i64 needs { std.sys.Net, Sys } {
+    if want == 0 { return 0 }
+    if std.os.target() is .Windows {
+        let f: std.os.Fd = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move f) }
+        try { std.sys.Net.set_nonblocking(f, true)? } catch { std.sys.IoError { .. } => return -2 }
+        let tmp = std.bytes.Bytes.new()
+        let got: u64 = try { std.sys.Net.recv_upto(f, mut tmp, want)? } catch {
+            std.sys.IoError { kind, .. } => match kind { .WouldBlock => return -1, _ => return -2 }
+        }
+        let n = std.num.min(got, want)
+        if n == 0 { return 0 }
+        let view = if n == tmp.len() { tmp.view_of() } else { tmp.view_range(0, n) }
+        for i in 0..n { out[i] = view[i] }
+        return n.to_i64()
+    }
+    try { Sys.recv(fd, mut out[0..want], CHAN_DONTWAIT)? } catch {
+        std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1 } else { -2 }
+    }
+}
+
+/// One blocking read into `out`: bytes read (> 0), 0 at end, -1 error.
+pub fn chan_recv_block(fd: i32, mut out: [u8]) -> i64 needs { std.sys.Net, Sys } {
+    if std.os.target() is .Windows {
+        let f: std.os.Fd = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move f) }
+        let tmp = std.bytes.Bytes.new()
+        let len = out.len()
+        let n = try { std.sys.Net.recv_upto(f, mut tmp, len)? } catch { std.sys.IoError { .. } => return -1 }
+        let view = if n == tmp.len() { tmp.view_of() } else { tmp.view_range(0, n) }
+        for i in 0..n { out[i] = view[i] }
+        return n.to_i64()
+    }
+    let len = out.len()
+    try { Sys.read(fd, mut out[0..len])? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+}
+
+/// One nonblocking read appended to `dst`: bytes read (> 0), 0 at end, -1 would block, -2 error.
+pub fn chan_recv_append(fd: i32, mut dst: std.bytes.Bytes, mut scratch: std.bytes.Bytes, want: u64) -> i64 needs { std.sys.Net, Sys } {
+    if want == 0 { return 0 }
+    if std.os.target() is .Windows {
+        let f: std.os.Fd = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move f) }
+        try { std.sys.Net.set_nonblocking(f, true)? } catch { std.sys.IoError { .. } => return -2 }
+        let got = try { std.sys.Net.recv_upto(f, mut dst, want)? } catch {
+            std.sys.IoError { kind, .. } => match kind { .WouldBlock => return -1, _ => return -2 }
+        }
+        return got.to_i64()
+    }
+    let n: i64 = try { Sys.recv(fd, mut scratch.slice_mut(0, want), CHAN_DONTWAIT)? } catch {
+        std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1 } else { -2 }
+    }
+    if n > 0 { dst.push_bytes(scratch.view_range(0, n.to_u64())) }
+    n
+}
+
+/// One nonblocking send of `tx[from..]`: bytes sent (> 0), -1 would block, -2 error.
+pub fn chan_send_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> i64 needs { std.sys.Net, Sys } {
+    if std.os.target() is .Windows {
+        let f: std.os.Fd = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move f) }
+        // The first operation can be a write, so explicitly establish nonblocking
+        // mode here too. We never restore blocking mode: writer and reader share it.
+        try { std.sys.Net.set_nonblocking(f, true)? } catch { std.sys.IoError { .. } => return -2 }
+        let got = try { std.sys.Net.send_from(f, tx, from)? } catch {
+            std.sys.IoError { kind, .. } => match kind { .WouldBlock => return -1, _ => return -2 }
+        }
+        return got.to_i64()
+    }
+    let end = tx.len()
+    try { Sys.send(fd, tx.view_range(from, end), CHAN_NOSIGNAL | CHAN_DONTWAIT)? } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+    }
+}
+
+pub fn chan_close(fd: i32) needs { std.sys.Net, Sys } {
+    if fd < 0 { return }
+    if std.os.target() is .Windows {
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+        return
+    }
+    let _ = Sys.close(fd)
+}
+
+pub fn chan_shutdown_write(fd: i32) needs { std.sys.Net, Sys } {
+    if std.os.target() is .Windows {
+        let f: std.os.Fd = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move f) }
+        let _ = try std.sys.Net.shutdown_write(f)
+        return
+    }
+    let _ = Sys.shutdown(fd, 2)
+}
+
+/// One nonblocking send of a slice: bytes sent (> 0), 0 on EINTR, -1 would block, -2 error.
+pub fn chan_send_slice(fd: i32, bytes: [u8]) -> i64 needs { std.sys.Net, Sys } {
+    if std.os.target() is .Windows {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(bytes)
+        return chan_send_some(fd, b, 0)
+    }
+    try { Sys.send(fd, bytes, CHAN_NOSIGNAL | CHAN_DONTWAIT)? } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+    }
+}

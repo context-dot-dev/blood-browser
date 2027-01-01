@@ -17,20 +17,18 @@ cflags=$(sed -n 's/^cflags: //p' MANIFEST.txt)
 mapfile -t shards < <(sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' MANIFEST.txt)
 export CC cflags obj
 printf '%s\0' "${shards[@]}" | xargs -0 -r -n1 -P "$JOBS" sh -c 'set -f; exec "$CC" -c $cflags "$1" -o "$obj/$1.o"' sh
-# Compile the generated native sources using their manifest flags. For this target, Clang also asks the linker for the
-# MSVC libraries of the C runtime, such as oldnames, which MinGW lacks. The link below names its libraries itself.
-flags="-O3 -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc"
+# Compile the generated native sources using their manifest flags.
+flags="-O3 --target=x86_64-w64-windows-gnu"
 while IFS= read -r line; do
   case "$line" in
-    'native-cflags: '*) flags=${line#native-cflags: };;
-    'native-src: '*) src=${line#native-src: }; src=${src%% *}; "$CC" -c $flags -fms-omit-default-lib "$src" -o "$obj/native-${src##*/}.o";;
+    'native-cflags: '*) ;; # Native C is built with MinGW headers/libs, not MSVC-targeted flags from emitted IR.
+    'native-src: '*) src=${line#native-src: }; src=${src%% *}; "$trip-gcc" -O3 -c "$src" -o "$obj/native-${src##*/}.o";;
   esac
 done < MANIFEST.txt
 "$trip-gcc" -c "$root/packaging/windows/stack-probe.S" -o "$obj/stack-probe.o"
 # Embed fixed UTF-16LE command text; no installer or helper is loaded from disk at runtime.
 iconv -f UTF-8 -t UTF-16LE "$root/packaging/windows/update.ps1" | base64 | sed 's/^/L"/;s/$/"/' >"$obj/update.inc"
 "$trip-gcc" -O2 -I"$obj" -c "$root/packaging/windows/update.c" -o "$obj/update.o"
-"$trip-gcc" -O2 -c "$root/packaging/windows/roots.c" -o "$obj/roots.o"
 "$trip-gcc" -c "$root/packaging/windows/fltused.c" -o "$obj/fltused.o"
 # blood0.res names the compiler and its version, but it also holds the manifest that turns on UTF-8 and long paths.
 # Link both files. LLD keeps the first of two equal resources, so version.res must stay before blood0.res.

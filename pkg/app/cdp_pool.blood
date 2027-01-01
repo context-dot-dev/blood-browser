@@ -21,15 +21,15 @@ priv struct Spare {
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.ProcSys, std.sys.Process, Sys , std.sys.Net} {
     let old = f.spares.swap_remove(i) ?? return
     std.sys.Poll.deregister(mut f.poller, old.fd) ?? ()
-    let _ = std.sys.ProcSys.kill(old.pid, 9)
-    let _ = Sys.close(old.fd)
+    if std.os.target() is .Windows { win_kill(old.pid) } else { let _ = std.sys.ProcSys.kill(old.pid, 9) }
+    chan_close(old.fd)
     f.dead.push(old.pid)
 }
 
-priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys , std.sys.Process, std.sys.Net} {
     if f.spares.is_empty() { return }
     let now = std.perf.now_ns()
     // The last target may have closed after another worker was parked.
@@ -46,7 +46,7 @@ priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys }
 
 /// A short write or any unprocessed traffic is reason to retire rather
 /// than carry an incomplete frame or a blocked script over the boundary.
-priv fn park_page(mut f: Front, t: u64, leaving: bool) -> bool needs { std.sys.Poll, Sys } {
+priv fn park_page(mut f: Front, t: u64, leaving: bool) -> bool needs { std.sys.Poll, std.sys.Net, Sys } {
     if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.quit || f.spares.len() >= MAX_SPARES { return false }
     let fd = f.targets[t].fd
     let pid = f.targets[t].pid
@@ -69,11 +69,9 @@ priv fn park_page(mut f: Front, t: u64, leaving: bool) -> bool needs { std.sys.P
 }
 
 /// Drop the whole frames that a leaving page sent, up to the marker, which must be the last thing it says.
-priv fn accept_after_leaving(mut f: Front, i: u64) -> bool needs { Sys } {
-    let n = Sys.recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT) catch {
-        std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
-    }
-    if n <= 0 { return false }
+priv fn accept_after_leaving(mut f: Front, i: u64) -> bool needs { std.sys.Net, Sys } {
+    let n = chan_recv_some(f.spares[i].fd, mut f.scratch.slice_mut(0, 262_144), 262_144)
+    if n <= 0 { return n == -1 }
     f.spares[i].rx.push_bytes(f.scratch.view_range(0, n.to_u64()))
     let expected = turn_marker(f.spares[i].ticket, FRAME_READY)
     let at: u64 = 0
@@ -99,12 +97,11 @@ priv fn accept_after_leaving(mut f: Front, i: u64) -> bool needs { Sys } {
 
 /// Compare even split markers exactly. Unexpected data (including old
 /// events racing close) is never forwarded to the next owner.
-priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys } {
+priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys , std.sys.Net} {
     if f.spares[i].ready || std.perf.now_ns() >= f.spares[i].until { return false }
     if f.spares[i].leaving { return accept_after_leaving(mut f, i) }
-    let n = Sys.recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 64), MSG_DONTWAIT) catch {
-        std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
-    }
+    let n = chan_recv_some(f.spares[i].fd, mut f.scratch.slice_mut(0, 64), 64)
+    if n < 0 { return n == -1 }
     let expected = turn_marker(f.spares[i].ticket, FRAME_READY)
     let at = f.spares[i].received
     if n <= 0 || at + n.to_u64() > expected.len() { return false }
@@ -118,12 +115,12 @@ priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys } {
     true
 }
 
-priv fn spare_event(mut f: Front, e: std.sys.PollEvent) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn spare_event(mut f: Front, e: std.sys.PollEvent) needs { std.sys.Poll, std.sys.ProcSys, Sys , std.sys.Process, std.sys.Net} {
     let i = f.spares.find_index({ s => (s.ticket | TAG_SPARE) == e.token.raw }) ?? return
     if e.error || e.hangup || !accept_clean(mut f, i) { discard_spare(mut f, i) }
 }
 
-priv fn take_spare(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn take_spare(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.sys.Poll, std.sys.ProcSys, Sys , std.sys.Process, std.sys.Net} {
     let i = f.spares.len()
     while i != 0 {
         i -= 1
