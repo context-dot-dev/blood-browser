@@ -254,6 +254,9 @@ struct Lower {
     later:Vec<Later> = []
     /// A TRY or FINALLY stands before this instruction.
     guarded:bool = false
+    yes:BoolEdge = BoolEdge {}
+    no:BoolEdge = BoolEdge {}
+    builtin_test:bool = false
     calls:bool = false
     /// What each register may hold, from the values there are now; 0 for
     /// no idea. Only ever a guess: the code checks before relying on it.
@@ -348,9 +351,104 @@ fn Lower.store_int(mut c:Lower, dst:u32) {
     c.m.slot(false,RAX,dst)
 }
 
+/// An edge taken with a known boolean in a register. The ordinary
+/// bytecode labels are all still emitted. Only follow forward tests
+/// of the same result: no poll, handler, coercion or deopt between
+/// the producer and the end of the chain.
+@derive(Copy)
+priv struct BoolEdge { target:u32 = NIL, save:bool = true }
+
+priv fn boolean_edge(rt:Runtime,f:Func,pc:u32,dst:u32,value:bool) -> BoolEdge {
+    let at = pc
+    for _ in 0..8 {
+        if at >= f.end { return BoolEdge {} }
+        let d = decode_base(rt,at)
+        if !(d.op is JT | JF) || d.a != dst || d.b < d.next || d.b >= f.end { break }
+        at = if value == (d.op == JT) { d.b } else { d.next }
+    }
+    if at == pc || at >= f.end { return BoolEdge {} }
+    // Unless a definite overwrite is next, including at a possible
+    // side exit, publish the known value. In particular && and || can
+    // need it on one edge and not the other.
+    let d = decode_base(rt,at)
+    let dead = (d.op == LOAD && d.a == dst) ||
+        (d.op == MOV && d.a == dst && d.b != dst) ||
+        (d.op == CLEAR && dst >= d.a && dst-d.a < d.b)
+    BoolEdge { target:at-f.start, save:!dead }
+}
+
+priv fn Lower.consumer(mut c:Lower, rt:Runtime, f:Func, next:u32, dst:u32) -> bool {
+    if c.profile || next >= f.end || !(rt.code[next]&127 is JT | JF) { return false }
+    let yes = boolean_edge(rt,f,next,dst,true)
+    let no = boolean_edge(rt,f,next,dst,false)
+    if yes.target == NIL || no.target == NIL { return false }
+    c.yes = yes
+    c.no = no
+    true
+}
+
+fn Lower.bool_edge(mut c:Lower, edge:BoolEdge, dst:u32, value:bool) {
+    if edge.save {
+        c.constant(RAX,if value { TRUE.bits } else { FALSE.bits })
+        c.m.slot(false,RAX,dst)
+    }
+    if c.builtin_test { c.charge_builtin() }
+    c.m.jump(ALWAYS,edge.target)
+}
+
+/// typeof returns a canonical atom. Compare it directly only against
+/// another known atom, never against a guessed operand. Retain the
+/// original TYPEOF fallback (including proxies and document.all).
+priv fn Lower.type_test(mut c:Lower,rt:Runtime,f:Func,d:BaselineOp) -> bool {
+    if c.profile || d.next >= f.end { return false }
+    let cmp = decode_base(rt,d.next)
+    let branch = cmp.op == JFCMP
+    let k = if branch { cmp.extra } else if cmp.op >= BIN { cmp.op-BIN } else { return false }
+    if k < 12 || k > 15 || (if branch { cmp.a } else { cmp.b }) != d.a || cmp.c == NIL { return false }
+    let y = rhs_operand(rt,f,cmp.c)
+    if !y.known || y.reg != NIL { return false }
+    let v = Value { bits:y.bits }
+    if !v.is_string() || rt.heap[v.ix()] & HF_ATOM == 0 { return false }
+    if branch {
+        if cmp.b < cmp.next || cmp.b >= f.end || cmp.next >= f.end { return false }
+    } else if cmp.a >= f.regs || !c.consumer(rt,f,cmp.next,cmp.a) { return false }
+    let miss = c.out()
+    c.m.slot(true,RAX,d.b)
+    c.call(TYPEOF)
+    c.m.jump(BELOW,miss)
+    if branch || cmp.a != d.a { c.m.slot(false,RAX,d.a) }
+    c.m.imm(RSI,y.bits)
+    c.m.alu(jsjit.CMP,true,RAX,RSI)
+    if branch {
+        c.m.jump(relation(k)^1,cmp.b-f.start)
+        c.m.jump(ALWAYS,cmp.next-f.start)
+    } else { c.finish(relation(k),cmp.a,0) }
+    true
+}
+
 /// The flags hold a comparison: branch when it is false, or store it.
 fn Lower.finish(mut c:Lower, cc:u8, dst:u32, target:u32) {
     if dst == NIL { c.m.jump(cc ^ 1,target); return }
+    if c.yes.target != NIL {
+        // Only a completed inline builtin has a poll label here.
+        c.builtin_test = c.poll != NIL
+        let yes = c.yes
+        let no = c.no
+        if !yes.save && !c.builtin_test {
+            c.m.jump(cc,yes.target)
+            c.bool_edge(no,dst,false)
+        } else if !no.save && !c.builtin_test {
+            c.m.jump(cc^1,no.target)
+            c.bool_edge(yes,dst,true)
+        } else {
+            let other = c.m.label()
+            c.m.jump(cc^1,other)
+            c.bool_edge(yes,dst,true)
+            c.m.bind(other)
+            c.bool_edge(no,dst,false)
+        }
+        return
+    }
     let no = c.pooled(POOL_FALSE)
     c.m.load(true,RAX,no)
     c.m.set(cc,RAX)
@@ -2305,6 +2403,10 @@ priv fn Lower.write_builtin(mut c:Lower, rt:Runtime, q:u8, this:u32, args:Vec<u3
     c.m.alu_imm(jsjit.CMP,false,R8,1)
     c.m.jump(NOT_ABOVE,c.poll)
     c.inline_builtin(rt,q,this,args,dst)
+    if !c.builtin_test { c.charge_builtin() }
+}
+
+priv fn Lower.charge_builtin(mut c:Lower) {
     c.m.dec(false,R8)
     // A completed inline call avoided the runtime too. This is the
     // window-local savings counter, not the native frame push total.
@@ -3322,6 +3424,12 @@ priv fn Lower.instruction(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> u32 
         LOAD => {
             let ix = b | (c3<<8)
             if ix >= rt.consts.len() { return 1 }
+            if c.yes.target != NIL && (rt.consts[ix] == TRUE || rt.consts[ix] == FALSE) {
+                let value = rt.consts[ix] == TRUE
+                let edge = if value { c.yes } else { c.no }
+                c.bool_edge(edge,a,value)
+                return 2
+            }
             c.constant(RAX,rt.consts[ix].bits)
             c.m.slot(false,RAX,a)
         }
@@ -3551,7 +3659,11 @@ priv fn Lower.instruction(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> u32 
             c.binary(if c3 == 0 { 0 } else { 1 },reg_operand(b),fixed(Value.int(1).bits),a,0)
         }
         STEP_LOCAL => { c.binary(if c3 == 0 { 0 } else { 1 },reg_operand(a),fixed(Value.int(1).bits),a,0) }
-        UN => { if b >= f.regs { return 1 }; return c.unary(c3,a,b) }
+        UN => {
+            if b >= f.regs { return 1 }
+            if c3 == 4 && c.type_test(rt,f,d) { return 2 }
+            return c.unary(c3,a,b)
+        }
         LOOP_LT | LOOP_GT => {
             let y = rhs_operand(rt,f,c3)
             if !inside || !y.known || y.reg == a || !y.maybe_int() { return 1 }
@@ -3828,6 +3940,11 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
         if profile { c.count(1) } else if pc == entry {
             c.count(entry_weight(rt,f,entry))
         }
+        c.yes.target = NIL
+        c.builtin_test = false
+        if !profile && d.op != SWITCH && d.next < f.end && (rt.code[d.next]&127 is JT | JF) {
+            let _ = c.consumer(rt,f,d.next,d.a)
+        }
         let reason = c.instruction(rt,f,d)
         if reason <= 1 {
             c.m.imm32(RAX,pc)
@@ -3840,6 +3957,10 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
         pc = after
         count += 1
     }
+    // A deferred comparison still materializes its value and returns
+    // to the normal entry of the test, as does a stepped instruction.
+    c.yes.target = NIL
+    c.builtin_test = false
     c.slow_paths(rt)
     c.leave()
     for reason in 1u32..5 {
