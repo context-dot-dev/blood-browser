@@ -38,8 +38,10 @@ From its machine code, for a MOV of 59:
 - Most callbacks end in `hot_run` and never enter `interpret_all`.
 - With the numeric worker, a positive retry countdown only needs a decrement. Its body and back edge still run.
   A due or invalid slot goes to `interpret_all` for the worker and ownership checks.
-- With the tier on, calls, returns and back edges ask `heat_event && tier_check` in the same places and words as
-  `interpret_all`. Instructions that go to `slow_op` are left to it then: see Stack.
+- With the tier on, calls, returns and back edges ask `tier_event` as in `interpret_all`. A positive answer
+  saves the PC and yields to `dispatch` for `tier_check`. A negative one leaves the register slice alone.
+  Both loops can run `slow_op` directly: see Stack. An indexed miss in the tier's hot loop goes there
+  without trying the same probes again; a binary operation without a fast arm uses `binary` via `hot_make`.
 
 ## Named properties
 
@@ -80,6 +82,7 @@ Load a page that prepares the work and one that also runs it N times; the differ
 
 ## Stack
 
+The driver yields to `dispatch` before entering the interpreter, so the two never stack their machine frames for the same activation.
 A native that calls back into a script holds the frames of `interpret_all` (3.3 kB) and `hot_run` (0.6 kB) if an
 instruction of that activation was handed back before. `tests/smoke/smoke.mjs --js` recurses through every kind of native
 with three quarters of the usual stack; run it with the tier on as well.

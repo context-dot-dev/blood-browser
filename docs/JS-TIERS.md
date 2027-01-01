@@ -86,27 +86,32 @@ Realms share the cache. A function is compiled while its own realm is current
 and runs natively only then; the call stub compares the callee's realm with
 control word 15, and the return stub the caller's.
 
-dispatch selects the ordinary loop or a cold specialization that checks
-only at entry, calls, returns and backedges. The driver starts when a
-published target exists. All variants share the same dispatch_mode arms.
-A step reads the predecoded descriptor instead of fetching code again. In step mode the second fetch instead saves the live
-PC and yields EMPTY, including after a push, return or taken jump. Actual
-throws pass through the original unwind_frames handler search. Coverage
-recording uses ordinary dispatch. Interpreter-only and cold cases include
-resumable functions, cross-realm activations and switch tables. Merely
-having other realms or a CDP session is not a veto.
+`dispatch` selects the ordinary interpreter or a specialization that
+checks only at entry, calls, returns and backedges. In the latter the two
+loops are peers. EMPTY from the interpreter asks dispatch to check for
+code at the saved PC; EMPTY from the driver gives control back to the
+interpreter. Heat events touch only the frame and functions; no pointer
+into the stack survives a tier check. The driver starts only when a
+published target exists. Throws pass through the original unwind_frames
+handler search. Coverage recording uses ordinary dispatch. Resumable
+functions stay interpreted, and an activation in another realm does too.
+Merely having other realms or a CDP session is not a veto.
 
 Policy is in jsjit.Tuning, which BLOOD_JS_TIER overrides for experiments
-("heat=64 exit=280 saves=48 window=256 trials=4 cooldown=65536"). A function compiles
+("heat=64 exit=448 saves=48 window=1024 trials=2 cooldown=65536"). A function compiles
 after `heat` calls and backedges in the interpreter, including OSR at a loop
 latch, when its inline caches are warm. Every side exit is charged to it in
 machine instructions: `exit` when the driver runs the operation and goes back
 in, three times that when the interpreter goes on from there. When `window`
 exits' worth have come together it is judged, and given up if they cost more
 than its native bytecodes since the last judgement saved, at `saves` each, and
-the calls it took natively, at 700 each. It
-then compiles again at once, with the sites as the interpreter has filled them, `trials` times in
-all, before a cooldown. One thing else compiles a function again, out of the same trials: a call of which
+the calls it took natively, at 700 each (including built-ins completed in
+place). These are estimates, not clocks. After the first profitable
+window, judge over eight times as many exits: a burst of misses may be
+only one phase of a function. After retirement, try again with the sites
+as the interpreter has filled them, `trials` times in all, before a
+cooldown. A function refused without publishing a target stops counting
+altogether, as do generators and async functions. One thing else compiles a function again, out of the same trials: a call of which
 nothing was known when it was compiled (`Baseline.blind`) leaves for a built-in that has a form in place
 (`now_known`). Heat (`Func.heat`) and the control words live in the Runtime, not
 in JS objects. Runtime.trade swaps them with their owner; checkpoints start
@@ -141,8 +146,8 @@ Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
 control row; decoded instructions (three words each: word and a, b and
 c, opcode and next PC); compile time of the running trial, when profiling.
 The control row has the control words, then from word 44 four counters per
-function (native bytecodes and side exits of this window, native calls in,
-trials), then eight descriptor words per function (start/regs,
+function (native work and side exit costs of this window, native calls
+in or completed inline, trials and a settled bit), then eight descriptor words per function (start/regs,
 first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
 object header, flags: 1 for having called a script function through the
 driver, 2 for a constructor that is not derived), then a native address per bytecode position.
@@ -172,8 +177,8 @@ The driver writes what an entry needs in one go and enters again after a side
 exit without validating again while the activation stays the same: a new
 generation, a function given up or coverage recording show as a missing
 target. The frequent exits are run by tier_step from the decoded operands, by
-the functions the interpreter's arms use; the rest run one instruction of the
-dispatch loop. Counters are moved to the page's statistics when
+the functions the interpreter's arms use; the rest return to the
+interpreter at the exit PC. Counters are moved to the page's statistics when
 Blood.getJitStats asks, for every document's heap.
 
 The attempts word is written **per block entered, not per bytecode**: when a call
@@ -181,7 +186,9 @@ enters the function (at the bytecode after the copied arguments, which every
 call passes) and at each loop back-edge. Each adds about the number of
 bytecodes of its block, at the cost of adding one (`BLOCK_LENGTHS` in
 baseline.blood), because judge_trial compares what bytecodes save with what
-exits cost.
+exits cost. A backedge adds the length of the loop, up to 100 operations,
+including forward branches not taken but excluding operand words and
+switch tables. Entry still uses a capped estimate from the function size.
 With `BLOOD_JS_JIT=profile` the word counts every bytecode as it used to,
 since the profile divides by it and subtracts exits from it.
 
