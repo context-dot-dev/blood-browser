@@ -4,7 +4,8 @@
 import fs from 'node:fs';
 import { chromium } from 'playwright-core';
 const file = new URL('./editing.json', import.meta.url);
-// Steps: t: type, k: press, c: click an element, i: insert text at once, e: execCommand, d: double click, d3: triple click.
+// Steps: t: type, k: press, c: click an element, i: insert text at once, e: execCommand, v: paste,
+// d: double click, d3: triple click.
 const C=[
  ['', 't:Hello World'], ['', 't:a','k:Enter','t:b'], ['','k:Enter','t:x'], ['','t:a','k:Enter','k:Enter','t:b'],
  ['','t:one two','k:Control+Backspace'], ['','t:abc','k:ArrowLeft','k:Backspace'], ['','t:abc','k:Home','k:Delete'],
@@ -25,13 +26,26 @@ const C=[
 ];
 const F=[ ['input','abc def','k:End','k:Control+Backspace'], ['input','abc','k:Home','t:x'], ['textarea','ab\ncd','k:Control+Home','k:ArrowDown','t:!'],['textarea','ab\ncd\nef','k:Control+End','k:Home','t:!'],
  ['textarea','ab\ncd','k:Control+Home','k:End','t:!'], ['textarea','abc','k:Control+a','k:Control+x','k:Control+v','k:Control+v'], ['input','abc','k:End','t:de','k:Control+z'],['input','hello world','d:','t:X'],
- ['textarea','one two','k:Control+Home','k:Control+Shift+ArrowRight','t:X'],['input','abc','k:Home','k:Shift+End','t:Z'],['textarea','','t:a','k:Enter','t:b','k:ArrowUp','t:c'] ];
+ ['textarea','one two','k:Control+Home','k:Control+Shift+ArrowRight','t:X'],['input','abc','k:Home','k:Shift+End','t:Z'],['textarea','','t:a','k:Enter','t:b','k:ArrowUp','t:c'],
+ // What is longer than maxlength is cut to the room there is. A number has no such limit.
+ ['input maxlength=5','','i:abcdefgh'], ['input maxlength=5','abc','k:End','i:XYZW'], ['input maxlength=5','abc','k:End','i:XYZW','k:Control+z'], ['input maxlength=5','abcde','k:End','i:X'],
+ ['input maxlength=5','abcde','k:Home','k:Shift+ArrowRight','k:Shift+ArrowRight','e:insertText:XYZW'], ['input maxlength=5','abcdefgh','k:Home','k:Shift+ArrowRight','e:insertText:XYZ'],
+ ['input maxlength=2','a','k:End','i:😀z'], ['input maxlength=3','a','k:End','i:😀z'], ['textarea maxlength=4','','i:abcdefgh'],
+ ['textarea maxlength=5','abc','k:End','k:Enter','k:Enter','k:Enter'], ['input type=number maxlength=2','','i:12345'],
+ // One line stays one: line breaks at the end go, the others become spaces. In several lines each is one unit.
+ ['input','XY','k:Home','k:ArrowRight','v:a\r\nb\r\n','t:!'], ['input','XY','k:Home','k:ArrowRight','v:a\r\r\nb','t:!'], ['input','XY','k:Home','k:Shift+ArrowRight','v:\r\n','t:!'],
+ ['input','XY','k:Home','k:ArrowRight','e:insertText:a\n','t:!'], ['input maxlength=3','','v:abc\r\n'], ['textarea','XY','k:Home','k:ArrowRight','v:a\r\nb','t:!'],
+ ['textarea','XY','k:Home','k:ArrowRight','v:a\r\r\nb','t:!'], ['textarea maxlength=3','','v:a\r\nbc'],
+ // A paste is reported even if nothing went in. It replaces the selection all the same, as a line break that is typed does not.
+ ['input','XY','k:End','v:\n'], ['input maxlength=3','abc','k:End','v:X'], ['textarea maxlength=3','abc','k:End','v:X'], ['input maxlength=5','abcdefgh','k:Home','k:Shift+ArrowRight','v:XYZ'],
+ ['textarea maxlength=3','abcde','k:Home','k:Shift+ArrowRight','v:\n'], ['textarea maxlength=3','abcde','k:Home','k:Shift+ArrowRight','e:insertText:\r\n'] ];
 async function run(exe){ const b=await chromium.launch({executablePath:exe}); const out=[]
  for(const [k,list] of [['rich',C],['field',F]]) for(const c of list){ const p=await b.newPage(); p.setDefaultTimeout(3000); let steps, sel
   try{ if(k=='rich'){ await p.setContent(`<style>body{font:16px monospace}</style><div id=e contenteditable style="width:400px">${c[0]}</div>`); steps=c.slice(1); sel='#e'} else { await p.setContent(`<${c[0]} id=e></${c[0]}>`); await p.$eval('#e',(e,v)=>e.value=v,c[1]); steps=c.slice(2); sel='#e'}
    await p.evaluate(()=>{window.ev=[]; for(const t of ['beforeinput','input']) e.addEventListener(t,x=>ev.push((t=='input'?'i:':'b:')+x.inputType+(x.data==null?'':'='+x.data)))})
    await p.focus(sel)
    for(const s of steps){ const v=s.slice(s.indexOf(':')+1); switch(s.slice(0,s.indexOf(':'))){case 't':await p.keyboard.type(v);break;case 'k':await p.keyboard.press(v);break;case 'c':await p.click('#e '+v.replace('div>div','div'),{position:{x:3,y:5}});break;case 'i':await p.keyboard.insertText(v);break
+     case 'v':await p.evaluate(v=>addEventListener('copy',x=>{x.clipboardData.setData('text/plain',v);x.preventDefault()},{once:true}),v);await p.keyboard.press('Control+c');await p.keyboard.press('Control+v');break
      case 'e':{const [c,...h]=v.split(':');await p.evaluate(([c,h])=>document.execCommand(c,false,h),[c,h.join(':')]);break}
      case 'd':await p.dblclick('#e',{position:{x:12,y:8}});break;case 'd3':await p.click('#e',{position:{x:12,y:8},clickCount:3});break} }
    out.push([JSON.stringify(c),await p.evaluate(()=>{const e=document.getElementById('e'); if(e.value!==undefined&&e.tagName!='LI')return e.value+' ['+e.selectionStart+','+e.selectionEnd+'] '+ev.join(' '); const s=getSelection(); const path=(n,o)=>{let r=[o];while(n&&n!==e){r.unshift([...n.parentNode.childNodes].indexOf(n));n=n.parentNode}return r.join('.')}; return e.innerHTML+' ['+path(s.anchorNode,s.anchorOffset)+','+path(s.focusNode,s.focusOffset)+'] '+JSON.stringify(s.toString())+' '+ev.join(' ')})])

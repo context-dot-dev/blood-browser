@@ -3,7 +3,7 @@
 namespace js
 
 priv fn install_atomics(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: atomics_dispatch })
+    let m = rt.add_mod(NativeMod.Atomics)
     let obj = rt.new_object()
     rt.define_global("Atomics", obj)
     rt.set_tag(obj, "Atomics")
@@ -18,13 +18,19 @@ priv fn install_atomics(mut rt: Runtime) {
     ])
 }
 
-priv fn atomics_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+priv fn atomics_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let v = atomic_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
     rt.ret = v
     true
 }
 
-priv fn atomic_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+priv fn atomic_call(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if id == 14 {
+        let f = rt.callee(a)
+        let m = (rt.hidden(f, 0).bits & 4095).to_u32()
+        timeout_waiter(mut rt, m, rt.hidden(f, 2), rt.hidden(f, 3).as_num(), rt.hidden(f, 4))?
+        return UNDEFINED
+    }
     let v = rt.arg(a, 0)
     if id == 0 {
         let n = rt.to_integer(v)?
@@ -69,7 +75,8 @@ priv fn atomic_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } 
         let same = (x & mask) == old
         let sleep = same && !(timeout <= 0.0)
         rt.define(result, async_key, Value.bool(sleep))
-        let status = if sleep { queue_waiter(mut rt, shared_owner(rt, buffer), span.off + pos, timeout) }
+        let m = (rt.hidden(rt.callee(a), 0).bits & 4095).to_u32()
+        let status = if sleep { queue_waiter(mut rt, m, shared_owner(rt, buffer), span.off + pos, timeout) }
             else { rt.str(if same { "timed-out" } else { "not-equal" }) }
         rt.define(result, js.sym.VALUE, status)
         return result
@@ -86,33 +93,104 @@ priv fn atomic_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } 
     if id == 2 { value } else { decode_element(mut rt, kind, old) }
 }
 
-/// Pending waits are traced through the shared buffer. Without a host
-/// timer pump, finite timeouts are observed on the next notification.
-priv fn queue_waiter(mut rt: Runtime, buffer: Value, pos: u64, timeout: f64) -> Value {
+/// Pending waits are traced through the shared buffer. Finite timeouts also
+/// schedule a `.WebData` callback so promises settle without a later notify.
+priv fn wait_delay(ms: f64) -> u32 {
+    if !(ms > 1.0) { return 1 }
+    std.num.min(ms.ceil(), 4294967295.0).to_u32()
+}
+
+priv fn schedule_waiter(mut rt: Runtime, m: u32, buffer: Value, deadline: f64, promise: Value, delay_ms: f64) -> u32 {
+    let cb = rt.new_native_with(m, 14, "", 0, [buffer, Value.num(deadline), promise])
+    let root = rt.root(cb)
+    rt.host.schedule(.WebData, root.ix, wait_delay(delay_ms), false)
+    root.ix
+}
+
+priv fn cancel_waiter(mut rt: Runtime, cb_root: Value) {
+    let n = cb_root.as_num()
+    if n >= 0.0 {
+        let ix = n.to_u32()
+        rt.host.cancel_callback(.WebData, ix)
+        rt.unroot(Root { ix })
+    }
+}
+
+priv fn queue_waiter(mut rt: Runtime, m: u32, buffer: Value, pos: u64, timeout: f64) -> Value {
     let queue = rt.hidden(buffer, 3)
     if queue.is_undefined() { queue = rt.new_array([]); rt.set_hidden(buffer, 3, queue) }
     let promise = rt.new_promise()
-    let deadline = if timeout.is_nan() { js.num.INF } else { rt.host.io.now_ms() + timeout }
+    let deadline = if timeout.is_nan() { js.num.INF } else { rt.host.page_time_ms() + timeout }
+    let cb_root: f64 = -1.0
+    if deadline.is_finite() && rt.host.o.scripts {
+        cb_root = schedule_waiter(mut rt, m, buffer, deadline, promise, timeout).to_f64()
+    }
     rt.array_push(queue, Value.uint(pos))
     rt.array_push(queue, Value.num(deadline))
     rt.array_push(queue, promise)
+    rt.array_push(queue, Value.num(cb_root))
     promise
 }
 
-priv fn notify_waiters(mut rt: Runtime, buffer: Value, pos: u64, count: u64) -> Value fails { Throw } {
+priv fn timeout_waiter(mut rt: Runtime, m: u32, buffer: Value, deadline: f64, promise: Value) needs { jsjit.RunGenerated } fails { Throw } {
+    // Already settled by Atomics.notify or an earlier timeout pass.
+    if rt.hidden(promise, 0).bits != 0 { return }
+    let now = rt.host.page_time_ms()
+    if now < deadline {
+        let next_root = schedule_waiter(mut rt, m, buffer, deadline, promise, deadline - now)
+        let queue = rt.hidden(buffer, 3)
+        if !queue.is_undefined() {
+            let i: u32 = 0
+            while i + 3 < rt.array_len(queue.ix()) {
+                let p = rt.get(queue, Key.index(i + 2))?
+                if p == promise {
+                    rt.set(queue, Key.index(i + 3), Value.num(next_root.to_f64()))?
+                    break
+                }
+                i += 4
+            }
+        }
+        return
+    }
+    let queue = rt.hidden(buffer, 3)
+    if !queue.is_undefined() {
+        let pending = rt.new_array([])
+        rt.set_hidden(buffer, 3, pending)
+        let i: u32 = 0
+        while i + 3 < rt.array_len(queue.ix()) {
+            let slot = rt.get(queue, Key.index(i))?
+            let dl = rt.get(queue, Key.index(i + 1))?
+            let p = rt.get(queue, Key.index(i + 2))?
+            let cb_root = rt.get(queue, Key.index(i + 3))?
+            if p != promise {
+                rt.array_push(pending, slot)
+                rt.array_push(pending, dl)
+                rt.array_push(pending, p)
+                rt.array_push(pending, cb_root)
+            }
+            i += 4
+        }
+    }
+    let text = rt.str("timed-out")
+    rt.resolve(promise, text)
+}
+
+priv fn notify_waiters(mut rt: Runtime, buffer: Value, pos: u64, count: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let queue = rt.hidden(buffer, 3)
     if queue.is_undefined() { return Value.int(0) }
     let pending = rt.new_array([])
     rt.set_hidden(buffer, 3, pending)
-    let now = rt.host.io.now_ms()
+    let now = rt.host.page_time_ms()
     let woken: u64 = 0
     let i: u32 = 0
-    while i < rt.array_len(queue.ix()) {
+    while i + 3 < rt.array_len(queue.ix()) {
         let slot = rt.get(queue, Key.index(i))?
         let deadline = rt.get(queue, Key.index(i + 1))?
         let promise = rt.get(queue, Key.index(i + 2))?
+        let cb_root = rt.get(queue, Key.index(i + 3))?
         let expired = deadline.as_num() <= now
         if expired || (woken < count && slot.as_num() == pos.to_f64()) {
+            cancel_waiter(mut rt, cb_root)
             let text = rt.str(if expired { "timed-out" } else { "ok" })
             rt.resolve(promise, text)
             if !expired { woken += 1 }
@@ -120,8 +198,9 @@ priv fn notify_waiters(mut rt: Runtime, buffer: Value, pos: u64, count: u64) -> 
             rt.array_push(pending, slot)
             rt.array_push(pending, deadline)
             rt.array_push(pending, promise)
+            rt.array_push(pending, cb_root)
         }
-        i += 3
+        i += 4
     }
     Value.uint(woken)
 }

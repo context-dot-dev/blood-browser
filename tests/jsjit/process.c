@@ -1,0 +1,72 @@
+// Exercise the ownership rule at the OS thread boundary. Use a C leaf as
+// the entry so that the test also works on hosts that forbid executable maps.
+#include <assert.h>
+#include <stdio.h>
+#include "../../pkg/jsjit/process.c"
+
+#if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__) && !defined(BB_NO_JIT)
+#include <pthread.h>
+
+int32_t bb_kernel_permitted(void) { return 1; }
+
+static uint64_t leaf(void) {
+    uint64_t w[WORDS];
+    // Even the owner may not publish, reset or change policy under a call.
+    assert(!bb_process_take(w, WORDS));
+    bb_generated_allow(0);
+    assert(bb_generated_allowed());
+    return 42;
+}
+
+static const struct entry code = {1, 0, (uintptr_t)leaf};
+
+static void *other(void *unused) {
+    uint64_t w[WORDS] = {0};
+    bb_generated_allow(1);
+    assert(!bb_generated_allowed());
+    for (int i = 0; i < 10000; ++i) {
+        assert(!bb_process_take(w, WORDS));
+        assert(!bb_code_invoke(&code).ok);
+    }
+    bb_process_put(w, WORDS);
+    bb_generated_allow(0);
+    return NULL;
+}
+
+int main(void) {
+    pthread_t workers[7];
+    uint64_t w[WORDS];
+    assert(!bb_code_invoke(&code).ok);
+    bb_generated_allow(1);
+    for (int i = 0; i < 7; ++i) assert(!pthread_create(&workers[i], NULL, other, NULL));
+    for (int i = 0; i < 10000; ++i) {
+        struct result r = bb_code_invoke(&code);
+        assert(r.ok && r.value == 42);
+        assert(bb_process_take(w, WORDS));
+        assert(!bb_code_invoke(&code).ok);
+        bb_process_put(w, WORDS);
+    }
+    for (int i = 0; i < 7; ++i) assert(!pthread_join(workers[i], NULL));
+    assert(bb_process_take(w, WORDS));
+    ++w[0];
+    bb_process_put(w, WORDS);
+    assert(!bb_code_invoke(&code).ok);
+    puts("code arena: one owner, seven threads refused");
+}
+#else
+// No owner or pthreads on the stub path, even if the root requests JIT.
+int main(void) {
+    uint64_t w[35] = {1};
+    const struct entry code = {1, 0, 0};
+    uint8_t src = 1, dst = 0;
+    bb_generated_allow(1);
+    bb_process_put(w, 35);
+    assert(!bb_generated_allowed() && !bb_process_take(w, 35));
+    assert(!bb_code_invoke(&code).ok);
+    assert(bb_code_map(4096) == UINT64_MAX);
+    assert(!bb_code_writable(0, 4096) && !bb_code_executable(0, 4096));
+    bb_code_copy((uintptr_t)&dst, &src, 1);
+    assert(!dst && !bb_code_release(0, 4096));
+    puts("code arena: unsupported host refuses all operations");
+}
+#endif

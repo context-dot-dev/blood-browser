@@ -3,7 +3,13 @@ namespace web
 
 /// What an edit changed: the value of a control, or the markup of an editable element, before and after,
 /// and what was selected.
-priv struct Snap { text: str = "", from: u32 = 0, to: u32 = 0 }
+priv struct Snap {
+    text: str = ""
+    from: u32 = 0
+    to: u32 = 0
+    /// What `type` an input had then.
+    of_type: str = ""
+}
 
 priv struct EditStep { node: base.NodeId, kind: str, before: Snap, after: Snap }
 
@@ -17,10 +23,18 @@ priv const MAX_EDIT_BYTES: u64 = 8_388_608
 
 priv fn is_field(d: dom.Document, n: base.NodeId) -> bool { html_tag(d, n) is "input" | "textarea" }
 
+priv fn edit_type(d: dom.Document, n: base.NodeId) -> str { if html_tag(d, n) == "input" { base.own(input_type(d, n)) } else { "" } }
+
+/// An input starts over when its `type` changes: what was typed into the other one, as a password, doesn't come back.
+priv fn other_type(d: dom.Document, step: EditStep) -> bool {
+    let now = edit_type(d, step.node)
+    step.before.of_type != now || step.after.of_type != now
+}
+
 priv fn snap(mut rt: js.Runtime, n: base.NodeId) -> Snap {
     if is_field(rt.host.doc, n) {
         let i = field_ix(mut rt.host, n)
-        return Snap { text: edit_value(rt, n), from: rt.host.html_api.data[i].start, to: rt.host.html_api.data[i].end }
+        return Snap { text: edit_value(rt, n), from: rt.host.html_api.data[i].start, to: rt.host.html_api.data[i].end, of_type: edit_type(rt.host.doc, n) }
     }
     let c = caret_spots(mut rt.host, n)
     let (a, f) = edit_ends(mut rt, n)
@@ -35,7 +49,7 @@ priv fn remember(mut rt: js.Runtime, n: base.NodeId, kind: str, move before: Sna
     h.undone.clear()
     let last = h.done.len()
     if last > 0 && h.done[last - 1].node == n && h.done[last - 1].kind == kind && kind is "insertText" | "deleteContentBackward" | "deleteContentForward"
-        && h.done[last - 1].after.text == before.text && h.done[last - 1].after.from == before.from && h.done[last - 1].after.to == before.to {
+        && h.done[last - 1].after.of_type == before.of_type && h.done[last - 1].after.text == before.text && h.done[last - 1].after.from == before.from && h.done[last - 1].after.to == before.to {
         h.done[last - 1].after = after
     } else { h.done.push(EditStep { node: n, kind: base.own(kind), before, after }) }
     let size: u64 = 0
@@ -48,22 +62,25 @@ priv fn remember(mut rt: js.Runtime, n: base.NodeId, kind: str, move before: Sna
 }
 
 /// Take back the last edit, or make it again.
-priv fn travel_edit(mut rt: js.Runtime, back: bool) -> bool {
+priv fn travel_edit(mut rt: js.Runtime, back: bool) -> bool needs { jsjit.RunGenerated } {
     let h = std.mem.replace(mut rt.host.events.edits, EditHistory {})
     let last: Option<EditStep> = if back { (try h.done.pop()).ok() } else { (try h.undone.pop()).ok() }
     let .Some(step) = last else { rt.host.events.edits = h; return false }
     let n = step.node
     let kind = if back { "historyUndo" } else { "historyRedo" }
     let live = n.ix < rt.host.doc.nodes.len() && connected(rt.host.doc, n)
+    if live && other_type(rt.host.doc, step) { rt.host.events.edits = h; return false }
     if !live || !edit_notify(mut rt, n, kind, .None, true) {
         if live { if back { h.done.push(step) } else { h.undone.push(step) } }
         rt.host.events.edits = h
         return false
     }
+    // A listener of `beforeinput` can change it too.
+    if other_type(rt.host.doc, step) { rt.host.events.edits = h; return false }
     let to = if back { step.before.clone() } else { step.after.clone() }
     if is_field(rt.host.doc, n) {
         if html_tag(rt.host.doc, n) == "textarea" { HTMLTextAreaElement_set_value(mut rt, n, to.text) }
-        else { HTMLInputElement_set_value(mut rt, n, to.text) catch { js.Throw { .. } => {} } }
+        else { set_typed(mut rt, n, to.text) catch { js.Throw { .. } => {} } }
         edit_set(mut rt.host, n, to.from, to.to)
         rt.host.events.input.edited = n
     } else {
@@ -103,7 +120,7 @@ priv fn range_lines(mut rt: js.Runtime, r: AbstractRange) -> str {
 }
 
 /// Send `copy`, `cut` or `paste`. Returns what the event carries and whether the browser goes on with it.
-priv fn clip_event(mut rt: js.Runtime, name: str, text: str) -> (Handle, bool) {
+priv fn clip_event(mut rt: js.Runtime, name: str, text: str) -> (Handle, bool) needs { jsjit.RunGenerated } {
     let store = DataTransfer_new(mut rt)
     let v = wrap_data_transfer(mut rt, store)
     let keep = rt.root(v)
@@ -120,7 +137,7 @@ priv fn clip_event(mut rt: js.Runtime, name: str, text: str) -> (Handle, bool) {
 }
 
 /// `copy`, `cut` and `paste`, by key or by `execCommand`.
-priv fn clip_command(mut rt: js.Runtime, name: str) -> bool {
+priv fn clip_command(mut rt: js.Runtime, name: str) -> bool needs { jsjit.RunGenerated } {
     if name == "paste" {
         let text = rt.host.platform.realm.clipboard.clone()
         let (_, go) = clip_event(mut rt, "paste", text)

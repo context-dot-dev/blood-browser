@@ -37,6 +37,8 @@ pub struct Attr {
 pub struct Node {
     pub kind: Kind
     pub ns: Ns = .None
+    /// `FORM_*` bits, 0 for what is no part of a form.
+    priv form: u8 = 0
     /// The namespace's address when `ns` is `Other`.
     pub uri: base.Atom = base.NO_ATOM
     /// Local name of an element, name of a doctype, target of a processing instruction.
@@ -69,6 +71,8 @@ pub struct Node {
 
 /// `Node.flags` bits.
 pub const F_SHADOW_ROOT: u32 = 1
+/// Set on the document root node once any element ID containing an ASCII uppercase letter is indexed.
+pub const F_UPPER_ID: u32 = 2
 pub const F_SHADOW_CLOSED: u32 = 2
 /// The parser created this script, or it has already run.
 pub const F_SCRIPT_STARTED: u32 = 4
@@ -91,6 +95,15 @@ pub const F_TOP: u32 = 0x380_0000
 /// On a document: `designMode` is on.
 pub const F_DESIGN_MODE: u32 = 0x800_0000
 pub const F_FORCE_ASYNC: u32 = 1024
+
+/// `Document.form_state` bits.
+pub const FORM_VALID: u8 = 1
+pub const FORM_INVALID: u8 = 2
+pub const FORM_IN_RANGE: u8 = 4
+pub const FORM_OUT_OF_RANGE: u8 = 8
+pub const FORM_PLACEHOLDER: u8 = 16
+/// A form control, a form or a fieldset: one of `Document.form_parts`.
+priv const FORM_PART: u8 = 128
 
 /// What changed, for mutation observers and for restyling. Recorded only while `log_mutations`.
 pub enum Change {
@@ -171,6 +184,8 @@ pub struct Document {
     /// Source of the last selectedcontent clone, to avoid replacing children
     /// on unrelated mutations. The byte limit bounds script-driven expansion.
     pub has_selected_content: bool = false
+    /// Once an HTML `<title>` was made, in the tree or not. Without one nobody has to walk a page in search of it.
+    priv has_title: bool = false
     pub selected_sources: Map<u32, base.NodeId> = Map.new()
     pub clone_bytes: u64 = 16777216
     /// Atoms that a `name` or `id` attribute has had. A name that isn't here belongs to no element, which spares the
@@ -178,9 +193,28 @@ pub struct Document {
     pub names: Set<u32> = Set.new()
     /// Shadow roots made so far: with none, nobody has to look for slots.
     pub shadows: u32 = 0
+    /// Form controls, forms and fieldsets carry `FORM_*` bits: what `:valid`, `:in-range` and `:placeholder-shown`
+    /// find. Only the engine knows what a control holds, so it fills the bits in (form_states.blood), as of
+    /// `form_version` and `form_nodes`. The nodes that have them are from `form_first` to before `form_end`.
+    pub form_version: u64 = 0
+    pub form_nodes: u64 = 0
+    priv form_first: u32 = 0
+    priv form_end: u32 = 0
     /// Elements whose `style` attribute a policy keeps from counting.
     pub unstyled: Set<u32> = Set.new()
+    /// Inputs that a script made `indeterminate`, by index. It shows only while they are checkboxes.
+    pub mixed: Set<u32> = Set.new()
+    /// Small direct-mapped cache of parsed `class` attribute token lists, lazily initialized.
+    priv class_cache: Vec<ClassCache> = []
 }
+
+priv struct ClassCache {
+    seen: u64 = 0
+    key: str = ""
+    atoms: Vec<base.Atom> = []
+}
+
+priv const CLASS_CACHE_SLOTS: u64 = 64
 
 /// An HTML document with only its document node.
 pub fn Document.new() -> Document {
@@ -194,8 +228,36 @@ pub fn Document.at(d: Document, n: base.NodeId) -> view Node { d.nodes[n.ix] }
 
 priv fn add(mut d: Document, move n: Node) -> base.NodeId {
     let id = base.NodeId { ix: d.nodes.len().to_u32() }
+    let part = n.kind is .Element && n.ns is .Html && (n.name == base.atom.INPUT || n.name == base.atom.BUTTON || n.name == base.atom.SELECT ||
+        n.name == base.atom.TEXTAREA || n.name == base.atom.FORM || n.name == base.atom.FIELDSET)
+    if n.kind is .Element && n.ns is .Html && n.name == base.atom.TITLE { d.has_title = true }
     d.nodes.push(move n)
+    if part { d.add_form_part(id) }
     id
+}
+
+/// From here on `n` is one of `form_parts`, in the tree or not.
+pub fn Document.add_form_part(mut d: Document, n: base.NodeId) {
+    d.nodes[n.ix].form |= FORM_PART
+    if d.form_end == 0 || n.ix < d.form_first { d.form_first = n.ix }
+    d.form_end = std.num.max(d.form_end, n.ix + 1)
+}
+
+pub fn Document.form_parts(d: Document) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    for ix in d.form_first..d.form_end { if d.nodes[ix].form & FORM_PART != 0 { out.push(base.NodeId { ix }) } }
+    out
+}
+
+/// The first of them whose number is `from` or more, for who doesn't need them all.
+pub fn Document.next_form_part(d: Document, from: u32) -> base.NodeId {
+    for ix in std.num.max(from, d.form_first)..std.num.max(from, d.form_end) { if d.nodes[ix].form & FORM_PART != 0 { return base.NodeId { ix } } }
+    base.NO_NODE
+}
+
+pub fn Document.form_state(d: Document, n: base.NodeId) -> u8 { d.nodes[n.ix].form & ~FORM_PART }
+pub fn Document.set_form_state(mut d: Document, n: base.NodeId, bits: u8) {
+    d.nodes[n.ix].form = d.nodes[n.ix].form & FORM_PART | bits
 }
 
 /// A new HTML element with no parent. `name` is lower case.
@@ -332,11 +394,28 @@ pub fn Document.attr_in(d: Document, n: base.NodeId, name: base.Atom, ns: Ns) ->
 
 pub fn Document.has_attr(d: Document, n: base.NodeId, name: base.Atom) -> bool { d.attr(n, name).is_some() }
 
+priv fn hash_class_key(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
 /// The ASCII-whitespace-separated words of a class or token list, without repeats.
 priv fn tokens(mut atoms: base.Atoms, s: str) -> Vec<base.Atom> {
-    let out: Vec<base.Atom> = []
     let b: [u8] = s
+    if b.len() == 0 { return [] }
+    // Fast path: single token without surrounding or internal ASCII whitespace.
     let i: u64 = 0
+    while i < b.len() && !(b[i] == ' ' || (b[i] >= 9 && b[i] <= 13 && b[i] != 11)) { i += 1 }
+    if i == b.len() {
+        let out: Vec<base.Atom> = Vec.with_capacity(1)
+        out.push(atoms.intern(s))
+        return out
+    }
+    let out: Vec<base.Atom> = []
+    if i > 0 { out.push(atoms.intern(s[0..i])) }
     while i < b.len() {
         while i < b.len() && (b[i] == ' ' || (b[i] >= 9 && b[i] <= 13 && b[i] != 11)) { i += 1 }
         let from = i
@@ -347,6 +426,30 @@ priv fn tokens(mut atoms: base.Atoms, s: str) -> Vec<base.Atom> {
         }
     }
     out
+}
+
+priv fn cached_tokens(mut d: Document, s: str) -> Vec<base.Atom> {
+    let b: [u8] = s
+    if b.len() == 0 { return [] }
+    if b.len() > 256 { return tokens(mut d.atoms, s) }
+    if d.class_cache.is_empty() {
+        d.class_cache = Vec.with_capacity(CLASS_CACHE_SLOTS)
+        for _ in 0..CLASS_CACHE_SLOTS { d.class_cache.push(ClassCache {}) }
+    }
+    let hash = hash_class_key(b) ^ b.len()
+    let slot = hash & (CLASS_CACHE_SLOTS - 1)
+    if d.class_cache[slot].key == s {
+        return d.class_cache[slot].atoms.clone()
+    }
+    // Avoid copying one-off class lists. A hash hit only admits an entry;
+    // a cached result still requires an exact key match above.
+    if d.class_cache[slot].seen != hash {
+        d.class_cache[slot].seen = hash
+        return tokens(mut d.atoms, s)
+    }
+    let list = tokens(mut d.atoms, s)
+    d.class_cache[slot] = ClassCache { seen: hash, key: base.own(s), atoms: list.clone() }
+    list
 }
 
 /// Add or change an attribute. Every write goes through here so `id`, `classes`, `version` and
@@ -361,26 +464,64 @@ pub fn Document.set_attr_ns(mut d: Document, n: base.NodeId, name: base.Atom, ns
 
 /// The same for any namespace.
 pub fn Document.set_attr_in(mut d: Document, n: base.NodeId, name: base.Atom, space: Namespace, prefix: base.Atom, value: str) {
+    d.set_attr_in_owned(n, name, space, prefix, base.own(value))
+}
+
+/// Like `set_attr_in`, taking ownership of `value` without an extra copy.
+pub fn Document.set_attr_in_owned(mut d: Document, n: base.NodeId, name: base.Atom, space: Namespace, prefix: base.Atom, move value: str) {
     let ns = space.ns
     if name == base.atom.FORM && ns is .None && !d.parser_forms.is_empty() { let _ = d.parser_forms.remove(n.ix) }
     let old: Option<str> = .None
     let at: Option<u64> = .None
-    for i in 0..d.nodes[n.ix].attrs.len() {
-        if d.nodes[n.ix].attrs[i].name == name && d.nodes[n.ix].attrs[i].ns == ns && d.nodes[n.ix].attrs[i].uri == space.uri { at = .Some(i) }
+    let attrs_len = d.nodes[n.ix].attrs.len()
+    for i in 0..attrs_len {
+        if d.nodes[n.ix].attrs[i].name == name && d.nodes[n.ix].attrs[i].ns == ns && d.nodes[n.ix].attrs[i].uri == space.uri { at = .Some(i); break }
     }
+    if ns is .None && (name != base.atom.SELECTED || at.is_none()) { index_attr(mut d, n, name, value) }
     if at is .Some(i) {
-        let was = std.mem.replace(mut d.nodes[n.ix].attrs[i].value, base.own(value))
+        let was = std.mem.replace(mut d.nodes[n.ix].attrs[i].value, move value)
         if d.log_mutations { old = .Some(move was) }
     } else {
-        d.nodes[n.ix].attrs.push(Attr { name, value: base.own(value), ns, prefix, uri: space.uri })
+        d.nodes[n.ix].attrs.push(Attr { name, value: move value, ns, prefix, uri: space.uri })
     }
-    if ns is .None { index_attr(mut d, n, name, value) }
     d.version += 1
     if name == base.atom.STYLE && ns is .None {
         d.inline_version = d.version
         d.inline_target = n
     }
     if d.log_mutations { d.changes.push(.Attr { target: n, name, ns, old: move old }); changed_at(mut d, n, name.ix) }
+}
+
+/// Fast path for `Element.setAttribute` with an unprefixed name: single attribute scan, moves `value`.
+/// Returns whether the updated attribute has `Ns.None`.
+pub fn Document.set_attr_plain_owned(mut d: Document, n: base.NodeId, name: base.Atom, move value: str) -> bool {
+    let old: Option<str> = .None
+    let ns: Ns = .None
+    let at: Option<u64> = .None
+    let attrs_len = d.nodes[n.ix].attrs.len()
+    for i in 0..attrs_len {
+        if d.nodes[n.ix].attrs[i].name == name && d.nodes[n.ix].attrs[i].prefix == base.NO_ATOM {
+            ns = d.nodes[n.ix].attrs[i].ns
+            at = .Some(i)
+            break
+        }
+    }
+    if name == base.atom.FORM && ns is .None && !d.parser_forms.is_empty() { let _ = d.parser_forms.remove(n.ix) }
+    let plain = ns is .None
+    if plain && (name != base.atom.SELECTED || at.is_none()) { index_attr(mut d, n, name, value) }
+    if at is .Some(i) {
+        let was = std.mem.replace(mut d.nodes[n.ix].attrs[i].value, move value)
+        if d.log_mutations { old = .Some(move was) }
+    } else {
+        d.nodes[n.ix].attrs.push(Attr { name, value: move value })
+    }
+    d.version += 1
+    if name == base.atom.STYLE && plain {
+        d.inline_version = d.version
+        d.inline_target = n
+    }
+    if d.log_mutations { d.changes.push(.Attr { target: n, name, ns, old: move old }); changed_at(mut d, n, name.ix) }
+    plain
 }
 
 pub fn Document.remove_attr(mut d: Document, n: base.NodeId, name: base.Atom, ns: Ns) {
@@ -394,7 +535,7 @@ pub fn Document.remove_attr_in(mut d: Document, n: base.NodeId, name: base.Atom,
         if d.nodes[n.ix].attrs[i].name == name && d.nodes[n.ix].attrs[i].ns == ns && d.nodes[n.ix].attrs[i].uri == space.uri {
             let old = std.mem.take(mut d.nodes[n.ix].attrs[i].value)
             let _ = try d.nodes[n.ix].attrs.remove(i)
-            if ns is .None { index_attr(mut d, n, name, "") }
+            if ns is .None { index_attr(mut d, n, name, "", false) }
             d.version += 1
             if name == base.atom.STYLE && ns is .None {
                 d.inline_version = d.version
@@ -406,18 +547,43 @@ pub fn Document.remove_attr_in(mut d: Document, n: base.NodeId, name: base.Atom,
     }
 }
 
-priv fn index_attr(mut d: Document, n: base.NodeId, name: base.Atom, value: str) {
-    if name == base.atom.ID {
-        let a = d.atoms.intern(value)
-        reindex_id(mut d, n, a)
-    }
-    if (name == base.atom.NAME || name == base.atom.ID) && !value.is_empty() {
-        let a = d.atoms.intern(value)
-        d.names.insert(a.ix)
+/// Whether the checkbox or radio button `n` is checked. A clean one follows its attribute.
+pub fn Document.input_checked(d: Document, n: base.NodeId) -> bool {
+    let flags = d.nodes[n.ix].flags
+    if flags & F_CHECKED_DIRTY != 0 { return flags & F_CHECKED != 0 }
+    d.has_attr(n, base.atom.CHECKED)
+}
+
+priv fn index_attr(mut d: Document, n: base.NodeId, name: base.Atom, value: str, present: bool = true) {
+    // Direct DOM clients have no web attribute hook. An empty selected
+    // attribute is present. Only addition and removal change selectedness;
+    // replacing its text still records the attribute mutation above.
+    if name == base.atom.SELECTED && d.is_element(n, base.atom.OPTION) {
+        let flags = d.at(n).flags
+        if flags & F_CHECKED_DIRTY == 0 && (flags & F_CHECKED != 0) != present {
+            d.nodes[n.ix].flags = if present { flags | F_CHECKED } else { flags & ~F_CHECKED }
+            d.note_state(n)
+        }
+        return
     }
     if name == base.atom.CLASS {
-        let list = tokens(mut d.atoms, value)
+        let list = cached_tokens(mut d, value)
         d.nodes[n.ix].classes = move list
+        return
+    }
+    if name == base.atom.ID {
+        if !d.nodes.is_empty() && d.nodes[0].flags & F_UPPER_ID == 0 {
+            let vb: [u8] = value
+            for ch in vb { if ch >= 'A' && ch <= 'Z' { d.nodes[0].flags |= F_UPPER_ID; break } }
+        }
+        let a = d.atoms.intern(value)
+        reindex_id(mut d, n, a)
+        if !value.is_empty() { let _ = d.names.insert(a.ix) }
+        return
+    }
+    if name == base.atom.NAME && !value.is_empty() {
+        let a = d.atoms.intern(value)
+        let _ = d.names.insert(a.ix)
     }
 }
 
@@ -440,6 +606,9 @@ pub fn Document.next_skipping(d: Document, n: base.NodeId, top: base.NodeId) -> 
 pub fn Document.is_element(d: Document, n: base.NodeId, name: base.Atom) -> bool {
     d.nodes[n.ix].kind is .Element && d.nodes[n.ix].name == name && d.nodes[n.ix].ns is .Html
 }
+
+/// The `<title>` that gives the tree under `top` its title. Clients ask for it after every task.
+pub fn Document.title_of(d: Document, top: base.NodeId) -> base.NodeId { if d.has_title { d.find(top, base.atom.TITLE) } else { base.NO_NODE } }
 
 /// The first element called `name` under `top`, in document order.
 pub fn Document.find(d: Document, top: base.NodeId, name: base.Atom) -> base.NodeId {

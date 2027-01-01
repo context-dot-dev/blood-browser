@@ -42,7 +42,7 @@ try {
         Assert (-not $odd) "Not commands: $odd"
         Assert ($commands.Count -eq @($commands.CompletionText | Select-Object -Unique).Count) 'Repeated commands'
         $html = @(Complete "$name ht")
-        Assert ($html.Count -eq 1 -and $html[0].ToolTip -ceq 'html: page markup') "Wrong completion of ht: $($html.ToolTip)"
+        Assert ($html.Count -eq 1 -and $html[0].ToolTip -ceq 'html URL Save page markup') "Wrong completion of ht: $($html.ToolTip)"
 
         $timeouts = @(Complete "$name screenshot --ti").CompletionText
         Assert ($timeouts -ccontains '--timeout' -and $timeouts -ccontains '--timeout-ms') "Missing options: $timeouts"
@@ -71,6 +71,16 @@ try {
     1..3 | ForEach-Object { Assert (Complete 'blood-browser html --dark') 'Lost the cached options' }
     $runs = @(Get-Content -LiteralPath (Join-Path $dir 'runs.txt')).Count
     Assert ($runs -eq 2) "Ran the program $runs times instead of twice"
+
+    # The help of versions up to 0.1.12, which has no sections.
+    $dir = Use 'old help' "@type `"%~dp0help.txt`""
+    Set-Content -LiteralPath (Join-Path $dir 'help.txt') -Value @(
+        'blood-browser COMMAND [OPTIONS] URL ...', 'html: page markup; text: plain text',
+        'tables --format json|csv; run FILE.js: execute a page script', '', 'Options:', '  -o, --output <OUTPUT>  File')
+    $old = @(Complete 'blood-browser ')
+    Assert ("$($old.CompletionText)" -ceq 'html text tables run') "Wrong commands of an old version: $($old.CompletionText)"
+    Assert ($old[0].ToolTip -ceq 'html: page markup') "Wrong tooltip of an old version: $($old[0].ToolTip)"
+    Assert ("$((Complete 'blood-browser html --o').CompletionText)" -ceq '--output') 'Lost the options of an old version'
 
     # Its output looks right, but the program says that it failed.
     $dir = Use 'failing' "@type `"%~dp0help.txt`"`r`n@exit /b 3"

@@ -971,3 +971,63 @@ timers: 0.54 to 0.28 G cycles, 26,000 to 14,000 per task. On recorded pages, whi
 have far fewer tasks per second of script, the median page takes x0.99 cycles,
 within the noise. With several frames, entering a document still moves a whole
 `View` of 10 kB three times, twice; that is open.
+
+## Regular expressions, 31 December
+
+`regexp.js` has 28 rows in the styles real code uses, each over a short and a long subject that match
+and two that don't. `regexp.py` times them in Blood, `node --jitless` and `node` and counts instructions
+and cycles per operation of the Blood binaries; list the reference twice for an A/A control:
+
+    blood build jsbench.main -o /tmp/new
+    taskset -c 4-7 python3 bench/js/regexp.py base=/tmp/old same=/tmp/old new=/tmp/new
+
+About 940 instructions of every row are the loop and the call around it, which a built-in that does
+nothing costs too.
+
+User instructions per operation on main (e620d27) and with patterns searched by their form, String methods over
+positions and `rx_test`; main listed twice gives 1.000 in every row:
+
+| row | main | now | ratio |
+|---|---:|---:|---:|
+| literal | 2454 | 1775 | 0.723 |
+| literal /i | 3933 | 1776 | 0.452 |
+| classes | 2515 | 2037 | 0.810 |
+| digits | 2529 | 1960 | 0.775 |
+| alternation | 3945 | 2053 | 0.520 |
+| line anchor | 3880 | 2014 | 0.519 |
+| bounded repeat | 2528 | 2034 | 0.805 |
+| word:number | 42188 | 2176 | 0.052 |
+| lazy | 3777 | 2074 | 0.549 |
+| exec captures | 3942 | 2603 | 0.660 |
+| exec named groups | 4820 | 2852 | 0.592 |
+| back reference | 4467 | 2494 | 0.558 |
+| lookahead | 3938 | 2144 | 0.545 |
+| lookbehind | 4049 | 2260 | 0.558 |
+| unicode property | 3826 | 1963 | 0.513 |
+| sticky | 3333 | 1819 | 0.546 |
+| global test | 7353 | 3815 | 0.519 |
+| global match | 12426 | 3311 | 0.266 |
+| split | 17130 | 3776 | 0.220 |
+| replace string | 5919 | 3284 | 0.555 |
+| replace function | 12993 | 5135 | 0.395 |
+| matchAll | 26945 | 7644 | 0.284 |
+| replaceAll | 13028 | 3286 | 0.252 |
+| inner literal | 87804 | 24583 | 0.280 |
+| suffix | 2916 | 1642 | 0.563 |
+| literal /i in helper | 4545 | 2387 | 0.525 |
+| global exec loop | 5854 | 3807 | 0.650 |
+| replace class runs | 33420 | 31209 | 0.934 |
+| geometric mean | 6520 | 3047 | 0.467 |
+
+One call of `test`, from `regexp/ops.py` without the 830 instructions of its loop, call and property read,
+for a text without a match and with one:
+
+| pattern | main | now |
+|---|---:|---:|
+| `/harbor/i` | 1,924 and 3,141 | 303 and 452 |
+| `/Error/` | 962 and 1,246 | 304 and 454 |
+| `/\d+/` | 955 and 1,220 | 365 and 496 |
+| `/^[A-Z]{2}-\d+$/` | 844 and 1,248 | 509 and 798 |
+| `/warn\|Error\|debug/` | 2,189 and 3,107 | 658 and 789 |
+
+Of the 303, 73 are the interpreter asking about fuel and depth, 66 the search, and the rest `rx_test`.

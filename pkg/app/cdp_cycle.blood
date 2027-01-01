@@ -236,7 +236,7 @@ priv fn set_network(mut job: Job, config: CdpPageConfig) {
 /// Return the ticket only after the page, its popups, workers and heaps
 /// have been destroyed and both input threads have dropped their handles.
 priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut direct: bool) -> u64
-    needs { std.sys.Env, std.sys.Poll, std.tasks.Tasks, Sys } {
+    needs { jsjit.RunGenerated, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Sys, jsjit.Native } {
     let head: [u8; 4] = [0; 4]
     if !read_full(mut head) { return 0 }
     let n = std.bytes.load_u32_le(head, 0).to_u64()
@@ -270,7 +270,24 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     }
     let live = boot.waker.is_some()
     let io = net.Handle.make(move tx, move events, move boot)
-    let (ticket, relayed) = provide { Replies.Wire } { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed) }
+    let mode = std.sys.Env.var("BLOOD_JS_JIT") ?? ""
+    let (ticket, relayed) = provide { Replies.Wire } {
+        // The crew also services command, reply and network traffic.
+        // Never start a kernel worker in the launcher before fork.
+        if j_str(v,"op") == "open" && jsjit.enabled(mode, 4) {
+            let (jobs, back, port) = jsjit.open()
+            defer jobs.release()
+            defer back.release()
+            scope {
+                let task = fork { jsjit.serve(jobs, back) }
+                let answer = cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, .Some(move port))
+                jobs.close()
+                let stats = std.tasks.Task.join_ok(move task)
+                if mode == "trace" { std.sys.Stdio.eprintln(stats.text()) }
+                answer
+            }
+        } else { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, .None) }
+    }
     direct = !relayed
     if !live || ticket == 0 { return 0 }
     if relayed && (q.read.recv() ?? 0) != ticket || !(q.stopped.recv() ?? false) { return 0 }
@@ -295,7 +312,7 @@ priv fn at_baseline(q: Crew, baseline: Vec<str>) -> bool needs { std.sys.Fs } {
     !baseline.is_empty() && open_descriptors() == baseline
 }
 
-priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys } {
+priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
     worker_limits(0)
     let line = Line.open() ?? return 1
     let baseline = open_descriptors()
@@ -313,7 +330,7 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
     sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, read: std.sync.Channel<u64>,
     writes: std.sync.Channel<Vec<u8>>, starts: std.sync.Channel<NetworkTurn>,
     boots: std.sync.Channel<net.Boot>, stopped: std.sync.Channel<bool>)
-    needs { std.sys.Host, std.tasks.Tasks, Sys } {
+    needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
     let out = writes.sink()
     // Each page holds a sender and drops it. Without one of ours the channel would close behind the first
     // page, and the reader thread with it.

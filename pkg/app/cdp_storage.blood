@@ -17,12 +17,11 @@ priv fn storage_change_frame(origin: str, key: Option<str>, old: Option<str>, va
 
 priv fn storage_change_value(v: std.json.Value) -> Option<str> { if v.is_null() { .None } else { .Some(v.as_str() ?? "") } }
 
-/// Give a context's cookies to its pages, except the one they came from.
-priv fn share_cookies(mut f: Front, ctx: u64, from: Option<u64>) needs { std.sys.Poll, Sys } {
+/// Give every page the merged jar in context order, including the sender.
+priv fn share_cookies(mut f: Front, ctx: u64) needs { std.sys.Poll, Sys } {
     let msg = "{\"op\":\"cookies\",\"list\":${f.contexts[ctx].cookies}}"
     let id = f.contexts[ctx].id.clone()
     for i in 0..f.targets.len() {
-        if from is .Some(t) && host_of(f, t) == i { continue }
         if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == id { to_page(mut f, i, FRAME_CTL, 0, msg) }
     }
 }
@@ -36,7 +35,7 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
     match method {
         "Storage.getCookies" | "Network.getAllCookies" => {
             let c = context_of(f, s, params)?
-            "{\"cookies\":${f.contexts[c].cookies}}"
+            "{\"cookies\":${cookies_json(jar_of(f, c))}}"
         }
         "Network.getCookies" => {
             let c = context_of(f, s, params)?
@@ -66,18 +65,22 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
                     one = std.json.ObjectBuilder.finish(move o)
                 }
                 let ck = cookie_of(one)?
+                // Pages would never send it. One of these in a list keeps the others out too.
+                if !net.cookie_well_formed(ck) { fail cdp_params(if single { "Sanitizing cookie failed" } else { "Invalid cookie fields" }) }
+                // Check prefixes before narrowing the scope: a Domain attribute still disqualifies __Host-.
+                if !ck.host_only && net.cookie_host_only(ck.domain) { ck.host_only = true }
                 // Refused as from a page, without a word.
                 if ck.same_site == "None" && !ck.secure { continue }
                 put_cookie(mut all, move ck, unix)
             }
-            f.contexts[c].cookies = cookies_json(all)
-            share_cookies(mut f, c, .None)
+            f.contexts[c].cookies = kept_cookies(all)
+            share_cookies(mut f, c)
             if single { "{\"success\":true}" } else { "{}" }
         }
         "Storage.clearCookies" | "Network.clearBrowserCookies" => {
             let c = context_of(f, s, params)?
             f.contexts[c].cookies = "[]"
-            share_cookies(mut f, c, .None)
+            share_cookies(mut f, c)
             "{}"
         }
         "Network.deleteCookies" => {
@@ -92,8 +95,8 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
             let site = cookie_partition_param(params)?
             let ancestor = j_bool(j_at(params,"partitionKey"),"hasCrossSiteAncestor",false)
             all.retain { x => x.partition != site || x.cross_site_ancestor != ancestor || x.name != name || (path != "" && x.path != path) || !(if domain != "" { x.domain == domain } else { cookie_applies(x,url,site,ancestor) }) }
-            f.contexts[c].cookies = cookies_json(all)
-            share_cookies(mut f, c, .None)
+            f.contexts[c].cookies = kept_cookies(all)
+            share_cookies(mut f, c)
             "{}"
         }
         _ => fail CdpError { code: E_METHOD, message: "'$method' wasn't found" }
@@ -101,7 +104,7 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
 }
 
 priv fn database_frame(item: web.DatabaseImage) -> str {
-    "{\"op\":\"database\",\"origin\":${q(item.origin)},\"name\":${q(item.name)},\"body\":${q(item.body)}}"
+    "{\"op\":\"database\",\"origin\":${q(item.origin)},\"name\":${q(item.name)},\"parent\":${q(item.parent)},\"body\":${q(item.body)}}"
 }
 
 priv fn database_image(v: std.json.Value) -> web.DatabaseImage {
@@ -109,12 +112,16 @@ priv fn database_image(v: std.json.Value) -> web.DatabaseImage {
 }
 
 priv fn publish_databases(mut c: Cdp, mut p: web.Page) {
-    for item in mut p.host.tools.databases {
+    publish_dirty(mut c, mut p.host.tools.databases)
+}
+
+priv fn publish_dirty(mut c: Cdp, mut images: Vec<web.DatabaseImage>) {
+    for item in mut images {
         if !item.dirty { continue }
         c.tell_front(database_frame(item))
         item.dirty = false
     }
-    p.host.tools.databases.retain { v => !v.body.is_empty() }
+    images.retain { v => !v.body.is_empty() }
 }
 
 /// Sent before the first navigation. Keep the per-origin contents opaque
@@ -129,8 +136,11 @@ priv fn send_databases(mut f: Front, ctx: u64, t: u64) needs { std.sys.Poll, Sys
 priv fn share_database(mut f: Front, ctx: u64, from: u64, v: std.json.Value) needs { std.sys.Poll, Sys } {
     if !web.replace_image(mut f.contexts[ctx].databases, database_image(v)) { return }
     let msg = v.encode()
+    // Popups share their opener's database images and transport, even after it closes.
+    let sender = host_of(f, from)
     for i in 0..f.targets.len() {
-        if i != from && f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }
+        if i == sender || f.targets[i].host.is_some() { continue }
+        if f.targets[i].ctx == f.contexts[ctx].id { to_page(mut f, i, FRAME_CTL, 0, msg) }
     }
 }
 
@@ -141,6 +151,25 @@ priv fn publish_storage(mut c: Cdp, mut p: web.Page) {
         if note.remove_first { c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,.None,note.url)) }
         c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,note.value.clone(),note.url))
     }
+    // After the storage: a page often writes there and then tells the others to look.
+    for note in p.host.take_broadcasts() { c.tell_front(broadcast_frame(note.origin,note.name,note.body)) }
+}
+
+priv fn broadcast_frame(origin: str, name: str, body: str) -> str {
+    "{\"op\":\"broadcast\",\"origin\":${q(origin)},\"name\":${q(name)},\"body\":${q(body)}}"
+}
+
+/// How much a page process may be sent before it has taken what came earlier. A tab
+/// whose script never ends would otherwise let its messages pile up.
+priv const BROADCAST_DUE: u64 = 16_777_216
+
+/// Whether a message of context `ctx` goes to the process of `t`, which then owes the whole frame.
+/// One that hasn't started has no channels yet.
+priv fn broadcast_room(mut t: Target, ctx: str, msg: str) -> bool {
+    let size = FRAME_HEAD + msg.len()
+    if t.fd < 0 || t.ctx != ctx || t.broadcast_due + size > BROADCAST_DUE { return false }
+    t.broadcast_due += size
+    true
 }
 
 priv fn storage_items_json(items: Map<str,str>) -> str {

@@ -6,8 +6,9 @@ pub fn FontDb.instance(mut db: FontDb, id: FaceId, settings: Vec<(str, f32)>) ->
     db.css_instance(id, 0.0, settings)
 }
 
-/// Apply optical sizing in CSS pixels, then explicit author coordinates
-/// (last wins). A size of zero leaves the selected optical axis alone.
+/// Pass the CSS size before zoom. The selected face's size-adjust applies
+/// to automatic optical sizing only. Explicit coordinates still win, and
+/// a size of zero leaves the selected optical axis alone.
 pub fn FontDb.css_instance(mut db: FontDb, id: FaceId, size: f32, settings: Vec<(str, f32)>) -> FaceId {
     if id.ix >= db.faces.len() { return NO_FACE }
     if db.info(id).axes.is_empty() { return id }
@@ -22,7 +23,7 @@ pub fn FontDb.css_instance(mut db: FontDb, id: FaceId, size: f32, settings: Vec<
     for i in 0..axes.len() {
         let a = axes[i]
         if size > 0.0 && a.tag == 0x6F70737A && i < coords.len() {
-            coords[i] = std.f32.max(a.min, std.f32.min(a.max, size))
+            coords[i] = std.f32.max(a.min, std.f32.min(a.max, size * face.size_adjust))
         }
         for s in settings {
             if s.0.len() == 4 && tag4(s.0) == a.tag && i < coords.len() {
@@ -70,7 +71,16 @@ priv fn normalize_axes(d: [u8], axes: Vec<Axis>, coords: Vec<f32>, mut f: Font) 
         f.norm.push(u)
         if u != 0.0 { f.varied = true }
     }
-    if !f.varied || !has(f.tabs.mvar) { return }
+    if !f.varied { return }
+    if has(f.tabs.hvar) {
+        let store = f.tabs.hvar.at + off32(d, f.tabs.hvar.at + 4)
+        f.hvar_scalars = compute_region_scalars(d, f, store)
+    }
+    if f.tabs.gdef.len >= 18 && rd32(d, f.tabs.gdef.at) >= 0x10003 {
+        let store = f.tabs.gdef.at + off32(d, f.tabs.gdef.at + 14)
+        f.gdef_scalars = compute_region_scalars(d, f, store)
+    }
+    if !has(f.tabs.mvar) { return }
     let at = f.tabs.mvar.at
     let store = at + off16(d, at + 10)
     let stride = off16(d, at + 6)
@@ -149,10 +159,56 @@ priv fn delta_index(d: [u8], map: u64, index: u32) -> (u32, u32) {
     (x >> bits, x & ((one << bits) - 1))
 }
 
+priv fn compute_region_scalars(d: [u8], f: Font, store: u64) -> Vec<f32> {
+    if rd16(d, store) != 1 { return [] }
+    let list = store + off32(d, store + 2)
+    let n = off16(d, list)
+    let count = off16(d, list + 2)
+    if n != f.norm.len() || n == 0 || count == 0 || count > 4096 { return [] }
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for r in 0..count {
+        let v: f32 = 1.0
+        for i in 0..n {
+            let p = list + 4 + 6 * (r * n + i)
+            v *= axis_factor(f.norm[i], rd_f2dot14(d, p), rd_f2dot14(d, p + 2), rd_f2dot14(d, p + 4))
+            if v == 0.0 { break }
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn item_delta_cached(d: [u8], store: u64, scalars: [f32], outer: u32, inner: u32) -> f32 {
+    let a = variation_data(d, store, outer)
+    if a == 0 || inner >= rd16(d, a) { return 0.0 }
+    let long = (rd16(d, a + 2) & 0x8000) != 0
+    let words = off16(d, a + 2) & 0x7FFF
+    let n = off16(d, a + 4)
+    if words > n || n > 1024 { return 0.0 }
+    let unit: u64 = if long { 2 } else { 1 }
+    let p = a + 6 + n * 2 + inner.to_u64() * (n + words) * unit
+    let value: f32 = 0.0
+    for i in 0..n {
+        let size = if i < words { unit * 2 } else { unit }
+        let rix = off16(d, a + 6 + i * 2)
+        if rix < scalars.len() {
+            let s = scalars[rix]
+            if s != 0.0 {
+                let delta = if size == 4 { rd32(d, p).to_i32() } else if size == 2 { rdi16(d, p) } else { rdi8(d, p) }
+                if delta != 0 { value += delta.to_f32() * s }
+            }
+        }
+        p += size
+    }
+    value
+}
+
 priv fn layout_delta(d: [u8], f: Font, outer: u32, inner: u32) -> f32 {
     let t = f.tabs.gdef
     if !f.varied || t.len < 18 || rd32(d, t.at) < 0x10003 { return 0.0 }
-    item_delta(d, f, t.at + off32(d, t.at + 14), outer, inner)
+    let store = t.at + off32(d, t.at + 14)
+    if !f.gdef_scalars.is_empty() { return item_delta_cached(d, store, f.gdef_scalars, outer, inner) }
+    item_delta(d, f, store, outer, inner)
 }
 
 priv fn feature_variation(d: [u8], f: Font, t: Tab) -> u64 {

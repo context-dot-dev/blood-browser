@@ -1,0 +1,204 @@
+/// `<meta name=referrer>` sets the document's referrer policy.
+namespace web
+
+priv fn meta_img_rule(head: str) -> str fails { std.sys.IoError } {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.io.tap.mode = .Hold
+    h.set_content("<!doctype html><head>$head</head><body><img src='https://cdn.test/a.png'></body>", "https://events.test/")
+    for r in h.io.tap.held { if r.1.url == "https://cdn.test/a.png" { return r.1.referer_policy.clone() } }
+    "missing"
+}
+
+test "meta referrer: valid values and legacy aliases set the policy for subresources" {
+    assert meta_img_rule("<meta name=referrer content=no-referrer>")? == "no-referrer"
+    assert meta_img_rule("<meta name=referrer content=never>")? == "no-referrer"
+    assert meta_img_rule("<meta name=referrer content=unsafe-url><meta name=referrer content=DeFaUlT>")? == "strict-origin-when-cross-origin"
+    assert meta_img_rule("<meta name=referrer content=always>")? == "unsafe-url"
+    assert meta_img_rule("<meta name=referrer content=origin-when-crossorigin>")? == "origin-when-cross-origin"
+    assert meta_img_rule("<meta name=referrer content=strict-origin>")? == "strict-origin"
+    assert meta_img_rule("<meta name=referrer content=bogus>")? == ""
+    assert meta_img_rule("<meta name=referrer content=no-referrer><meta name=referrer content=bogus>")? == "no-referrer"
+    assert meta_img_rule("<meta name=referrer content=no-referrer><meta name=referrer content=''>")? == "no-referrer"
+}
+
+test "meta referrer: dynamic insertion and attribute changes update the policy" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<p>x</p>", "https://events.test/")
+    assert p.evaluate("""
+        var m=document.createElement('meta'); m.name='referrer'; m.content='origin'; document.head.append(m);
+        document.querySelector('meta[name=referrer]')===m
+        """)? == "true"
+    assert p.host.view.referer_policy == "origin"
+    let _ = p.evaluate("document.querySelector('meta').content='no-referrer'; 1")?
+    assert p.host.view.referer_policy == "no-referrer"
+    let _ = p.evaluate("document.querySelector('meta').remove(); 1")?
+    assert p.host.view.referer_policy == "no-referrer"
+    let _ = p.evaluate("var m=document.createElement('meta'); m.name='referrer'; m.content='unsafe-url'; document.body.append(m); 1")?
+    assert p.host.view.referer_policy == "unsafe-url"
+    }
+}
+
+test "meta referrer: fetch uses the document policy" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><head><meta name=referrer content=origin></head><body>x</body>", "https://events.test/")
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("fetch('https://api.test/data'); 1")?
+    assert p.host.io.tap.held.len() == 1 && p.host.io.tap.held[0].1.referer_policy == "origin"
+    }
+}
+
+test "meta referrer: whitespace is not part of a recognized token" {
+    assert meta_img_rule("<meta name=referrer content=no-referrer><meta name=referrer content=' unsafe-url '>")? == "no-referrer"
+    assert meta_img_rule("<meta name=referrer content=origin><meta name=referrer content=' no-referrer '>")? == "origin"
+}
+
+test "meta referrer: shadow and foreign mutations cannot relax the page policy" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<meta name=referrer content=no-referrer><div></div>", "https://events.test/")
+    let _ = p.evaluate("""
+        var root=document.querySelector('div').attachShadow({mode:'open'});
+        var m=document.createElement('meta'); m.name='referrer'; root.append(m); m.content='unsafe-url';
+        var f=document.createElementNS('http://www.w3.org/2000/svg','meta');
+        document.body.append(f); f.setAttribute('content','unsafe-url'); f.setAttribute('name','referrer'); 1
+        """)?
+    assert p.host.view.referer_policy == "no-referrer"
+    }
+}
+
+test "meta referrer: resuming parsing keeps the last mutation until a new document" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("""
+        <script>
+        function add(){var m=document.createElement('meta'); m.name='referrer'; m.content='unsafe-url'; document.head.append(m); return m}
+        var a=add(); var b=add(); a.content='no-referrer'; b.setAttribute('src','ignored');
+        </script><p>after</p>
+        """, "https://events.test/")
+    p.wait(.Load, 2000)?
+    assert p.host.view.referer_policy == "no-referrer"
+    let _ = p.set_content("<p>fresh</p>", "https://events.test/next")
+    assert p.host.view.referer_policy == ""
+    }
+}
+
+test "meta referrer: speculative requests follow source order without changing the live policy" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.o.scripts = true
+    h.io.tap.mode = .Hold
+    h.set_content("""
+        <meta name=referrer content=origin><script src=block.js></script>
+        <img src=before><meta name=referrer content=never><img src=after>
+        <img src=override referrerpolicy=same-origin>
+        """, "https://events.test/")
+    assert h.view.referer_policy == "origin"
+    assert h.io.tap.held.len() == 4
+    assert h.io.tap.held[1].1.referer_policy == "origin"
+    assert h.io.tap.held[2].1.referer_policy == "no-referrer"
+    assert h.io.tap.held[3].1.referer_policy == "same-origin"
+}
+
+test "meta referrer: iframe navigation takes the parent policy unless overridden" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.io.tap.mode = .Hold
+    h.set_content("<meta name=referrer content=no-referrer><iframe src='/a'></iframe><iframe src='/b' referrerpolicy=origin></iframe>", "https://events.test/")
+    assert h.io.tap.held.len() == 2
+    assert h.io.tap.held[0].1.referer_policy == "no-referrer"
+    assert h.io.tap.held[1].1.referer_policy == "origin"
+}
+
+/// Deliver the next bytes only after the external script has actually run.
+/// The image must be requested while the second script still holds the parser.
+priv fn streamed_meta(initial: str, script: str, expected: str, markup: str = "") needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true })
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    p.host.doc.url = "https://events.test/page"
+    begin_parse(mut p.host, "utf-8")
+    feed_doc(mut p.host, "<!doctype html><meta name=referrer content=$initial><script src=/first.js></script>$markup")
+    assert !p.host.view.spec.scan.is_empty()
+    let id = net.ReqId { raw: p.host.io.next_id }
+    p.host.on_event(.Done { id, bytes: std.bytes.of_str(script) })
+    let _ = script_tasks(mut p)
+    assert p.host.view.referer_policy == expected
+    if !markup.is_empty() { assert !p.host.view.spec.scan.is_empty() }
+    feed_doc(mut p.host, "<script src=/second.js></script><img src=/after>")
+    assert p.host.doc.find(p.host.doc.root, base.atom.IMG).is_none()
+    assert p.host.io.tap.held.len() == 3
+    assert p.host.io.tap.held[2].1.url == "https://events.test/after"
+    assert p.host.io.tap.held[2].1.referer_policy == expected
+    end_input(mut p.host)
+    let second = p.host.io.tap.held[1].0
+    p.host.on_event(.Done { id: second, bytes: [] })
+    let _ = script_tasks(mut p)
+    assert p.host.doc.find(p.host.doc.root, base.atom.IMG).is_some()
+    assert p.host.io.tap.held.len() == 3
+}
+
+test "meta referrer: streamed edit tightens speculative policy" {
+    provide { jsjit.RunGenerated.Off } {
+    streamed_meta("origin", "document.querySelector('meta').content='no-referrer'", "no-referrer")?
+    }
+}
+
+test "meta referrer: streamed edit relaxes speculative policy" {
+    provide { jsjit.RunGenerated.Off } {
+    streamed_meta("no-referrer", "document.querySelector('meta').content='origin'", "origin")?
+    }
+}
+
+test "meta referrer: streamed insertion updates speculative policy" {
+    provide { jsjit.RunGenerated.Off } {
+    streamed_meta("origin", "var m=document.createElement('meta');m.name='referrer';m.content='no-referrer';document.head.append(m)", "no-referrer")?
+    }
+}
+
+test "meta referrer: streamed write updates speculative policy" {
+    provide { jsjit.RunGenerated.Off } {
+    streamed_meta("origin", "document.write('<meta name=referrer content=no-referrer>')", "no-referrer")?
+    }
+}
+
+test "meta referrer: streamed parser metadata preserves the scanner" {
+    provide { jsjit.RunGenerated.Off } {
+    streamed_meta("origin", "void 0", "no-referrer", "<meta name=referrer content=no-referrer>")?
+    }
+}
+
+test "meta referrer: rebuilding while still blocked keeps earlier preloads and feeds new input once" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true })
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    p.host.doc.url = "https://events.test/page"
+    begin_parse(mut p.host, "utf-8")
+    feed_doc(mut p.host, "<!doctype html><meta name=referrer content=origin><script src=/block.js></script><img src=/early>")
+    assert p.host.io.tap.held.len() == 2
+    let _ = p.evaluate("document.querySelector('meta').content='no-referrer'; 1")?
+    assert p.host.view.spec.scan.is_empty() && !p.host.view.spec.scanned
+    feed_doc(mut p.host, "<img src=/late>")
+    assert p.host.io.tap.held.len() == 3
+    assert p.host.io.tap.held[1].1.referer_policy == "origin"
+    assert p.host.io.tap.held[2].1.url == "https://events.test/late"
+    assert p.host.io.tap.held[2].1.referer_policy == "no-referrer"
+    end_input(mut p.host)
+    let id = p.host.io.tap.held[0].0
+    p.host.on_event(.Done { id, bytes: [] })
+    let _ = script_tasks(mut p)
+    assert p.host.view.spec.entries.len() == 2
+    assert p.host.view.spec.entries[0].used && p.host.view.spec.entries[1].used
+    assert p.host.io.tap.held.len() == 3
+    }
+}

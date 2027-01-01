@@ -3,8 +3,8 @@
 #   docker run --rm --init -p 127.0.0.1:9222:9222 -e BLOOD_BROWSER_TOKEN=secret blood-browser
 # To compile it instead: packaging/source.Dockerfile
 FROM ubuntu:24.04 AS fetch
-# The release to fetch, or "latest". Named here so that Docker fetches a new one instead of taking its cached layer.
-ARG VERSION=v0.1.1
+# Use --no-cache to refresh latest, or --build-arg VERSION=vX.Y.Z to pin.
+ARG VERSION=latest
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
 COPY install.sh /
 RUN sh /install.sh --prefix /opt --version "$VERSION"

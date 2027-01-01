@@ -12,12 +12,8 @@ pub enum FontsPhase { Off, Listing, Indexing, Ready }
 /// estimates when it runs out.
 const FONT_WAIT_NS: u64 = 5_000_000_000
 
-/// Names and metrics often follow the outlines. Read both ends for the
-/// index and leave the large glyph data on disk until layout needs it.
-priv const FONT_HEAD: u64 = 1_048_576
-priv const FONT_TAIL: u64 = 524_288
 @derive(Copy)
-pub struct FontRead { pub ix: u32, pub sampled: bool }
+pub struct FontRead { pub ix: u32, pub index: bool }
 
 /// At most one reusable system index per worker. ListFonts must verify
 /// *all* source files again before even one entry can be used.
@@ -138,31 +134,31 @@ pub fn Host.fonts_listed(mut h: Host, move files: Vec<net.FontFile>, move watch:
     }
     h.font.files.clear()
     let now: Map<str, (u64, i64)> = Map.new()
+    let sorted = true
     for f in move files {
         if is_font_path(f.path) {
+            if sorted && !h.font.files.is_empty() && h.font.files[h.font.files.len() - 1].path.cmp(f.path) is .Greater { sorted = false }
             now.insert(f.path.clone(), (f.size, f.mtime))
             h.font.files.push(move f)
         }
     }
-    h.font.files.sort_by { a, b => a.path.cmp(b.path) }
-    let known = h.db.load_index(saved, now)
+    if !sorted { h.font.files.sort_by { a, b => a.path.cmp(b.path) } }
+    let legacy = fonts.old_index(saved)
+    let known = h.db.load_index_owned(move saved, now)
     if h.o.timings {
         h.clock.add("font scan span", (listed - h.font.started) / 1000)
         h.clock.add("font decode", (std.perf.now_ns() - listed) / 1000)
     }
     h.font.phase = .Indexing
     if known == h.font.files.len() {
-        if known > 0 && fonts.old_index(saved) {
+        if known > 0 && legacy {
             h.io.send(.SaveCache { name: net.FONT_CACHE, bytes: h.db.save_index() })
         }
         finish_font_scan(mut h)
         return
     }
     for i in 0..h.font.files.len() {
-        if !h.db.has_file(h.font.files[i].path) {
-            let sample = h.font.files[i].size > FONT_HEAD + FONT_TAIL
-            read_font_file(mut h, i.to_u32(), sample)
-        }
+        if !h.db.has_file(h.font.files[i].path) { read_font_file(mut h, i.to_u32(), true) }
     }
     if h.font.reading == 0 { finish_font_scan(mut h) }
 }
@@ -182,34 +178,38 @@ priv fn save_fonts(mut h: Host) {
     finish_font_scan(mut h)
 }
 
-priv fn is_font_path(path: str) -> bool {
-    let p = lower(path)
-    p.ends_with(".ttf") || p.ends_with(".otf") || p.ends_with(".ttc") || p.ends_with(".otc") || p.ends_with(".dfont")
+priv fn ends_ci(b: [u8], suf: [u8]) -> bool {
+    if b.len() < suf.len() { return false }
+    let off = b.len() - suf.len()
+    for i in 0..suf.len() {
+        let c = b[off + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != suf[i] { return false }
+    }
+    true
 }
 
-priv fn read_font_file(mut h: Host, ix: u32, sampled: bool = false) {
+priv fn is_font_path(path: str) -> bool {
+    let b: [u8] = path
+    ends_ci(b, b".ttf") || ends_ci(b, b".otf") || ends_ci(b, b".ttc") || ends_ci(b, b".otc") || ends_ci(b, b".dfont")
+}
+
+priv fn read_font_file(mut h: Host, ix: u32, index: bool = false) {
     let id = h.io.local_id()
-    h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(FontRead { ix, sampled }) })
+    h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(FontRead { ix, index }) })
     h.font.reading += 1
-    let sample: Option<net.FileSample> = if sampled {
-        .Some(net.FileSample { size: h.font.files[ix].size, head: FONT_HEAD, tail: FONT_TAIL })
-    } else { .None }
-    h.io.send(.ReadFile { id, path: h.font.files[ix].path.clone(), sample })
+    let path = h.font.files[ix].path.clone()
+    let part: net.FontPart = if index { .Index } else { .Faces(h.db.ask_faces(path)) }
+    h.io.send(.ReadFile { id, path: move path, font: .Some(move part) })
 }
 
 pub fn Host.font_file_arrived(mut h: Host, read: FontRead, move bytes: Option<Vec<u8>>) {
     if h.font.reading > 0 { h.font.reading -= 1 }
     let ix = read.ix
     let data = (move bytes).unwrap_or([])
-    if read.sampled || h.font.phase is .Indexing {
-        let head = if read.sampled { FONT_HEAD } else { 0 }
-        h.db.index_file(h.font.files[ix].path, h.font.files[ix].size, h.font.files[ix].mtime, data, head)
-        if !h.db.has_file(h.font.files[ix].path) {
-            // A table fell in the gap or the file changed since listing.
-            // Retry once with the full file before giving up on this path.
-            if read.sampled { read_font_file(mut h, ix) }
-            else { h.font.watch.clear() }
-        }
+    if read.index {
+        h.db.index_file(h.font.files[ix].path, h.font.files[ix].size, h.font.files[ix].mtime, data)
+        if !h.db.has_file(h.font.files[ix].path) { h.font.watch.clear() }
         if h.font.reading == 0 && h.font.phase is .Indexing { save_fonts(mut h) }
     } else {
         // Empty bytes mark the file as unusable, so it isn't asked for again.
@@ -422,6 +422,11 @@ priv fn font_deadline(mut h: Host, until: u64) -> u64 {
 priv fn clear_web_fonts(mut h: Host) {
     if h.font.wants.is_empty() { return }
     h.font.wants.clear()
+    if h.db.clear_web() {
+        h.db.enter_document(h.at)
+        h.db.set_fixed_family(h.o.fixed_font)
+        return
+    }
     let bytes = h.db.save_index()
     let files: Map<str, (u64, i64)> = Map.new()
     for f in h.font.files { files.insert(f.path.clone(), (f.size, f.mtime)) }

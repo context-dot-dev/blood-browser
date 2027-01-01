@@ -39,8 +39,43 @@ t('unknown methods get the standard error', async ({ cdp, eq }) => { const p = a
 t('an unknown session gets an error', async ({ cdp, eq }) => { const e = await cdp.send('Page.enable', {}, 'ABCDEF').catch(e => e); eq([e.code, e.message], [-32001, 'Session with given id not found.']); });
 t('text that is not JSON', async ({ cdp, eq }) => { cdp.raw('{oops'); const m = await cdp.waitAny(m => m.error); eq(m.error.code, -32700); eq((await cdp.send('Browser.getVersion')).protocolVersion, '1.3'); });
 t('a command without an id', async ({ cdp, eq }) => { cdp.raw('{"method":"Browser.getVersion"}'); const m = await cdp.waitAny(m => m.error); eq(m.error.code, -32600); });
+t('pending evaluations can settle out of order while the page stays responsive', async ({ cdp, eq, ok }) => {
+  const { send } = await cdp.page();
+  const evaluate = expression => send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  const first = evaluate('new Promise(resolve => { window.finishFirst = resolve })');
+  const second = evaluate('new Promise((resolve, reject) => { window.failSecond = reject })');
+  for (let i = 0; i < 12; i++) eq((await evaluate(i + ' + 1')).result.value, i + 1);
+  await evaluate("failSecond(new Error('second'))");
+  ok((await second).exceptionDetails);
+  await evaluate('finishFirst(17)');
+  eq((await first).result.value, 17);
+  eq((await evaluate('Promise.resolve(22)')).result.value, 22);
+  eq((await evaluate('new Promise(resolve => setTimeout(() => resolve(31), 0))')).result.value, 31);
+});
+
 t('missing parameters are errors', async ({ cdp, ok }) => { const p = await cdp.page(); for (const [m, a] of [['Runtime.getProperties', {}], ['DOM.describeNode', {}], ['Fetch.continueRequest', { requestId: 'x' }], ['Runtime.callFunctionOn', { functionDeclaration: '()=>1' }]]) { const e = await p.send(m, a).catch(e => e); ok(e instanceof Error, m); } });
 t('sessions attach and detach', async ({ cdp, eq, ok }) => { const p = await cdp.page(); const b = (await cdp.send('Target.attachToTarget', { targetId: p.targetId, flatten: true })).sessionId; ok(b !== p.sessionId); eq((await cdp.send('Runtime.evaluate', { expression: '1+1' }, b)).result.value, 2); await cdp.send('Target.detachFromTarget', { sessionId: b }); const e = await cdp.send('Page.enable', {}, b).catch(e => e); eq(e.code, -32001); eq((await p.send('Runtime.evaluate', { expression: '3' })).result.value, 3); });
+t('a screencast shows what is drawn on a canvas', async ({ cdp, ok }) => {
+  const p = await cdp.page(), pictures = [];
+  await p.send('Page.enable');
+  await p.send('Runtime.evaluate', { expression: `document.body.innerHTML = '<canvas id=c width=400 height=300></canvas>'; window.g = c.getContext('2d'); 1` });
+  await p.send('Page.startScreencast', { format: 'png' });
+  // A picture of one color compresses to far less than one of noise.
+  const next = async test => {
+    const end = Date.now() + 5000;
+    while (Date.now() < end) {
+      for (const e of cdp.events.splice(0)) if (e.method === 'Page.screencastFrame') { pictures.push(e.params.data.length); await p.send('Page.screencastFrameAck', { sessionId: e.params.sessionId }); }
+      if (pictures.length && test(pictures.at(-1))) return true;
+      await sleep(50);
+    }
+    return false;
+  };
+  ok(await next(n => n < 20000), 'an empty canvas');
+  await p.send('Runtime.evaluate', { expression: `{ const d = g.createImageData(400, 300); for (let i = 0; i < d.data.length; i++) d.data[i] = i % 4 === 3 ? 255 : Math.random() * 256; g.putImageData(d, 0, 0) } 1` });
+  ok(await next(n => n > 200000), 'noise drawn later: ' + pictures);
+  await p.send('Runtime.evaluate', { expression: `g.fillRect(0, 0, 400, 300); 1` });
+  ok(await next(n => n < 20000), 'and painted over: ' + pictures);
+});
 t('file chooser observation and interception are independent per session', async ({ cdp, eq }) => {
   const page = await cdp.page();
   const attach = async () => (await cdp.send('Target.attachToTarget',
@@ -77,6 +112,51 @@ t('events go only to sessions that asked', async ({ cdp, eq }) => { const p = aw
 t('discovery tells of targets', async ({ cdp, eq, ok }) => { await cdp.send('Target.setDiscoverTargets', { discover: true }); const p = await cdp.page(); ok(cdp.events.some(e => e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === p.targetId)); await cdp.send('Target.closeTarget', { targetId: p.targetId }); const d = await cdp.wait('Target.targetDestroyed'); eq(d.params.targetId, p.targetId); });
 t('auto-attach holds a page until it is let go', async ({ cdp, base, eq }) => { await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }); cdp.events.length = 0; const { targetId } = await cdp.send('Target.createTarget', { url: base + '/?held' }); const a = await cdp.waitAny(m => m.method === 'Target.attachedToTarget' && m.params.targetInfo.targetId === targetId); eq(a.params.waitingForDebugger, true); const s = a.params.sessionId; await sleep(100); await cdp.send('Runtime.runIfWaitingForDebugger', {}, s); let title; for (let i = 0; i < 100 && title !== 'Home'; i++) { await sleep(20); title = (await cdp.send('Runtime.evaluate', { expression: 'document.title' }, s).catch(() => ({ result: {} }))).result.value; } eq(title, 'Home'); });
 t('a context closes its pages', async ({ cdp, eq }) => { const { browserContextId } = await cdp.send('Target.createBrowserContext'); const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId }); await cdp.send('Target.disposeBrowserContext', { browserContextId }); eq((await cdp.send('Target.getTargets')).targetInfos.some(x => x.targetId === targetId), false); const e = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId }).catch(e => e); eq(e instanceof Error, true); });
+for (const [method, how] of [['Target.closeTarget', 'closed by the client'], ['Page.close', 'closed through its session']]) t(`a page ${how} keeps what pagehide saves and sends`, async ({ cdp, eq }) => {
+  const beacons = [];
+  const site = http.createServer((req, res) => { if (req.method === 'POST') beacons.push(req.url); res.setHeader('content-type', 'text/html'); res.end('<title>x</title>'); });
+  await new Promise(r => site.listen(0, '127.0.0.1', r));
+  try {
+    const url = `http://127.0.0.1:${site.address().port}/`;
+    const open = async () => { const p = await cdp.page(); await p.send('Page.enable'); await p.send('Page.navigate', { url }); await p.wait('Page.loadEventFired'); return p; };
+    const other = await open(), p = await open();
+    await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { localStorage.setItem('left', 'saved'); navigator.sendBeacon('/beacon'); }); 0" });
+    if (method === 'Page.close') await p.send(method); else await cdp.send(method, { targetId: p.targetId });
+    let left; for (let i = 0; i < 100 && !(left && beacons.length); i++) { await sleep(20); left = (await other.send('Runtime.evaluate', { expression: "localStorage.getItem('left')" })).result.value; }
+    eq([left, beacons], ['saved', ['/beacon']]);
+  } finally { site.closeAllConnections(); site.close(); }
+});
+t('Page.close publishes a cookie set in pagehide without a beacon', async ({ cdp, base, eq }) => {
+  const open = async () => {
+    const p = await cdp.page();
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url: base + '/' });
+    await p.wait('Page.loadEventFired');
+    return p;
+  };
+  const peer = await open(), p = await open();
+  await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { document.cookie = 'onclose=yes; Path=/'; })" });
+  await p.send('Page.close');
+  let saved = false;
+  for (let i = 0; i < 50 && !saved; i++) {
+    await sleep(20);
+    saved = (await peer.send('Runtime.evaluate', { expression: "document.cookie.includes('onclose=yes')" })).result.value;
+  }
+  eq(saved, true);
+});
+t('Page.close bounds a slow pagehide handler', async ({ cdp, base, ok }) => {
+  await cdp.send('Target.setDiscoverTargets', { discover: true });
+  const p = await cdp.page();
+  await p.send('Page.enable');
+  await p.send('Page.navigate', { url: base + '/' });
+  await p.wait('Page.loadEventFired');
+  await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { const end = Date.now() + 2000; while (Date.now() < end) {} })" });
+  const start = Date.now();
+  await p.send('Page.close');
+  const gone = () => cdp.events.some(e => e.method === 'Target.targetDestroyed' && e.params.targetId === p.targetId);
+  while (!gone() && Date.now() - start < 1500) await sleep(20);
+  ok(gone() && Date.now() - start < 1500);
+});
 t('a page stuck in a loop can be closed', async ({ cdp, eq }) => { const p = await cdp.page(); p.send('Runtime.evaluate', { expression: 'for(;;);' }).catch(() => {}); await sleep(50); eq((await cdp.send('Target.closeTarget', { targetId: p.targetId })).success, true); });
 t('evaluate with a timeout stops a loop', async ({ cdp, ok, eq }) => { const p = await cdp.page(); const r = await p.send('Runtime.evaluate', { expression: 'for(;;);', timeout: 100 }).catch(e => e); ok(r instanceof Error || r.exceptionDetails); eq((await p.send('Runtime.evaluate', { expression: '7' })).result.value, 7); });
 t('a crashed page says so', async ({ cdp, ok, eq }) => { const p = await cdp.page(); await p.send('Inspector.enable'); p.send('Page.crash').catch(() => {}); ok(await p.wait('Inspector.targetCrashed')); eq((await cdp.send('Browser.getVersion')).protocolVersion, '1.3'); });
@@ -384,6 +464,24 @@ t('Enter with a separate char event inserts one newline', async ({ cdp, eq }) =>
   eq(await evaluate('box.value'), '\n\n');
 });
 
+t('Input.dispatchKeyEvent types its text when there is no key', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  const evaluate = async expression => (await send('Runtime.evaluate', { expression })).result.value;
+  for (const html of ['<input>', '<textarea></textarea>', '<div contenteditable></div>']) {
+    await evaluate(`document.body.innerHTML = '${html}'; var box = document.body.firstChild; box.focus();
+      var events = [];
+      for (const name of ['keydown', 'keypress', 'beforeinput', 'input'])
+        box.addEventListener(name, () => events.push(name)); 0`);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', text: '外' });
+    eq(await evaluate('events.join()'), 'keydown,keypress,beforeinput,input');
+    await send('Input.dispatchKeyEvent', { type: 'char', text: 'a' });
+    eq(await evaluate('box.value ?? box.textContent'), '外a');
+    await send('Input.dispatchKeyEvent', { type: 'char', text: 'Tab' });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', text: 'End' });
+    eq(await evaluate('box.value ?? box.textContent'), '外aTabEnd');
+  }
+});
+
 t('Security.enable explicitly reports that page security state is unsupported', async ({ cdp, eq }) => {
   const page = await cdp.page();
   const error = await page.send('Security.enable').catch(error => error);
@@ -445,4 +543,86 @@ t('an isolated world can navigate a fragment without a page-world navigation obj
     ok(value.result.value !== 'timeout');
     eq((await p.send('Runtime.evaluate', { expression: 'pageNavigations' })).result.value, method === 'back' ? 1 : method === 'forward' ? 2 : 3);
   }
+});
+
+t('focus emulation updates the frame tree and ends with its session', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  const run = async expression => (await p.send('Runtime.evaluate', {expression, returnByValue:true})).result.value;
+  await run("document.body.innerHTML='<iframe></iframe>';true");
+  await run("frames[0].document.body.innerHTML='<iframe></iframe>';true");
+  await run("window.docs=[document,frames[0].document,frames[0].frames[0].document];window.log=['','',''];docs.forEach((d,i)=>d.addEventListener('visibilitychange',()=>log[i]+=d.hidden?'h':'v'));true");
+  const other = await cdp.page();
+  const state = () => run("docs.map((d,i)=>[d.hidden,log[i]])");
+  const force = enabled => p.send('Emulation.setFocusEmulationEnabled', {enabled});
+  await force(false);
+  await force(true);
+  await force(true);
+  eq(await state(), Array(3).fill([false,'hv']));
+  await force(false);
+  eq(await state(), Array(3).fill([true,'hvh']));
+  await force(true);
+  const {sessionId} = await cdp.send('Target.attachToTarget', {targetId:p.targetId,flatten:true});
+  await cdp.send('Target.detachFromTarget', {sessionId:p.sessionId});
+  eq((await cdp.send('Runtime.evaluate', {expression:'docs.map((d,i)=>[d.hidden,log[i]])',returnByValue:true}, sessionId)).result.value, Array(3).fill([true,'hvhvh']));
+  await cdp.send('Target.closeTarget', {targetId:other.targetId});
+});
+
+t('opener and popup have separate focus emulation', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  await p.send('Runtime.evaluate', {expression:"window.pop=open('about:blank','sample');true",userGesture:true});
+  const popup = (await cdp.send('Target.getTargets')).targetInfos.find(t=>t.openerId===p.targetId);
+  const {sessionId} = await cdp.send('Target.attachToTarget', {targetId:popup.targetId,flatten:true});
+  const other = await cdp.page();
+  await cdp.send('Target.activateTarget', {targetId:other.targetId});
+  const state = async () => (await p.send('Runtime.evaluate', {expression:'[document.hidden,pop.document.hidden]',returnByValue:true})).result.value;
+  await cdp.send('Emulation.setFocusEmulationEnabled', {enabled:true}, sessionId);
+  eq(await state(), [true,false]);
+  await p.send('Emulation.setFocusEmulationEnabled', {enabled:true});
+  await cdp.send('Emulation.setFocusEmulationEnabled', {enabled:false}, sessionId);
+  eq(await state(), [false,true]);
+});
+
+t('two sessions hold visibility independently but the last command sets focus', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  const other = await cdp.page();
+  const attach = async () => (await cdp.send('Target.attachToTarget', {targetId:p.targetId, flatten:true})).sessionId;
+  const a = p.sessionId, b = await attach();
+  const set = (id, enabled) => cdp.send('Emulation.setFocusEmulationEnabled', {enabled}, id);
+  const detach = sessionId => cdp.send('Target.detachFromTarget', {sessionId});
+  const read = async expression => (await p.send('Runtime.evaluate', {expression, returnByValue:true})).result.value;
+  await read("window.changes=[];document.addEventListener('visibilitychange',()=>changes.push(document.visibilityState));true");
+  const check = async (hidden, focus, events = []) =>
+    eq(await read('[document.hidden,document.hasFocus(),changes.splice(0)]'), [hidden, focus, events]);
+  await set(a, true); await set(b, true); await check(false, true, ['visible']);
+  await set(a, false); await check(false, false);
+  await set(b, true); await check(false, true);
+  await set(a, true); await set(b, false); await check(false, false);
+  await set(a, true); await check(false, true);
+  await set(b, true); await detach(b); await check(false, false);
+  await set(a, true); await detach(await attach()); await check(false, true);
+  await set(a, false); await check(true, false, ['hidden']);
+  await cdp.send('Target.closeTarget', {targetId:other.targetId});
+});
+
+t('a worker session cannot clear the focus of its page', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  const read = async expression => (await p.send('Runtime.evaluate', {expression, returnByValue:true})).result.value;
+  await p.send('Target.setAutoAttach', {autoAttach:true, waitForDebuggerOnStart:false, flatten:true});
+  await read("window.worker=new Worker(URL.createObjectURL(new Blob(['onmessage=e=>postMessage(1)'],{type:'text/javascript'})));true");
+  const {sessionId, targetInfo} = (await p.wait('Target.attachedToTarget')).params;
+  eq(targetInfo.type, 'worker');
+  const other = await cdp.page();
+  const state = () => read('[document.hidden,document.hasFocus()]');
+  eq(await state(), [true,false]);
+  await p.send('Emulation.setFocusEmulationEnabled', {enabled:true});
+  eq(await state(), [false,true]);
+  for (const enabled of [false,true]) {
+    await cdp.send('Emulation.setFocusEmulationEnabled', {enabled}, sessionId);
+    eq(await state(), [false,true]);
+  }
+  await p.send('Target.detachFromTarget', {sessionId});
+  eq(await state(), [false,true]);
+  await p.send('Emulation.setFocusEmulationEnabled', {enabled:false});
+  eq(await state(), [true,false]);
+  await cdp.send('Target.closeTarget', {targetId:other.targetId});
 });

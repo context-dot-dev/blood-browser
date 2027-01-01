@@ -1,0 +1,657 @@
+/// What hit testing keeps between two queries: for every box how it takes part in painting, how far
+/// what is painted in it reaches, and the layers of each stacking context in order. With that the walk
+/// in geom_hit.blood leaves out whatever can't contain the point.
+///
+/// A reach is never too small, only sometimes too large: the walk still makes every exact test on what is
+/// left. Reaches are relative to the box, so scrolling keeps them; only the places of boxes (`at`) and of
+/// layers on the page (`far`) are found again then, when something asks. Scrolling the viewport changes
+/// neither, unless boxes are pinned to it.
+namespace web
+
+/// Takes part in the order of layers; orders the layers in it.
+priv const H_LAYER: u32 = 1
+priv const H_CONTEXT: u32 = 2
+priv const H_FLOAT: u32 = 4
+/// A flex or grid item.
+priv const H_ITEM: u32 = 8
+/// Clips what is in it, on one axis at least; on both.
+priv const H_CLIPS: u32 = 16
+priv const H_CUTS: u32 = 32
+/// It or a box it is placed in has a transform.
+priv const H_TURNED: u32 = 64
+/// It has a transform of its own.
+priv const H_TURNS: u32 = 128
+/// What these say of a box comes from its style and its parent: another style can change them.
+priv const H_STYLED: u32 = 191
+/// Its children are items.
+priv const H_HOLDS: u32 = 256
+/// It starts a run of siblings (`run`), or has runs of lines (`line_run`).
+priv const H_RUN: u32 = 512
+priv const H_LINES: u32 = 1024
+/// It's in no tree: what a layout that made parts again left behind.
+priv const H_GONE: u32 = 2048
+
+/// Runs of this many neighbours have a reach together, and so do this many such runs, and again.
+priv const RUN: u64 = 16
+
+priv struct HitIndex {
+    ready: bool = false
+    /// The layout, the styles and the top layer it's of.
+    solves: u64 = 0
+    edits: u64 = 0
+    epoch: u64 = 0
+    pass: u64 = 0
+    top: u64 = 0
+    root: base.NodeId = base.NO_NODE
+    /// `Tree.shifts` that `at` and `far` are of, and how often they were found again.
+    shifts: u64 = 0
+    turn: u32 = 0
+    far_turn: u32 = 0
+    /// For tests: how often everything was made again, and how many boxes the queries looked at.
+    made: u64 = 0
+    looked: u64 = 0
+
+    /// Not about hits: a node and the bits of its height, one after the other, as `View.row_reads` is of. The compiler
+    /// gives up on a program with more types than 4,096 in its state, and there a list counts once for each struct with one.
+    heights: Vec<u32> = []
+
+    // By box. `run`, `seat` and `line_run` have something only where `what` says so.
+    what: Vec<u32> = []
+    style: Vec<u32> = []
+    /// Left, top, right and bottom of what it paints without its layers, from its border box. Nothing: right is before left.
+    reach: Vec<u32> = []
+    /// Top left of its border box from the page's corner, scrolled, without transforms, if `at_turn` is `turn`.
+    at: Vec<u32> = []
+    at_turn: Vec<u32> = []
+    /// The longest run of siblings that starts with it.
+    run: Vec<u32> = []
+    /// Of a stacking context: its place in `kid_from` and the others.
+    seat: Vec<u32> = []
+    /// Of a block with many lines: where the reaches of their runs are in `line_reach`.
+    line_run: Vec<u32> = []
+    /// Which inline layer paints it, by place in `part_from`. Empty without such layers.
+    within: Vec<u32> = []
+
+    // Runs of siblings: the box behind, the shorter run that starts at the same box, and the reach from the
+    // scrolled content of the parent.
+    run_after: Vec<u32> = []
+    run_less: Vec<u32> = []
+    run_reach: Vec<u32> = []
+    line_reach: Vec<u32> = []
+
+    // Stacking contexts: their layers are `kids[kid_from..kid_to]`, the lowest first, those below the content until `kid_mid`.
+    kid_from: Vec<u32> = []
+    kid_mid: Vec<u32> = []
+    kid_to: Vec<u32> = []
+    kids: Vec<u32> = []
+    /// The level of each of `kids`.
+    level: Vec<u32> = []
+    /// What each of `kids` paints with all layers in it, from the page's corner, and the same of their runs.
+    far: Vec<u32> = []
+    far_run: Vec<u32> = []
+    far_runs: Vec<u32> = []
+    far_rows: Vec<u32> = []
+
+    // Inline layers: the block and the fragment of each part, `part_from[i]..part_from[i + 1]`.
+    part_from: Vec<u32> = []
+    part_block: Vec<u32> = []
+    part_frag: Vec<u32> = []
+}
+
+// -- Reaches: four numbers in a row, kept as their bits ------------------------------------------------------------
+
+priv const FAR_BITS: u32 = 0x7F80_0000
+priv const NEAR_BITS: u32 = 0xFF80_0000
+@inline
+priv fn num_at(v: Vec<u32>, i: u64) -> f32 { std.f32.from_bits(v[i]) }
+@inline
+priv fn put_num(mut v: Vec<u32>, i: u64, x: f32) { v[i] = std.f32.to_bits(x) }
+@inline
+priv fn push_nothing(mut v: Vec<u32>) { v.push(FAR_BITS); v.push(FAR_BITS); v.push(NEAR_BITS); v.push(NEAR_BITS) }
+priv fn fill_nothing(mut v: Vec<u32>, n: u64) {
+    v.clear()
+    v.reserve(n * 4)
+    for _i in 0..n { push_nothing(mut v) }
+}
+/// Whether the reach at `i` surely doesn't have the point. Not when it isn't a number.
+@inline
+priv fn away(v: Vec<u32>, i: u64, x: f32, y: f32) -> bool {
+    let k = i * 4
+    x < num_at(v, k) || y < num_at(v, k + 1) || x > num_at(v, k + 2) || y > num_at(v, k + 3)
+}
+@inline
+priv fn nothing(v: Vec<u32>, i: u64) -> bool { num_at(v, i * 4) > num_at(v, i * 4 + 2) || num_at(v, i * 4 + 1) > num_at(v, i * 4 + 3) }
+/// What isn't a number makes it everything: nothing can be said then.
+@inline
+priv fn reach_to(mut v: Vec<u32>, i: u64, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let k = i * 4
+    if !((x1 - x0).is_finite() && (y1 - y0).is_finite()) { reach_all(mut v, i); return }
+    if x0 < num_at(v, k) { put_num(mut v, k, x0) }
+    if y0 < num_at(v, k + 1) { put_num(mut v, k + 1, y0) }
+    if x1 > num_at(v, k + 2) { put_num(mut v, k + 2, x1) }
+    if y1 > num_at(v, k + 3) { put_num(mut v, k + 3, y1) }
+}
+priv fn reach_all(mut v: Vec<u32>, i: u64) {
+    v[i * 4] = NEAR_BITS
+    v[i * 4 + 1] = NEAR_BITS
+    v[i * 4 + 2] = FAR_BITS
+    v[i * 4 + 3] = FAR_BITS
+}
+/// Add the reach at `j` of `from`.
+@inline
+priv fn reach_join(mut v: Vec<u32>, i: u64, from: Vec<u32>, j: u64) {
+    let k = i * 4
+    let m = j * 4
+    if num_at(from, m) < num_at(v, k) { v[k] = from[m] }
+    if num_at(from, m + 1) < num_at(v, k + 1) { v[k + 1] = from[m + 1] }
+    if num_at(from, m + 2) > num_at(v, k + 2) { v[k + 2] = from[m + 2] }
+    if num_at(from, m + 3) > num_at(v, k + 3) { v[k + 3] = from[m + 3] }
+}
+/// The same within one list.
+@inline
+priv fn reach_up(mut v: Vec<u32>, i: u64, j: u64) {
+    let k = i * 4
+    let m = j * 4
+    if num_at(v, m) < num_at(v, k) { v[k] = v[m] }
+    if num_at(v, m + 1) < num_at(v, k + 1) { v[k + 1] = v[m + 1] }
+    if num_at(v, m + 2) > num_at(v, k + 2) { v[k + 2] = v[m + 2] }
+    if num_at(v, m + 3) > num_at(v, k + 3) { v[k + 3] = v[m + 3] }
+}
+/// Move the reach at `i` by an offset and make it wider by `more` on each side.
+@inline
+priv fn reach_move(mut v: Vec<u32>, i: u64, dx: f32, dy: f32, more: f32) {
+    let k = i * 4
+    put_num(mut v, k, num_at(v, k) + (dx - more))
+    put_num(mut v, k + 1, num_at(v, k + 1) + (dy - more))
+    put_num(mut v, k + 2, num_at(v, k + 2) + (dx + more))
+    put_num(mut v, k + 3, num_at(v, k + 3) + (dy + more))
+}
+
+// -- How a box takes part -----------------------------------------------------------------------------------------
+
+/// A style that by itself makes no layer, no float, no clip and no transform: nearly all of them.
+priv fn plain_style(p: css.ComputedStyle) -> bool {
+    p.position is .Static && p.float is .None && p.overflow_x is .Visible && p.overflow_y is .Visible && p.contain == 0
+        && p.z_index is .None && p.opacity >= 1.0 && p.transform.is_empty() && p.filters.is_empty() && p.backdrop_filters.is_empty()
+        && !p.isolate && !p.will_change_stacking && p.blend == 0 && p.clip_path.is_empty() && p.mask_layers.is_empty()
+}
+/// The `H_*` bits of a box, but for `H_TURNED`, which comes from others.
+priv fn part_of(h: Host, b: u32, root: base.NodeId, plain: bool) -> u32 {
+    let item = is_item(h, b)
+    let bits: u32 = if item { H_ITEM } else { 0 }
+    let node = h.view.tree.boxes[b].node
+    if plain && b != 0 && node != root && h.doc.top_layer.is_empty() { return bits }
+    let context = is_context(h, b, root)
+    if context { bits |= H_CONTEXT }
+    if is_layer(h, b, context) { bits |= H_LAYER }
+    if floats(h, b) { bits |= H_FLOAT }
+    if b != 0 && clips(h, b) {
+        bits |= H_CLIPS
+        let p: view css.ComputedStyle = h.view.styles.pool[box_style(h, b)]
+        if p.contain & 4 != 0 || !(p.overflow_x is .Visible) && !(p.overflow_y is .Visible) { bits |= H_CUTS }
+    }
+    if own_transform(h, b) is .Some(_) { bits |= H_TURNS }
+    bits
+}
+/// What the top layer has, in one number.
+priv fn top_stamp(d: dom.Document) -> u64 {
+    if d.top_layer.is_empty() { return 0 }
+    let sum: u64 = d.top_layer.len()
+    for id in d.top_layer.keys_view() {
+        let flags = if id < d.nodes.len() { d.nodes[id].flags & dom.F_TOP } else { 0 }
+        for x in [id.to_u64(), d.top_layer.lookup(id) ?? 0, flags.to_u64()] { sum = (sum ^ x).wrapping_mul(0x100000001b3) }
+    }
+    sum
+}
+
+// -- Keeping it right -----------------------------------------------------------------------------------------------
+
+/// Take the index of the current document out of the view, made right for the layout there is.
+/// Whoever takes it puts it back.
+priv fn take_hits(mut h: Host) -> HitIndex {
+    let ix = std.mem.replace(mut h.view.hits, HitIndex {})
+    let root = root_element(h.doc)
+    let top = top_stamp(h.doc)
+    let good = ix.ready && ix.solves == h.view.solves && ix.edits == h.view.tree.edits && ix.epoch == h.view.styles.epoch && ix.top == top && ix.root == root
+        && ix.what.len() == h.view.tree.boxes.len()
+    if good && ix.pass != h.view.style_pass { good = ix.same_parts(h) }
+    if good && ix.shifts != h.view.tree.shifts { ix.turn += 1 }
+    if !good {
+        ix.top = top
+        ix.root = root
+        ix.make(h)
+    }
+    ix.pass = h.view.style_pass
+    ix.shifts = h.view.tree.shifts
+    move ix
+}
+
+/// The offset of a scrolling box was changed.
+priv fn box_scrolled(mut h: Host, b: u32) {
+    h.view.tree.shifts += 1
+    // What is in a box that doesn't clip reaches out of it, and now somewhere else.
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    if x.first == NO_BOX && x.lines_from == x.lines_to { return }
+    let whole = x.style < h.view.styles.pool.len() && clips(h, b) && {
+        let p: view css.ComputedStyle = h.view.styles.pool[x.style]
+        p.contain & 4 != 0 || !(p.overflow_x is .Visible) && !(p.overflow_y is .Visible)
+    }
+    if !whole { h.view.solves += 1 }
+}
+
+/// Styles were made since, but no box went or moved. Whether the boxes that have another one take part as before.
+priv fn HitIndex.same_parts(mut ix: HitIndex, h: Host) -> bool {
+    let again = false
+    for b in 0..ix.style.len() {
+        let s = h.view.tree.boxes[b].style
+        if s == ix.style[b] || ix.what[b] & H_GONE != 0 { continue }
+        // What the root has says what the body clips.
+        if h.view.tree.boxes[b].node == ix.root { return false }
+        let i = b.to_u32()
+        let bits = part_of(h, i, ix.root, s < h.view.styles.pool.len() && plain_style(h.view.styles.pool[s]))
+        if bits != ix.what[b] & H_STYLED { return false }
+        if bits & H_LAYER != 0 && level_of(h, i, s) != level_of(h, i, ix.style[b]) { return false }
+        // The transform can be another one.
+        if bits & H_TURNS != 0 { again = true }
+        ix.style[b] = s
+    }
+    if again { ix.turn += 1 }
+    true
+}
+
+/// Everything from the boxes there are.
+priv fn HitIndex.make(mut ix: HitIndex, h: Host) {
+    let boxes: view Vec<layout.LBox> = h.view.tree.boxes
+    let n = boxes.len()
+    ix.ready = true
+    ix.made += 1
+    ix.solves = h.view.solves
+    ix.edits = h.view.tree.edits
+    ix.epoch = h.view.styles.epoch
+    ix.turn += 1
+    fit(mut ix.what, n)
+    fit(mut ix.style, n)
+    fit(mut ix.at, n * 2)
+    fit(mut ix.at_turn, n)
+    fit(mut ix.reach, n * 4)
+    fit(mut ix.run, n)
+    fit(mut ix.seat, n)
+    fit(mut ix.line_run, n)
+    ix.within.clear()
+    ix.run_after.clear()
+    ix.run_less.clear()
+    ix.run_reach.clear()
+    ix.line_reach.clear()
+    ix.kid_from.clear()
+    ix.kid_mid.clear()
+    ix.kid_to.clear()
+    ix.kids.clear()
+    ix.level.clear()
+    ix.part_from.clear()
+    ix.part_block.clear()
+    ix.part_frag.clear()
+    if n == 0 { return }
+    let plan = HitPlan {}
+    plan.order.reserve(n)
+    plan.owner = Vec.filled(n, 0)
+    plan.children = Vec.filled(n, 0)
+    ix.make_boxes(h, mut plan)
+    if plan.order.len() != n { for b in 0..n { if ix.at_turn[b] != ix.turn { ix.what[b] = H_GONE } } }
+    // Numbers that large have only so many digits: what a sum can lose is added.
+    let more = 0.25 + plan.large * 0.000004
+    if plan.inlines { ix.make_parts(h, plan) }
+    ix.make_reaches(h, plan)
+    ix.make_runs(h, plan, more)
+    // From here on from the box itself.
+    for b in plan.order {
+        let k = b.to_u64()
+        reach_move(mut ix.reach, k, 0.0 - num_at(ix.at, k * 2), 0.0 - num_at(ix.at, k * 2 + 1), more)
+    }
+    ix.make_kids(h, plan)
+}
+/// What one making of the index needs besides.
+priv struct HitPlan {
+    /// Parents before children, whatever the order of the arena.
+    order: Vec<u32> = []
+    /// The seat of the context each box is ordered in.
+    owner: Vec<u32> = []
+    children: Vec<u32> = []
+    /// Boxes with lines, with many children, and the layers.
+    lined: Vec<u32> = []
+    many: Vec<u32> = []
+    layers: Vec<u32> = []
+    /// Whether there are inline layers.
+    inlines: bool = false
+    /// The largest number in a place.
+    large: f32 = 0.0
+}
+/// As long as `n`, whatever is in it.
+priv fn fit(mut v: Vec<u32>, n: u64) {
+    if v.len() > n { v.truncate(n); return }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(0) }
+}
+
+/// How each box takes part, where it is and what it paints by itself.
+priv fn HitIndex.make_boxes(mut ix: HitIndex, h: Host, mut plan: HitPlan) {
+    let t: view layout.Tree = h.view.tree
+    // 0: not looked at, 1: plain, 2: not.
+    let plain: Vec<u32> = Vec.filled(h.view.styles.pool.len(), 0)
+    let calm = h.doc.top_layer.is_empty()
+    let shifted = t.boxes[0].scroll_x != 0.0 || t.boxes[0].scroll_y != 0.0
+    let chain: Vec<u32> = []
+    let b: u32 = 0
+    loop {
+        let x: view layout.LBox = t.boxes[b]
+        let k = b.to_u64()
+        let up = x.parent
+        plan.order.push(b)
+        if b != 0 && up != NO_BOX {
+            plan.children[up] += 1
+            if plan.children[up].to_u64() == RUN + 1 { plan.many.push(up) }
+        }
+        let s = x.style
+        let is_plain = false
+        if s < plain.len() {
+            if plain[s] == 0 { plain[s] = if plain_style(h.view.styles.pool[s]) { 1 } else { 2 } }
+            is_plain = plain[s] == 1
+        }
+        let bits: u32 = 0
+        if is_plain && calm && b != 0 && x.node != ix.root { if up != NO_BOX && ix.what[up] & H_HOLDS != 0 { bits = H_ITEM } }
+        else { bits = part_of(h, b, ix.root, is_plain) }
+        let o = x.origin
+        if bits & H_TURNS != 0 || shifted || (if o == NO_BOX { b != 0 } else { ix.at_turn[o] != ix.turn || ix.what[o] & H_TURNED != 0 }) { bits |= H_TURNED }
+        if x.kind is .Flex | .Grid { bits |= H_HOLDS }
+        ix.what[b] = bits
+        ix.style[b] = s
+        if b == 0 { ix.seat[b] = 0; ix.kid_to.push(0) } else {
+            plan.owner[b] = if up == 0 || ix.what[up] & (H_LAYER | H_CONTEXT) == H_LAYER | H_CONTEXT { ix.seat[up] } else { plan.owner[up] }
+            if bits & H_LAYER != 0 {
+                if bits & H_CONTEXT != 0 { ix.seat[b] = ix.kid_to.len().to_u32(); ix.kid_to.push(0) }
+                if x.kind is .Inline { plan.inlines = true }
+                if !(x.pseudo is .Backdrop) && !in_top_layer(h, b) { plan.layers.push(b) }
+            }
+        }
+        if x.lines_to > x.lines_from { plan.lined.push(b) }
+
+        let p = index_spot(mut ix, h, b, mut chain)
+        let size = std.f32.max(p.x.abs() + x.w.abs(), p.y.abs() + x.h.abs())
+        if size > plan.large && size.is_finite() { plan.large = size }
+        if (x.scroll_w > plan.large || x.scroll_h > plan.large) && x.scroll_w.is_finite() && x.scroll_h.is_finite() { plan.large = std.f32.max(x.scroll_w, x.scroll_h) }
+        ix.reach[k * 4] = FAR_BITS
+        ix.reach[k * 4 + 1] = FAR_BITS
+        ix.reach[k * 4 + 2] = NEAR_BITS
+        ix.reach[k * 4 + 3] = NEAR_BITS
+        if bits & H_CUTS != 0 || !(x.kind is .Inline | .Text | .Break | .WordBreak) && x.node.is_some() { reach_to(mut ix.reach, k, p.x, p.y, p.x + x.w, p.y + x.h) }
+
+        if x.first != NO_BOX { b = x.first; continue }
+        while b != 0 && b != NO_BOX && t.boxes[b].next == NO_BOX { b = t.boxes[b].parent }
+        if b == 0 || b == NO_BOX { break }
+        b = t.boxes[b].next
+    }
+}
+
+/// Sort what is in lines by the inline layer that paints it, like the scene of a picture.
+priv fn HitIndex.make_parts(mut ix: HitIndex, h: Host, plan: HitPlan) {
+    let t: view layout.Tree = h.view.tree
+    ix.within = Vec.filled(t.boxes.len(), NO_BOX)
+    let count: Vec<u32> = []
+    for b in plan.order {
+        let up = t.boxes[b].parent
+        if t.boxes[b].kind is .Inline && ix.what[b] & H_LAYER != 0 { ix.within[b] = count.len().to_u32(); count.push(0) }
+        else if up != NO_BOX && t.boxes[up].kind is .Inline { ix.within[b] = ix.within[up] }
+    }
+    for b in plan.lined {
+        for i in t.boxes[b].lines_from..t.boxes[b].lines_to {
+            for k in t.lines[i].from..t.lines[i].to {
+                let layer = ix.within[t.frags[k].box]
+                if layer != NO_BOX { count[layer] += 1 }
+            }
+        }
+    }
+    let sum: u32 = 0
+    for c in count { ix.part_from.push(sum); sum += c }
+    ix.part_from.push(sum)
+    fit(mut ix.part_block, sum.to_u64())
+    fit(mut ix.part_frag, sum.to_u64())
+    let next = ix.part_from.clone()
+    for b in plan.lined {
+        for i in t.boxes[b].lines_from..t.boxes[b].lines_to {
+            for k in t.lines[i].from..t.lines[i].to {
+                let layer = ix.within[t.frags[k].box]
+                if layer == NO_BOX { continue }
+                ix.part_block[next[layer]] = b
+                ix.part_frag[next[layer]] = k
+                next[layer] += 1
+            }
+        }
+    }
+}
+
+/// Add what is in lines and in children, all from the page's corner.
+priv fn HitIndex.make_reaches(mut ix: HitIndex, h: Host, plan: HitPlan) {
+    let t: view layout.Tree = h.view.tree
+    for b in plan.lined {
+        let x: view layout.LBox = t.boxes[b]
+        let px = num_at(ix.at, b.to_u64() * 2) - x.scroll_x
+        let py = num_at(ix.at, b.to_u64() * 2 + 1) - x.scroll_y
+        for i in x.lines_from..x.lines_to {
+            for k in t.lines[i].from..t.lines[i].to {
+                let f: view layout.Frag = t.frags[k]
+                // Others have a box that says it.
+                if !(t.boxes[f.box].kind is .Inline | .Text | .Break | .WordBreak) { continue }
+                let to = b
+                if !ix.within.is_empty() && ix.within[f.box] != NO_BOX {
+                    to = f.box
+                    while ix.what[to] & H_LAYER == 0 || !(t.boxes[to].kind is .Inline) { to = t.boxes[to].parent }
+                }
+                // A box that clips shows nothing out of it.
+                if ix.what[to] & H_CUTS == 0 { reach_to(mut ix.reach, to.to_u64(), px + f.x, py + f.y, px + f.x + f.w, py + f.y + f.h) }
+            }
+        }
+    }
+    // A line keeps its place while the part of it that sticks is moved.
+    for pin in t.pins { if t.boxes[pin.box].kind is .Inline { reach_all(mut ix.reach, pin.box.to_u64()) } }
+    let i = plan.order.len()
+    while i > 1 {
+        i -= 1
+        let b = plan.order[i]
+        if ix.what[b] & H_LAYER != 0 { continue }
+        let up = t.boxes[b].parent
+        if up != NO_BOX && ix.what[up] & H_CUTS == 0 { reach_up(mut ix.reach, up.to_u64(), b.to_u64()) }
+    }
+}
+
+/// The reaches of runs of siblings and lines, where there are many.
+priv fn HitIndex.make_runs(mut ix: HitIndex, h: Host, plan: HitPlan, more: f32) {
+    let t: view layout.Tree = h.view.tree
+    for b in plan.many {
+        let x: view layout.LBox = t.boxes[b]
+        let px = num_at(ix.at, b.to_u64() * 2) - x.scroll_x
+        let py = num_at(ix.at, b.to_u64() * 2 + 1) - x.scroll_y
+        // Scrolling has to move all of them by the same.
+        let steady = true
+        if ix.what[b] & H_CLIPS != 0 {
+            let c = x.first
+            while c != NO_BOX { if t.boxes[c].origin != b { steady = false }; c = t.boxes[c].next }
+        }
+        if !steady { continue }
+        let many = plan.children[b].to_u64()
+        // The open run of each size.
+        let open: [u32; 3] = [NO_BOX; 3]
+        let size: [u64; 3] = [RUN, RUN * RUN, RUN * RUN * RUN]
+        let j: u64 = 0
+        let c = x.first
+        while c != NO_BOX {
+            if j % RUN == 0 {
+                let less = NO_BOX
+                for s in 0..3 {
+                    if j % size[s] != 0 { break }
+                    // What the shorter runs reach, the one around them does.
+                    if open[s] != NO_BOX {
+                        ix.run_after[open[s]] = c
+                        if s < 2 && open[s + 1] != NO_BOX { reach_up(mut ix.run_reach, open[s + 1].to_u64(), open[s].to_u64()) }
+                    }
+                }
+                for s in 0..3 {
+                    if j % size[s] != 0 || s > 0 && many <= size[s - 1] { break }
+                    open[s] = ix.run_after.len().to_u32()
+                    ix.run_after.push(NO_BOX)
+                    ix.run_less.push(less)
+                    push_nothing(mut ix.run_reach)
+                    less = open[s]
+                }
+                ix.run[c] = less
+                ix.what[c] |= H_RUN
+            }
+            if ix.what[c] & H_LAYER == 0 { reach_join(mut ix.run_reach, open[0].to_u64(), ix.reach, c.to_u64()) }
+            j += 1
+            c = t.boxes[c].next
+        }
+        for s in 0..2 { if open[s + 1] != NO_BOX { reach_up(mut ix.run_reach, open[s + 1].to_u64(), open[s].to_u64()) } }
+        c = x.first
+        while c != NO_BOX {
+            if ix.what[c] & H_RUN != 0 {
+                let g = ix.run[c]
+                while g != NO_BOX { reach_move(mut ix.run_reach, g.to_u64(), 0.0 - px, 0.0 - py, more); g = ix.run_less[g] }
+            }
+            c = t.boxes[c].next
+        }
+    }
+    for b in plan.lined {
+        let x: view layout.LBox = t.boxes[b]
+        let lines = (x.lines_to - x.lines_from).to_u64()
+        if lines <= RUN { continue }
+        let px = num_at(ix.at, b.to_u64() * 2) - x.scroll_x
+        let py = num_at(ix.at, b.to_u64() * 2 + 1) - x.scroll_y
+        let from = ix.line_reach.len() / 4
+        ix.line_run[b] = from.to_u32()
+        ix.what[b] |= H_LINES
+        let small = (lines + RUN - 1) / RUN
+        let large = (small + RUN - 1) / RUN
+        for _i in 0..small + large { push_nothing(mut ix.line_reach) }
+        for i in 0..lines {
+            let line = t.lines[x.lines_from.to_u64() + i]
+            let g = from + i / RUN
+            for k in line.from..line.to {
+                let f: view layout.Frag = t.frags[k]
+                if t.boxes[f.box].kind is .Inline | .Text | .Break | .WordBreak { reach_to(mut ix.line_reach, g, px + f.x, py + f.y, px + f.x + f.w, py + f.y + f.h) }
+                else if ix.what[f.box] & H_LAYER == 0 { reach_join(mut ix.line_reach, g, ix.reach, f.box.to_u64()) }
+            }
+        }
+        for i in 0..small { reach_up(mut ix.line_reach, from + small + i / RUN, from + i) }
+        for i in 0..small + large { reach_move(mut ix.line_reach, from + i, 0.0 - px, 0.0 - py, more) }
+    }
+}
+
+/// The layers of each stacking context: by level, and in tree order where that is the same.
+priv fn HitIndex.make_kids(mut ix: HitIndex, h: Host, plan: HitPlan) {
+    let t: view layout.Tree = h.view.tree
+    for b in plan.layers { ix.kid_to[plan.owner[b]] += 1 }
+    let sum: u32 = 0
+    for c in mut ix.kid_to { let k = c; ix.kid_from.push(sum); ix.kid_mid.push(sum); c = sum; sum += k }
+    fit(mut ix.kids, sum.to_u64())
+    fit(mut ix.level, sum.to_u64())
+    for b in plan.layers {
+        let s = plan.owner[b]
+        let i = ix.kid_to[s]
+        ix.kid_to[s] += 1
+        ix.kids[i] = b
+        ix.level[i] = level_key(level_of(h, b, t.boxes[b].style))
+    }
+    for s in 0..ix.kid_to.len() {
+        let from = ix.kid_from[s]
+        let to = ix.kid_to[s]
+        let sorted = true
+        for i in from + 1..std.num.max(to, from + 1) { if ix.level[i - 1] > ix.level[i] { sorted = false; break } }
+        if !sorted {
+            let keys: Vec<u64> = Vec.with_capacity((to - from).to_u64())
+            let was: Vec<u32> = Vec.with_capacity((to - from).to_u64())
+            for i in from..to { keys.push(ix.level[i].to_u64() << 32 | (i - from).to_u64()); was.push(ix.kids[i]) }
+            keys.sort_u64()
+            for i in from..to {
+                let k = keys[i - from]
+                ix.level[i] = (k >> 32).to_u32()
+                ix.kids[i] = was[k & 0xFFFF_FFFF]
+            }
+        }
+        let mid = from
+        while mid < to && ix.level[mid] < level_key(0) { mid += 1 }
+        ix.kid_mid[s] = mid
+    }
+}
+/// A level as a number that is larger for a higher one.
+priv fn level_key(level: i32) -> u32 { (level.to_i64() + 0x8000_0000).to_u32() }
+/// Where the layers of a stacking context are in `kid_from` and the others, `NO_BOX` for any other box.
+@inline
+priv fn seat_of(ix: HitIndex, b: u32) -> u32 { if b == 0 || ix.what[b] & (H_LAYER | H_CONTEXT) == H_LAYER | H_CONTEXT { ix.seat[b] } else { NO_BOX } }
+
+// -- Places ----------------------------------------------------------------------------------------------------------
+
+/// Top left of the border box of `b` from the page's corner, scrolled, without transforms. `chain` is scratch space.
+@inline
+priv fn index_spot(mut ix: HitIndex, h: Host, b: u32, mut chain: Vec<u32>) -> base.Point {
+    if ix.at_turn[b] != ix.turn { ix.find_spot(h, b, mut chain) }
+    base.Point { x: num_at(ix.at, b.to_u64() * 2), y: num_at(ix.at, b.to_u64() * 2 + 1) }
+}
+@inline(never)
+priv fn HitIndex.find_spot(mut ix: HitIndex, h: Host, b: u32, mut chain: Vec<u32>) {
+    chain.clear()
+    let at = b
+    while at != NO_BOX && ix.at_turn[at] != ix.turn { ix.at_turn[at] = ix.turn; chain.push(at); at = h.view.tree.boxes[at].origin }
+    while (try chain.pop()).ok() is .Some(c) {
+        let o = h.view.tree.boxes[c].origin
+        let p = base.Point { x: h.view.tree.boxes[c].x, y: h.view.tree.boxes[c].y }
+        if o != NO_BOX {
+            p.x += num_at(ix.at, o.to_u64() * 2) - h.view.tree.boxes[o].scroll_x
+            p.y += num_at(ix.at, o.to_u64() * 2 + 1) - h.view.tree.boxes[o].scroll_y
+        }
+        put_num(mut ix.at, c.to_u64() * 2, p.x)
+        put_num(mut ix.at, c.to_u64() * 2 + 1, p.y)
+    }
+}
+
+/// Where on the page each layer paints, with the layers in it.
+priv fn index_far(mut ix: HitIndex, h: Host) {
+    if ix.far_turn == ix.turn { return }
+    ix.far_turn = ix.turn
+    let n = ix.kids.len()
+    fill_nothing(mut ix.far, n)
+    fill_nothing(mut ix.far_run, n / RUN + 1)
+    fill_nothing(mut ix.far_runs, n / (RUN * RUN) + 1)
+    fill_nothing(mut ix.far_rows, n / (RUN * RUN * RUN) + 1)
+    let chain: Vec<u32> = []
+    // Contexts in others come after them.
+    let s = ix.kid_to.len()
+    while s > 0 {
+        s -= 1
+        for i in ix.kid_from[s].to_u64()..ix.kid_to[s].to_u64() {
+            let b = ix.kids[i]
+            if !nothing(ix.reach, b.to_u64()) { ix.find_layer(h, b, i, mut chain) }
+            let own = seat_of(ix, b)
+            if own != NO_BOX { for j in ix.kid_from[own].to_u64()..ix.kid_to[own].to_u64() { reach_up(mut ix.far, i, j) } }
+        }
+    }
+    for i in 0..n {
+        reach_join(mut ix.far_run, i / RUN, ix.far, i)
+    }
+    for i in 0..ix.far_run.len() / 4 { reach_join(mut ix.far_runs, i / RUN, ix.far_run, i) }
+    for i in 0..ix.far_runs.len() / 4 { reach_join(mut ix.far_rows, i / RUN, ix.far_runs, i) }
+}
+priv fn HitIndex.find_layer(mut ix: HitIndex, h: Host, b: u32, i: u64, mut chain: Vec<u32>) {
+    let k = b.to_u64() * 4
+    let r = base.Rect { x: num_at(ix.reach, k), y: num_at(ix.reach, k + 1), w: num_at(ix.reach, k + 2) - num_at(ix.reach, k), h: num_at(ix.reach, k + 3) - num_at(ix.reach, k + 1) }
+    if !(r.w.is_finite() && r.h.is_finite()) { reach_all(mut ix.far, i); return }
+    let at = base.Point { x: 0.0, y: 0.0 }
+    if ix.what[b] & H_TURNED == 0 {
+        at = index_spot(mut ix, h, b, mut chain)
+        r = r.offset(at.x, at.y)
+    } else {
+        let m = box_matrix(h, b, NO_BOX)
+        at = base.Point { x: m.e, y: m.f }
+        r = map_bounds(m, r).offset(h.view.scroll.x, h.view.scroll.y)
+    }
+    let size = std.f32.max(std.f32.max(at.x.abs(), at.y.abs()), std.f32.max(r.x.abs() + r.w, r.y.abs() + r.h))
+    let more = 0.25 + size * 0.000004
+    reach_to(mut ix.far, i, r.x - more, r.y - more, r.right() + more, r.bottom() + more)
+}

@@ -41,31 +41,31 @@ priv fn can_validate(d: dom.Document, n: base.NodeId) -> bool {
     }
 }
 
-priv fn value_missing(rt: js.Runtime, n: base.NodeId) -> bool {
-    let required = has_html(rt.host.doc, n, "required")
-    let tag: view str = html_tag(rt.host.doc, n)
+priv fn value_missing(h: Host, n: base.NodeId) -> bool {
+    let required = has_html(h.doc, n, "required")
+    let tag: view str = html_tag(h.doc, n)
     if tag == "select" {
         if !required { return false }
-        let selected = selected_items(rt.host.doc, n)
+        let selected = selected_items(h.doc, n)
         if selected.is_empty() { return true }
-        if selected.len() > 1 || has_html(rt.host.doc, n, "multiple") || (web.bind.integer(ha(rt.host.doc, n, "size")) ?? 0) > 1 { return false }
+        if selected.len() > 1 || has_html(h.doc, n, "multiple") || (web.bind.integer(ha(h.doc, n, "size")) ?? 0) > 1 { return false }
         let o = selected[0]
-        return option_select(rt.host.doc, o, false) == n && HTMLOptionElement_index(rt.host.doc, o) == 0 && HTMLOptionElement_value(rt.host.doc, o) == ""
+        return option_select(h.doc, o, false) == n && HTMLOptionElement_index(h.doc, o) == 0 && HTMLOptionElement_value(h.doc, o) == ""
     }
-    if tag == "textarea" { return required && can_validate(rt.host.doc, n) && HTMLTextAreaElement_value(rt, n).is_empty() }
+    if tag == "textarea" { return required && can_validate(h.doc, n) && textarea_value(h, n).is_empty() }
     if tag != "input" { return false }
-    let t = input_type(rt.host.doc, n)
+    let t = input_type(h.doc, n)
     if t == "radio" {
-        if ha(rt.host.doc, n, "name").is_empty() { return false }
-        for item in radio_group(rt.host.doc, n) {
-            if input_marked(rt.host.doc, item) { return false }
-            if has_html(rt.host.doc, item, "required") { required = true }
+        if ha(h.doc, n, "name").is_empty() { return false }
+        for item in radio_group(h.doc, n) {
+            if h.doc.input_checked(item) { return false }
+            if has_html(h.doc, item, "required") { required = true }
         }
         return required
     }
     if !required || t is "hidden" | "range" | "color" | "submit" | "image" | "button" | "reset" { return false }
-    if t == "checkbox" { return !HTMLInputElement_checked(rt.host.doc, n) }
-    (t == "file" || can_validate(rt.host.doc, n)) && HTMLInputElement_value(rt, n).is_empty()
+    if t == "checkbox" { return !HTMLInputElement_checked(h.doc, n) }
+    (t == "file" || can_validate(h.doc, n)) && input_value(h, n).is_empty()
 }
 
 priv fn control_pattern(pattern: str, values: [str]) -> bool {
@@ -84,55 +84,81 @@ priv fn control_pattern(pattern: str, values: [str]) -> bool {
     false
 }
 
-priv fn validation_flags(rt: js.Runtime, n: base.NodeId) -> u32 {
-    let bits: u32 = 0
-    if rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(i) {
-        if rt.host.html_api.data[i.to_owned()].attached { return rt.host.html_api.data[i.to_owned()].validity_bits }
-        if !rt.host.html_api.data[i.to_owned()].error.is_empty() { bits |= CUSTOM_ERROR }
+priv fn pattern_key(pattern: str, value: str, items: u64) -> u64 { std.bytes.load_u64_le(std.hash.blake3("$items ${pattern.len()} $pattern$value"), 0) }
+priv fn pattern_missed(h: Host, n: base.NodeId, pattern: str, value: str, items: [str]) -> bool {
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) && h.html_api.data[i.to_owned()].pattern == pattern_key(pattern, value, items.len()) {
+        return h.html_api.data[i.to_owned()].pattern_miss
     }
-    if value_missing(rt, n) { bits |= MISSING_VALUE }
-    if rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(i) && rt.host.html_api.data[i.to_owned()].user_edited {
-        if !rt.host.doc.is_element(n, base.atom.INPUT) || input_type(rt.host.doc, n) != "number" {
-            let length = html_units(control_text(rt, n))
-            let max = web.bind.integer(ha(rt.host.doc, n, "maxlength")) ?? -1
-            let min = web.bind.integer(ha(rt.host.doc, n, "minlength")) ?? -1
+    control_pattern(pattern, items)
+}
+/// Styles ask again after every change of the page, and matching a pattern can be slow.
+priv fn remember_pattern(mut h: Host, n: base.NodeId) {
+    if !has_html(h.doc, n, "pattern") || !(input_type(h.doc, n) is "email" | "url" | "text" | "search" | "tel" | "password") || !can_validate(h.doc, n) { return }
+    let v = input_value(h, n)
+    if v.is_empty() { return }
+    let items = pattern_items(h.doc, n, v)
+    let pattern = base.own(ha(h.doc, n, "pattern"))
+    let key = pattern_key(pattern, v, items.len())
+    let i = field_ix(mut h, n)
+    if h.html_api.data[i].pattern == key { return }
+    h.html_api.data[i].pattern_miss = control_pattern(pattern, items)
+    h.html_api.data[i].pattern = key
+}
+priv fn pattern_items(d: dom.Document, n: base.NodeId, v: str) -> Vec<str> {
+    if input_type(d, n) == "email" && has_html(d, n, "multiple") { v.split(",") } else { [base.own(v)] }
+}
+
+priv fn validation_flags(h: Host, n: base.NodeId) -> u32 { flags_given(h, n, value_missing(h, n)) }
+/// The same for who knows already whether a value is missing.
+priv fn flags_given(h: Host, n: base.NodeId, missing: bool) -> u32 {
+    let bits: u32 = 0
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) {
+        if h.html_api.data[i.to_owned()].attached { return h.html_api.data[i.to_owned()].validity_bits }
+        if !h.html_api.data[i.to_owned()].error.is_empty() { bits |= CUSTOM_ERROR }
+    }
+    if missing { bits |= MISSING_VALUE }
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) && h.html_api.data[i.to_owned()].user_edited {
+        if !h.doc.is_element(n, base.atom.INPUT) || input_type(h.doc, n) != "number" {
+            let length = html_units(field_text(h, n))
+            let max = web.bind.integer(ha(h.doc, n, "maxlength")) ?? -1
+            let min = web.bind.integer(ha(h.doc, n, "minlength")) ?? -1
             if max >= 0 && length > max.to_u32() { bits |= TOO_LONG }
             if min > 0 && length != 0 && length < min.to_u32() { bits |= TOO_SHORT }
         }
-        if rt.host.html_api.data[i.to_owned()].bad_input { bits |= BAD_INPUT }
+        if h.html_api.data[i.to_owned()].bad_input { bits |= BAD_INPUT }
     }
-    if !rt.host.doc.is_element(n, base.atom.INPUT) { return bits }
-    let t = input_type(rt.host.doc, n)
-    let v = HTMLInputElement_value(rt, n)
+    if !h.doc.is_element(n, base.atom.INPUT) { return bits }
+    let t = input_type(h.doc, n)
+    let v = input_value(h, n)
     if v.is_empty() { return bits }
     if numeric_input(t) {
         let x = input_parse(t, v)
-        let lo = input_parse(t, ha(rt.host.doc, n, "min"))
-        let hi = input_parse(t, ha(rt.host.doc, n, "max"))
+        let lo = input_parse(t, ha(h.doc, n, "min"))
+        let hi = input_parse(t, ha(h.doc, n, "max"))
         if t == "time" && lo > hi {
             if x < lo && x > hi { bits |= UNDERFLOW | OVERFLOW }
         } else {
             if x < lo { bits |= UNDERFLOW }
             if x > hi { bits |= OVERFLOW }
         }
-        let step = input_step(rt.host.doc, n, t)
+        let step = input_step(h.doc, n, t)
         if step > 0.0 {
-            let k = (x - step_origin(rt.host.doc, n, t)) / step
+            let k = (x - step_origin(h.doc, n, t)) / step
             if (k - k.round()).abs() > 0.00000001 { bits |= BAD_STEP }
         }
     } else if t is "email" | "url" | "text" | "search" | "tel" | "password" {
         if t == "url" && (try std.url.parse(v)).is_err() { bits |= BAD_TYPE }
-        let values: Vec<str> = if t == "email" && has_html(rt.host.doc, n, "multiple") { v.split(",") } else { [v] }
+        let values = pattern_items(h.doc, n, v)
         if t == "email" {
             for s in values { if !dom.valid_mail(s) { bits |= BAD_TYPE; break } }
         }
-        if has_html(rt.host.doc, n, "pattern") && control_pattern(ha(rt.host.doc, n, "pattern"), values) { bits |= BAD_PATTERN }
+        if has_html(h.doc, n, "pattern") && pattern_missed(h, n, ha(h.doc, n, "pattern"), v, values) { bits |= BAD_PATTERN }
     }
     bits
 }
 
 priv fn validity_member(rt: js.Runtime, this: Handle, mask: u32) -> bool {
-    validation_flags(rt, rt.host.slots.validity_state.at[this.ix].owner) & mask != 0
+    validation_flags(rt.host, rt.host.slots.validity_state.at[this.ix].owner) & mask != 0
 }
 pub fn ValidityState_value_missing(rt: js.Runtime, this: Handle) -> bool { validity_member(rt, this, MISSING_VALUE) }
 pub fn ValidityState_type_mismatch(rt: js.Runtime, this: Handle) -> bool { validity_member(rt, this, BAD_TYPE) }
@@ -153,7 +179,7 @@ priv fn control_error(mut rt: js.Runtime, n: base.NodeId, error: str) {
 }
 priv fn validation_text(rt: js.Runtime, n: base.NodeId) -> str {
     if !can_validate(rt.host.doc, n) { return "" }
-    let bits = validation_flags(rt, n)
+    let bits = validation_flags(rt.host, n)
     if bits == 0 { return "" }
     if (bits & CUSTOM_ERROR != 0 || html_custom_control(rt.host.doc, n)) && rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(i) {
         return rt.host.html_api.data[i.to_owned()].error.clone()
@@ -165,12 +191,12 @@ priv fn validation_text(rt: js.Runtime, n: base.NodeId) -> str {
     if bits & OVERFLOW != 0 { return "Value is above the maximum." }
     "Please enter a valid step value."
 }
-priv fn control_valid(mut rt: js.Runtime, n: base.NodeId, report: bool) -> bool {
-    if !can_validate(rt.host.doc, n) || validation_flags(rt, n) == 0 { return true }
+priv fn control_valid(mut rt: js.Runtime, n: base.NodeId, report: bool) -> bool needs { jsjit.RunGenerated } {
+    if !can_validate(rt.host.doc, n) || validation_flags(rt.host, n) == 0 { return true }
     if html_event(mut rt, n, "invalid", false, true) && report { HTMLOrSVGOrMathMLElement_focus(mut rt, n, FocusOptions {}) }
     false
 }
-priv fn form_valid(mut rt: js.Runtime, form: base.NodeId, report: bool) -> bool {
+priv fn form_valid(mut rt: js.Runtime, form: base.NodeId, report: bool) -> bool needs { jsjit.RunGenerated } {
     let list = html_list(rt.host.doc, form, .Controls, "")
     let ok = true
     for c in list {
@@ -178,54 +204,54 @@ priv fn form_valid(mut rt: js.Runtime, form: base.NodeId, report: bool) -> bool 
     }
     ok
 }
-pub fn HTMLFormElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { form_valid(mut rt, this, false) }
-pub fn HTMLFormElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { form_valid(mut rt, this, true) }
+pub fn HTMLFormElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { form_valid(mut rt, this, false) }
+pub fn HTMLFormElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { form_valid(mut rt, this, true) }
 
 pub fn HTMLInputElement_validity(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_validity_state(mut rt, ValidityState { owner: this }) }
 pub fn HTMLInputElement_will_validate(d: dom.Document, this: base.NodeId) -> bool { can_validate(d, this) }
-pub fn HTMLInputElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, false) }
-pub fn HTMLInputElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, true) }
+pub fn HTMLInputElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, false) }
+pub fn HTMLInputElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, true) }
 pub fn HTMLInputElement_validation_message(rt: js.Runtime, this: base.NodeId) -> str { validation_text(rt, this) }
 pub fn HTMLInputElement_set_custom_validity(mut rt: js.Runtime, this: base.NodeId, error: str) { control_error(mut rt, this, error) }
 
 pub fn HTMLTextAreaElement_validity(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_validity_state(mut rt, ValidityState { owner: this }) }
 pub fn HTMLTextAreaElement_will_validate(d: dom.Document, this: base.NodeId) -> bool { can_validate(d, this) }
-pub fn HTMLTextAreaElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, false) }
-pub fn HTMLTextAreaElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, true) }
+pub fn HTMLTextAreaElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, false) }
+pub fn HTMLTextAreaElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, true) }
 pub fn HTMLTextAreaElement_validation_message(rt: js.Runtime, this: base.NodeId) -> str { validation_text(rt, this) }
 pub fn HTMLTextAreaElement_set_custom_validity(mut rt: js.Runtime, this: base.NodeId, error: str) { control_error(mut rt, this, error) }
 
 pub fn HTMLSelectElement_validity(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_validity_state(mut rt, ValidityState { owner: this }) }
 pub fn HTMLSelectElement_will_validate(d: dom.Document, this: base.NodeId) -> bool { can_validate(d, this) }
-pub fn HTMLSelectElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, false) }
-pub fn HTMLSelectElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, true) }
+pub fn HTMLSelectElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, false) }
+pub fn HTMLSelectElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, true) }
 pub fn HTMLSelectElement_validation_message(rt: js.Runtime, this: base.NodeId) -> str { validation_text(rt, this) }
 pub fn HTMLSelectElement_set_custom_validity(mut rt: js.Runtime, this: base.NodeId, error: str) { control_error(mut rt, this, error) }
 
 pub fn HTMLButtonElement_validity(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_validity_state(mut rt, ValidityState { owner: this }) }
 pub fn HTMLButtonElement_will_validate(d: dom.Document, this: base.NodeId) -> bool { can_validate(d, this) }
-pub fn HTMLButtonElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, false) }
-pub fn HTMLButtonElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, true) }
+pub fn HTMLButtonElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, false) }
+pub fn HTMLButtonElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, true) }
 pub fn HTMLButtonElement_validation_message(rt: js.Runtime, this: base.NodeId) -> str { validation_text(rt, this) }
 pub fn HTMLButtonElement_set_custom_validity(mut rt: js.Runtime, this: base.NodeId, error: str) { control_error(mut rt, this, error) }
 
 pub fn HTMLOutputElement_validity(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_validity_state(mut rt, ValidityState { owner: this }) }
 pub fn HTMLOutputElement_will_validate(d: dom.Document, this: base.NodeId) -> bool { can_validate(d, this) }
-pub fn HTMLOutputElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, false) }
-pub fn HTMLOutputElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, true) }
+pub fn HTMLOutputElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, false) }
+pub fn HTMLOutputElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, true) }
 pub fn HTMLOutputElement_validation_message(rt: js.Runtime, this: base.NodeId) -> str { validation_text(rt, this) }
 pub fn HTMLOutputElement_set_custom_validity(mut rt: js.Runtime, this: base.NodeId, error: str) { control_error(mut rt, this, error) }
 
 pub fn HTMLFieldSetElement_validity(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_validity_state(mut rt, ValidityState { owner: this }) }
 pub fn HTMLFieldSetElement_will_validate(d: dom.Document, this: base.NodeId) -> bool { can_validate(d, this) }
-pub fn HTMLFieldSetElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, false) }
-pub fn HTMLFieldSetElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, true) }
+pub fn HTMLFieldSetElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, false) }
+pub fn HTMLFieldSetElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, true) }
 pub fn HTMLFieldSetElement_validation_message(rt: js.Runtime, this: base.NodeId) -> str { validation_text(rt, this) }
 pub fn HTMLFieldSetElement_set_custom_validity(mut rt: js.Runtime, this: base.NodeId, error: str) { control_error(mut rt, this, error) }
 
 pub fn HTMLObjectElement_validity(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_validity_state(mut rt, ValidityState { owner: this }) }
 pub fn HTMLObjectElement_will_validate(d: dom.Document, this: base.NodeId) -> bool { can_validate(d, this) }
-pub fn HTMLObjectElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, false) }
-pub fn HTMLObjectElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool { control_valid(mut rt, this, true) }
+pub fn HTMLObjectElement_check_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, false) }
+pub fn HTMLObjectElement_report_validity(mut rt: js.Runtime, this: base.NodeId) -> bool needs { jsjit.RunGenerated } { control_valid(mut rt, this, true) }
 pub fn HTMLObjectElement_validation_message(rt: js.Runtime, this: base.NodeId) -> str { validation_text(rt, this) }
 pub fn HTMLObjectElement_set_custom_validity(mut rt: js.Runtime, this: base.NodeId, error: str) { control_error(mut rt, this, error) }

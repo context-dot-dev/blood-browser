@@ -19,7 +19,7 @@ priv struct FontFile {
     stamp: u64 = 0
 }
 
-priv struct Entry { info: FaceInfo, file: u32, base: u64 }
+priv struct Entry { info: FaceInfo, file: u32, base: u64, cov_at: u32 = 0, cov_len: u32 = 0 }
 
 /// A face in use: an entry with variation settings and synthetic styles decided.
 priv struct Face {
@@ -31,6 +31,9 @@ priv struct Face {
     /// `font-variation-settings`-like coordinates, in the axes' own units.
     coords: Vec<f32>
     parsed: bool
+    /// A collection is read for the faces in use only. Each is asked for once.
+    used: bool = false
+    asked: bool = false
     font: Font
     plans: Vec<Plan>
     /// Local aliases can apply different metrics to the same installed face.
@@ -48,9 +51,14 @@ pub struct FontDb {
     priv faces: Vec<Face>
     /// Folded family name to entries.
     priv by_family: Map<str, Vec<u32>>
-    /// Folded full and PostScript names, for `src: local()`.
+    /// Folded full and PostScript names, for `src: local()`. Built lazily on first `local_web`.
     priv by_full: Map<str, u32>
+    priv full_ready: bool = false
     priv by_path: Map<str, u32>
+    /// Raw little-endian coverage ranges from `load_index`, decoded lazily per entry.
+    priv saved_cov: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Installed entries sorted by PostScript name (regular before bold on Linux), cached once.
+    priv fallback_tail: Vec<u32> = []
     priv web: Vec<WebRule>
     priv scope: u32 = 0
     priv fixed_family: str = ""
@@ -100,22 +108,15 @@ pub fn FontDb.add_file(mut db: FontDb, path: str, move bytes: Vec<u8>) {
     db.files[ix.to_u64()].data = move bytes
 }
 
-/// Learn what a file holds without keeping its bytes. For a sample of both
-/// ends, head is the number of bytes before the gap. Retry with the full
-/// file if has_file is false.
-pub fn FontDb.index_file(mut db: FontDb, path: str, size: u64, mtime: i64, bytes: [u8], head: u64 = 0) {
-    if db.by_path.contains_str(path) { return }
-    if head > bytes.len() { return }
-    let gap = if head > 0 && bytes.len() < size {
-        IndexGap { head, skipped: size - bytes.len() }
-    } else { IndexGap {} }
-    if bytes.len() < size && !index_prefix(bytes, gap) { return }
-    let ix = db.index_bytes(path, bytes, gap).to_u64()
+/// Learn what a file holds without keeping its bytes. The tables with names, metrics and coverage are enough.
+pub fn FontDb.index_file(mut db: FontDb, path: str, size: u64, mtime: i64, bytes: [u8]) {
+    if db.by_path.contains_str(path) || (bytes.is_empty() && size > 0) { return }
+    let ix = db.index_bytes(path, bytes).to_u64()
     db.files[ix].size = size
     db.files[ix].mtime = mtime
 }
 
-priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8], gap: IndexGap = IndexGap {}) -> u32 {
+priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8]) -> u32 {
     let file = db.files.len().to_u32()
     db.files.push(FontFile { path: base.own(path), size: bytes.len() })
     db.by_path.insert(base.own(path), file)
@@ -123,7 +124,7 @@ priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8], gap: IndexGap
     let offsets = font_offsets(bytes)
     if offsets.is_empty() && fold_name(path).ends_with(".dfont") { offsets = dfont_offsets(bytes) }
     for at in offsets {
-        let info = read_info(bytes, at, gap)
+        let info = read_info(bytes, at)
         if move info is .Some(i) {
             db_add_entry(mut db, move i, file, at)
             any = true
@@ -134,14 +135,54 @@ priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8], gap: IndexGap
     file
 }
 
-priv fn db_add_entry(mut db: FontDb, move i: FaceInfo, file: u32, at: u64) {
+priv fn db_add_entry(mut db: FontDb, move i: FaceInfo, file: u32, at: u64, cov_at: u32 = 0, cov_len: u32 = 0) {
     let e = db.entries.len().to_u32()
     for name in i.families { db.by_family.push_entry(fold_name(name), e) }
-    let full = fold_name(i.full_name)
-    if !full.is_empty() && !db.by_full.contains_str(full) { db.by_full.insert(move full, e) }
-    let ps = fold_name(i.postscript)
-    if !ps.is_empty() && !db.by_full.contains_str(ps) { db.by_full.insert(move ps, e) }
-    db.entries.push(Entry { info: move i, file, base: at })
+    if db.full_ready {
+        let full = fold_name(i.full_name)
+        if !full.is_empty() && !db.by_full.contains_str(full) { db.by_full.insert(move full, e) }
+        let ps = fold_name(i.postscript)
+        if !ps.is_empty() && !db.by_full.contains_str(ps) { db.by_full.insert(move ps, e) }
+    }
+    db.fallback_tail.clear()
+    db.entries.push(Entry { info: move i, file, base: at, cov_at, cov_len })
+}
+
+priv fn ensure_full(mut db: FontDb) {
+    if db.full_ready { return }
+    db.full_ready = true
+    for e in 0..db.entries.len() {
+        if db.files[db.entries[e].file.to_u64()].web { continue }
+        let full = fold_name(db.entries[e].info.full_name)
+        if !full.is_empty() && !db.by_full.contains_str(full) { db.by_full.insert(move full, e.to_u32()) }
+        let ps = fold_name(db.entries[e].info.postscript)
+        if !ps.is_empty() && !db.by_full.contains_str(ps) { db.by_full.insert(move ps, e.to_u32()) }
+    }
+}
+
+priv fn entry_covers(db: FontDb, e: u64, c: u32) -> bool {
+    let len = db.entries[e].cov_len
+    if len > 0 && db.entries[e].info.coverage.is_empty() {
+        let base = db.entries[e].cov_at.to_u64()
+        let lo: u64 = 0
+        let hi = (len / 2).to_u64()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let a = std.bytes.load_u32_le(db.saved_cov.view_of(), base + mid * 8)
+            if c < a { hi = mid } else if c > std.bytes.load_u32_le(db.saved_cov.view_of(), base + mid * 8 + 4) { lo = mid + 1 } else { return true }
+        }
+        return false
+    }
+    db.entries[e].info.covers(c)
+}
+
+priv fn materialize_coverage(mut db: FontDb, e: u64) {
+    let len = db.entries[e].cov_len.to_u64()
+    if len == 0 || !db.entries[e].info.coverage.is_empty() { return }
+    let base = db.entries[e].cov_at.to_u64()
+    let ranges: Vec<u32> = Vec.with_capacity(len)
+    for i in 0..len { ranges.push(std.bytes.load_u32_le(db.saved_cov.view_of(), base + i * 4)) }
+    db.entries[e].info.coverage = move ranges
 }
 
 priv fn db_changed(mut db: FontDb) {
@@ -208,6 +249,15 @@ pub fn FontDb.has_pending_fonts(db: FontDb) -> bool {
     false
 }
 
+/// Whether `missing` would name a file.
+pub fn FontDb.lacks_files(db: FontDb) -> bool {
+    for f in db.files { if f.wanted && !f.web { return true } }
+    false
+}
+
+/// Ask for the face's file if its bytes aren't here, as measuring with it would.
+pub fn FontDb.want_file(mut db: FontDb, f: FaceId) { let _ = db_ready(mut db, f) }
+
 /// Paths of files whose bytes a chosen face needs. Asking clears the list.
 pub fn FontDb.missing(mut db: FontDb) -> Vec<str> {
     let out: Vec<str> = []
@@ -220,14 +270,31 @@ pub fn FontDb.missing(mut db: FontDb) -> Vec<str> {
     out
 }
 
+/// Offsets of the faces to read of a file named by `missing()`: all in use, as the answer replaces what is here.
+pub fn FontDb.ask_faces(mut db: FontDb, path: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if db.by_path.lookup_str(path) is .Some(ix) {
+        for f in mut db.faces {
+            if f.file != ix || !f.used { continue }
+            f.asked = true
+            if !out.contains(f.base) { out.push(f.base) }
+        }
+    }
+    out
+}
+
+/// A file read for other faces has an empty directory here.
+priv fn holds_face(d: [u8], base: u64) -> bool { off16(d, base + 4) != 0 }
+
 /// Make sure the face is parsed. False when its bytes aren't here (they're then wanted) or are bad.
 priv fn db_ready(mut db: FontDb, f: FaceId) -> bool {
     let i = f.ix.to_u64()
     if i >= db.faces.len() { return false }
     if db.faces[i].parsed { return db.faces[i].font.ok }
     let file = db.faces[i].file.to_u64()
-    if db.files[file].data.is_empty() {
-        if !db.files[file].bad { db.files[file].wanted = true }
+    db.faces[i].used = true
+    if !holds_face(db.files[file].data, db.faces[i].base) {
+        if !db.files[file].bad && !db.faces[i].asked { db.files[file].wanted = true }
         return false
     }
     let font = open_font(db.files[file].data, db.faces[i].base)
@@ -251,6 +318,7 @@ priv fn db_instance(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords
             return FaceId { ix: i.to_u32() }
         }
     }
+    materialize_coverage(mut db, entry.to_u64())
     let e = db.entries[entry.to_u64()]
     let file = e.file
     let at = e.base
@@ -331,8 +399,22 @@ pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
         let data = db.files[face.file.to_u64()].data.view_of()
         let g = glyph_for(data, face.font, '0')
         if g != 0 { zero = scale_advance(units_advance(data, face.font, g), advance_scale(size, face.font.upem)) }
-        if xh <= 0.0 { xh = glyph_top(data, face.font, 'x') * k }
-        if ch <= 0.0 { ch = glyph_top(data, face.font, 'H') * k }
+        if xh <= 0.0 {
+            let xt = db.faces[i].font.x_top
+            if xt < 0.0 {
+                xt = glyph_top(data, db.faces[i].font, 'x')
+                db.faces[i].font.x_top = xt
+            }
+            xh = xt * k
+        }
+        if ch <= 0.0 {
+            let ct = db.faces[i].font.cap_top
+            if ct < 0.0 {
+                ct = glyph_top(data, db.faces[i].font, 'H')
+                db.faces[i].font.cap_top = ct
+            }
+            ch = ct * k
+        }
     }
     if xh <= 0.0 { xh = a * 0.56 }
     if ch <= 0.0 { ch = a }
@@ -363,8 +445,11 @@ priv fn units_advance(d: [u8], f: Font, g: u32) -> f32 {
     if has(h) {
         let map = off32(d, h.at + 8)
         let (outer, inner) = delta_index(d, if map == 0 { 0 } else { h.at + map }, g)
+        let store = h.at + off32(d, h.at + 4)
+        let d_adv = if !f.hvar_scalars.is_empty() { item_delta_cached(d, store, f.hvar_scalars, outer, inner) }
+            else { item_delta(d, f, store, outer, inner) }
         // Every font library rounds this to whole units; keeping the fraction moves text by a pixel a line.
-        return base_width + (item_delta(d, f, h.at + off32(d, h.at + 4), outer, inner) + 0.5).floor()
+        return base_width + (d_adv + 0.5).floor()
     }
     if has(f.tabs.gvar) {
         let deltas = glyph_deltas(d, f, g, variation_count(d, glyf_at(d, f, g)), Contours {})
@@ -428,7 +513,7 @@ pub fn FontDb.has_glyph(db: FontDb, f: FaceId, c: u32) -> bool {
     if face.parsed && face.font.ok {
         return glyph_for(db.files[face.file.to_u64()].data, face.font, c) != 0
     }
-    db.entries[face.entry.to_u64()].info.covers(c)
+    entry_covers(db, face.entry.to_u64(), c)
 }
 
 /// Width of a row of input columns, reserving room for one wide character.
@@ -448,15 +533,44 @@ priv fn field_span(average: f32, widest: f32, columns: f32) -> f32 {
     ((columns-1.0)*advance + widest.round()).ceil()
 }
 
+/// Drop all page-scoped web fonts and fallback state while keeping the installed
+/// system index and already-loaded system font bytes intact. False if non-web entries
+/// were added after web entries and a full rebuild is required.
+pub fn FontDb.clear_web(mut db: FontDb) -> bool {
+    // Rebuilding the index allows retrying failed reads of installed faces.
+    for f in db.files { if !f.web && f.bad { return false } }
+    if db.web.is_empty() && db.last_resort.is_none() { return true }
+    let n_files: u64 = 0
+    while n_files < db.files.len() && !db.files[n_files].web { n_files += 1 }
+    for i in n_files..db.files.len() { if !db.files[i].web { return false } }
+    let n_entries: u64 = 0
+    while n_entries < db.entries.len() && db.entries[n_entries].file.to_u64() < n_files { n_entries += 1 }
+    for i in n_entries..db.entries.len() { if db.entries[i].file.to_u64() < n_files { return false } }
+    db.files.truncate(n_files)
+    db.entries.truncate(n_entries)
+    db.web.clear()
+    db.last_resort = .None
+    db.faces.clear()
+    db_changed(mut db)
+    true
+}
+
 /// Strip all page state before returning an installed index to a worker.
 /// Never carry rules, downloaded data, shaped text, faces, fallback choices or
 /// scratch across requests. Keep at most 8 MiB of local files in addition to
 /// the index; larger fonts are re-read when needed.
 pub fn FontDb.into_installed(move db: FontDb) -> Option<FontDb> {
-    if !db.web.is_empty() || db.last_resort.is_some() { return .None }
+    let n_files: u64 = 0
+    while n_files < db.files.len() && !db.files[n_files].web { n_files += 1 }
+    for i in n_files..db.files.len() { if !db.files[i].web { return .None } }
+    let n_entries: u64 = 0
+    while n_entries < db.entries.len() && db.entries[n_entries].file.to_u64() < n_files { n_entries += 1 }
+    for i in n_entries..db.entries.len() { if db.entries[i].file.to_u64() < n_files { return .None } }
+    db.files.truncate(n_files)
+    db.entries.truncate(n_entries)
     let left: u64 = 8 * 1024 * 1024
     for f in mut db.files {
-        if f.web || f.wanted || f.bad { return .None }
+        if f.wanted || f.bad { return .None }
         if f.data.len() > left { f.data = [] }
         left -= f.data.len()
     }
@@ -465,7 +579,10 @@ pub fn FontDb.into_installed(move db: FontDb) -> Option<FontDb> {
     clean.entries = move db.entries
     clean.by_family = move db.by_family
     clean.by_full = move db.by_full
+    clean.full_ready = db.full_ready
     clean.by_path = move db.by_path
+    clean.saved_cov = move db.saved_cov
+    clean.fallback_tail = move db.fallback_tail
     clean.version = 1
     .Some(move clean)
 }

@@ -1,4 +1,6 @@
 // Run with run.mjs --lib intercept. Each test has a new browser context.
+import { rejects } from 'node:assert/strict';
+
 export const cases = [];
 const t = (name, fn) => cases.push({ name, fn });
 const cdp = async (context, page, patterns) => {
@@ -70,6 +72,52 @@ t('script response is held before execution', async ({ context, page, base, eq }
   await s.send('Fetch.failRequest', {requestId, errorReason:'Aborted'});
   await nav;
   eq(await page.evaluate(() => typeof window.fromScript), 'undefined');
+});
+
+async function checkInvalidPostData(s, requestId, object) {
+  for (const postData of [object, null, '!!']) {
+    await rejects(s.send('Fetch.continueRequest', {requestId, postData}), `accepted postData ${JSON.stringify(postData)}`);
+  }
+}
+
+t('invalid postData keeps the request paused for a JSON body replacement', async ({ context, page, base, server, eq }) => {
+  await page.goto(base + '/');
+  const s = await cdp(context, page, [{urlPattern:'*/api/echo?edit-json'}]);
+  const start = pause(s);
+  const result = page.evaluate(() => fetch('/api/echo?edit-json', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({label:'weiß', enabled:false}),
+  }).then(r => r.json()));
+  const {requestId, request} = await start;
+  const edited = {...JSON.parse(request.postData), enabled:true};
+  await checkInvalidPostData(s, requestId, edited);
+  const body = JSON.stringify(edited);
+  await s.send('Fetch.continueRequest', {requestId, postData:Buffer.from(body).toString('base64')});
+  const reply = await result;
+  eq([reply.method, reply.body, reply.headers['content-type']], ['POST', body, 'application/json']);
+  eq(server.seen.filter(r => r.query === '?edit-json').map(r => r.body), [body]);
+});
+
+t('invalid postData keeps the response paused for a retry', async ({ context, page, base, eq }) => {
+  await page.goto(base + '/');
+  const s = await cdp(context, page, response('*/plain.txt'));
+  const start = pause(s);
+  const result = page.evaluate(() => fetch('/plain.txt').then(r => r.text()));
+  const {requestId, responseStatusCode} = await start;
+  eq(responseStatusCode, 200);
+  await checkInvalidPostData(s, requestId, {});
+  await s.send('Fetch.continueResponse', {requestId});
+  eq(await result, 'plain body');
+});
+
+t('an empty postData string explicitly clears the original request body', async ({ context, page, base, eq }) => {
+  await page.goto(base + '/');
+  const s = await cdp(context, page, [{urlPattern:'*/api/echo?clear-body'}]);
+  const start = pause(s);
+  const result = page.evaluate(() => fetch('/api/echo?clear-body', {method:'POST', body:'original'}).then(r => r.json()));
+  const {requestId} = await start;
+  await s.send('Fetch.continueRequest', {requestId, postData:''});
+  eq((await result).body, '');
 });
 
 t('per-request response interception preserves body and changes status', async ({ context, page, base, eq }) => {
@@ -151,6 +199,26 @@ t('download cancel during transfer', async ({page, base, eq}) => {
   const download = await wait;
   await download.cancel();
   eq(await download.failure(), 'canceled');
+});
+
+t('a download link answered with an HTTP error is canceled', async ({page, base, eq}) => {
+  for (const path of ['/missing', '/download-status?code=404', '/download-status?code=500', '/download-status?code=207']) {
+    await page.goto(base+'/');
+    const wait = page.waitForEvent('download');
+    await page.evaluate(href => { const a=document.createElement('a'); a.href=href; a.download='wanted.txt'; document.body.appendChild(a); a.click(); }, path);
+    const download = await wait;
+    eq(download.suggestedFilename(), 'wanted.txt');
+    eq(await download.failure(), 'canceled');
+    eq(page.url(), base+'/');
+  }
+});
+
+t('an attachment with an HTTP error fails the navigation and downloads nothing', async ({page, base, ok, eq}) => {
+  let downloads = 0;
+  page.on('download', () => downloads++);
+  const error = await page.goto(base+'/download-status?code=404').catch(e => e);
+  ok(/ERR_INVALID_RESPONSE/.test(error?.message), error?.message);
+  eq(downloads, 0);
 });
 
 t('data URL download', async ({page, base, eq}) => {

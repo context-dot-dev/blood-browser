@@ -27,19 +27,24 @@ struct Pen {
     /// The angle between points of an arc of radius `h`.
     step: f32
     out: Path
+    /// Give the dashes as lines to stroke later instead of their outlines.
+    bare: bool = false
 }
 
 priv const MAX_DASHES: f64 = 200000.0
 
 /// The outline to fill (nonzero) for stroking `p`, in the path's own space. `scale` is how much
 /// it will be enlarged when drawn, so curves come out smooth.
-pub fn outline(p: Path, st: Stroke, scale: f32) -> Path {
+pub fn outline(p: Path, st: Stroke, scale: f32) -> Path { trace(p, st, scale, false) }
+
+/// `outline`, or with `bare` the middle lines of the dashes, which there must be.
+priv fn trace(p: Path, st: Stroke, scale: f32, bare: bool) -> Path {
     let h = st.width * 0.5
     let tol = FLAT / scale
     if !(h > 0.0 && h < 1.0e15) || !(tol > 0.0 && tol < 1.0e15) { return Path.new() }
     let c = 1.0 - tol / h
     let pen = Pen {
-        h, cap: st.cap, prune_empty: st.prune_empty, join: st.join, miter: st.miter, tol, out: Path.new()
+        h, cap: st.cap, prune_empty: st.prune_empty, join: st.join, miter: st.miter, tol, out: Path.new(), bare
         step: max32(2.0 * clamp32(c, 0.0, 1.0).acos(), 0.01)
     }
     let dash = usable_dash(st.dash)
@@ -274,6 +279,12 @@ fn Pen.finish(mut pen: Pen, mut l: Vec<Vert>, mut piece: Vec<Vert>, dash: Vec<f3
 priv fn Pen.open(mut pen: Pen, l: Vec<Vert>) {
     let first = l[0]
     let last = l[l.len() - 1]
+    if pen.bare {
+        pen.out.move_to(first.x, first.y)
+        for i in 1..l.len() { pen.out.line_to(l[i].x, l[i].y) }
+        if l.len() == 1 { pen.out.line_to(first.x, first.y) }
+        return
+    }
     pen.side(l, false, false)
     pen.end(last.x, last.y, last.ix, last.iy)
     pen.side(l, true, false)
@@ -417,6 +428,12 @@ priv fn Pen.dashed(mut pen: Pen, l: Vec<Vert>, mut piece: Vec<Vert>, dash: Vec<f
     }
     if hold {
         // One dash is longer than the whole loop.
+        if pen.bare {
+            pen.open(piece)
+            pen.out.close()
+            piece.clear()
+            return
+        }
         piece.truncate(piece.len() - 1)
         pen.side(piece, false, true)
         pen.side(piece, true, true)
@@ -447,13 +464,55 @@ priv fn between(a: Vert, b: Vert, t: f32) -> Vert {
 }
 
 /// The larger of how much `m` stretches either axis.
-fn stretch(m: base.Affine) -> f32 { max32((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt()) }
+pub fn stretch(m: base.Affine) -> f32 { max32((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt()) }
+
+/// Strokes `p`, which `m` takes to the device. A crisp line under a pixel wide would show only where it happens to
+/// cross the centres of pixels. As in Chrome, one that is thin both ways gets a whole pixel and less opacity, and one
+/// that is thin only one way, under a transform that stretches it, stays smooth.
+fn Canvas.stroke_under(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend, m: base.Affine) {
+    let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
+    let scale = stretch(m)
+    let across = st.width * (m.a * m.a + m.b * m.b).sqrt()
+    let down = st.width * (m.c * m.c + m.d * m.d).sqrt()
+    if c.crisp {
+        // Shear can compress a principal direction even when both axes grow.
+        let a = m.a.to_f64()
+        let b = m.b.to_f64()
+        let x = m.c.to_f64()
+        let y = m.d.to_f64()
+        let dot = a * x + b * y
+        if dot != 0.0 {
+            let u = a * a + b * b
+            let v = x * x + y * y
+            let delta = ((u - v) * (u - v) + 4.0 * dot * dot).sqrt()
+            let major = ((u + v + delta) * 0.5).sqrt()
+            let det = a * y - b * x
+            let minor = (if det < 0.0 { 0.0 - det } else { det }) / major
+            across = (st.width.to_f64() * major).to_f32()
+            down = (st.width.to_f64() * minor).to_f32()
+        }
+    }
+    let crisp = c.crisp
+    if crisp && min32(across, down) < 1.0 {
+        if max32(across, down) <= 1.0 {
+            ink.alpha = alpha_byte((across * down).sqrt())
+            // Dashes are measured before the transform and the pixel's width after it.
+            let q = if usable_dash(st.dash).is_empty() { p.transformed(m) } else { trace(p, st, scale, true).transformed(m) }
+            let thin = Stroke { width: 1.0, cap: st.cap, prune_empty: st.prune_empty, join: st.join, miter: st.miter }
+            c.fill_ink(outline(q, thin, 1.0), base.IDENTITY, .NonZero, ink, no_image())
+            return
+        }
+        c.crisp = false
+    }
+    c.fill_ink(outline(p, st, scale), m, .NonZero, ink, no_image())
+    c.crisp = crisp
+}
 
 /// A width of 0 draws the thinnest line that's solid: one device pixel, however it's scaled.
 pub fn Canvas.stroke(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend) {
     if c.clip.is_empty() { return }
-    let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
     if st.width == 0.0 {
+        let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
         // The width stays a device pixel; dashes still scale with the path.
         let scale = stretch(c.m)
         let dash: Vec<f32> = []
@@ -463,8 +522,8 @@ pub fn Canvas.stroke(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend
         c.fill_ink(o, base.IDENTITY, .NonZero, ink, no_image())
         return
     }
-    let o = outline(p, st, stretch(c.m))
-    c.fill_ink(o, c.m, .NonZero, ink, no_image())
+    let m = c.m
+    c.stroke_under(p, st, s, blend, m)
 }
 
 /// A stroke whose width and dashes are measured in the space of `host` and not in the path's own, which the current
@@ -472,9 +531,8 @@ pub fn Canvas.stroke(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend
 pub fn Canvas.stroke_fixed(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend, host: base.Affine) {
     if c.clip.is_empty() { return }
     let .Some(back) = invert(host) else { return }
-    let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
-    let o = outline(p.transformed(back.mul(c.m)), st, stretch(host))
-    c.fill_ink(o, host, .NonZero, ink, no_image())
+    let m = c.m
+    c.stroke_under(p.transformed(back.mul(m)), st, s, blend, host)
 }
 
 priv fn curve_chords(c: Curve, tol: f32) -> u32 {

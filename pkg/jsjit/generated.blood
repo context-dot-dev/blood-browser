@@ -1,0 +1,148 @@
+namespace jsjit
+
+/// Only publish can mint a generation and offset. Cache the resolved address
+/// while publishing; no caller can construct an entry from an address.
+@repr(C) @derive(Copy)
+pub struct GeneratedEntry {
+    priv generation: u64
+    priv offset: u64
+    priv address: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct EntryResult {
+    priv value: u64
+    priv ok: u64
+}
+
+pub shareable extern service GeneratedABI {
+    fn invoke(code: GeneratedEntry) -> EntryResult = "bb_code_invoke"
+    /// Once, by the program's root. A setting of the process and not state of a layer: that would
+    /// travel as a hidden argument through every function of the engine.
+    fn allow(on: i32) = "bb_generated_allow"
+    fn allowed() -> i32 = "bb_generated_allowed"
+    fn take(mut words: [u64]) -> i32 = "bb_process_take"
+    fn put(words: [u64]) = "bb_process_put"
+    fn map(size: u64) -> u64 = "bb_code_map"
+    fn writable(at: u64, size: u64) -> i32 = "bb_code_writable"
+    fn copy(at: u64, bytes: [u8]) = "bb_code_copy"
+    fn executable(at: u64, size: u64) -> i32 = "bb_code_executable"
+    fn release(at: u64, size: u64) -> i32 = "bb_code_release"
+}
+
+pub layer Code.Live: Code needs { GeneratedABI } {
+    fn map(size: u64) -> u64 { GeneratedABI.map(size) }
+    fn writable(at: u64, size: u64) -> bool { GeneratedABI.writable(at, size) == 1 }
+    fn copy(at: u64, bytes: [u8]) { GeneratedABI.copy(at, bytes) }
+    fn executable(at: u64, size: u64) -> bool { GeneratedABI.executable(at, size) == 1 }
+    fn release(at: u64, size: u64) -> bool { GeneratedABI.release(at, size) == 1 }
+}
+
+/// Only the owner can take the arena, and only outside generated code.
+/// process.c stores generation, used, count and the chunk addresses.
+priv fn take_arena() -> Option<Arena> needs { GeneratedABI } {
+    let w: [u64; 35] = [0; 35]
+    if GeneratedABI.take(mut w) != 1 { return .None }
+    let a = Arena { generation: w[0], used: w[1] }
+    for i in 0..w[2] { a.chunks.push(w[3+i]) }
+    .Some(move a)
+}
+
+priv fn put_arena(a: Arena) needs { GeneratedABI } {
+    let w: [u64; 35] = [0; 35]
+    w[0] = a.generation
+    w[1] = a.used
+    w[2] = a.chunks.len()
+    for i in 0..a.chunks.len() { w[3+i] = a.chunks[i] }
+    GeneratedABI.put(w)
+}
+
+/// A proposed position for linking, not an entry. Reserving may map a new
+/// inaccessible chunk but does not advance its cursor. No cancellation needed.
+@derive(Copy)
+pub struct Reservation {
+    priv generation: u64
+    priv offset: u64
+    priv address: u64
+    priv size: u64
+}
+
+pub fn reserve(size: u64) -> Option<Reservation> needs { GeneratedABI, Code } {
+    if GeneratedABI.allowed() != 1 { return .None }
+    let .Some(a) = take_arena() else { return .None }
+    let address = Arena.place(mut a, size)
+    put_arena(a)
+    if address == 0 { return .None }
+    let offset = (a.chunks.len() - 1) * ARENA_CHUNK + a.used
+    .Some(Reservation { generation: a.generation, offset, address, size })
+}
+
+/// Emit direct branches only to entries of the same generation. None of
+/// these operations makes an address callable or exposes it to the page.
+pub fn Reservation.jump(r: Reservation, mut m: X64, to: GeneratedEntry) -> bool {
+    if r.generation != to.generation { return false }
+    m.jump_out(to.address)
+    true
+}
+
+pub fn Reservation.call(r: Reservation, mut m: X64, to: GeneratedEntry) -> bool {
+    if r.generation != to.generation { return false }
+    m.call_out(to.address)
+    true
+}
+
+/// Resolve local labels first. On failure discard the bytes. On success
+/// pass this same reservation to publish, which checks that it is still current.
+pub fn Reservation.link(r: Reservation, mut m: X64) -> bool {
+    r.size == m.bytes.len() && m.link(r.address)
+}
+
+priv fn current(a: Arena, r: Reservation, size: u64) -> bool {
+    if a.generation != r.generation || size != r.size || a.chunks.is_empty() || a.used >= ARENA_CHUNK { return false }
+    let i = a.chunks.len() - 1
+    r.offset == i * ARENA_CHUNK + a.used && r.address == a.chunks[i] + a.used
+}
+
+/// Only trusted compiler output with the entry ABI belongs here. Neither
+/// publication nor reset is an operation on the engine's permission.
+pub fn publish(bytes: [u8], reservation: Option<Reservation> = .None) -> Option<GeneratedEntry> needs { GeneratedABI, Code } {
+    if GeneratedABI.allowed() != 1 { return .None }
+    let .Some(a) = take_arena() else { return .None }
+    if reservation is .Some(r) && !current(a, r, bytes.len()) {
+        put_arena(a)
+        return .None
+    }
+    let address = Arena.publish(mut a, bytes)
+    put_arena(a)
+    if address == 0 { return .None }
+    let i = a.chunks.len() - 1
+    .Some(GeneratedEntry { generation: a.generation, offset: i * ARENA_CHUNK + (address - a.chunks[i]), address })
+}
+
+/// Only the idle owner can reset. Retry failed releases; generation exhaustion is terminal.
+pub fn reset() -> bool needs { GeneratedABI, Code } {
+    let .Some(a) = take_arena() else { return false }
+    let ok = Arena.reset(mut a)
+    put_arena(a)
+    ok
+}
+
+/// What a page's own process does for the engine. Wired only by a root with
+/// FFI; the layer of `RunGenerated` it provides forwards to this. An operation
+/// is opaque to its callers, so the engine stays free of the raw ABI: Blood
+/// lets only a root provide a layer whose body reaches an extern service, and
+/// natives re-provide `RunGenerated` each time they run.
+pub shareable service PageProcess {
+    /// Enters published code where the platform allows it; `.None` means stay in the interpreter.
+    fn enter(code: GeneratedEntry) -> Option<u64>
+    /// `std.perf.rss_bytes`, which wires a private extern service of its own.
+    fn resident_bytes() -> Option<u64>
+}
+
+pub layer PageProcess.Live: PageProcess needs { GeneratedABI } {
+    @inline(always) fn enter(code: GeneratedEntry) -> Option<u64> {
+        let result = GeneratedABI.invoke(code)
+        if result.ok == 0 { .None } else { .Some(result.value) }
+    }
+    fn resident_bytes() -> Option<u64> { std.perf.rss_bytes() }
+}

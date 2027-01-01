@@ -1,7 +1,7 @@
 /// The `Emulation` domain.
 namespace app
 
-priv fn emulation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+priv fn emulation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     match method {
         "Emulation.setDeviceMetricsOverride" => {
             let w = j_num(v, "width", 0.0)
@@ -82,7 +82,11 @@ priv fn emulation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str
             let id = j_str(v, "timezoneId")
             if !set_timezone(mut p, id) { fail cdp_fail("Invalid timezone ID: $id") }
         }
-        "Emulation.setLocaleOverride" => set_locale(mut p, j_str(v, "locale"))
+        "Emulation.setLocaleOverride" => {
+            let locale = j_str(v, "locale")
+            c.net.locale = locale.clone()
+            set_locale(mut p, if locale == "" { c.language() } else { locale.clone() })
+        }
         "Emulation.setTouchEmulationEnabled" => {
             let enabled = j_bool(v, "enabled", false)
             if p.host.tools.touch != enabled {
@@ -95,7 +99,11 @@ priv fn emulation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str
         "Emulation.clearGeolocationOverride" => control_geolocation(mut p,.Null,0.0)
         "Emulation.setScriptExecutionDisabled" => p.host.tools.scripts_off = j_bool(v, "value", false)
         "Emulation.canEmulate" => return .Some("{\"result\":true}")
-        "Emulation.setFocusEmulationEnabled" => p.host.tools.force_focus = j_bool(v,"enabled",false)
+        "Emulation.setFocusEmulationEnabled" => {
+            let was = p.host.out_of_sight()
+            p.host.tools.emulate_focus(c.window, session, j_bool(v,"enabled",false))
+            tell_visibility(mut p, was)
+        }
         "Emulation.setScrollbarsHidden" | "Emulation.resetPageScaleFactor" => {}
         "Emulation.setPageScaleFactor" => if j_num(v, "pageScaleFactor", 1.0) != 1.0 { fail cdp_fail("Page scale factors other than 1 aren't supported") }
         "Emulation.setCPUThrottlingRate" => {
@@ -156,7 +164,7 @@ priv fn emulation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str
 }
 
 /// Give the page another viewport. Frames follow when they're laid out.
-priv fn resize(mut c: Cdp, mut p: web.Page, w: f32, h: f32, scale: f32) {
+priv fn resize(mut c: Cdp, mut p: web.Page, w: f32, h: f32, scale: f32) needs { jsjit.RunGenerated } {
     if p.host.o.width == w && p.host.o.height == h && p.host.o.scale == scale { return }
     p.host.o.width = w
     p.host.o.height = h
@@ -195,11 +203,11 @@ priv fn media_changed(mut c: Cdp, mut p: web.Page) {
 
 priv fn set_agent(mut p: web.Page, agent: str, language: str, platform: str) {
     p.host.tools.agent = base.own(agent)
-    if language != "" { p.host.tools.language = base.own(language[..language.find(",") ?? language.len()]) }
+    if language != "" { set_locale(mut p, language) }
     p.host.tools.platform = base.own(platform)
 }
 
-priv fn set_online(mut c: Cdp, mut p: web.Page, on: bool) {
+priv fn set_online(mut c: Cdp, mut p: web.Page, on: bool) needs { jsjit.RunGenerated } {
     if p.host.tools.offline == !on { return }
     p.host.tools.offline = !on
     for i in 0..c.frames.len() {
@@ -213,4 +221,42 @@ priv fn set_online(mut c: Cdp, mut p: web.Page, on: bool) {
 
 priv fn set_timezone(mut p: web.Page, id: str) -> bool { p.set_zone(id) }
 
-priv fn set_locale(mut p: web.Page, id: str) { p.host.tools.language = id.replace("_", "-") }
+/// `list` is one language or an `Accept-Language` list.
+priv fn set_locale(mut p: web.Page, list: str) {
+    let names = listed_languages(list)
+    p.host.tools.language = if names.is_empty() { "" } else { names[0].clone() }
+    p.host.tools.languages = move names
+}
+
+/// The languages of an `Accept-Language` list, the most wanted first: "fr-FR" and "fr" of "fr_FR,fr;q=0.9".
+priv fn listed_languages(list: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let weights: Vec<f64> = []
+    for part in list.split(",") {
+        let end = part.find(";") ?? part.len()
+        let tag = base.own(part[..end].trim())
+        let name = tag.replace("_", "-")
+        let weight = 1.0
+        let at = part[end..].find("q=") ?? part.len()
+        if at < part.len() { weight = std.num.parse_f64(part[end+at+2..].trim()) ?? 1.0 }
+        // Intl refuses "*" and whatever else names no language. A weight of 0 says "not this one".
+        if weight <= 0.0 || js.canonical_locale(name) == "" { continue }
+        // Repeated tags represent one preference at the strongest stated weight.
+        if names.find_index({ n => std.text.eq_ignore_ascii_case(n, name) }) is .Some(old) {
+            if weights[old] >= weight { continue }
+            let _ = try names.remove(old)
+            let _ = try weights.remove(old)
+        }
+        let i = names.len()
+        while i > 0 && weights[i-1] < weight { i -= 1 }
+        let _ = try names.insert(i, name)
+        let _ = try weights.insert(i, weight)
+    }
+    names
+}
+
+/// Pages see the agent and language that the browser was started with, as servers do.
+priv fn set_identity(mut p: web.Page, config: CdpPageConfig) {
+    p.host.tools.agent = config.user_agent.clone()
+    set_locale(mut p, config.language)
+}

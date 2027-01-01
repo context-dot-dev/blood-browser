@@ -89,27 +89,42 @@ priv fn tokenize(mut p: Parser, mut doc: dom.Document, text: str) {
     while i < n && !p.pause && doc.nodes.len() <= p.max_len {
         match p.state {
             .Data => {
-                let j = scan3(b, i, '<', '&', 0)
-                if j > i {
-                    let span:view str = text[i..j]
-                    on_text(mut p, mut doc, span)
-                    i = j
-                }
-                if i < n {
-                    let c = b[i]
-                    if c == '<' {
-                        let e = fast_tag(mut p, mut doc, text, i)
-                        if e != 0 {
-                            i = e
-                        } else {
-                            p.state = .TagOpen
-                            i += 1
-                        }
-                    } else if c == '&' {
-                        i = text_ref(mut p, mut doc, text, i, .Data)
+                let c0 = b[i]
+                if c0 == '<' {
+                    let e = fast_tag(mut p, mut doc, text, i)
+                    if e != 0 {
+                        i = e
                     } else {
-                        on_null(mut p, mut doc)
+                        p.state = .TagOpen
                         i += 1
+                    }
+                } else {
+                    let j = scan3_short(b, i, '<', '&', 0)
+                    if j < n && b[j] == '&' && !p.skip_lf {
+                        i = data_text_with_refs(mut p, mut doc, text, b, i, j)
+                    } else {
+                        if j > i {
+                            let span: view str = text[i..j]
+                            on_text(mut p, mut doc, span)
+                            i = j
+                        }
+                        if i < n {
+                            let c = b[i]
+                            if c == '<' {
+                                let e = fast_tag(mut p, mut doc, text, i)
+                                if e != 0 {
+                                    i = e
+                                } else {
+                                    p.state = .TagOpen
+                                    i += 1
+                                }
+                            } else if c == '&' {
+                                i = text_ref(mut p, mut doc, text, i, .Data)
+                            } else {
+                                on_null(mut p, mut doc)
+                                i += 1
+                            }
+                        }
                     }
                 }
             }
@@ -202,6 +217,69 @@ priv fn tokenize(mut p: Parser, mut doc: dom.Document, text: str) {
 
 // ---- Character references -------------------------------------------------------------------
 
+const REF_BUF_LIMIT: u64 = 4096
+
+/// Coalesce one bounded batch of ordinary text and references in the data state.
+priv fn data_text_with_refs(mut p: Parser, mut doc: dom.Document, text: str, b: [u8], start: u64, first_amp: u64) -> u64 {
+    let n = b.len()
+    let out = std.mem.take(mut p.ref_buf)
+    out.clear()
+    let i = start
+    let j = first_amp
+    // Leave room for one reference: at most two scalars, or a literal &name;.
+    while out.len() + (j - i) <= REF_BUF_LIMIT - (MAX_REF_NAME + 2) {
+        if j > i { out.push(text[i..j]) }
+        i = j
+        if j == n || b[j] != '&' { break }
+        let end = ref_extent(b, j)
+        if end == n && b[end - 1] != ';' {
+            if out.len() > 0 { on_text(mut p, mut doc, out) }
+            out.clear()
+            p.ref_buf = move out
+            begin_ref(mut p, .Data)
+            return j + 1
+        }
+        let r = read_ref(b[j..end], 0, false)
+        if r.used == 0 {
+            out.push(text[j..end])
+            i = end
+        } else {
+            out.push_scalar(r.c1)
+            if r.c2 != 0 { out.push_scalar(r.c2) }
+            i = j + r.used
+        }
+        j = scan3_short(b, i, '<', '&', 0)
+    }
+    if out.len() > 0 { on_text(mut p, mut doc, out) }
+    out.clear()
+    p.ref_buf = move out
+    // The scanned span didn't fit. Borrow it whole rather than copying or splitting UTF-8.
+    if j > i {
+        let span: view str = text[i..j]
+        on_text(mut p, mut doc, span)
+    }
+    j
+}
+
+@inline
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
 /// The `&` at `i` in text.
 priv fn text_ref(mut p: Parser, mut doc: dom.Document, text: str, i: u64, back: State) -> u64 {
     let b: [u8] = text
@@ -214,6 +292,21 @@ priv fn text_ref(mut p: Parser, mut doc: dom.Document, text: str, i: u64, back: 
     if r.used == 0 {
         on_text(mut p, mut doc, text[i..end])
         return end
+    }
+    if r.c2 == 0 {
+        let lit: str = match r.c1 {
+            '&' => "&"
+            '<' => "<"
+            '>' => ">"
+            '"' => "\""
+            '\'' => "'"
+            0xA0 => "\u{a0}"
+            _ => ""
+        }
+        if lit.len() > 0 {
+            on_text(mut p, mut doc, lit)
+            return i + r.used
+        }
     }
     let s = ref_text(r)
     on_text(mut p, mut doc, s)
@@ -286,9 +379,10 @@ priv fn fast_tag(mut p: Parser, mut doc: dom.Document, text: str, at: u64) -> u6
         i += 1
         if i >= n || !is_alpha(b[i]) { return 0 }
         let from = i
+        i += 1
         while i < n && is_name_byte(b[i]) { i += 1 }
         if i >= n || b[i] != '>' { return 0 }
-        p.tag_name = intern_lower(mut p, mut doc, text, from, i)
+        p.tag_name = intern_lower_bytes(mut p, mut doc, text, b, from, i)
         p.is_end = true
         p.self_closing = false
         p.attrs.clear()
@@ -297,12 +391,20 @@ priv fn fast_tag(mut p: Parser, mut doc: dom.Document, text: str, at: u64) -> u6
     }
     if !is_alpha(b[i]) { return 0 }
     let from = i
+    i += 1
     while i < n && is_name_byte(b[i]) { i += 1 }
     if i >= n || b[i] == 0 { return 0 }
-    let name = intern_lower(mut p, mut doc, text, from, i)
+    let name = intern_lower_bytes(mut p, mut doc, text, b, from, i)
     p.attrs.clear()
-    p.tag_serial += 1
+    if b[i] == '>' {
+        p.tag_name = name
+        p.is_end = false
+        p.self_closing = false
+        on_tag(mut p, mut doc)
+        return i + 1
+    }
     let closing = false
+    let attr_count: u32 = 0
     while true {
         while i < n && is_space(b[i]) { i += 1 }
         if i >= n { return 0 }
@@ -317,11 +419,12 @@ priv fn fast_tag(mut p: Parser, mut doc: dom.Document, text: str, at: u64) -> u6
             }
             continue
         }
-        if c == '=' { return 0 }
+        if c == '=' || c == 0 { return 0 }
         let name_from = i
+        i += 1
         while i < n && is_attr_byte(b[i]) { i += 1 }
         if i >= n || b[i] == 0 { return 0 }
-        let attr = intern_lower(mut p, mut doc, text, name_from, i)
+        let attr = intern_lower_bytes(mut p, mut doc, text, b, name_from, i)
         while i < n && is_space(b[i]) { i += 1 }
         if i >= n { return 0 }
         let value: str = ""
@@ -334,14 +437,17 @@ priv fn fast_tag(mut p: Parser, mut doc: dom.Document, text: str, at: u64) -> u6
                 i += 1
                 let value_from = i
                 let refs = false
-                i = scan3(b, i, q, '&', 0)
+                i = scan3_short(b, i, q, '&', 0)
                 while i < n && b[i] == '&' {
                     refs = true
-                    i = scan3(b, i + 1, q, '&', 0)
+                    i = scan3_short(b, i + 1, q, '&', 0)
                 }
                 if i >= n || b[i] == 0 { return 0 }
-                let part:view str = text[value_from..i]
-                if refs { push_decoded(mut value, part, true) } else { value.push(part) }
+                let part: view str = text[value_from..i]
+                if refs {
+                    if part.len() > 22 { value.reserve(part.len()) }
+                    push_decoded(mut value, part, true)
+                } else { value.push(part) }
                 i += 1
             } else if q != '>' {
                 let value_from = i
@@ -352,11 +458,25 @@ priv fn fast_tag(mut p: Parser, mut doc: dom.Document, text: str, at: u64) -> u6
                     i = scan_bare(b, i + 1)
                 }
                 if i >= n || b[i] == 0 { return 0 }
-                let part:view str = text[value_from..i]
-                if refs { push_decoded(mut value, part, true) } else { value.push(part) }
+                let part: view str = text[value_from..i]
+                if refs {
+                    if part.len() > 22 { value.reserve(part.len()) }
+                    push_decoded(mut value, part, true)
+                } else { value.push(part) }
             }
         }
-        if first_time(mut p, attr) { p.attrs.push(dom.Attr { name: attr, value: move value }) }
+        if attr_count == 0 {
+            p.attrs.push(dom.Attr { name: attr, value: move value })
+            attr_count = 1
+        } else {
+            if attr_count == 1 {
+                p.tag_serial += 1
+                let first_attr = p.attrs[0].name
+                let _ = first_time(mut p, first_attr)
+                attr_count = 2
+            }
+            if first_time(mut p, attr) { p.attrs.push(dom.Attr { name: attr, value: move value }) }
+        }
     }
     p.tag_name = name
     p.is_end = false
@@ -366,36 +486,51 @@ priv fn fast_tag(mut p: Parser, mut doc: dom.Document, text: str, at: u64) -> u6
 }
 
 @inline
-priv fn is_name_byte(c: u8) -> bool { c > ' ' && c != '>' && c != '/' || c != 0 && c < ' ' && !is_space(c) }
+priv fn is_name_byte(c: u8) -> bool { (CHAR_CLASS[c] & C_NAME) != 0 }
 
 @inline
-priv fn is_attr_byte(c: u8) -> bool { c > ' ' && c != '>' && c != '/' && c != '=' || c != 0 && c < ' ' && !is_space(c) }
+priv fn is_attr_byte(c: u8) -> bool { (CHAR_CLASS[c] & C_ATTR) != 0 }
 
 /// True the first time a tag has this attribute; later ones are dropped.
 @inline
 priv fn first_time(mut p: Parser, a: base.Atom) -> bool {
-    while a.ix >= p.seen.len() { p.seen.push(0) }
+    if a.ix >= p.seen.len() { grow_seen(mut p, a.ix) }
     if p.seen[a.ix] == p.tag_serial { return false }
     p.seen[a.ix] = p.tag_serial
     true
+}
+
+priv fn grow_seen(mut p: Parser, ix: u32) {
+    let need = ix.to_u64() + 1
+    p.seen.reserve(need - p.seen.len())
+    while p.seen.len() < need { p.seen.push(0) }
 }
 
 /// The atom of `text[from..to]` in lower case. Nearly every name in a page has been seen before
 /// and fits 16 bytes, so a small table in front of the atoms answers most of them.
 priv fn intern_lower(mut p: Parser, mut doc: dom.Document, text: str, from: u64, to: u64) -> base.Atom {
     let b: [u8] = text
+    intern_lower_bytes(mut p, mut doc, text, b, from, to)
+}
+
+@inline
+priv fn intern_lower_bytes(mut p: Parser, mut doc: dom.Document, text: str, b: [u8], from: u64, to: u64) -> base.Atom {
     let len = to - from
     // Key by spelling, folding only on misses. The first and last eight
     // bytes cover every byte of names up to 16, including an overlap.
     // The short tail of a streaming chunk never reads beyond its input.
-    if len == 0 || len > 16 || b.len()-from < 8 { return intern_long(mut doc,text[from..to]) }
-    let lo = std.bytes.load_u64_le(b,from)
-    let hi:u64 = 0
-    if len <= 8 { lo &= std.u64.MAX >> ((8-len)*8) }
-    else { hi = std.bytes.load_u64_le(b,to-8) }
-    let slot = ((lo ^ hi.rotate_left(23) ^ len << 60).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54)
+    if len == 0 || len > 16 || b.len() - from < 8 || p.names.is_empty() { return intern_long(mut doc, text[from..to]) }
+    let lo = std.bytes.load_u64_le(b, from)
+    let hi: u64 = 0
+    if len <= 8 { lo &= std.u64.MAX >> ((8 - len) * 8) }
+    else { hi = std.bytes.load_u64_le(b, to - 8) }
+    let slot = ((lo ^ hi.rotate_left(23) ^ len << 60).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55)
     let e = p.names[slot]
-    if e.lo == lo && e.hi == hi && e.len == len { return e.atom }
+    if e.lo == lo && e.hi == hi && e.len == len.to_u32() { return e.atom }
+    intern_cache_miss(mut p, mut doc, text, from, to, slot, lo, hi, len.to_u32())
+}
+
+priv fn intern_cache_miss(mut p: Parser, mut doc: dom.Document, text: str, from: u64, to: u64, slot: u64, lo: u64, hi: u64, len: u32) -> base.Atom {
     let atom = intern_long(mut doc, text[from..to])
     p.names[slot] = CachedName { lo, hi, len, atom }
     atom
@@ -413,7 +548,7 @@ priv fn intern_long(mut doc: dom.Document, name: str) -> base.Atom {
 }
 
 @derive(Copy)
-priv struct CachedName { lo: u64 = 0, hi: u64 = 0, len: u64 = 0, atom: base.Atom = base.NO_ATOM }
+priv struct CachedName { lo: u64 = 0, hi: u64 = 0, len: u32 = 0, atom: base.Atom = base.NO_ATOM }
 
 priv fn begin_tag(mut p: Parser, is_end: bool) {
     p.is_end = is_end
