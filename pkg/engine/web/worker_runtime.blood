@@ -32,6 +32,8 @@ priv struct WorkerInfo {
     policy_origin: str = ""
     name: str
     shared: bool
+    sharing: Sharing = .Local
+    clients: Vec<(u32,u32)> = []
     module: bool
     credentials: RequestCredentials
     extended: bool
@@ -139,6 +141,9 @@ priv fn start_worker(mut rt: js.Runtime, url: str, name: str, shared: bool, modu
         rt.host.platform.workers[parent].policy_origin.clone()
     } else { origin.clone() }
     rt.host.platform.workers.push(WorkerInfo { serial, paused, doc, owner, endpoint, url: script.clone(), origin:move principal, creator_origin:move origin, policy_origin:move policy_origin, name: base.own(name), shared, module, credentials, extended, source: move source })
+    if shared && rt.host.platform.broker_shared && rt.host.platform.workers[ix].creator_origin != "null" {
+        claim_shared(mut rt.host,ix)
+    }
     // One without an address of its own has the policies of who makes it; `worker_load.blood` reads the others.
     let policies = if script.starts_with("blob:") || script.starts_with("data:") { rt.host.view.csp.clone() } else { [] }
     rt.host.enter(doc)
@@ -148,7 +153,7 @@ priv fn start_worker(mut rt: js.Runtime, url: str, name: str, shared: bool, modu
     rt.host.platform.realm.worker_ix = ix
     rt.host.platform.realm.epoch = now()
     rt.host.enter(owner)
-    if !paused { post_worker(mut rt.host, doc, WorkerMail { kind: .Start, worker: ix }) }
+    if !paused && rt.host.platform.workers[ix].sharing is .Local { post_worker(mut rt.host, doc, WorkerMail { kind: .Start, worker: ix }) }
     ix
 }
 
@@ -229,7 +234,8 @@ pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Valu
         win_event(mut rt, obj, "error", event)
         return obj
     }
-    if rt.host.platform.workers[ix].owner != rt.host.at || rt.host.platform.workers[ix].endpoint != root.ix { rt.unroot(root) }
+    let endpoint = root.ix
+    if !(rt.host.platform.workers[ix].sharing is .Pending) && (rt.host.platform.workers[ix].owner != rt.host.at || rt.host.platform.workers[ix].endpoint != root.ix) { rt.unroot(root) }
     let shared = h
     let doc = rt.host.platform.workers[ix].doc
     let h = add_message_port(mut rt, MessagePort { worker: ix, remote_doc: doc })
@@ -237,7 +243,11 @@ pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Valu
     let root = rt.root(port)
     let sender = rt.host.at
     rt.host.slots.message_port.at[h.ix].remote = root.ix
-    post_worker(mut rt.host, doc, WorkerMail { kind: .Connect, worker: ix, sender, remote: root.ix })
+    if rt.host.platform.workers[ix].sharing is .Remote {
+        relay_client(mut rt.host,ix,sender,root.ix,"")
+    } else {
+        post_worker(mut rt.host, doc, WorkerMail { kind: .Connect, worker: ix, sender, remote: root.ix, before:endpoint.to_u64() })
+    }
     rt.host.slots.shared_worker.at[shared.ix].port = port
     obj
 }
@@ -252,7 +262,7 @@ pub fn Host.running_workers(h: Host) -> Vec<WorkerView> {
     let out: Vec<WorkerView> = []
     for i in 0..h.platform.workers.len() {
         let w: view WorkerInfo = h.platform.workers[i]
-        if !w.stopped { out.push(WorkerView { paused:w.paused, service:w.service != NO_SLOT, reg:w.service, serial: w.serial, ix: i.to_u32(), doc: w.doc, owner: w.owner, shared: w.shared, loaded: w.loaded }) }
+        if !w.stopped && w.sharing is .Local { out.push(WorkerView { paused:w.paused, service:w.service != NO_SLOT, reg:w.service, serial: w.serial, ix: i.to_u32(), doc: w.doc, owner: w.owner, shared: w.shared, loaded: w.loaded }) }
     }
     out
 }
@@ -440,6 +450,13 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
             if mail.target >= rt.roots.len() { return }
             target = rt.rooted(js.Root { ix: mail.target })
         }
+    }
+    if !mail.packed.is_empty() {
+        let data = unpack_broadcast(mut rt,mail.packed) ?? return
+        let list = rt.new_array([])
+        let e = message_object(mut rt,data,"",js.NULL,list)
+        win_event(mut rt,target,"message",e)
+        return
     }
     unpack_message(mut rt, mut mail.graph, target, js.NULL, "")?
 }

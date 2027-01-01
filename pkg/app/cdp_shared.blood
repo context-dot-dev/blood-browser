@@ -1,0 +1,81 @@
+namespace app
+
+priv struct SharedHost {
+    target: u64
+    key: web.SharedNote
+}
+priv struct SharedLink {
+    id: u32
+    owner: u64
+    worker: u64
+    client: u64
+    proxy: u64
+}
+
+priv fn shared_frame(note: web.SharedNote) -> str {
+    "{\"op\":\"shared\",\"note\":${std.json.encode<web.SharedNote>(note)}}"
+}
+
+priv fn shared_control(mut f: Front, t: u64, serial: u64, action: str) needs { std.sys.Poll, Sys } {
+    let msg = shared_frame(web.SharedNote { action:base.own(action), serial })
+    to_page(mut f,t,FRAME_CTL,0,msg)
+}
+
+/// A serial is unique within one page process, including across navigation.
+/// Zero means the whole process is going away, before its slot can be reused.
+priv fn forget_shared(mut f: Front, t: u64, serial: u64) needs { std.sys.Poll, Sys } {
+    for i in 0..f.shared_links.len() {
+        if f.shared_links[i].owner != t || (serial != 0 && f.shared_links[i].worker != serial) { continue }
+        let client = f.shared_links[i].client
+        let proxy = f.shared_links[i].proxy
+        shared_control(mut f,client,proxy,"gone")
+    }
+    f.shared_links.retain { l => !(l.owner == t && (serial == 0 || l.worker == serial)) && !(l.client == t && (serial == 0 || l.proxy == serial)) }
+    f.shared_hosts.retain { w => !(w.target == t && (serial == 0 || w.key.serial == serial)) }
+}
+
+priv fn shared_note(mut f: Front, t: u64, move note: web.SharedNote) needs { std.sys.Poll, Sys } {
+    let serial = note.serial
+    let ctx = f.targets[t].ctx.clone()
+    if note.action == "drop" { forget_shared(mut f,t,serial); return }
+    if note.action == "claim" {
+        if note.origin.is_empty() || note.origin == "null" { return }
+        for i in 0..f.shared_hosts.len() {
+            let w: view SharedHost = f.shared_hosts[i]
+            if f.targets[w.target].ctx != ctx || w.key.origin != note.origin || w.key.url != note.url || w.key.name != note.name { continue }
+            if w.key.options != note.options {
+                shared_control(mut f,t,serial,"reject")
+                return
+            }
+            let owner = w.target
+            let worker = w.key.serial
+            f.next_link += 1
+            let id = f.next_link
+            f.shared_links.push(SharedLink { id, owner, worker, client:t, proxy:serial })
+            shared_control(mut f,t,serial,"remote")
+            return
+        }
+        f.shared_hosts.push(SharedHost { target:t, key:move note })
+        shared_control(mut f,t,serial,"local")
+        return
+    }
+    // Derive both destination and sender from the registered transport,
+    // not from a target id or origin supplied with a message.
+    for i in 0..f.shared_links.len() {
+        let l: view SharedLink = f.shared_links[i]
+        let to: u64 = 0
+        if note.action == "reply" {
+            if l.owner != t || l.worker != serial || l.id != note.link { continue }
+            to = l.client
+            note.serial = l.proxy
+        } else {
+            if !(note.action is "connect" | "send") || l.client != t || l.proxy != serial { continue }
+            to = l.owner
+            note.serial = l.worker
+            note.link = l.id
+        }
+        let msg = shared_frame(note)
+        if broadcast_room(mut f.targets[to],ctx,msg) { to_page(mut f,to,FRAME_CTL,0,msg) }
+        return
+    }
+}
