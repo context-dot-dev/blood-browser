@@ -621,3 +621,58 @@ test "CDP: the page settling budget comes from the launch command" {
     assert (try cdp_config(["serve", "--cdp", "--settle-ms=no"], "")).is_err()
     assert (try cdp_config(["serve", "--cdp", "--webdriver", "--settle-ms=9000"], "")).is_err()
 }
+
+test "callFunctionOn collects evaluated code without losing the receiver or arguments" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    // As in open_heap, the host holds the heap, but no older script is suspended.
+    rt.no_gc = 1
+    rt.gc_stress = true
+    let made: Option<js.Root> = .None
+    let args: Vec<Arg> = [.Plain(std.json.Value.parse("{\"x\":3}")?)]
+    let call = Code.Call {
+        text: "function(a){let z=1;for(let i=0;i<64;i++)eval('z');return a.x+this.y}"
+        on: .Plain(std.json.Value.parse("{\"y\":4}")?), known: .None, args: move args
+    }
+    assert run_code(mut rt, call, mut made)? == js.Value.int(7)
+    assert rt.no_gc == 1 && rt.frames.is_empty() && !rt.open
+    assert rt.units.len() < 10 && rt.gc_due
+    rt.no_gc = 0
+    rt.tidy()
+    assert !rt.gc_due
+    }
+}
+
+test "restoring a checkpoint discards script IDs and coverage hits for recycled eval slots" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<p>ok</p>", "about:blank")
+    let _ = p.evaluate("globalThis.saved=eval('(()=>41)\\n//# sourceURL=saved.js');0")?
+    let _ = checkpoint_command(mut c, mut p, 1, "Blood.checkpoint")?
+    let _ = p.evaluate("saved=null;0")?
+    p.runtimes[0].gc_stress = true
+    p.collect_garbage(0)
+    p.runtimes[0].gc_stress = false
+    let _ = p.evaluate("globalThis.branch=eval('(()=>42)\\n//# sourceURL=branch.js');0")?
+    // No debugger was watching when the slot was reused.
+    sync_coverage(mut c, mut p, true)
+    let .Some(ix) = c.cover.scripts.find_index({ s => s.url == "branch.js" }) else { assert false; return }
+    let unit = c.cover.scripts[ix].unit
+    let id = c.cover.scripts[ix].id
+    let first = p.runtimes[0].units[unit].first
+    p.host.tools.coverage_epoch = 1
+    p.host.tools.recording_coverage = true
+    assert p.evaluate("branch()")? == "42"
+    assert p.runtimes[0].coverage_hits[first + 1] == 1
+    let _ = checkpoint_command(mut c, mut p, 1, "Blood.restore")?
+    sync_coverage(mut c, mut p, true)
+    assert !c.cover.scripts.any({ s => s.id == id || s.url == "branch.js" })
+    assert c.cover.scripts.any({ s => s.unit == unit && s.url == "saved.js" })
+    assert p.runtimes[0].coverage_hits[first + 1] == 0
+    assert p.evaluate("saved()")? == "41"
+    }
+}

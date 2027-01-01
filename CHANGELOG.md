@@ -78,6 +78,8 @@ All notable changes to Blood Browser are documented in this file.
   height, not only the first.
 - `Performance.getMetrics` counts every style pass in `RecalcStyleCount` and
   `RecalcStyleDuration`.
+- A page whose scripts run out of memory says so on stderr and in `notes`, also when the
+  limit ends an async function. Before, plain CLI output exited 0 with no message.
 - PowerShell tab completion lists the commands again. It reads the sections of the new
   command-line help.
 - `Page.addScriptToEvaluateOnNewDocument` with `runImmediately` and a `worldName`
