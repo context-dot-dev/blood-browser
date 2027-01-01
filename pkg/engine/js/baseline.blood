@@ -254,6 +254,9 @@ struct Lower {
     later:Vec<Later> = []
     /// A TRY or FINALLY stands before this instruction.
     guarded:bool = false
+    yes:BoolEdge = BoolEdge {}
+    no:BoolEdge = BoolEdge {}
+    builtin_test:bool = false
     calls:bool = false
     /// What each register may hold, from the values there are now; 0 for
     /// no idea. Only ever a guess: the code checks before relying on it.
@@ -348,9 +351,104 @@ fn Lower.store_int(mut c:Lower, dst:u32) {
     c.m.slot(false,RAX,dst)
 }
 
+/// An edge taken with a known boolean in a register. The ordinary
+/// bytecode labels are all still emitted. Only follow forward tests
+/// of the same result: no poll, handler, coercion or deopt between
+/// the producer and the end of the chain.
+@derive(Copy)
+priv struct BoolEdge { target:u32 = NIL, save:bool = true }
+
+priv fn boolean_edge(rt:Runtime,f:Func,pc:u32,dst:u32,value:bool) -> BoolEdge {
+    let at = pc
+    for _ in 0..8 {
+        if at >= f.end { return BoolEdge {} }
+        let d = decode_base(rt,at)
+        if !(d.op is JT | JF) || d.a != dst || d.b < d.next || d.b >= f.end { break }
+        at = if value == (d.op == JT) { d.b } else { d.next }
+    }
+    if at == pc || at >= f.end { return BoolEdge {} }
+    // Unless a definite overwrite is next, including at a possible
+    // side exit, publish the known value. In particular && and || can
+    // need it on one edge and not the other.
+    let d = decode_base(rt,at)
+    let dead = (d.op == LOAD && d.a == dst) ||
+        (d.op == MOV && d.a == dst && d.b != dst) ||
+        (d.op == CLEAR && dst >= d.a && dst-d.a < d.b)
+    BoolEdge { target:at-f.start, save:!dead }
+}
+
+priv fn Lower.consumer(mut c:Lower, rt:Runtime, f:Func, next:u32, dst:u32) -> bool {
+    if c.profile || next >= f.end || !(rt.code[next]&127 is JT | JF) { return false }
+    let yes = boolean_edge(rt,f,next,dst,true)
+    let no = boolean_edge(rt,f,next,dst,false)
+    if yes.target == NIL || no.target == NIL { return false }
+    c.yes = yes
+    c.no = no
+    true
+}
+
+fn Lower.bool_edge(mut c:Lower, edge:BoolEdge, dst:u32, value:bool) {
+    if edge.save {
+        c.constant(RAX,if value { TRUE.bits } else { FALSE.bits })
+        c.m.slot(false,RAX,dst)
+    }
+    if c.builtin_test { c.charge_builtin() }
+    c.m.jump(ALWAYS,edge.target)
+}
+
+/// typeof returns a canonical atom. Compare it directly only against
+/// another known atom, never against a guessed operand. Retain the
+/// original TYPEOF fallback (including proxies and document.all).
+priv fn Lower.type_test(mut c:Lower,rt:Runtime,f:Func,d:BaselineOp) -> bool {
+    if c.profile || d.next >= f.end { return false }
+    let cmp = decode_base(rt,d.next)
+    let branch = cmp.op == JFCMP
+    let k = if branch { cmp.extra } else if cmp.op >= BIN { cmp.op-BIN } else { return false }
+    if k < 12 || k > 15 || (if branch { cmp.a } else { cmp.b }) != d.a || cmp.c == NIL { return false }
+    let y = rhs_operand(rt,f,cmp.c)
+    if !y.known || y.reg != NIL { return false }
+    let v = Value { bits:y.bits }
+    if !v.is_string() || rt.heap[v.ix()] & HF_ATOM == 0 { return false }
+    if branch {
+        if cmp.b < cmp.next || cmp.b >= f.end || cmp.next >= f.end { return false }
+    } else if cmp.a >= f.regs || !c.consumer(rt,f,cmp.next,cmp.a) { return false }
+    let miss = c.out()
+    c.m.slot(true,RAX,d.b)
+    c.call(TYPEOF)
+    c.m.jump(BELOW,miss)
+    if branch || cmp.a != d.a { c.m.slot(false,RAX,d.a) }
+    c.m.imm(RSI,y.bits)
+    c.m.alu(jsjit.CMP,true,RAX,RSI)
+    if branch {
+        c.m.jump(relation(k)^1,cmp.b-f.start)
+        c.m.jump(ALWAYS,cmp.next-f.start)
+    } else { c.finish(relation(k),cmp.a,0) }
+    true
+}
+
 /// The flags hold a comparison: branch when it is false, or store it.
 fn Lower.finish(mut c:Lower, cc:u8, dst:u32, target:u32) {
     if dst == NIL { c.m.jump(cc ^ 1,target); return }
+    if c.yes.target != NIL {
+        // Only a completed inline builtin has a poll label here.
+        c.builtin_test = c.poll != NIL
+        let yes = c.yes
+        let no = c.no
+        if !yes.save && !c.builtin_test {
+            c.m.jump(cc,yes.target)
+            c.bool_edge(no,dst,false)
+        } else if !no.save && !c.builtin_test {
+            c.m.jump(cc^1,no.target)
+            c.bool_edge(yes,dst,true)
+        } else {
+            let other = c.m.label()
+            c.m.jump(cc^1,other)
+            c.bool_edge(yes,dst,true)
+            c.m.bind(other)
+            c.bool_edge(no,dst,false)
+        }
+        return
+    }
     let no = c.pooled(POOL_FALSE)
     c.m.load(true,RAX,no)
     c.m.set(cc,RAX)
@@ -512,19 +610,68 @@ priv fn site_entries(rt:Runtime, site:Site, read:bool, guess:u64) -> Vec<Known> 
         }
     }
     let v = Value { bits:guess }
-    if out.is_empty() && v.is_object() && site.key != js.sym.LENGTH && site.inherited == 0 &&
-        rt.kind_of(v.ix()) >= CLASS_OBJECT && !is_exotic(rt.kind_of(v.ix())) && rt.kind_of(v.ix()) != CLASS_STATE {
+    let preferred = 0u32
+    if site.preference & 31 != 0 {
+        let i = site.preference >> 5
+        preferred = if i == 4 { site.inherited } else { site.shapes[i] }
+    }
+    if v.is_object() && v.ix() < rt.heap.len() && rt.kind_of(v.ix()) >= CLASS_OBJECT {
         let shape = rt.shape_of(v.ix())
-        let pos = rt.find_prop(shape,site.key)
-        if pos != NIL && rt.shapes[shape].flags & SF_DICT == 0 {
-            let p = rt.prop_at(shape,pos)
-            let s = rt.shapes[shape]
-            if p.flags & ACCESSOR == 0 && (read || p.flags & WRITABLE != 0) {
-                out.push(Known { shape, offset:if p.slot < s.inline_slots { 2+s.hidden.to_u32()+p.slot } else { OVERFLOW_OFFSET | (p.slot-s.inline_slots.to_u32()+1) }, address:0 })
+        if preferred == 0 { preferred = shape }
+        // An earlier access (possibly in another function) can have
+        // learned this pair after the site was compiled. Use the same
+        // key, shape and epoch rules as READ_NAMED, never its value.
+        if read && out.is_empty() && site.key != js.sym.LENGTH && rt.lookup != 0 {
+            let late = late_read(rt,shape,site.key)
+            if late.shape != 0 { out.push(late) }
+        }
+        if out.is_empty() && site.key != js.sym.LENGTH && site.inherited == 0 &&
+            !is_exotic(rt.kind_of(v.ix())) && rt.kind_of(v.ix()) != CLASS_STATE && rt.shapes[shape].flags & SF_DICT == 0 {
+            let pos = rt.find_prop(shape,site.key)
+            if pos != NIL {
+                let p = rt.prop_at(shape,pos)
+                let s = rt.shapes[shape]
+                if p.flags & ACCESSOR == 0 && (read || p.flags & WRITABLE != 0) {
+                    out.push(Known { shape, offset:if p.slot < s.inline_slots { 2+s.hidden.to_u32()+p.slot } else { OVERFLOW_OFFSET | (p.slot-s.inline_slots.to_u32()+1) }, address:0 })
+                }
+            }
+        }
+    }
+    if out.len() > 1 && preferred != 0 && out[0].shape != preferred {
+        for i in 1..out.len() {
+            if out[i].shape == preferred {
+                let tmp = out[0]
+                out[0] = out[i]
+                out[i] = tmp
+                break
             }
         }
     }
     out
+}
+
+/// Only an existing positive lookup proves that all necessary objects
+/// are watched. The table stores spill offsets with LOOK_SPILL.
+@cold
+priv fn late_read(rt:Runtime,shape:u32,k:Key) -> Known {
+    let none = Known { shape:0,offset:0,address:0 }
+    if shape == 0 || shape >= LOOK_WRITE || !look_key(rt,k) { return none }
+    let name = shape.to_u64() | (k.ix().to_u64()<<32)
+    let i = look_hash(shape,k.ix())
+    for slot in [i,i^1] {
+        let at = rt.lookup + slot*4
+        if rt.heap[at] != name { continue }
+        let bits = rt.heap[at+1]
+        let off = bits.to_u32()
+        if off & LOOK_SPILL != 0 { return Known { shape, offset:off, address:0 } }
+        if off & LOOK_FIXED != 0 {
+            let addr = off & 0x1fff_ffff
+            if (bits>>32).to_u32() != rt.epoch || addr == rt.absent || addr == 0 { return none }
+            return Known { shape,offset:0,address:addr }
+        }
+        if off != 0 && off & LOOK_VALUE == 0 { return Known { shape,offset:off,address:0 } }
+    }
+    none
 }
 
 /// Compare the shape of the object in RAX with what the site knows, and on
@@ -556,7 +703,7 @@ priv fn Lower.known(mut c:Lower, list:Vec<Known>, read:bool, done:u32, other:u32
     }
 }
 
-priv fn Lower.get(mut c:Lower, rt:Runtime, site:Site, dst:u32, recv:u32) {
+priv fn Lower.get(mut c:Lower, rt:Runtime, f:Func, site:Site, dst:u32, recv:u32) {
     let store = c.m.label()
     let x = reg_operand(recv)
     let key = site.key.ix()
@@ -590,6 +737,24 @@ priv fn Lower.get(mut c:Lower, rt:Runtime, site:Site, dst:u32, recv:u32) {
         }
     } else { c.object(recv,slow) }
     c.known(entries,true,store,slow)
+    // Only the checked fallthrough can reuse RAX. The ordinary entry
+    // of the second instruction and all miss paths keep their guards.
+    if !length && !c.profile && dst != recv && entries.len() == 1 &&
+        entries[0].address == 0 && entries[0].offset & OVERFLOW_OFFSET == 0 &&
+        c.next < f.end && rt.code[c.next]&127 == GET {
+        let next = decode_base(rt,c.next)
+        if next.b == recv && next.a < f.regs && next.next < f.end {
+            let second: view Site = rt.sites[f.first_site+next.c]
+            let shape = entries[0].shape
+            if second.inline_offset != 0 && second.shapes[0] == shape && second.key != js.sym.LENGTH &&
+                rt.shapes[shape].flags & SF_DICT == 0 {
+                c.m.slot(false,RSI,dst)
+                c.m.load(true,RSI,cell(RAX,second.inline_offset.to_u32()*8))
+                c.m.slot(false,RSI,next.a)
+                c.m.jump(ALWAYS,next.next-f.start)
+            }
+        }
+    }
     c.m.bind(store)
     c.m.slot(false,RSI,dst)
 }
@@ -2238,10 +2403,24 @@ priv fn Lower.write_builtin(mut c:Lower, rt:Runtime, q:u8, this:u32, args:Vec<u3
     c.m.alu_imm(jsjit.CMP,false,R8,1)
     c.m.jump(NOT_ABOVE,c.poll)
     c.inline_builtin(rt,q,this,args,dst)
+    if !c.builtin_test { c.charge_builtin() }
+}
+
+priv fn Lower.charge_builtin(mut c:Lower) {
     c.m.dec(false,R8)
     // A completed inline call avoided the runtime too. This is the
     // window-local savings counter, not the native frame push total.
     c.m.inc_mem(true,control((TW_FUNCTIONS+TF_ENTRIES).to_u32()+c.id*TF_WORDS.to_u32()))
+}
+
+/// Pass a cell index, not a tagged value, to the Latin search routines.
+/// Neither a string tag nor an inline cache proves flatness or width.
+priv fn Lower.latin_cell(mut c:Lower, reg:u8, slot:u32, miss:u32) {
+    c.want(slot,STRING_HI,miss)
+    c.m.load(false,reg,low(slot))
+    c.inside(reg,miss)
+    c.m.test_byte(cell(reg,5),3)
+    c.m.jump(NOT_EQUAL,miss)
 }
 
 priv fn Lower.inline_builtin(mut c:Lower, rt:Runtime, q:u8, this:u32, args:Vec<u32>, dst:u32) {
@@ -2378,9 +2557,8 @@ priv fn Lower.inline_builtin(mut c:Lower, rt:Runtime, q:u8, this:u32, args:Vec<u
             }
         }
         Q_INDEX_OF | Q_INCLUDES => {
-            c.want(this,STRING_HI,miss)
-            c.m.slot(true,RAX,x)
-            c.m.slot(true,RSI,this)
+            c.latin_cell(RSI,this,miss)
+            c.latin_cell(RAX,x,miss)
             c.call(FIND_TEXT)
             c.m.jump(BELOW,miss)
             if q == Q_INDEX_OF { c.store_int(dst) }
@@ -2418,11 +2596,27 @@ priv fn Lower.inline_builtin(mut c:Lower, rt:Runtime, q:u8, this:u32, args:Vec<u
                 c.m.alu_load(jsjit.CMP,true,R10,cell(R11,(1+slot-inline)*8))
             }
             c.m.jump(NOT_EQUAL,miss)
-            c.want(x,STRING_HI,miss)
-            c.m.slot(true,RSI,x)
-            c.m.imm32(R11,rt.proto(REGEXP_STATICS).ix())
+            c.latin_cell(RSI,x,miss)
             c.call(SEARCH)
             c.m.jump(BELOW,miss)
+            // As in rx_statics_lazy, group count zero. Load the original
+            // tagged argument before writing dst (which may alias it).
+            let absent = c.m.label()
+            c.m.hop(EQUAL,absent)
+            let state = rt.proto(REGEXP_STATICS).ix()
+            let text = c.word_at(state,16)
+            let flags = c.word_at(state,128)
+            let span = c.word_at(state,136)
+            let empty = c.word_at(state,144)
+            c.m.slot(true,RSI,x)
+            c.m.store(true,span,RAX)
+            c.m.store(true,text,RSI)
+            c.m.imm32(R11,1)
+            c.m.store(true,flags,R11)
+            c.m.imm(R11,0xffff_ffff_ffff)
+            c.m.store(true,empty,R11)
+            c.m.test(true,RAX,RAX)
+            c.m.bind(absent)
             c.finish(NOT_EQUAL,dst,0)
         }
         _ => {
@@ -3326,6 +3520,12 @@ priv fn Lower.instruction(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> u32 
         LOAD => {
             let ix = b | (c3<<8)
             if ix >= rt.consts.len() { return 1 }
+            if c.yes.target != NIL && (rt.consts[ix] == TRUE || rt.consts[ix] == FALSE) {
+                let value = rt.consts[ix] == TRUE
+                let edge = if value { c.yes } else { c.no }
+                c.bool_edge(edge,a,value)
+                return 2
+            }
             c.constant(RAX,rt.consts[ix].bits)
             c.m.slot(false,RAX,a)
         }
@@ -3338,7 +3538,7 @@ priv fn Lower.instruction(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> u32 
             if b >= f.regs { return 1 }
             let site = rt.sites[f.first_site+c3]
             if site.key.is_index() { return 1 }
-            if op == GET { c.get(rt,site,a,b) } else { c.put(rt,site,a,b) }
+            if op == GET { c.get(rt,f,site,a,b) } else { c.put(rt,site,a,b) }
             return 3
         }
         INDEX | SETINDEX => {
@@ -3555,7 +3755,11 @@ priv fn Lower.instruction(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> u32 
             c.binary(if c3 == 0 { 0 } else { 1 },reg_operand(b),fixed(Value.int(1).bits),a,0)
         }
         STEP_LOCAL => { c.binary(if c3 == 0 { 0 } else { 1 },reg_operand(a),fixed(Value.int(1).bits),a,0) }
-        UN => { if b >= f.regs { return 1 }; return c.unary(c3,a,b) }
+        UN => {
+            if b >= f.regs { return 1 }
+            if c3 == 4 && c.type_test(rt,f,d) { return 2 }
+            return c.unary(c3,a,b)
+        }
         LOOP_LT | LOOP_GT => {
             let y = rhs_operand(rt,f,c3)
             if !inside || !y.known || y.reg == a || !y.maybe_int() { return 1 }
@@ -3832,6 +4036,11 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
         if profile { c.count(1) } else if pc == entry {
             c.count(entry_weight(rt,f,entry))
         }
+        c.yes.target = NIL
+        c.builtin_test = false
+        if !profile && d.op != SWITCH && d.next < f.end && (rt.code[d.next]&127 is JT | JF) {
+            let _ = c.consumer(rt,f,d.next,d.a)
+        }
         let reason = c.instruction(rt,f,d)
         if reason <= 1 {
             c.m.imm32(RAX,pc)
@@ -3844,6 +4053,10 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
         pc = after
         count += 1
     }
+    // A deferred comparison still materializes its value and returns
+    // to the normal entry of the test, as does a stepped instruction.
+    c.yes.target = NIL
+    c.builtin_test = false
     c.slow_paths(rt)
     c.leave()
     for reason in 1u32..5 {
