@@ -1,0 +1,75 @@
+namespace js
+
+/// The word for a call at bytecode pc is immediately before the target
+/// table, counting backwards. The table can move. Only indices, never
+/// closures or addresses, are feedback. Low bits are the first Func + 1.
+/// Any other kind or a second Func permanently vetoes specialization.
+/// The instruction itself supplies arity and call/construct mode.
+priv const SEEN_MANY:u32 = 0x80000000
+priv const SEEN_NATIVE:u32 = 0x40000000
+priv const SEEN_BOUND:u32 = 0x20000000
+priv const SEEN_FOREIGN:u32 = 0x10000000
+priv const SEEN_NEW:u32 = 0x08000000
+priv const SITE_LIMIT:u64 = 1048576
+/// Observe the last part of the warmup, not long interpreter cooldowns.
+priv const SAMPLE_CALLS:u32 = 64
+
+@inline
+priv fn site_words(row:[u64]) -> u64 {
+    row[TW_TARGETS_AT] - (row[TW_FUNCS_AT] + row[TW_FUNCS]*TD_WORDS)
+}
+
+/// Grow counters, descriptors or feedback, retaining both sides of the
+/// target origin. Only called between machine entries.
+@cold
+priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64) {
+    let old = rt.tier[ROW_CONTROL][TW_FUNCS]
+    let from_funcs = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
+    let from_targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
+    let length = rt.tier[ROW_CONTROL][TW_TARGETS]
+    let had = site_words(rt.tier[ROW_CONTROL])
+    let size = had
+    if wanted > had { size = std.num.min(SITE_LIMIT,std.num.max(wanted,std.num.max(256u64,had*2))) }
+    let funcs = TW_FUNCTIONS+count*TF_WORDS
+    let targets = funcs+count*TD_WORDS+size
+    let row = Vec.filled<u64>(targets+length,0)
+    std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,TW_FUNCTIONS+old*TF_WORDS)
+    std.buf.copy_from_slice<u64>(mut row.items,funcs,rt.tier[ROW_CONTROL],from_funcs,old*TD_WORDS)
+    std.buf.copy_from_slice<u64>(mut row.items,targets-had,rt.tier[ROW_CONTROL],from_targets-had,had+length)
+    row[TW_FUNCS] = count
+    row[TW_FUNCS_AT] = funcs
+    row[TW_TARGETS_AT] = targets
+    rt.tier[ROW_CONTROL] = move row
+}
+
+@inline(never)
+priv fn observe_call(mut rt:Runtime, pc:u32, f:Value, construct:bool) {
+    if pc >= SITE_LIMIT { return }
+    if rt.tier.is_empty() { init_tier(mut rt) }
+    if pc >= site_words(rt.tier[ROW_CONTROL]) {
+        let count = rt.tier[ROW_CONTROL][TW_FUNCS]
+        grow_sites(mut rt,count,rt.code.len())
+    }
+    let ix = rt.tier[ROW_CONTROL][TW_TARGETS_AT]-1-pc.to_u64()
+    let old = rt.tier[ROW_CONTROL][ix].to_u32()
+    let bits = if construct { SEEN_NEW } else { 0u32 }
+    match rt.class_of(f) {
+        CLASS_FUNCTION => {
+            let n = rt.hidden(f,0).ix()
+            if rt.units[rt.funcs[n].unit].realm != rt.realm { bits |= SEEN_FOREIGN }
+            if n >= 262144 { bits |= SEEN_MANY }
+            else if old == 0 { bits |= n+1 }
+            else if old & 0x7ffff != n+1 { bits |= SEEN_MANY }
+        }
+        CLASS_NATIVE => bits |= SEEN_NATIVE
+        CLASS_BOUND => bits |= SEEN_BOUND
+        _ => bits |= SEEN_MANY
+    }
+    rt.tier[ROW_CONTROL][ix] |= bits.to_u64()
+}
+
+/// Low half: observed target; high half: direct transfers (diagnostics).
+pub fn call_feedback(rt:Runtime,pc:u32) -> u64 {
+    if rt.tier.is_empty() || pc >= site_words(rt.tier[ROW_CONTROL]) { return 0 }
+    rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-1-pc.to_u64()]
+}
