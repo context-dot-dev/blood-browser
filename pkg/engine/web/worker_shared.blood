@@ -35,16 +35,16 @@ pub fn Host.take_shared(mut h: Host) -> Vec<str> {
     std.mem.take(mut h.platform.shared_out)
 }
 
-priv fn shared_send(mut h: Host, move note: SharedNote) {
+priv fn shared_send(mut h: Host, move note: SharedNote) -> bool {
     if h.platform.shared_out.len() >= 4096 || h.platform.shared_bytes + note.body.len() > 8388608 {
-        h.note("SharedWorker queue full")
-        return
+        return false
     }
     h.platform.shared_bytes += note.body.len()
     h.platform.shared_out.push(std.json.encode<SharedNote>(note))
+    true
 }
 
-priv fn relay_client(mut h: Host, ix: u32, doc: u32, root: u32, move body: str) {
+priv fn relay_client(mut h: Host, ix: u32, doc: u32, root: u32, move body: str) -> bool {
     let serial = h.platform.workers[ix].serial
     if body.is_empty() {
         let port = h.platform.workers[ix].clients.len().to_u32()
@@ -52,9 +52,11 @@ priv fn relay_client(mut h: Host, ix: u32, doc: u32, root: u32, move body: str) 
         // Setup must not be dropped behind bulk data. A pending batch
         // is bounded by the mail limit; later constructors check capacity.
         h.platform.shared_out.push(std.json.encode<SharedNote>(SharedNote { action:"connect", serial, port }))
+        return true
     } else if h.platform.workers[ix].clients.find_index({ p => p == (doc.to_u64() << 32 | root.to_u64()) }) is .Some(i) {
-        shared_send(mut h, SharedNote { action:"send", serial, port:i.to_u32(), body:move body })
+        return shared_send(mut h, SharedNote { action:"send", serial, port:i.to_u32(), body:move body })
     }
+    false
 }
 
 /// While the front decides, the normal paused-worker inbox preserves
@@ -78,21 +80,24 @@ pub fn Page.receive_shared(mut p: Page, move note: SharedNote) needs { jsjit.Run
             if note.action == "reject" {
                 if mail.kind is .Connect { post_worker(mut p.host,mail.sender,WorkerMail { kind:.Error, worker:ix, target:mail.before.to_u32() }) }
             } else if mail.kind is .Connect {
-                relay_client(mut p.host,ix,mail.sender,mail.remote,"")
+                let _ = relay_client(mut p.host,ix,mail.sender,mail.remote,"")
             } else if mail.kind is .Message {
                 // Only a remote election needs IPC encoding. Use the
                 // already serialized graph, never re-read user getters.
                 let .Some(heap) = p.open_heap(mail.sender) else { continue }
                 let body = pack_pending(mut p.runtimes[heap.ix],mut mail.graph)
                 p.close_heap(heap)
-                relay_client(mut p.host,ix,mail.sender,mail.target,move body)
+                if !relay_client(mut p.host,ix,mail.sender,mail.target,move body) {
+                    // The constructor turn has returned; notify its sending port.
+                    post_worker(mut p.host,mail.sender,WorkerMail { kind:.Message, worker:ix, target:mail.target, packed:"messageerror" })
+                }
             }
         }
         if note.action == "reject" { retire_worker(mut p.host,ix) }
         return
     }
     if p.host.platform.workers[ix].sharing == SHARED_REMOTE {
-        if !(note.action is "reply" | "failed") || note.port >= p.host.platform.workers[ix].clients.len() { return }
+        if !(note.action is "reply" | "failed" | "overflow") || note.port >= p.host.platform.workers[ix].clients.len() { return }
         let endpoint = p.host.platform.workers[ix].clients[note.port]
         let to = (endpoint >> 32).to_u32()
         let root = (endpoint & 0xffffffff).to_u32()
@@ -107,7 +112,7 @@ pub fn Page.receive_shared(mut p: Page, move note: SharedNote) needs { jsjit.Run
         post_worker(mut p.host,doc,WorkerMail { kind:.Disconnect, worker:ix, sender })
     } else if note.action == "connect" {
         post_worker(mut p.host,doc,WorkerMail { kind:.Connect, worker:ix, sender, remote:note.port })
-    } else if note.action == "send" {
+    } else if note.action is "send" | "overflow" {
         post_worker(mut p.host,doc,WorkerMail { kind:.Message, worker:ix, sender, target:note.port, packed:move note.body })
     }
 }
