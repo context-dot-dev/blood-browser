@@ -17,6 +17,9 @@ It prints the first call and the steady state of each kernel (milliseconds per c
 compiler and `chrome-maglev` everything but its top tier. Blood's own counters come from
 `Blood.getJitStats`.
 
+Wall-clock time can't resolve small differences between two builds. `instructions.mjs` counts user
+instructions per call with `perf`, which repeats to about 0.5%. Say which numbers are which.
+
 ## Rules
 
 - This is a yardstick for the general execution path. A change counts only if it rests on a

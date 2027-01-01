@@ -586,9 +586,10 @@ priv fn hot_call(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u32,
     CALL_ENTERED
 }
 
-/// The same for a native function. What rewrites a chain of array methods belongs to `interpret_all`, and so do `call`
-/// and `apply`, which run a script function without a native frame. `native_window` would give each of them a frame of
-/// `native_limit`, which is far below the limit of script frames, and a recursion through them would end early.
+/// The same for a native function. What rewrites a chain of array methods belongs to `interpret_all`, and so does
+/// everything that runs a script function without a native frame: `call`, `apply` and the built-ins written in
+/// JavaScript. `native_window` would give each of them a frame of `native_limit`, which is far below the limit of
+/// script frames, and a recursion through them would end early.
 @inline(never)
 @overflow(wrap)
 priv fn hot_native(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u32, given: u32, dst: u32, pc: u32) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
@@ -701,17 +702,24 @@ priv fn hot_index(mut rt: Runtime, obj: Value, key: Value) -> Value needs { jsji
 @inline(never)
 priv fn hot_room(mut rt: Runtime, base: u32) { rt.reserve_stack(base + 256) }
 
-/// `hot_run` gives a pc or this: the activation at `entry` returned, with its value in `rt.ret`.
+/// `hot_run` gives a pc or one of these: the activation at `entry` returned, with its value in `rt.ret`, or a call,
+/// return or back edge came to a place that has generated code. The topmost frame has that place.
+priv const HOT_CODE: u32 = 0xFFFF_FFFE
 priv const HOT_DONE: u32 = 0xFFFF_FFFF
 
-/// Runs until the activation at `entry` returns. Short callbacks never need more than the fast loop, and don't pay
-/// for entering the other one.
+/// Runs until the activation at `entry` returns, or gives EMPTY for the driver to go on with generated code. Short
+/// callbacks never need more than the fast loop, and don't pay for entering the other one.
 @inline(never)
-priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
-    // Without fuel the next call or back edge polls, which the full loop does.
-    if !rt.host.tools.recording_coverage && rt.fuel > 1 {
+priv fn interpret(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    // Without fuel the next call or back edge polls, which the full loop does. Generated code often leaves for just that.
+    if !COUNT_FETCHES && !rt.host.tools.recording_coverage && rt.fuel > 1 {
         let pc = hot_run(mut rt, rt.frames[rt.frames.len() - 1].pc, entry)?
-        if pc == HOT_DONE { return std.mem.replace(mut rt.ret, UNDEFINED) }
+        if pc == HOT_DONE {
+            let result = std.mem.replace(mut rt.ret, UNDEFINED)
+            if jsjit.RunGenerated.enabled() && result.is_empty() { fail rt.syntax_error("Empty activation result") }
+            return result
+        }
+        if jsjit.RunGenerated.enabled() && pc == HOT_CODE { return EMPTY }
         let last = rt.frames.len() - 1
         rt.frames[last].pc = pc
     }
@@ -719,10 +727,12 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerate
 }
 
 /// Runs the topmost frame from `start` on, and what it calls, until an instruction needs `interpret_all`.
-/// Returns that instruction's place, whose frame is the topmost one then, or HOT_DONE.
+/// Returns that instruction's place, whose frame is the topmost one then, or HOT_CODE or HOT_DONE. Calls, returns
+/// and back edges ask the tier in the same places and words as there.
 @inline(never)
 @overflow(wrap)
 priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let cold = jsjit.RunGenerated.enabled()
     let tags = Tags { int: INT_BITS.black_box(), int_high: INT_HIGH.black_box(), object: OBJECT_HIGH.black_box() }
     let pc = start.to_u64()
     let realm = rt.realm
@@ -866,6 +876,11 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                 if to <= pc {
                     if rt.fuel <= 1 { return pc.to_u32() }
                     rt.fuel -= 1
+                    if cold {
+                        let last = rt.frames.len() - 1
+                        if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                        regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                    }
                 }
                 pc = to
             }
@@ -882,6 +897,11 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                     if to <= pc {
                         if rt.fuel <= 1 { return pc.to_u32() }
                         rt.fuel -= 1
+                        if cold {
+                            let last = rt.frames.len() - 1
+                            if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                            regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                        }
                     }
                     pc = to
                 } else { pc += 4 }
@@ -897,6 +917,11 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                     if to <= pc {
                         if rt.fuel <= 1 { return pc.to_u32() }
                         rt.fuel -= 1
+                        if cold {
+                            let last = rt.frames.len() - 1
+                            if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                            regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                        }
                     }
                     pc = to
                 } else { pc += 4 }
@@ -922,6 +947,11 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                 let to = w[2].to_u64()
                 if next < limit {
                     pc = to
+                    if cold {
+                        let last = rt.frames.len() - 1
+                        if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                        regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                    }
                 } else { pc += 4 }
             }
             STEP_LOCAL => {
@@ -1150,6 +1180,9 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
             WRITE | WIDE_WRITE | CHECK | WIDE_CHECK | FOR_KEYS | WIDE_FOR_KEYS | ITER | WIDE_ITER |
             CLOSE_ITER | WIDE_CLOSE_ITER | NAME_VALUE | WIDE_NAME_VALUE | REGEXP_LITERAL | WIDE_REGEXP_LITERAL | RESOLVE | WIDE_RESOLVE |
             READ_AT | WIDE_READ_AT | WRITE_AT | WIDE_WRITE_AT | WITH_THIS | WIDE_WITH_THIS | PARAMETERS_DONE | WIDE_PARAMETERS_DONE => {
+                // `slow_op` may run scripts, which may come back here, over and over. With the tier on there are the
+                // frames of the driver below it already, and every level of a recursion would hold all of them.
+                if cold && !(ins & 127 is RECORD | CLOSURE | ARRAY | ENV | NAME_VALUE) { return pc.to_u32() }
                 pc += hot_make(mut rt, pc.to_u32(), base)?.to_u64()
                 regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
             }
@@ -1245,6 +1278,11 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                             regs[3] = f
                             regs[4] = UNDEFINED
                             entered = true
+                            if cold {
+                                let last = rt.frames.len() - 1
+                                if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, pc.to_u32(), true) { return HOT_CODE }
+                                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                            }
                         }
                     }
                 }
@@ -1259,6 +1297,7 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                         base = f.base
                         first_site = f.first_site
                         pc = f.pc.to_u64()
+                        if cold && heat_event(mut rt.funcs[rt.frames[rt.frames.len() - 1].func], true) && tier_check(mut rt, rt.frames.len() - 1, pc.to_u32(), true) { return HOT_CODE }
                     } else { pc += 1 }
                     regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
                 }
@@ -1276,6 +1315,7 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                 base = f.base
                 first_site = f.first_site
                 pc = f.pc.to_u64()
+                if cold && heat_event(mut rt.funcs[rt.frames[last + 1].func], true) && tier_check(mut rt, last + 1, pc.to_u32(), true) { return HOT_CODE }
                 regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
             }
             RET => {
@@ -1313,6 +1353,11 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                 rt.frames.truncate(last)
                 regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
                 regs[(to - base) & 255] = v
+                if cold {
+                    let last = rt.frames.len() - 1
+                    if heat_event(mut rt.funcs[rt.frames[last].func], false) && tier_check(mut rt, last, pc.to_u32(), false) { return HOT_CODE }
+                    regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                }
             }
             WIDE_RARE => {
                 let kind = (ins >> 8) & 255
@@ -1342,6 +1387,11 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                     let to = w[2].to_u64()
                     if next > y.as_int() {
                         pc = to
+                        if cold {
+                            let last = rt.frames.len() - 1
+                            if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                            regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                        }
                     } else { pc += 4 }
                 } else if kind == NATIVE_LOOP || kind == NATIVE_ITER || kind == NATIVE_MASK {
                     // Between attempts on the numeric worker these instructions only
