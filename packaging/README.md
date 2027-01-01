@@ -5,8 +5,9 @@
 - `../Dockerfile` and `../compose.yaml` use the finished program. `source.Dockerfile` compiles.
 - `docker-entrypoint.sh` starts the container: CDP and WebDriver, `api`, or any command.
 - `release.sh PROGRAM OUT_DIR` makes a release's files: the packed program, SHA256SUMS and NOTICES.txt. Build the program
-  with `./install.sh build` on Linux x86-64: that recipe puts often used functions together ([tools/order](../tools/order/README.md)),
-  which saves about 7 MB for a server with one page. The program of 0.1.0 was built without it.
+  with `BLOOD_LTO=thin ./install.sh build` on Linux x86-64: that recipe puts often used functions together ([tools/order](../tools/order/README.md)),
+  which saves about 7 MB for a server with one page, and ThinLTO makes the program faster
+  ([measurements](../bench/pgo/README.md)). The program of 0.1.0 was built without either.
 - `blood-browser.service` runs the HTTP service under systemd.
 - `test-install.sh IMAGE` builds from source in a clean container.
 - `glibc/`: the glibc 2.28 sysroot and link wrapper for Linux programs that run on Ubuntu 20.04, Debian 10, RHEL 8

@@ -4,7 +4,7 @@ namespace web
 
 priv const LABELS_MEMO_ID: u32 = 0x7001_0001
 
-pub fn node_projection(mut rt: js.Runtime, o: js.Value, op: u32) -> js.Value {
+pub fn node_projection(mut rt: js.Runtime, o: js.Value, op: u32) -> js.Value needs { jsjit.RunGenerated } {
     if op == 9 { return if o == rt.global() { o } else { js.EMPTY } }
     if !o.is_object() || (rt.heap[o.ix()] >> 32).to_u8() != js.CLASS_HOST { return js.EMPTY }
     let bits = rt.heap[o.ix()+2]
@@ -44,6 +44,12 @@ pub fn node_projection(mut rt: js.Runtime, o: js.Value, op: u32) -> js.Value {
         let w = wrap_node_list(mut rt, h)
         web.bind.put_memo(mut rt, o, LABELS_MEMO_ID, w)
         return w
+    }
+    if op == 12 || op == 13 {
+        // Element.id and Element.className reflect an attribute.
+        if !(rt.host.doc.nodes[id.ix].kind is .Element) { return js.EMPTY }
+        let .Some(text) = rt.host.doc.attr(id, if op == 12 { base.atom.ID } else { base.atom.CLASS }) else { return js.EMPTY_STRING }
+        return rt.str_wtf8(text)
     }
     let target = match op {
         1 => { return js.Value.int(Node_node_type(rt.host.doc, id).to_i32()) }
@@ -106,7 +112,7 @@ priv fn extract_ascii_64(rt: js.Runtime, v: js.Value, mut buf: [u8; 64]) -> i32 
 }
 
 @inline
-priv fn fast_wrap_node(mut rt: js.Runtime, n: base.NodeId) -> js.Value {
+priv fn fast_wrap_node(mut rt: js.Runtime, n: base.NodeId) -> js.Value needs { jsjit.RunGenerated } {
     if n.is_none() { return js.NULL }
     if n.ix < rt.host.bindings.nodes.len() {
         let cell = rt.host.bindings.nodes[n.ix]
@@ -144,7 +150,7 @@ priv fn is_lower_attr_plain(b: [u8]) -> bool {
     true
 }
 
-pub fn node_method(mut rt: js.Runtime, o: js.Value, op: u32, args_base: u32, argc: u32) -> js.Value {
+pub fn node_method(mut rt: js.Runtime, o: js.Value, op: u32, args_base: u32, argc: u32) -> js.Value needs { jsjit.RunGenerated } {
     if !o.is_object() || (rt.heap[o.ix()] >> 32).to_u8() != js.CLASS_HOST { return js.EMPTY }
     let bits = rt.heap[o.ix() + 2]
     let cls = (bits >> 32).to_u16() & CLASS_MASK
@@ -252,8 +258,43 @@ pub fn node_method(mut rt: js.Runtime, o: js.Value, op: u32, args_base: u32, arg
     js.EMPTY
 }
 
+/// Would Get(list, "length") reach the WebIDL length used by
+/// indexed_len? Check the actual accessor, not just the shape: even
+/// between two steps the page can change it, or a prototype link.
+/// Legacy override names still need their own lookup in the caller.
+pub fn indexed_receiver(rt: js.Runtime, o: js.Value) -> Ref {
+    let b: view Bindings = rt.host.bindings
+    let r = unwrap(rt, o)
+    if r.cls == 0 || IFACES[r.cls].flags & INDEXED == 0 || rt.realm != b.realm ||
+        rt.hidden(o, 0).bits >> WORLD_SHIFT != b.world.to_u64() { return NO_REF }
+    let shape = rt.shape_of(o.ix())
+    if rt.find_prop(shape, js.sym.LENGTH) != 0xFFFF_FFFF { return NO_REF }
+    let proto = rt.shapes[shape].proto
+    let cls = r.cls
+    while cls != 0 {
+        if proto == 0 || b.proto[cls] != js.Value.object(proto) { return NO_REF }
+        let sh = rt.shape_of(proto)
+        let pos = rt.find_prop(sh, js.sym.LENGTH)
+        let expected = b.indexed_lengths[cls]
+        if expected != 0 {
+            if pos == 0xFFFF_FFFF { return NO_REF }
+            let prop = rt.prop_at(sh, pos)
+            if prop.flags & js.ACCESSOR == 0 { return NO_REF }
+            let pair = rt.val(rt.slot_at(proto, sh, prop.slot))
+            let getter = rt.val(pair.ix() + 1)
+            if rt.class_of(getter) != js.CLASS_NATIVE || rt.hidden(getter, 0).bits != expected { return NO_REF }
+            return r
+        }
+        // A subclass can inherit length, but not shadow it.
+        if pos != 0xFFFF_FFFF { return NO_REF }
+        cls = IFACES[cls].parent
+        proto = rt.shapes[sh].proto
+    }
+    NO_REF
+}
+
 /// Fast indexed property read on host NodeList wrappers (`list[i]`).
-pub fn fast_host_index(mut rt: js.Runtime, obj_ix: u32, idx: u32) -> js.Value {
+pub fn fast_host_index(mut rt: js.Runtime, obj_ix: u32, idx: u32) -> js.Value needs { jsjit.RunGenerated } {
     let shape = rt.heap[obj_ix].to_u32()
     if rt.shapes[shape].flags & js.SF_INDEXES != 0 { return js.EMPTY }
     let bits = rt.heap[obj_ix + 2]
@@ -829,6 +870,9 @@ priv fn getter_projection(name: str) -> u32 {
         "parentNode" => 7
         "parentElement" => 8
         "textContent" => 10
+        // Of Element, the ones before of Node.
+        "id" => 12
+        "className" => 13
         _ => 0
     }
 }

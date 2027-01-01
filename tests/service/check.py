@@ -393,17 +393,23 @@ def limits():
 
 def isolation():
     """Only our local origin can serve these styles, redirects and Set-Cookie lines."""
-    seen = []
+    seen, cli_seen = [], []
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
-            seen.append(self.path)
+            if self.path.startswith("/cli/"):
+                self.path = self.path[4:]
+                cli_seen.append(self.path)
+            else:
+                seen.append(self.path)
             self.send_response(302 if self.path == "/redirect" else 200)
             self.send_header("Content-Type", "text/css" if self.path == "/style" else "text/html")
             if self.path == "/set":
                 self.send_header("Set-Cookie", "marker=yes; Path=/; HttpOnly")
+            if self.path == "/delete":
+                self.send_header("Set-Cookie", "marker=; Max-Age=0; Path=/")
             if self.path == "/redirect":
                 self.send_header("Location", "file:///etc/hosts")
             self.end_headers()
@@ -417,6 +423,27 @@ def isolation():
         thread.start()
         try:
             url = "http://%s:%d" % origin.server_address
+            with tempfile.TemporaryDirectory() as work:
+                jar = Path(work)/"cookies.json"
+                local = url + "/cli"
+                urls = f"{local}/set\n{local}/read\n".encode()
+                cli("text", "-j", "1", "--cookie-jar", jar, "--urls-file", "-", "-o", Path(work)/"page-{n}", stdin=urls)
+                assert (Path(work)/"page-2").read_text().strip() == "marker=yes"
+                assert cli("text", "--cookie-jar", jar, local+"/read").strip() == b"marker=yes"
+                rows = cli("text", "-j", "1", "--cookie-jar", jar, "--timings", "--urls-file", "-", stdin=urls)
+                first, second = map(json.loads, rows.splitlines())
+                assert first["timings"]["cli setup"] == second["timings"]["cli setup"]
+                seed = Path(work)/"seed"
+                seed.write_text("marker=initial\n")
+                for action, expected in [("set", "marker=yes"), ("delete", "empty")]:
+                    cli("text", "-j1", "--cookie-jar", jar, "--cookie-file", seed,
+                        local+"/"+action, local+"/read", "-o", Path(work)/"page-{n}")
+                    assert (Path(work)/"page-2").read_text().strip() == expected
+                before = cli_seen.copy()
+                (Path(work)/"alias-2").symlink_to(jar)
+                cli("text", "-j1", "--cookie-jar", jar, local+"/set", local+"/read",
+                    "-o", Path(work)/"alias-{n}", expect=2)
+                assert cli_seen == before
             html = f'<link rel="stylesheet" href="{url}/style"><p class="private">visible</p><p>end</p>'
             with serve("--token", secret, auth=secret) as s:
                 assert b"visible" in s.call("/v1/markdown", {"html":html, "url": "https://example.test/"})

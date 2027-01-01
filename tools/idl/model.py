@@ -96,7 +96,7 @@ def scan_hand(paths):
                 params.append((mode, name, norm(ty)))
             tail = code[i:i + 300]
             r = re.match(r'\s*->\s*(.*?)\s*(?:\bfrom\b|\bneeds\b|\bfails\b|\{|$)', tail, re.S)
-            fails = re.match(r'\s*(?:->\s*[^{]*?)?\s*fails\b', tail, re.S) is not None
+            fails = re.match(r'\s*(?:->\s*[^{]*?)?(?:\s*needs\s*\{[^}]*\})?\s*fails\b', tail, re.S) is not None
             fns[(ns, m.group(1))] = HandFn(m.group(1), params, norm(r.group(1)) if r else '()', fails, os.path.basename(p), src.count('\n', 0, m.start()) + 1)
     return fns, structs, idents
 

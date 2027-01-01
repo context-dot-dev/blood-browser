@@ -139,7 +139,19 @@ priv fn phases_of(b: Block) -> u8 {
 // declarations, and only if substitution didn't consult the element.
 priv struct VarEntry { rules: Vec<Hit>, source: u32, raw: bool }
 priv struct ParsedFields { value: str, fields: Vec<Field> }
+/// What registrations ask of an element that inherits one map of variables, by index into
+/// `Engine.registrations`, ascending. A map that others inherit doesn't change any more.
+priv struct Inheriting {
+    /// Those to reset, as what is inherited isn't their initial value.
+    reset: Vec<u32> = []
+    /// Those whose inherited value isn't one that they can have.
+    amiss: Vec<u32> = []
+}
 priv struct VarCache {
+    /// By the style that has the map.
+    inheriting: Map<u32,Inheriting> = Map.new()
+    registered: Map<str,u32> = Map.new()
+    addresses: Vec<u32> = []
     entries: Map<(u32,u32,bool),VarEntry> = Map.new()
     parsed: Map<(u32,bool,u16,u32),ParsedFields> = Map.new()
     // Registration conversion follows substitution. Keep its input separate
@@ -238,24 +250,20 @@ priv fn cascade(mut cache: VarCache, e: Engine, d: dom.Document, n: base.NodeId,
     // A registration alone does not force a private copy. If applying all
     // initial values would be a no-op, keep borrowing the parent's map.
     let local = phases & 1 != 0 || w.owner == NO_STYLE
-    if !local && !reused {
-        for reg in e.registrations {
-            let .Some(v) = inherited_var(st,w.owner,reg.name) else { local = true; break }
-            if !reg.inherits && !is_default(reg, v) { local = true; break }
-        }
+    if !local && !reused && !e.registrations.is_empty() {
+        look_up(mut cache,e,st,w.owner)
+        if cache.inheriting.get_view(w.owner) is .Some(known) { local = !known.reset.is_empty() }
     }
     if local {
         w.owner = NO_STYLE
         // A non-inheriting registration is reset at every element, but
         // does not need a local entry if the effective value already is
         // the reset spelling (including guaranteed-invalid absence).
-        for reg in e.registrations {
-            if reg.syntax.contains("<url>") { w.url_sources.insert(reg.name.clone(),std.u32.MAX) }
-            let from = inherited_var(st,w.inherited_owner,reg.name)
-            if from is .Some(v) {
-                if reg.inherits || is_default(reg, v) { continue }
-            } else if reg.initial.is_none() { continue }
-            set_default(mut w.vars,reg)
+        if !e.registrations.is_empty() {
+            index_registrations(mut cache,e)
+            for i in cache.addresses { w.url_sources.insert(e.registrations[i].name.clone(),std.u32.MAX) }
+            look_up(mut cache,e,st,w.inherited_owner)
+            if cache.inheriting.get_view(w.inherited_owner) is .Some(known) { for i in known.reset { set_default(mut w.vars,e.registrations[i]) } }
         }
     }
     if phases & 1 == 0 && !w.url_sources.is_empty() { resolve_registered_urls(mut w,e,document_base) }
@@ -297,13 +305,29 @@ priv fn cascade(mut cache: VarCache, e: Engine, d: dom.Document, n: base.NodeId,
         if phase == 0 && !w.custom.is_empty() {
             // Apply explicit initial before substitution. An invalid computed
             // value below instead behaves like unset, which can inherit.
-            for reg in e.registrations {
-                if w.custom.contains(reg.name) && lookup_var(st,w.inherited_owner,w.vars,reg.name).is_none() { set_default(mut w.vars, reg) }
+            let named: Vec<u32> = []
+            if !e.registrations.is_empty() {
+                for name in w.custom.items_view() { if cache.registered.lookup(name) is .Some(i) { named.push(i) } }
+                named.sort()
+            }
+            for i in named {
+                let reg = e.registrations[i]
+                if lookup_var(st,w.inherited_owner,w.vars,reg.name).is_none() { set_default(mut w.vars, reg) }
             }
             let keyword = resolve_vars(d, n, st,w.inherited_owner,mut w.vars, mut w.tainted, mut w.saw_attr)
             if keyword { var_keywords(mut w,st,e.registrations) }
             if !w.url_sources.is_empty() { resolve_registered_urls(mut w,e,document_base) }
-            for reg in e.registrations {
+            // Its own values, and the inherited ones that are known to be wrong.
+            let check: Vec<u32> = []
+            if !e.registrations.is_empty() {
+                look_up(mut cache,e,st,w.inherited_owner)
+                if cache.inheriting.get_view(w.inherited_owner) is .Some(known) { check = known.amiss.clone() }
+                for name in w.vars.keys_view() { if cache.registered.lookup(name) is .Some(i) { check.push(i) } }
+                check.sort()
+                check.dedup()
+            }
+            for i in check {
+                let reg = e.registrations[i]
                 if lookup_var(st,w.inherited_owner,w.vars,reg.name) is .Some(v) {
                     if reg.syntax == "*" || is_default(reg, v) || (reg.initial is .Some(raw) && v == raw) || typed_custom(reg.syntax,v).is_some() { continue }
                 }
@@ -344,6 +368,25 @@ priv fn cascade(mut cache: VarCache, e: Engine, d: dom.Document, n: base.NodeId,
     let trim_end = w.ua_margin_bottom && d.quirks is .Yes && (d.is_element(n,base.atom.P) || d.is_element(n,base.atom.PRE))
     Resolved { parent, styled_frame:w.styled_frame, author_frame:w.author_frame, tainted:std.mem.take(mut w.tainted),
         ua_margin_top: w.ua_margin_top && !(d.is_element(n,base.atom.HR) || d.is_element(n,base.atom.FIGURE)), ua_margin_bottom: trim_end, var_source: w.owner, var_parent:w.inherited_owner, props: std.mem.replace(mut w.props, Fields {}), vars: std.mem.take(mut w.vars) }
+}
+
+/// Fill in `cache.inheriting` for the map that `owner` has.
+priv fn look_up(mut cache:VarCache, e:Engine, st:Styles, owner:u32) {
+    if cache.inheriting.contains(owner) { return }
+    let out = Inheriting {}
+    for i in 0..e.registrations.len().to_u32() {
+        let reg = e.registrations[i]
+        if inherited_var(st,owner,reg.name) is .Some(v) {
+            let initial = is_default(reg,v)
+            if !reg.inherits && !initial { out.reset.push(i) }
+            if !(reg.syntax == "*" || initial || (reg.initial is .Some(raw) && v == raw) || typed_custom(reg.syntax,v).is_some()) { out.amiss.push(i) }
+        } else {
+            // Without an initial value there is nothing to set.
+            if reg.initial.is_some() { out.reset.push(i) }
+            out.amiss.push(i)
+        }
+    }
+    cache.inheriting.insert(owner,move out)
 }
 
 /// CSS-wide keywords can first appear after var() or attr() expands. Handle them
