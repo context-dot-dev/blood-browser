@@ -210,10 +210,15 @@ if (process.argv.includes('--js')) {
     const beforeReset = s.value;
     const option = b.cloneNode(true);
     s.form.reset();
-    [copy.value, original, fallback, option.selected, beforeReset, s.value]
+    const reset = s.value;
+    s.options[0].defaultSelected = true;
+    const both = s.cloneNode(true);
+    [copy.value, original, fallback, option.selected, beforeReset, reset,
+      copy.querySelector('option:checked') === copy.options[0],
+      both.querySelectorAll('option:checked').length, both.value]
   `);
   check('js: cloned selects and options use defaults, not live selection',
-    defaults.out.toString().trim() === '["A","B","A",true,"A","B"]', defaults.out + defaults.err);
+    defaults.out.toString().trim() === '["A","B","A",true,"A","B",true,1,"B"]', defaults.out + defaults.err);
   const leaf = await run('eval', `${base}/js`, '--script', `let add=(a,b)=>a+b, sub=(a,b)=>a-b; [add(2,3),sub(2,3),add(2147483647,1),sub(-2147483648,1),add(1.5,2),add('x',2),[1,2147483647,1.5,'x'].map(x=>x+1).join(','),[-2147483648,1].map(x=>x-1).join(',')].join('|')`);
   check('js: numeric leaf add/sub, overflow, doubles and fallback', leaf.out.toString().trim() === '"5|-1|2147483648|-2147483649|3.5|x2|2,2147483648,2.5,x1|-2147483649,0"', leaf.out + leaf.err);
   const long = '<p id=p></p><script>for(let i=0;i<200;i++)alert("x");p.innerHTML="<span>1</span> ".repeat(100000);p.offsetHeight</script>';
