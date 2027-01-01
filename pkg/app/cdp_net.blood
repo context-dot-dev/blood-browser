@@ -17,15 +17,13 @@ priv struct ReqRec {
     failed: bool = false
     /// `Fetch` holds it: the id clients know the pause by.
     paused: str = ""
-    /// The id it was held by first. Chrome asks about credentials with it again and again: clients see from that
-    /// theirs were wrong.
-    job: str = ""
     /// Its answer has been given once with credentials added.
     tried_auth: bool = false
     tried_proxy: bool = false
-    /// A client is deciding about its 401: what comes is kept back, and whether that was all of it.
+    /// The owner is deciding a server or proxy challenge.
     auth_wait: bool = false
-    intercept: bool = false
+    fetch: Vec<FetchMatch> = []
+    owner: u32 = NONE_IX
     stream: str = ""
     taken: bool = false
     offset: u64 = 0
@@ -173,14 +171,10 @@ priv fn net_modes(mut c: Cdp, mut p: web.Page) {
     let any_hold = false
     let bodies = false
     p.host.tools.watch.for_each { _, w => { if w.0 { any_hold = true }; if w.1 { bodies = true } } }
+    // Only disable_fetch settles owned pauses. A new hop can reuse an old
+    // request id and still be waiting for request_started to check policy.
     p.host.io.tap.mode = if any_hold { .Hold } else { .Watch }
     p.host.io.tap.bodies = bodies
-    if !c.wanted(.Fetch) { disable_interception(mut c, mut p) }
-    if !any_hold {
-        let ids: Vec<net.ReqId> = []
-        for i in 0..p.host.io.tap.held.len() { ids.push(p.host.io.tap.held[i].0) }
-        for id in ids { let _ = p.host.io.release(id, .None) }
-    }
 }
 
 priv fn ws_fields(text: str) -> str {
@@ -395,7 +389,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
     if p.host.service_home(raw) is .Some(doc) {
         let at = c.frames.find_index({ f => f.live && f.worker != 0 && f.doc == doc }) ?? 0
         service = at.to_u32()
-        if at == 0 || !c.sess.any({ s => s.worker == service && (s.network || s.fetch) }) {
+        if at == 0 || !c.sess.any({ s => s.worker == service && (s.network || s.fetch.enabled) }) {
             if held { let _ = p.host.io.release(id,.None) }
             return
         }
@@ -449,6 +443,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
         if old.frame < c.frames.len() { frame = old.frame }
         kind = "Preflight"
     }
+    let fetch_frame = frame
     let owner = frame_for_clients(c, frame)
     let fid = c.frames[owner].id.clone()
     // A worker can issue its first request before the debugger has
@@ -470,23 +465,16 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
         let frame_field = if req.probe.is_some() { "" } else { address.clone() }
         c.emit_in(frame, .Network, "Network.requestWillBeSent", "{\"requestId\":\"$name\",\"loaderId\":\"$network_loader\",\"documentURL\":${q(doc_url)},\"request\":$rj,\"timestamp\":${num(started)},\"wallTime\":${num(at / 1000.0)},\"initiator\":$initiator$redirect,\"type\":\"$network_kind\"$frame_field${if req.from_css { ",\"fromStyle\":true" } else { "" }},\"hasUserGesture\":false}")
     }
-    let intercept = c.wanted(.Fetch) && c.fetch.patterns.any({ x => x.response && (x.kind == "" || x.kind == kind) && glob(x.url, req.url) })
-    let rec = ReqRec { started, intercept, id: name.clone(), frame, loader, url: req.url.clone(), kind: kind.clone(), req: req.clone(), body: std.bytes.Bytes.new() }
+    let rec = ReqRec { started, id: name.clone(), frame, loader, url: req.url.clone(), kind: kind.clone(), req: req.clone(), body: std.bytes.Bytes.new() }
+    if held { match_fetch(c, mut rec, fetch_frame, service != 0) }
     c.net.reqs.insert(raw, move rec)
-    if !held || hold_expired(p, id) { return }
-    let blocked = false
-    for b in c.net.blocked { if glob(b, req.url) { blocked = true } }
-    if blocked { answer_failed(mut p, id, "net::ERR_BLOCKED_BY_CLIENT"); return }
-    if !c.wanted(.Fetch) || (service != 0 && !c.sess.any({ s => s.worker == service && s.fetch })) || !c.fetch.patterns.any({ x => !x.response && (x.kind == "" || x.kind == kind) && glob(x.url, req.url) }) {
-        go_on(mut c, mut p, id, .None)
+    if !held { return }
+    for b in c.net.blocked {
+        if !glob(b, req.url) { continue }
+        if !hold_expired(p, id) { answer_failed(mut p, id, "net::ERR_BLOCKED_BY_CLIENT") }
         return
     }
-    let request = shown_request(c, mut p, req, held, true)
-    if hold_expired(p, id) { return }
-    c.fetch.next += 1
-    let job = "interception-job-${c.fetch.next}.0"
-    edit(mut c.net.reqs, raw, { mut r => r.paused = job.clone(); r.job = job.clone() })
-    c.emit_in(frame, .Fetch, "Fetch.requestPaused", "{\"requestId\":\"$job\",\"request\":$request,\"frameId\":\"$fid\",\"resourceType\":\"$kind\",\"networkId\":\"$name\"}")
+    advance_request(mut c, mut p, id)
 }
 
 priv fn lower_ascii(s: str) -> str { base.own(s).ascii_lower_str() }
@@ -575,6 +563,7 @@ priv fn head_size(h: Option<net.Head>) -> u64 {
 }
 
 priv fn request_done(mut c: Cdp, raw: u64) {
+    if c.net.reqs.get_view(raw) is .Some(rec) && rec.owner != NONE_IX { finish_pause(mut c, raw) }
     let .Some(r) = c.net.reqs.get_view(raw) else { return }
     if r.done || r.failed { return }
     if !network_audience(c) {

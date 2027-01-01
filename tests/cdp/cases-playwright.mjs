@@ -222,6 +222,15 @@ t('waitForFunction', async ({ page, eq }) => { await page.evaluate(() => { setTi
 t('a locator times out with a log', async ({ page, ok }) => { const e = await page.locator('.none').click({ timeout: 200 }).catch(e => e); ok(/Timeout 200ms exceeded/.test(e.message) && /waiting for locator/.test(e.message), e.message); });
 t('boundingBox', async ({ page, base, eq }) => { await page.goto(base + '/boxes'); eq(await page.locator('#box').boundingBox(), { x: 30, y: 40, width: 100, height: 50 }); });
 t('boundingBox of text in a scrolled box', async ({ page, eq }) => { await page.setContent(`<div id=box style="width:200px;overflow:hidden;white-space:nowrap"><span id=text>${'scrolled text '.repeat(10)}</span></div>`); await page.$eval('#box', e => { e.scrollLeft = 150; }); const b = await page.locator('#text').boundingBox(); eq(Math.round(b.x), await page.$eval('#text', e => Math.round(e.getBoundingClientRect().x))); });
+t('an SVG tspan shows inside its text', async ({ page, ok }) => { await page.setContent('<svg width=300 height=100><text id=label x=10 y=50 font-size=16>Month <tspan id=t>August</tspan></text></svg>'); ok(await page.locator('#t').isVisible()); const t = await page.locator('#t').boundingBox(); const text = await page.locator('#label').boundingBox(); ok(t && t.width > 0 && t.height > 0 && t.x >= text.x - 1 && t.x + t.width <= text.x + text.width + 1, JSON.stringify([t, text])); });
+t('SVG spans keep their own positions and hidden siblings have no box', async ({ page, ok }) => {
+  await page.setContent('<svg width="500" height="200"><g transform="translate(40 20) scale(2)"><text x="10" y="40"><tspan id="one">A</tspan><tspan id="two"><tspan id="nested">BBBB</tspan></tspan><tspan id="empty"></tspan><tspan id="none" style="display:none">X</tspan></text></g></svg>');
+  const box = id => page.locator('#' + id).boundingBox();
+  const a = await box('one'), b = await box('nested'), parent = await box('two');
+  ok(a && b && parent && a.x >= 59 && b.x >= a.x + a.width - 1 && b.width > a.width);
+  ok(Math.abs(parent.x - b.x) < 1 && Math.abs(parent.width - b.width) < 1);
+  ok(!await page.locator('#empty').isVisible() && !await page.locator('#none').isVisible());
+});
 t('getAttribute, innerHTML, inputValue', async ({ page, base, eq }) => { await page.goto(base + '/form'); eq(await page.getAttribute('#email', 'placeholder'), 'you@example.com'); await page.fill('#name', 'q'); eq(await page.inputValue('#name'), 'q'); await page.goto(base + '/'); eq(await page.innerHTML('ul'), '<li>a</li><li>b</li><li>c</li>'); });
 
 // Actions
