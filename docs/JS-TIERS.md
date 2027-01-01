@@ -1,9 +1,15 @@
-# Calling generated JavaScript on Linux x86-64
+# A baseline for register bytecode
 
-This is the contract for the templates, not a browser switch. Only
-`tests/jsjit/process.c` exercises the typed entry at this stage. The
-compiler will declare `bb_code_run` in the program roots, not in the
-assembler package: the signature includes JavaScript values and frames.
+The compiler produces an assembler plan from a bytecode function and its
+inline caches. No browser path publishes or enters it. The tests inspect
+the plan, its instruction boundaries and its heap references without
+enabling execution. The contract below describes the target of the plan.
+
+    blood test pkg/engine/js
+    python3 bench/js/encodings.py
+    python3 bench/js/abi/templates.py
+
+## SysV contract
 
 The first argument of `bb_code_run` is a generation. It is checked before
 calling the installed launcher and is **not** passed on to it. Refusal
@@ -15,8 +21,6 @@ in R11D. R10D holds four bytes, high to low: parameter, argument count,
 destination and window. The return stub receives the result in RSI.
 The register and slice convention below describes the launcher and
 the code it enters, not the C wrapper.
-
-## SysV contract
 
 Entry receives full stack (RDI, RSI), heap (RDX, RCX), fuel R8, mutable
 control R9 (length at rsp+8) and the frame suffix above the return floor
@@ -32,7 +36,7 @@ The typed entry takes a generation, not a caller-selected address. Result RAX: a
 remaining fuel below. Debt goes in as zero and is preserved on exit.
 No slice borrow survives a poll, callback, exception or collection.
 
-The planned Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
+Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
 control row; decoded instructions (three words each: word and a, b and
 c, opcode and next PC); compile time of the running trial, when profiling.
 The control row has the control words, then from word 44 four counters per
@@ -41,7 +45,7 @@ trials), then eight descriptor words per function (start/regs,
 first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
 object header, flags: 1 for having called a script function through the
 driver, 2 for a constructor that is not derived), then a native address per bytecode position.
-
+The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 
 | Word | Meaning |
 |---|---|
@@ -63,7 +67,32 @@ driver, 2 for a constructor that is not derived), then a native address per byte
 | 39 | the policy that every entry reads: cost of an exit, window, profiling |
 | 41 | native bytecodes of closed windows |
 
-The templates require a 56-byte repr(C) frame. Offsets 0..36 by four: window, args, handler,
+The driver writes what an entry needs in one go and enters again after a side
+exit without validating again while the activation stays the same: a new
+generation, a function given up or coverage recording show as a missing
+target. The frequent exits are run by tier_step from the decoded operands, by
+the functions the interpreter's arms use; the rest run one instruction of the
+dispatch loop. Counters are moved to the page's statistics when
+Blood.getJitStats asks, for every document's heap.
+
+The attempts word is written **per block entered, not per bytecode**: when a call
+enters the function (at the bytecode after the copied arguments, which every
+call passes) and at each loop back-edge. Each adds about the number of
+bytecodes of its block, at the cost of adding one (`BLOCK_LENGTHS` in
+baseline.blood), because judge_trial compares what bytecodes save with what
+exits cost.
+With `BLOOD_JS_JIT=profile` the word counts every bytecode as it used to,
+since the profile divides by it and subtracts exits from it.
+
+Words 1/2 and 42/43, the waiting handlers: the low half of the first word
+is the TRY's position plus one (21 bits), then how many handlers of
+`rt.handlers` to drop before this one is pushed (10 bits), then whether it
+is a FINALLY. The upper half is the owner's depth; with depth zero the word
+is only a number of handlers to drop, for an END_TRY whose TRY the
+interpreter ran. Only baseline_publish_handler reads the format; the driver
+still passes any nonzero word to it, 42 first.
+
+Frame is repr(C), 56 bytes. Offsets 0..36 by four: window, args, handler,
 pc, base, func, dst, argc, flags, realm. Boxed new_target at 40,
 caller_realm at 48 and first_site at 52. During a synchronous borrow up
 to four spare vector slots are exposed. Depth is explicit in control;
@@ -88,3 +117,48 @@ the receiver for a primitive ordinary constructor result, and resolves
 the caller PC through the trusted table. No native return address lives
 in the JS stack or frame. See bench/js/abi for annotated reference
 assembly; templates.py checks the fixed bytes against clang/objdump.
+The runtime emits and publishes code in Blood without an external tool.
+
+Named accessors leave for `step_property`. The shape and epoch guard the
+location of a pair, not a data word or a particular function. This applies
+to the secondary slots as well. The step uses the interpreter's guarded
+accessor entry and pays the return tick through `FRAME_ACCESSOR`, not a
+plain call stub. Internal built-in text needs a real call window even as
+an accessor: its fallback may restore two words before the arguments.
+`jsbench guards` exercises the entry and return limits on compiled sites.
+
+## What an instruction compiles to
+
+pkg/jsjit/x64.blood is the only place that knows encodings; the compiler
+uses its named operations. bench/js/encodings.py assembles every form with
+clang and generates x64.tsv and x64_forms_tests.blood from it.
+
+* The usual case is inline. Tags are compared in memory (`cmp dword
+  [rdi+slot*8+4],tag`), which takes no register and no shift.
+* Slow paths follow the function and jump back in. Longer ones are
+  routines that a realm's functions share (ROW_COMMON), published once after
+  the stubs and found by the realm, its global object and the lookup table.
+  What changes while they live can't be in them: EXTEND compares with the
+  shapes of two prototypes, so it and WRITE_KEYED stay behind each function
+  that uses them. Functions reach routines and stubs by direct jumps, for
+  which `place` says where a function will be before it is published. Routines are called with values in RAX and RSI: ToBoolean,
+  equality, conversion to double and int32, boxing, addition with ropes,
+  typeof, property lookup, extending an array, Map and Set probes. A set
+  carry flag means no and nothing changed; the instruction then leaves.
+  Constants (EMPTY, UNDEFINED, the int tag ...) sit behind the routines.
+* Each bytecode stands alone. Any of them can be entered after an exit, so
+  nothing learned about a register survives to the next one.
+* A site compiles to the shapes it has seen. The values in the activation
+  that made the function hot, followed through MOV, GET, SCOPED and TOP,
+  give guesses for sites that have seen none and for callees that are
+  built-ins; the code compares before relying on one.
+
+### Lookup table
+
+lookup.blood keeps facts about pairs of shape and key in a cell of raw words
+in the heap: offsets, addresses on prototypes with their epoch, transitions,
+own and inherited presence, and the steps of a for-in walk. Every property
+instruction falls back to it, so a site that was empty when its function was
+compiled, or has more shapes than an inline cache holds, no longer leaves
+each time: the first exit adds the entry (`learn`, called by the single-step
+dispatch) and all sites use it from then on.
