@@ -10,6 +10,11 @@ emitter, guards and lifetime protocol.
 
     blood build jsbench.main -o /tmp/jsbench
     /tmp/jsbench guards
+    env -u BLOOD_JS_JIT /tmp/jsbench reuse
+    BLOOD_JS_JIT=0 /tmp/jsbench reuse
+    BLOOD_JS_JIT=baseline /tmp/jsbench reuse
+    BLOOD_JS_JIT=baseline BLOOD_JS_TIER=exit=0 /tmp/jsbench reuse
+    BLOOD_JS_JIT=baseline BLOOD_JS_TIER=poison=1 /tmp/jsbench reuse
     taskset -c 4-11 /tmp/jsbench baseline file.js 20
     node bench/js/baseline-test.mjs /tmp/jsbench
     (cd bench/js && python3 -c 'import run; run.fetch(True)')
@@ -118,6 +123,24 @@ Bump allocation checks
 the whole reservation before writing and updates handed at exit. Guards
 for lazy closures, scope slots, array holes and frozen stores, shape,
 prototype epoch and constructor prototype data slots precede commit.
+
+### Reusing evaluated bytecode
+
+A process generation does not change when a heap recycles an eval unit.
+Before returning any of its numbers, the first release of a full sweep
+calls `forget_tier` for this heap. Even retained callers must warm up again.
+This discards the PC targets, call descriptors, trials, shared routines
+and built-in identities, without resetting another heap's arena. Clear the
+lookup table too: top-level names use unit numbers, not a shape epoch.
+Clear decoded instructions only in the returned ranges, and reset the
+function heat and both birth words even for a closure never compiled.
+
+No collector can run in the launcher. On leaving it, the driver restores
+the live length of the frame vector and the stack top before any collection.
+A suspended caller keeps a frame and a bytecode PC, never a native return
+address. The next entry reads its target again. The reuse check heats a
+kept method caller, drops its evaluated callee, collects and installs a
+different function at the same function number, PC and first site.
 
 ## SysV contract
 
