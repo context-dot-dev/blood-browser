@@ -33,7 +33,7 @@ t('BroadcastChannel reaches the other tabs of its context and origin only', asyn
 
 t('localStorage retains a peer write while another tab is blocked in script', async ({ page, context, eq }) => {
   let entered, release;
-  const waiting = new Promise(resolve => { entered = resolve; });
+  let waiting = new Promise(resolve => { entered = resolve; });
   const site = createServer((req, res) => {
     if (req.url === '/gate') { release = () => { if (!res.writableEnded) res.end('go'); }; entered(); return; }
     res.setHeader('content-type', 'text/html');
@@ -85,6 +85,25 @@ t('localStorage retains a peer write while another tab is blocked in script', as
     await beforeClear.waitForFunction(() => localStorage.length === 0);
     const fresh = await context.newPage(); await fresh.goto(origin);
     eq(await fresh.evaluate(() => localStorage.length), 0);
+
+    // The peer insert is ordered before the clear at the front, but the
+    // blocked page won't receive it until after its own clear and write.
+    await page.evaluate(() => { localStorage.seed = 'present'; });
+    await peer.waitForFunction(() => localStorage.seed === 'present');
+    waiting = new Promise(resolve => { entered = resolve; });
+    const clearing = page.evaluate(() => {
+      const request = new XMLHttpRequest();
+      request.open('GET', '/gate', false); request.send();
+      localStorage.clear();
+      localStorage.mine = '1';
+    });
+    await waiting;
+    await peer.evaluate(() => { localStorage.peer = 'old'; });
+    release(); await clearing;
+    await peer.waitForFunction(() => localStorage.mine === '1');
+    for (const p of [page, peer]) {
+      eq(await p.evaluate(() => Object.entries(localStorage)), [['mine', '1']]);
+    }
   } finally {
     release?.();
     site.closeAllConnections();
