@@ -14,6 +14,9 @@ import { depth } from './depth.mjs';
 import { workerCleanup } from './worker-cleanup.mjs';
 import { registers } from './registers.mjs';
 
+// Loopback fixtures must never go through a developer's proxy.
+for (const key of Object.keys(process.env)) if (/^(https?|all|no)_proxy$|^REQUEST_METHOD$/i.test(key)) delete process.env[key];
+
 const bin = path.resolve(process.argv[2] ?? 'out/blood-browser');
 const PAGE = `<!doctype html><html><head><meta charset=utf-8><title>Smoke</title><link rel=stylesheet href="s/style.css"></head>
 <body><h1>Hello, smoke</h1><p>One <b>bold</b> word and <a href="next?a=1">a link</a>.</p>
@@ -38,7 +41,9 @@ const KINDS = Buffer.from(`<!doctype html><meta charset=windows-1250><script src
 <script id=off>r.push('ran')</script><script>r.push('end')</script>`, 'latin1');
 const server = http.createServer((req, res) => {
   const send = (code, type, body, more = {}) => { res.writeHead(code, { 'content-type': type, ...more }); res.end(body); };
-  if (req.url === '/start') send(302, 'text/plain', '', { location: '/dir/page.html' });
+  if (req.url === `${base}/route`) send(200, 'text/html', '<p>proxy</p>');
+  else if (req.url === '/route') send(200, 'text/html', '<p>direct</p>');
+  else if (req.url === '/start') send(302, 'text/plain', '', { location: '/dir/page.html' });
   else if (req.url === '/dir/page.html') send(200, 'text/html; charset=utf-8', PAGE);
   else if (req.url === '/dir/s/style.css') send(200, 'text/css', CSS);
   else if (req.url === '/js') send(200, 'text/html', JS);
@@ -59,13 +64,57 @@ fs.mkdirSync(path.join(dir, 's'));
 fs.writeFileSync(path.join(dir, 'page.html'), PAGE);
 fs.writeFileSync(path.join(dir, 's/style.css'), CSS);
 
-const run = (...args) => new Promise((resolve) => {
-  const p = spawn(bin, args, { timeout: 20000 }), out = [], err = [];
+const run = (...args) => runWith({}, ...args);
+const runWith = (env, ...args) => new Promise((resolve) => {
+  const p = spawn(bin, args, { timeout: 20000, env: { ...process.env, ...env } }), out = [], err = [];
   p.stdout.on('data', (d) => out.push(d)); p.stderr.on('data', (d) => err.push(d));
   p.on('close', (code, signal) => resolve({ code, signal, out: Buffer.concat(out), err: Buffer.concat(err).toString() }));
 });
 let pass = 0, fail = 0;
 const check = (name, ok, detail = '') => { ok ? pass++ : fail++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok ? '' : `  ${String(detail).slice(0, 600)}`}`); };
+
+// A proxy gets an absolute request target, an origin gets just the path.
+for (const [label, env, flags, expected] of [
+  ['bare URL', { http_proxy: base }, [], 'proxy'],
+  ['uppercase', { HTTP_PROXY: base }, [], 'proxy'],
+  ['invalid unused scheme', { HTTPS_PROXY: 'invalid://unused' }, [], 'direct'],
+  ['invalid bypassed', { http_proxy: 'invalid://unused' }, ['--no-proxy', '*'], 'direct'],
+  ['matching port', { http_proxy: base, NO_PROXY: new URL(base).host }, [], 'direct'],
+  ['other port', { http_proxy: base, NO_PROXY: '127.0.0.1:1' }, [], 'proxy'],
+  ['scheme isolation', { HTTPS_PROXY: base }, [], 'direct'],
+  ['fallback', { ALL_PROXY: base }, [], 'proxy'],
+  ['bypass', { http_proxy: base, NO_PROXY: '127.0.0.1' }, [], 'direct'],
+  ['flag bypass', { http_proxy: base }, ['--no-proxy', '*'], 'direct'],
+  ['explicit', { http_proxy: 'invalid://unused' }, ['--proxy', base], 'proxy'],
+  ['CGI', { REQUEST_METHOD: 'GET', HTTP_PROXY: base }, [], 'direct'],
+]) {
+  const r = await runWith(env, 'markdown', ...flags, `${base}/route`);
+  check(`CLI proxy: ${label}`, r.code === 0 && r.out.toString().trim() === expected, r.err || r.out);
+}
+
+const brokenProxy = { ALL_PROXY: 'invalid://private-marker' };
+const localProxy = await runWith(brokenProxy, 'text', 'data:text/plain,local');
+check('CLI proxy: data needs no route', localProxy.code === 0 && localProxy.out.toString().trim() === 'local', localProxy.err);
+const broken = await runWith(brokenProxy, 'markdown', `${base}/route`);
+check('CLI proxy: selected route fails without echoing the setting',
+  broken.code === 4 && broken.err.includes('proxy_failed') && !broken.err.includes('private-marker'));
+
+const capture = path.join(dir, 'proxy.pdf');
+const routes = [];
+const record = req => routes.push(req.url);
+server.on('request', record);
+for (const [label, flags, expected] of [
+  ['implicit loopback', [], '/route'],
+  ['inherited', ['--proxy-bypass-list=<-loopback>'], `${base}/route`],
+  ['disabled', ['--proxy-bypass-list=<-loopback>', '--no-proxy-server'], '/route'],
+]) {
+  routes.length = 0;
+  fs.rmSync(capture, { force: true });
+  const r = await runWith({ http_proxy: base }, '--headless', ...flags, `--print-to-pdf=${capture}`, `${base}/route`);
+  check(`Chrome PDF proxy: ${label}`, r.code === 0 && fs.existsSync(capture) &&
+    fs.readFileSync(capture).subarray(0, 5).toString() === '%PDF-' && routes[0] === expected, r.err || routes);
+}
+server.off('request', record);
 
 // Exercise the real batch loop. Only result 2 points at a directory.
 fs.mkdirSync(path.join(dir, 'result-2.txt'));
@@ -154,6 +203,10 @@ if (process.argv.includes('--js')) {
   const cut = await run('eval', '--html', long, '--script', 'p.children.length'), read = await run('text', '--html', long);
   check('js: eval warns once on stderr about a cut page even after 200 alerts', cut.code === 0 && cut.out.toString().trim() === '100000' && cut.err.split(note).length === 2, cut.out + cut.err);
   check('js: text has all of that page and no warning', read.code === 0 && read.out.toString().trim().split(/\s+/).length === 100000 && !read.err.includes('too large'), read.err);
+  const greedy = '<p>before</p><p id=p></p><script>const k=[];(async()=>{await 0;for(let i=0;i<2000;i++)k.push("x".repeat(1e5).split(""));p.textContent="after"})()</script>';
+  const memory = 'blood-browser: page 1: the page ran out of memory: some of its scripts did not finish';
+  const oom = await run('text', '--settle-ms', '20000', '--html', greedy);
+  check('js: text warns once on stderr when a page runs out of memory', oom.code === 0 && oom.out.toString().trim() === 'before' && oom.err.split(memory).length === 2, oom.out + oom.err);
   const h = (await run('text', `${base}/hung`, '--timeout-ms', '1500')).out.toString();
 check('js: a text page wraps its lines whatever policy came with it', (await run('eval', `${base}/text`, '--script', 'getComputedStyle(document.querySelector("pre")).whiteSpace+(document.documentElement.scrollWidth<=innerWidth)')).out.toString().trim() === '"pre-wraptrue"');
   check('js: the character set of a script, and one that an observer switches off', (await run('eval', `${base}/kinds`, '--script', 'r.join()')).out.toString().trim() === '"1,2,2,end"');

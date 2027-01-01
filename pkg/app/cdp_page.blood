@@ -240,6 +240,27 @@ priv fn sync_info(mut c: Cdp, mut p: web.Page) {
     c.tell_front("{\"op\":\"info\",\"url\":${q(c.told_url)},\"title\":${q(title)}}")
 }
 
+priv fn stopping_frame(f: FrameRec, h: web.Host) -> bool {
+    f.live && f.pending_request != 0 && f.pending_from_page && h.stop_requested(f.doc)
+}
+
+priv fn stopping_navigation(c: Cdp, h: web.Host) -> bool {
+    if h.view.stop_requested && c.nav is .Some(nav) && nav.from_page { return true }
+    for i in 1..c.frames.len() { if stopping_frame(c.frames[i], h) { return true } }
+    false
+}
+
+/// A response may have arrived while a script was running. A response
+/// pause can consume an event without returning one. Bound polls, not
+/// just delivered events, so unrelated traffic cannot delay stop forever.
+priv fn collect_before_stop(mut h: web.Host) {
+    for _ in 0..32 {
+        if h.backlog.len() >= 32 { break }
+        if move h.io.next(0) is .Some(event) { h.backlog.push(move event) }
+        else if h.io.rx.len() == 0 { break }
+    }
+}
+
 /// Tell clients everything that changed.
 priv fn settle(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } { settle_until(mut c, mut p, true) }
 
@@ -251,6 +272,7 @@ priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) needs { jsjit.Run
         sync_frames(mut c, mut p)
         sync_workers(mut c, mut p, false)
         sync_addresses(c, mut p)
+        if stopping_navigation(c, p.host) { collect_before_stop(mut p.host) }
         net_notes(mut c, mut p)
         sync_frames(mut c, mut p)
         channel_events(mut c, mut p)
@@ -737,7 +759,12 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value,
             p.host.platform.observe_storage = c.sess.any({ s => s.storage })
             c.cover.debug.retain { s => s != session }
             c.cover.css.retain { s => s != session }
+            let was = p.host.out_of_sight()
+            if p.host.tools.sessions.any({ s => s.ix == session && s.window == c.window && s.keep_visible }) {
+                p.host.tools.emulate_focus(c.window, session, false)
+            }
             p.host.tools.sessions.retain { s => s.ix != session }
+            tell_visibility(mut p, was)
             net_modes(mut c, mut p)
         }
         "unload" => leave_page(mut c, mut p)

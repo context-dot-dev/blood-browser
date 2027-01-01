@@ -303,6 +303,7 @@ struct Builder {
     kernel_base: u32 = 0
     kernels: Vec<Kernel> = []
     ctor: bool
+    derived: bool
     this_names: Vec<u32> = []
     resource: u32 = NIL
     call_positions: Vec<(u32, u32)> = []
@@ -455,12 +456,7 @@ priv fn compile(mut rt: Runtime, number: u32) needs { jsjit.RunGenerated } fails
         if syntax.is_none() { fail rt.syntax_error("Function text changed") }
         move syntax
     } else { Option.None }
-    let b = Builder { locals: Map.new(), ctor: info.ctor,
-        kernel_base: if rt.host.jit.is_some() { kernel_count(rt).to_u32() + 1 } else { 0 }
-        first: rt.units[info.unit].first, origin: rt.code.len().to_u32()
-        const_base: rt.consts.len().to_u32(), site_base: rt.sites.len().to_u32()
-    }
-    compile_body(mut b, rt.units[info.unit], info.index)
+    let b = build(mut rt, info)
     if !b.error.is_empty() {
         if move again is .Some(undo) { js.parse.forget(mut rt.units[info.unit].tree, move undo) }
         fail rt.syntax_error(b.error)
@@ -519,15 +515,18 @@ priv fn compile(mut rt: Runtime, number: u32) needs { jsjit.RunGenerated } fails
     rt.funcs[number].regs = b.high
     rt.funcs[number].realm = rt.units[info.unit].realm
     rt.funcs[number].direct = direct_call(rt.funcs[number], rt.units[info.unit].tree.is_module)
-    charge_metadata(mut rt, b.code.len() * 4 + b.sites.len() * 64 + b.values.len() * 8 + b.call_positions.len() * 8)
+    // For `stack_position`.
+    b.code.push(b.call_positions.len().to_u32())
+    for call in b.call_positions {
+        b.code.push(call.0)
+        b.code.push(call.1)
+    }
+    charge_metadata(mut rt, b.code.len() * 4 + b.sites.len() * 64 + b.values.len() * 8)
     if !b.kernels.is_empty() {
         charge_metadata(mut rt, b.kernels.len() * 512)
         append_kernels(mut rt, b.kernels)
     }
-    rt.code.append_move(move b.code)
-    rt.call_positions.append_move(move b.call_positions)
-    rt.sites.append_move(move b.sites)
-    rt.consts.append_move(move b.values)
+    place_function(mut rt, info.unit, mut b)
     if shared != NIL { return }
     let freed = retire_syntax(mut rt.units[info.unit])
     release_syntax(mut rt, freed)
@@ -656,7 +655,9 @@ priv fn compile_body(mut b: Builder, u: Unit, index: u32) {
         statements(mut b, u, if index == 0 { u.tree.body } else { f.body })
         if index != 0 || module { b.load(0, UNDEFINED) }
     }
-    b.emit(RET, 0, 0, 0)
+    // Only a derived constructor can throw at return validation. RET's
+    // second operand names the return statement or, here, the closing brace.
+    b.emit(RET, 0, if b.derived { f.to.saturating_sub(1) } else { 0 }, 0)
     if reject != NIL {
         b.patch(reject)
         b.emit(REJECT_ASYNC, 0, 0, 0)
@@ -1500,7 +1501,8 @@ priv fn stmt(mut b: Builder, u: Unit, id: u32) {
                 expr(mut b, u, n.a, r)
             }
             if b.async_gen && n.op is .Return && n.a != NIL { await_value(mut b, r) }
-            b.emit(if n.op is .Throw { RAISE } else { RET }, r, 0, 0)
+            if n.op is .Throw { b.emit(RAISE, r, 0, 0) }
+            else { b.emit(RET, r, if b.derived { n.pos } else { 0 }, 0) }
         }
         .While | .DoWhile | .For | .ForOf | .ForIn => loop_stmt(mut b, u, n, NIL)
         .Switch => switch_stmt(mut b, u, n)

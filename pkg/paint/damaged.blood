@@ -1,0 +1,194 @@
+/// PNG and JPEG files that lost their end, or have more bytes after it. Browsers draw what is there.
+namespace paint
+
+/// With more pixels than this, rows aren't looked for in a cut file: a JPEG is decoded up to 14 times for them.
+priv const MAX_PART: u64 = 16_777_216
+
+/// What the markers of a JPEG say.
+@derive(Copy)
+priv struct JpegWalk {
+    /// The end mark is there.
+    ended: bool = false
+    /// Where the markers of the frame header and of the last scan are, 0 for none.
+    frame: u64 = 0
+    scan: u64 = 0
+    restarts: bool = false
+    /// Where a header begins that isn't all there, or else the end of the file.
+    good: u64 = 0
+}
+
+priv fn jpeg_walk(b: [u8]) -> JpegWalk {
+    let out = JpegWalk {}
+    let n = b.len()
+    let at: u64 = 2
+    while at + 2 <= n {
+        // Pixel data, up to the next marker.
+        if b[at] != 0xFF { at += 1; continue }
+        let code = b[at + 1]
+        if code == 0xFF { at += 1; continue }
+        if code == 0xD9 { out.ended = true; break }
+        let restart = code >= 0xD0 && code <= 0xD7
+        if restart { out.restarts = true }
+        if restart || code <= 1 { at += 2; continue }
+        let size: u64 = if at + 4 <= n { tiff_int(b, at + 2, 2, false) } else { 0 }
+        if size < 2 || at + 2 + size > n { break }
+        if code >= 0xC0 && code <= 0xC2 { out.frame = at }
+        if code == 0xDA { out.scan = at }
+        at += 2 + size
+    }
+    out.good = if at + 1 == n && b[at] != 0xFF { n } else { at }
+    out
+}
+
+/// Give a file that was cut its end back, and drop what follows the end of a PNG. True when the end was missing.
+priv fn mend(mut b: Vec<u8>) -> bool {
+    let n = b.len()
+    if n > 4 && b[0] == 0xFF && b[1] == 0xD8 {
+        if b[n - 2] == 0xFF && b[n - 1] == 0xD9 { return false }
+        let walk = jpeg_walk(b)
+        if walk.ended || walk.scan == 0 { return false }
+        b.truncate(walk.good)
+        b.push_byte(0xFF)
+        b.push_byte(0xD9)
+        return true
+    }
+    if n < 41 || !b.view_of()[0..8].eq(b"\x89PNG\r\n\x1a\n") { return false }
+    let at: u64 = 33
+    let picture = false
+    let ended = false
+    for _ in 0u64..65536 {
+        if n - at < 8 { break }
+        let size = tiff_int(b, at, 4, false)
+        if b.view_of()[at + 4..at + 8].eq(b"IEND") {
+            if size == 0 && n - at == 12 { return false }
+            ended = size == 0 && n - at > 12
+            break
+        }
+        let pixels = b.view_of()[at + 4..at + 8].eq(b"IDAT")
+        if pixels { picture = true }
+        if size + 12 > n - at {
+            if pixels {
+                // The chunk becomes as long as what is there of it.
+                let have = std.num.min(size, n - at - 8)
+                b.truncate(at + 8 + have)
+                for i in 0u64..4 { b[at + i] = ((have >> (24 - 8 * i)) & 255).to_u8() }
+                let crc = std.hash.crc32(b.view_of()[at + 4..])
+                for i in 0u32..4 { b.push_byte(((crc >> (24 - 8 * i)) & 255).to_u8()) }
+                at = b.len()
+            }
+            break
+        }
+        at += size + 12
+    }
+    if !picture { return false }
+    b.truncate(at)
+    for c in b"\x00\x00\x00\x00IEND\xae\x42\x60\x82" { b.push_byte(c) }
+    !ended
+}
+
+/// The rows of a damaged PNG or JPEG that can be decoded. The rest of the picture is transparent.
+priv fn decode_part(b: [u8]) -> Option<image.Image> {
+    if b.len() > 41 && b[0..8].eq(b"\x89PNG\r\n\x1a\n") { return png_part(b) }
+    if b.len() > 4 && b[0] == 0xFF && b[1] == 0xD8 { return jpeg_part(b) }
+    .None
+}
+
+/// `top` is the upper part of a picture that is `h` high.
+priv fn fill_up(move top: image.Image, h: u32) -> image.Image {
+    if top.h >= h { return top }
+    let n = top.pixels.len()
+    let px = Vec.zeroed_u8(top.w.to_u64() * h.to_u64() * 4)
+    let _ = std.slice.copy_bytes(mut px[0..n], top.pixels)
+    image.Image { w: top.w, h, pixels: move px }
+}
+
+priv fn recovery_chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let i = out.len()
+    out.push_str(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[i..])
+    out.push_u32_be(crc)
+}
+
+/// Unpack as many whole rows as there are and decode them as a picture of that height.
+priv fn png_part(b: [u8]) -> Option<image.Image> {
+    let w = tiff_int(b, 16, 4, false)
+    let h = tiff_int(b, 20, 4, false)
+    // An interlaced file has no whole rows until its last pass.
+    if w == 0 || h == 0 || h > MAX_PART / w || b[24] > 16 || b[28] != 0 { return .None }
+    let samples: u64 = if b[25] == 2 { 3 } else if b[25] == 4 { 2 } else if b[25] == 6 { 4 } else { 1 }
+    let row = (w * samples * b[24].to_u64() + 7) / 8 + 1
+    let packed = std.bytes.Bytes.new()
+    let first: u64 = 0
+    let at: u64 = 33
+    while b.len() - at >= 12 {
+        let size = tiff_int(b, at, 4, false)
+        if size > b.len() - at - 12 { break }
+        if b[at + 4..at + 8].eq(b"IDAT") {
+            if first == 0 { first = at }
+            packed.push_bytes(b[at + 8..at + 8 + size])
+        } else if first != 0 { break }
+        at += size + 12
+    }
+    if first == 0 { return .None }
+    let raw: Vec<u8> = []
+    let opts = std.compress.deflate.Options { max_out: row * h, max_blocks: 65536 }
+    if (try std.compress.deflate.inflate_zlib_prefix_into(packed, opts, mut raw)) is .Err(_) { return .None }
+    let rows = raw.len() / row
+    if rows == 0 { return .None }
+    raw.truncate(rows * row)
+    let data = std.compress.deflate.deflate_zlib_level(raw, 0)
+    raw = []
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(b[16..20])
+    head.push_u32_be(rows.to_u32())
+    head.push_bytes(b[24..29])
+    let file = std.bytes.Bytes.with_capacity(first + data.len() + 64)
+    file.push_bytes(b[0..8])
+    recovery_chunk(mut file, "IHDR", head)
+    file.push_bytes(b[33..first])
+    recovery_chunk(mut file, "IDAT", data)
+    recovery_chunk(mut file, "IEND", b"")
+    let .Some(img) = (try image.decode(file, IMAGE_CAPS)).ok() else { return .None }
+    .Some(fill_up(move img, h.to_u32()))
+}
+
+/// The decoder takes a file only if every block is there. Of a progressive one, all scans but the cut one are. For another, find
+/// the greatest height that has all its blocks.
+priv fn jpeg_part(b: [u8]) -> Option<image.Image> {
+    let walk = jpeg_walk(b)
+    let f = walk.frame
+    if f == 0 || walk.scan < f || f + 10 > b.len() { return .None }
+    let file = b.to_vec()
+    if b[f + 1] == 0xC2 {
+        file.truncate(walk.scan)
+        file.push_byte(0xFF)
+        file.push_byte(0xD9)
+        return (try image.decode(file, IMAGE_CAPS)).ok()
+    }
+    let h = tiff_int(b, f + 5, 2, false)
+    let w = tiff_int(b, f + 7, 2, false)
+    let channels = b[f + 9].to_u64()
+    // The decoder also wants just as many restart marks as the height asks for.
+    if walk.restarts || w == 0 || h == 0 || w * h > MAX_PART || f + 10 + 3 * channels > b.len() { return .None }
+    let step: u64 = 8
+    for i in 0..channels { step = std.num.max(step, (b[f + 11 + 3 * i] & 15).to_u64() * 8) }
+    let good: u64 = 0
+    let bad = (h + step - 1) / step
+    while good + 1 < bad {
+        let mid = (good + bad) / 2
+        set_height(mut file, f, mid * step)
+        if (try image.jpeg_decode_with(file, IMAGE_CAPS, image.JpegOptions { scale: 1 })) is .Ok(_) { good = mid } else { bad = mid }
+    }
+    if good == 0 { return .None }
+    set_height(mut file, f, good * step)
+    let .Some(img) = (try image.decode(file, IMAGE_CAPS)).ok() else { return .None }
+    .Some(fill_up(move img, h.to_u32()))
+}
+
+/// Write the height into the JPEG frame header at `f`.
+priv fn set_height(mut b: Vec<u8>, f: u64, h: u64) {
+    b[f + 5] = ((h >> 8) & 255).to_u8()
+    b[f + 6] = (h & 255).to_u8()
+}

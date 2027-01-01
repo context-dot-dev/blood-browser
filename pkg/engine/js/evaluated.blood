@@ -1,0 +1,275 @@
+/// What `eval` and `Function` compile goes again once nothing can reach it. All other code stays as long as its
+/// heap: hosts, modules and frames know a script by the number of its unit.
+///
+/// Numbers of units and functions, and places in the arenas of the bytecode, never move and the vectors never
+/// shrink. What a released unit leaves is given to later evaluated code, and only to that. So nobody may still
+/// have such a number. These are the places that keep one:
+///
+/// - function objects, and the constructor of a class that doesn't write one (`default_class`): cells, so a unit
+///   stays while one of them is marked. Generators and async functions keep their function among their registers.
+/// - frames: `Runtime.frames`.
+/// - `ModuleMap.referrers`: the unit that code of `eval` imports for.
+/// - a page's loan of syntax (`Unit.syntax_loan`).
+/// - debuggers and coverage, which ask about a script at any later time: `Runtime.keep_evaluated`.
+///
+/// The fast loop (hot.blood) asks the topmost frame for its unit and function each time, and direct calls and cached
+/// accessors put the function in the window of its frame first. What `Func` says of itself, such as `direct` and
+/// `realm`, is made anew with the function.
+///
+/// Bytecode names only places of its own function and functions of its own unit. Loop plans (`Runtime.kernels`)
+/// are found through bytecode alone; their number has a limit of its own, and they stay.
+namespace js
+
+/// The first ones list free ranges of a vector, start << 32 | end. The last range is handed out from its start.
+priv const SPARE_CODE: u64 = 0
+priv const SPARE_SITES: u64 = 1
+priv const SPARE_CONSTS: u64 = 2
+priv const SPARE_FUNCS: u64 = 3
+priv const SPARE_UNITS: u64 = 4
+priv const SPARE_KINDS: u64 = 5
+/// As many lists again, of what was just released or was too short for somebody. That comes back with the next
+/// release.
+priv const SPARE_PASSED: u64 = 5
+/// The units linked last, oldest first: see `recent_wrapper`.
+priv const SPARE_RECENT: u64 = 10
+/// Not empty when a client knows scripts by the numbers of their units.
+priv const SPARE_KNOWN: u64 = 11
+priv const SPARE_LISTS: u64 = 12
+
+/// The compiler learns the size of a function last. It doesn't try a shorter range than this.
+priv const SPARE_LEAST: u32 = 64
+priv const RECENT_UNITS: u64 = 16
+
+/// A script's or module's.
+priv const LIFE_KEPT: u8 = 0
+/// Of evaluated code. What the last collection that looked found out means nothing afterwards.
+priv const LIFE_UNUSED: u8 = 1
+priv const LIFE_USED: u8 = 2
+/// It went, and its number is free.
+priv const LIFE_OVER: u8 = 3
+
+/// No evaluated code goes from now on, and no number of a unit gets another meaning.
+pub fn Runtime.keep_evaluated(mut rt: Runtime) {
+    spare_lists(mut rt)
+    if rt.spare[SPARE_KNOWN].is_empty() { rt.spare[SPARE_KNOWN].push(1) }
+}
+
+/// Whether there is no script behind this number of a unit any more.
+pub fn Runtime.released(rt: Runtime, unit: u32) -> bool { rt.units[unit].life == LIFE_OVER }
+
+priv fn spare_lists(mut rt: Runtime) {
+    while rt.spare.len() < SPARE_LISTS {
+        let none: Vec<u64> = []
+        rt.spare.push(move none)
+    }
+}
+
+priv fn remember_unit(mut rt: Runtime, unit: u32) {
+    spare_lists(mut rt)
+    if rt.spare[SPARE_RECENT].len() < RECENT_UNITS { rt.spare[SPARE_RECENT].push(unit.to_u64()); return }
+    for i in 1..RECENT_UNITS {
+        let next = rt.spare[SPARE_RECENT][i]
+        rt.spare[SPARE_RECENT][i - 1] = next
+    }
+    rt.spare[SPARE_RECENT][RECENT_UNITS - 1] = unit.to_u64()
+}
+
+/// A client can ask for the source and the counts of every script it was told of.
+priv fn evaluated_stays(rt: Runtime) -> bool {
+    (!rt.spare.is_empty() && !rt.spare[SPARE_KNOWN].is_empty()) || rt.host.view.debug_evals || rt.host.tools.recording_coverage
+}
+
+/// The start of a free range of at least `n`, or NIL. It's still free.
+priv fn spare_range(mut rt: Runtime, kind: u64, n: u32) -> u32 {
+    if rt.spare.is_empty() { return NIL }
+    while rt.spare[kind].len() > 0 {
+        let r = rt.spare[kind][rt.spare[kind].len() - 1]
+        let from = (r >> 32).to_u32()
+        if (r & 0xFFFF_FFFF).to_u32() - from >= n { return from }
+        pass_spare(mut rt, kind)
+    }
+    NIL
+}
+
+priv fn pass_spare(mut rt: Runtime, kind: u64) {
+    let k = rt.spare[kind].len() - 1
+    let r = rt.spare[kind][k]
+    rt.spare[SPARE_PASSED + kind].push(r)
+    rt.spare[kind].truncate(k)
+}
+
+/// Take `n` from the start of the range that `spare_range` found.
+priv fn take_spare(mut rt: Runtime, kind: u64, n: u32) {
+    let k = rt.spare[kind].len() - 1
+    let r = rt.spare[kind][k]
+    let from = (r >> 32) + n.to_u64()
+    let end = r & 0xFFFF_FFFF
+    if from >= end { rt.spare[kind].truncate(k) } else { rt.spare[kind][k] = (from << 32) | end }
+}
+
+/// The start of `n` places for an evaluated unit: free ones, or else `end`, where the vector ends.
+priv fn claim_spare(mut rt: Runtime, kind: u64, n: u32, end: u32) -> u32 {
+    if n == 0 { return end }
+    let at = spare_range(mut rt, kind, n)
+    if at == NIL { return end }
+    take_spare(mut rt, kind, n)
+    at
+}
+
+priv fn give_spare(mut rt: Runtime, kind: u64, from: u32, n: u32) {
+    if n != 0 { rt.spare[SPARE_PASSED + kind].push((from.to_u64() << 32) | (from + n).to_u64()) }
+}
+
+/// All free ranges again, those that touch as one.
+priv fn settle_spare(mut rt: Runtime, kind: u64) {
+    let all = std.mem.take(mut rt.spare[SPARE_PASSED + kind])
+    for r in rt.spare[kind] { all.push(r) }
+    std.slice.sort_u64(mut all)
+    let out: Vec<u64> = []
+    for r in all {
+        let n = out.len()
+        if n > 0 && (r >> 32) == (out[n - 1] & 0xFFFF_FFFF) {
+            out[n - 1] = (out[n - 1] & 0xFFFF_FFFF_0000_0000) | (r & 0xFFFF_FFFF)
+        } else { out.push(r) }
+    }
+    rt.spare[kind] = move out
+}
+
+/// The body of a function as bytecode. That names its own places, so they have to be known first, and its size
+/// is known last. What turns out too long for the free places is compiled once more for the end of the arenas.
+priv fn build(mut rt: Runtime, info: Func) -> Builder {
+    let code = NIL
+    let sites = NIL
+    let consts = NIL
+    if rt.units[info.unit].life != LIFE_KEPT && !evaluated_stays(rt) {
+        code = spare_range(mut rt, SPARE_CODE, SPARE_LEAST)
+        sites = spare_range(mut rt, SPARE_SITES, SPARE_LEAST)
+        consts = spare_range(mut rt, SPARE_CONSTS, SPARE_LEAST)
+    }
+    loop {
+        let b = Builder { locals: Map.new(), ctor: info.ctor, derived: info.kind is .DerivedConstructor
+            kernel_base: if rt.host.jit.is_some() { kernel_count(rt).to_u32() + 1 } else { 0 }
+            first: rt.units[info.unit].first
+            origin: if code == NIL { rt.code.len().to_u32() } else { code }
+            const_base: if consts == NIL { rt.consts.len().to_u32() } else { consts }
+            site_base: if sites == NIL { rt.sites.len().to_u32() } else { sites }
+        }
+        compile_body(mut b, rt.units[info.unit], info.index)
+        if !b.error.is_empty() { return move b }
+        // `scalar_copy` may still add as much code again, and `compile` adds the positions of the calls.
+        let words = (b.code.len() * 2 + b.call_positions.len() * 2 + 1).to_u32()
+        let code_ok = code == NIL || spare_range(mut rt, SPARE_CODE, words) == code
+        let sites_ok = sites == NIL || spare_range(mut rt, SPARE_SITES, b.sites.len().to_u32()) == sites
+        let consts_ok = consts == NIL || spare_range(mut rt, SPARE_CONSTS, b.values.len().to_u32()) == consts
+        if code_ok && sites_ok && consts_ok { return move b }
+        if !code_ok { code = NIL }
+        if !sites_ok { sites = NIL }
+        if !consts_ok { consts = NIL }
+    }
+}
+
+/// Publish what `build` made, at the end of the arenas or in the free places that it was made for. What can go
+/// again is noted as the start and length of its code, sites and constants.
+priv fn place_function(mut rt: Runtime, unit: u32, mut b: Builder) {
+    let words = b.code.len()
+    let sites = b.sites.len()
+    let values = b.values.len()
+    if rt.units[unit].life != LIFE_KEPT {
+        for n in [b.origin, words.to_u32(), b.site_base, sites.to_u32(), b.const_base, values.to_u32()] { rt.units[unit].parts.push(n) }
+    }
+    if b.origin == rt.code.len() { rt.code.append_move(std.mem.take(mut b.code)) } else {
+        take_spare(mut rt, SPARE_CODE, words.to_u32())
+        for i in 0..words { rt.code[b.origin.to_u64() + i] = b.code[i] }
+    }
+    if b.site_base == rt.sites.len() { rt.sites.append_move(std.mem.take(mut b.sites)) } else {
+        take_spare(mut rt, SPARE_SITES, sites.to_u32())
+        for i in 0..sites {
+            let site: Site = b.sites[i]
+            rt.sites[b.site_base.to_u64() + i] = site
+        }
+    }
+    if b.const_base == rt.consts.len() { rt.consts.append_move(std.mem.take(mut b.values)) } else {
+        take_spare(mut rt, SPARE_CONSTS, values.to_u32())
+        for i in 0..values {
+            let value: Value = b.values[i]
+            rt.consts[b.const_base.to_u64() + i] = value
+        }
+    }
+}
+
+priv fn use_unit(mut rt: Runtime, unit: u32) {
+    if rt.units[unit].life == LIFE_UNUSED { rt.units[unit].life = LIFE_USED }
+}
+
+/// During a full collection, when everything reachable is marked and nothing is swept yet.
+priv fn release_evaluated(mut rt: Runtime) {
+    if evaluated_stays(rt) { return }
+    let any = false
+    for i in 0..rt.units.len() {
+        if rt.units[i].life != LIFE_UNUSED && rt.units[i].life != LIFE_USED { continue }
+        rt.units[i].life = if rt.units[i].syntax_loan { LIFE_USED } else { LIFE_UNUSED }
+        any = true
+    }
+    if !any { return }
+    let at: u32 = 2
+    let end = rt.heap.len().to_u32()
+    while at < end {
+        let h = rt.heap[at]
+        if h & HF_MARK != 0 {
+            let kind = (h >> 32).to_u8()
+            if kind == CLASS_FUNCTION {
+                let unit = rt.funcs[rt.heap[at + 2].to_u32()].unit
+                use_unit(mut rt, unit)
+            } else if kind == CLASS_NATIVE {
+                if default_class(rt, Value.object(at)) is .Some(pair) { use_unit(mut rt, pair.0) }
+            }
+        }
+        at += cell_words(h)
+    }
+    for i in 0..rt.frames.len() {
+        let unit = rt.funcs[rt.frames[i].func].unit
+        use_unit(mut rt, unit)
+    }
+    for i in 0..rt.units.len() {
+        // A referrer has none itself: see `link_unit`.
+        if rt.units[i].life == LIFE_USED {
+            if rt.modules.referrers.lookup(i.to_u32()) is .Some(from) { use_unit(mut rt, from) }
+        }
+    }
+    spare_lists(mut rt)
+    for i in 0..rt.units.len() {
+        if rt.units[i].life == LIFE_UNUSED { release_unit(mut rt, i.to_u32()) }
+    }
+    for kind in 0u64..SPARE_KINDS { settle_spare(mut rt, kind) }
+}
+
+priv fn release_unit(mut rt: Runtime, unit: u32) {
+    let spent = Unit {
+        realm: 0, name: "", first: 0, names: [], keys: [], bindings: [], life: LIFE_OVER
+        tree: js.ast.Program {
+            source: Vec.filled(js.ast.PADDING, 0), strs: [], extra: [], funcs: [], classes: [], members: []
+            nodes: [], lists: [], nums: [], refs: [], scopes: [], bindings: []
+            body: js.ast.GONE, strict: false, is_module: false, has_top_await: false
+            requests: [], imports: [], exports: []
+        }
+    }
+    let old = std.mem.replace(mut rt.units[unit], move spent)
+    // What is left of the charges of `link_unit`, `make_key_cache`, `remember_top` and `compile`.
+    let bytes = syntax_bytes(old.tree) + old.keys.len() * 8 + old.bindings.len() * 24
+    let i: u64 = 0
+    while i < old.parts.len() {
+        let values = old.parts[i + 4]
+        let count = old.parts[i + 5]
+        give_spare(mut rt, SPARE_CODE, old.parts[i], old.parts[i + 1])
+        give_spare(mut rt, SPARE_SITES, old.parts[i + 2], old.parts[i + 3])
+        give_spare(mut rt, SPARE_CONSTS, values, count)
+        // The constants are roots.
+        for k in 0u32..count { rt.consts[values + k] = UNDEFINED }
+        bytes += old.parts[i + 1].to_u64() * 4 + old.parts[i + 3].to_u64() * 64 + count.to_u64() * 8
+        i += 6
+    }
+    give_spare(mut rt, SPARE_FUNCS, old.first, old.tree.funcs.len().to_u32())
+    give_spare(mut rt, SPARE_UNITS, unit, 1)
+    let _ = rt.modules.referrers.remove(unit)
+    release_syntax(mut rt, bytes)
+}

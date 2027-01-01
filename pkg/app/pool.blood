@@ -8,6 +8,8 @@ pub struct PoolConfig {
     pub exe: str = ""
     pub size: u64 = 4
     pub warm: bool = false
+    /// CLI batches only. Nanoseconds to return an already cut-off page.
+    pub snapshot_grace: u64 = 0
     pub max_output: u64 = 134_217_728
     /// Resident bytes at which a worker is ended.
     pub memory: u64 = 1_073_741_824
@@ -36,7 +38,7 @@ pub struct Worker {
     /// The caller's name for the job it has.
     pub ticket: u64 = 0
     pub deadline: u64 = 0
-    /// Nanoseconds after `deadline` in which a late answer can still tell what its page's console said.
+    /// Nanoseconds after `deadline` in which a worker can still return a snapshot or console.
     pub grace: u64 = 0
     sample:Activity = Activity {}
     pub idle_since: u64 = 0
@@ -207,11 +209,12 @@ pub fn Pool.idle(p: Pool) -> Option<u64> {
     best
 }
 
-/// Gives `job` (as `Job.encode` wrote it) to the idle worker in `slot`. It's killed at `deadline`.
-pub fn Pool.give(mut p: Pool, mut poller: std.sys.Poller, slot: u64, ticket: u64, job: [u8], deadline: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+/// Gives `job` (as `Job.encode` wrote it) to the idle worker in `slot`. Any handoff grace is measured from `deadline`.
+pub fn Pool.give(mut p: Pool, mut poller: std.sys.Poller, slot: u64, ticket: u64, job: [u8], deadline: u64, console_grace: u64 = 0) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     p.workers[slot].state = .Busy
     p.workers[slot].ticket = ticket
     p.workers[slot].deadline = deadline
+    p.workers[slot].grace = std.num.max(console_grace, p.config.snapshot_grace)
     p.workers[slot].tx.clear()
     p.workers[slot].tx.push_u32_le(job.len().to_u32())
     p.workers[slot].tx.push_bytes(job)
@@ -259,6 +262,12 @@ priv fn Pool.finish(mut p: Pool, mut poller: std.sys.Poller, slot: u64, move end
     let pid = p.workers[slot].pid
     p.end_worker(mut poller, slot)
     p.finished.push(Finished { ticket, end: move end, pid })
+}
+
+/// A fully received snapshot is not a timeout just because the page used
+/// its whole script budget. A longer console grace never extends this window.
+priv fn late_snapshot(o: Output, elapsed: u64, grace: u64) -> bool {
+    elapsed < grace && o.ok() && o.snapshot_cutoff
 }
 
 /// Handles an event whose token has `WORKER_TOKEN`. What finished is in `p.finished` afterwards.
@@ -327,9 +336,11 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
     if received < 4 + size { return }
     if received > 4 + size { p.finish(mut poller, slot, .Crashed("it broke the protocol")); return }
     // Re-check at completion: a whole short job may fit between two samples.
-    let late = std.perf.now_ns() >= p.workers[slot].deadline
-    if late { p.stats.timed_out += 1 }
+    let received_at = std.perf.now_ns()
+    let deadline = p.workers[slot].deadline
+    let late = received_at >= deadline
     if late && p.workers[slot].grace == 0 {
+        p.stats.timed_out += 1
         p.finish(mut poller, slot, .TimedOut)
         return
     }
@@ -342,7 +353,10 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
     let meta_end = p.workers[slot].rx.len()
     let end: End = try {
         let o = Output.decode(p.workers[slot].rx.view_range(4,meta_end))?
-        if late { o.refuse(.Timeout, "page deadline exceeded") }
+        if late && !late_snapshot(o, received_at - deadline, p.config.snapshot_grace) {
+            p.stats.timed_out += 1
+            o.refuse(.Timeout, "page deadline exceeded")
+        }
         .Answer(move o)
     } catch { BadFrame {} => .Crashed("its answer didn't decode") }
     if end is .Crashed(_) { p.finish(mut poller, slot, move end); return }

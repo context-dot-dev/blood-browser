@@ -111,7 +111,7 @@ priv fn shown_body(r: net.Request) -> Vec<u8> {
 }
 
 /// `whole`: for whoever holds the request, who gets all but files from disk.
-priv fn request_json(c: Cdp, r: net.Request, most: u64 = std.u64.MAX, whole: bool = false) -> str {
+priv fn request_json(c: Cdp, p: web.Page, r: net.Request, most: u64 = std.u64.MAX, whole: bool = false) -> str {
     let hs: Vec<net.Header> = r.headers.clone()
     if !hs.any({ x => std.text.eq_ignore_ascii_case(x.name, "accept") }) { put_header(mut hs, "Accept", net.accept_for(r.dest)) }
     if r.probe.is_none() && r.dest is .Fetch | .Xhr && ((r.mode == .Cors && net.inspector_cross(r)) || !(r.method is "GET" | "HEAD")) {
@@ -121,6 +121,7 @@ priv fn request_json(c: Cdp, r: net.Request, most: u64 = std.u64.MAX, whole: boo
     if referer != "" { put_header(mut hs, "Referer", referer) }
     put_header(mut hs, "User-Agent", c.agent())
     if r.dest is .Document | .Frame { put_header(mut hs, "Upgrade-Insecure-Requests", "1") }
+    request_hints(c, p, mut hs)
     for h in c.net.extra { put_header(mut hs, h.name, h.value) }
     let post = ""
     if !whole && (r.blob_upload || r.body.len() > most) { post = ",\"hasPostData\":true${if c.driver.session != 0 { ",\"postDataSize\":${r.body.len()}" } else { "" }}" }
@@ -238,7 +239,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
             .Pause(id) => response_pause(mut c, mut p, id)
             .Buffered(id) => answer_reads(mut c, p, id.raw)
             .Start { id, req, held, at } => request_started(mut c, mut p, id, req, held, at)
-            .Head { id, head, at } => {
+            .Head { id, head, at, file_doc } => {
                 if head.status >= 400 { c.damaged = true }
                 if head.cookies || web.header(head, "set-cookie") != "" { p.host.tools.cookies_dirty = true }
                 if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
@@ -248,7 +249,13 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
                 response_came(mut c, id.raw, head, at)
                 if c.nav is .Some(n) && n.req == id.raw { nav_head(mut c, mut p, head) }
                 else if c.net.reqs.get_view(id.raw) is .Some(rec) && rec.req.dest is .Frame {
-                    finish_frame_request(mut c, mut p, id, .Some(head.clone()))
+                    // A frame's `src` and a form for it go through the page's own loader.
+                    if file_doc.is_some() || p.host.saves_frame(id.raw, head) {
+                        // Local replies can finish the load before we even see Start.
+                        let frame = c.request_home(id.raw)
+                        if frame == 0 && file_doc is .Some(doc) { frame = c.frame_of_doc(doc) }
+                        nav_download(mut c, mut p, id.raw, head, head.url, 0, frame)
+                    } else { finish_frame_request(mut c, mut p, id, .Some(head.clone())) }
                 }
             }
             .Data { id, bytes, .. } => if download_data(mut c, mut p, id.raw, bytes, false, false) {} else { body_came(mut c, id.raw, move bytes) }
@@ -328,7 +335,7 @@ priv fn network_audience(c: Cdp) -> bool {
 priv fn shown_request(c: Cdp, mut p: web.Page, req: net.Request, held: bool, whole: bool) -> str {
     let most = if whole { std.u64.MAX } else { c.net.post_limit }
     let credentials = held && !c.net.synchronous && can_auth(req) && c.wanted(.Fetch)
-    if req.probe.is_none() && !credentials { return request_json(c, req, most, whole) }
+    if req.probe.is_none() && !credentials { return request_json(c, p, req, most, whole) }
     let shown = req.clone()
     if req.probe.is_some() {
         for h in mut shown.headers {
@@ -348,7 +355,7 @@ priv fn shown_request(c: Cdp, mut p: web.Page, req: net.Request, held: bool, who
         }
         if !pairs.is_empty() { put_header(mut shown.headers, "Cookie", std.text.join(pairs, "; ")) }
     }
-    request_json(c, shown, most, whole)
+    request_json(c, p, shown, most, whole)
 }
 
 /// What Chrome's console says of a request that failed.
@@ -612,14 +619,23 @@ priv fn find_request(c: Cdp, name: str) -> Option<u64> {
     found
 }
 
+/// Events, interception and I/O must see the latest override from either protocol.
+priv fn request_hints(c: Cdp, p: web.Page, mut all: Vec<net.Header>) {
+    if c.driver.session != 0 || p.host.tools.client_hints.is_object() { hint_headers(mut all, p.host.tools.client_hints) }
+}
+
 /// Headers the I/O thread adds to every request.
-priv fn send_headers(c: Cdp, p: web.Page) {
-    let all: Vec<net.Header> = c.net.extra.clone()
-    if c.driver.session != 0 { hint_headers(mut all,p.host.tools.client_hints) }
+priv fn request_headers(c: Cdp, p: web.Page) -> Vec<net.Header> {
+    let all: Vec<net.Header> = []
+    request_hints(c, p, mut all)
+    // What a client sets by name wins, as in Chrome.
+    for h in c.net.extra { put_header(mut all, h.name, h.value) }
     if c.net.user_agent != "" { put_header(mut all, "User-Agent", c.net.user_agent) }
     if c.net.language != "" { put_header(mut all, "Accept-Language", c.net.language) }
-    p.host.io.send(.SetHeaders(move all))
+    all
 }
+
+priv fn send_headers(c: Cdp, p: web.Page) { p.host.io.send(.SetHeaders(request_headers(c, p))) }
 
 priv fn network_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     match method {
@@ -642,10 +658,13 @@ priv fn network_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, 
         "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride" => {
             let agent = j_str(v, "userAgent")
             let language = j_str(v, "acceptLanguage")
+            // Checked before anything is saved: a refused command changes nothing. BiDi (session 0) sets hints on its own.
+            let hints: std.json.Value = if v.get_view("userAgentMetadata") is .Some(meta) { cdp_user_agent_metadata(meta.to_owned())? } else if session != 0 { .Null } else { p.host.tools.client_hints.clone() }
             // Without a language, a locale that was set apart holds again, or else the language from the start.
             if language == "" && c.net.language != "" { set_locale(mut p, if c.net.locale == "" { c.config.language.clone() } else { c.net.locale.clone() }) }
             c.net.user_agent = move agent
             c.net.language = move language
+            p.host.tools.client_hints = move hints
             set_agent(mut p, c.agent(), c.net.language, j_str(v, "platform"))
             send_headers(c, p)
         }
