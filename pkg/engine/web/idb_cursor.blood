@@ -106,17 +106,23 @@ pub fn IDBCursor_key(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit
 pub fn IDBCursor_primary_key(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } { cursor_field(mut rt, this, 1)? }
 pub fn IDBCursorWithValue_value(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } { cursor_field(mut rt, this, 2)? }
 
-priv fn cursor_move(mut rt: js.Runtime, h: Handle, step: u32, key: js.Value, primary: js.Value, pair: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
-    if step == 0 { fail rt.type_error("Expected a positive count") }
-    let store = Handle { ix: unwrap(rt, rt.host.slots.idb_cursor.at[h.ix].store).ix }
-    let t = unwrap(rt,IDBObjectStore_transaction(rt,store)).ix
+priv fn check_cursor_store(mut rt: js.Runtime, store: Handle, t: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
     let active: view IDBTransaction = rt.host.slots.idb_transaction.at[t]
     if active.abort || active.done || active.committing || active.cloning || active.turn != rt.host.platform.realm.idb_turn {
         fail win_error(mut rt,"TransactionInactiveError","Inactive transaction")
     }
     let _ = check_store(mut rt, store, false)?
+}
+
+priv fn cursor_move(mut rt: js.Runtime, h: Handle, step: u32, key: js.Value, primary: js.Value, pair: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
+    if step == 0 { fail rt.type_error("Expected a positive count") }
+    let store = Handle { ix: unwrap(rt, rt.host.slots.idb_cursor.at[h.ix].store).ix }
+    let t = unwrap(rt,IDBObjectStore_transaction(rt,store)).ix
+    check_cursor_store(mut rt,store,t)?
     let bytes: Vec<u8> = if !pair && key.is_undefined() { [] } else { idb_bytes(mut rt, key)? }
     let sub: Vec<u8> = if pair { idb_bytes(mut rt, primary)? } else { [] }
+    // Array key getters can commit or abort the transaction.
+    if !bytes.is_empty() { check_cursor_store(mut rt,store,t)? }
     let req = IDBCursor_request(rt, h)
     let i = unwrap(rt, req).ix
     let c: view IDBCursor = rt.host.slots.idb_cursor.at[h.ix]
@@ -234,7 +240,11 @@ priv fn hit_order(store: IdbStore, row: IdbHit, key: [u8], primary: [u8]) -> i16
 }
 
 priv fn apply_advance(mut rt:js.Runtime, db:u32, s:u32, cursor:js.Value, count:u32, key:[u8], primary:[u8]) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
-    let i = unwrap(rt,cursor).ix
+    let handle = unwrap(rt,cursor)
+    if handle.cls != CLS_IDB_CURSOR && handle.cls != CLS_IDB_CURSOR_WITH_VALUE {
+        fail win_error(mut rt,"InvalidStateError","Not positioned")
+    }
+    let i = handle.ix
     let c: view IDBCursor = rt.host.slots.idb_cursor.at[i]
     let reverse = c.direction.starts_with("prev")
     let next = c.at + 1
@@ -246,6 +256,10 @@ priv fn apply_advance(mut rt:js.Runtime, db:u32, s:u32, cursor:js.Value, count:u
         let by = c.results[c.at].bytes.clone()
         let pk = c.results[c.at].primary
         let duplicates = unwrap(rt,source).cls == CLS_IDB_INDEX && !direction.ends_with("unique")
+        // A failed move clears the request result. Even if the error is
+        // canceled, the retained cursor must no longer accept movement.
+        rt.host.slots.idb_cursor.at[i].at = rt.host.slots.idb_cursor.at[i].results.len()
+        rt.host.slots.idb_cursor.at[i].cache = [js.EMPTY;3]
         let sub: Vec<u8> = if duplicates { idb_bytes(mut rt,pk)? } else { [] }
         let rows = scan_rows(mut rt,db,s,source,range,direction)?
         next = 0
