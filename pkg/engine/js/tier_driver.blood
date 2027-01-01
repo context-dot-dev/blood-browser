@@ -498,11 +498,12 @@ priv fn target_word(c:[u64],pc:u32) -> u64 {
 /// a native can call back into script at every level of either loop.
 @inline(never)
 @overflow(wrap)
-priv fn tier_dispatch(mut rt:Runtime,entry:u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
-    if rt.tier.is_empty() { init_tier(mut rt) }
+priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    // The first turn follows tier_check or a successful guarded
+    // entry. Nothing can have changed generation since either.
+    let packet = first
     let ready = true
     let hot = false
-    let _ = tier_current(mut rt)
     let (policy,stress) = settings(rt.tier[ROW_CONTROL])
     let profiling = policy>>63 != 0
     let watched = profiling || stress
@@ -513,7 +514,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64) -> Value needs { jsjit.RunGenera
     loop {
         let fi = rt.frames.len()-1
         let pc = rt.frames[fi].pc
-        if !(ready && tier_current(mut rt)) &&
+        if !ready &&
             !(heat_event(mut rt.funcs[rt.frames[fi].func],hot) && tier_check(mut rt,fi,pc,hot)) {
             return EMPTY
         }
@@ -529,29 +530,31 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64) -> Value needs { jsjit.RunGenera
         // changes it the call stub still checks the actual frame limit.
         let spares = tier_calls(rt,func) || (fi > entry && tier_calls(rt,rt.frames[fi-1].func))
         loop {
-            // Room for native calls, also those of the caller that this may
-            // return to. None is a root until committed, and nothing
-            // collects or calls back during the borrow.
-            if spares { for _ in 0..std.num.min(4u64,15998u64.saturating_sub(fi)) { let spare = rt.frames[fi]; rt.frames.push(spare) } }
             let bump = rt.bump.to_u64()
-            let fuel = if rt.fuel > 0 { rt.fuel.to_u64() } else { 0u64 }
-            // Work done since the last turn may have begun a new generation or
-            // given this function up; 0 sends the turn through tier_check.
-            let launcher = write_entry(mut rt.tier[ROW_CONTROL],pc,fi+1-entry,base,jsjit.RunGenerated.generation(),EntryWords {
-                top:rt.top.to_u64(), limit:std.num.min(rt.max_stack.to_u64(),rt.stack.len()), handlers:rt.handlers.len()
-                epoch:rt.epoch.to_u64(), bump, bump_end:rt.bump_end.to_u64(), realm:rt.realm.to_u64(), global:global.bits
-            })
-            if launcher == 0 || rt.host.tools.recording_coverage {
-                if spares { rt.frames.truncate(fi+1) }
-                rt.frames[fi].pc = pc
-                break
-            }
-            let packet = jsjit.RunGenerated.enter(launcher,mut rt.stack,mut rt.heap,fuel,mut rt.tier[ROW_CONTROL],mut rt.frames[entry..],rt.latin,rt.wide)
             if packet == std.u64.MAX {
-                if spares { rt.frames.truncate(fi+1) }
-                rt.frames[fi].pc = pc
-                forget_tier(mut rt)
-                break
+                // Room for native calls, also those of the caller that this may
+                // return to. None is a root until committed, and nothing
+                // collects or calls back during the borrow.
+                if spares { for _ in 0..std.num.min(4u64,15998u64.saturating_sub(fi)) { let spare = rt.frames[fi]; rt.frames.push(spare) } }
+                let fuel = if rt.fuel > 0 { rt.fuel.to_u64() } else { 0u64 }
+                // Work done since the last turn may have begun a new generation or
+                // given this function up; 0 sends the turn through tier_check.
+                let launcher = write_entry(mut rt.tier[ROW_CONTROL],pc,fi+1-entry,base,jsjit.RunGenerated.generation(),EntryWords {
+                    top:rt.top.to_u64(), limit:std.num.min(rt.max_stack.to_u64(),rt.stack.len()), handlers:rt.handlers.len()
+                    epoch:rt.epoch.to_u64(), bump, bump_end:rt.bump_end.to_u64(), realm:rt.realm.to_u64(), global:global.bits
+                })
+                if launcher == 0 || rt.host.tools.recording_coverage {
+                    if spares { rt.frames.truncate(fi+1) }
+                    rt.frames[fi].pc = pc
+                    break
+                }
+                packet = jsjit.RunGenerated.enter(launcher,mut rt.stack,mut rt.heap,fuel,mut rt.tier[ROW_CONTROL],mut rt.frames[entry..],rt.latin,rt.wide)
+                if packet == std.u64.MAX {
+                    if spares { rt.frames.truncate(fi+1) }
+                    rt.frames[fi].pc = pc
+                    forget_tier(mut rt)
+                    break
+                }
             }
             let reason = (packet>>24)&255
             let at = (packet>>32).to_u32()
@@ -594,6 +597,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64) -> Value needs { jsjit.RunGenera
             fi = live
             base = rt.frames[live].base
             func = ran
+            packet = std.u64.MAX
             let next = STEP_OTHER
             if reason == 0 {
                 let flags = rt.frames[fi].flags
@@ -670,9 +674,13 @@ priv fn write_entry(mut c:[u64],pc:u32,depth:u64,base:u32,age:u64,w:EntryWords) 
 priv fn read_exit(mut c:[u64],frames:[Frame],entry:u64,reason:u64,cost:u64) -> ExitWords {
     if c.len() < TW_FUNCTIONS { return ExitWords { depth:1, top:0, bump:0, handler:0, misses:0, settled:0 } }
     c[TW_EXITS+(reason&7)] += 1
+    // Return is not a trial miss; skip all per-function counters.
+    if reason == 0 {
+        return ExitWords { depth:c[TW_DEPTH], top:c[TW_TOP], bump:c[TW_BUMP], handler:c[TW_HANDLER], misses:0, settled:0 }
+    }
     let n = frames[entry+c[TW_DEPTH]-1].func
     let at = TW_FUNCTIONS+n.to_u64()*TF_WORDS+TF_MISSES
-    let misses = c[at]+(if reason == 0 { 0u64 } else { cost })
+    let misses = c[at]+cost
     c[at] = misses
     ExitWords { depth:c[TW_DEPTH], top:c[TW_TOP], bump:c[TW_BUMP], handler:c[TW_HANDLER], misses
         // A profitable trial gets eight times the initial observation
