@@ -18,11 +18,10 @@ priv struct Tim {
     runs: Vec<(u64, u64, u64)> = []
 }
 
-/// Only immutable program facts. Never retain an element, field value
+/// Keep the prepared call, but never retain an element, field value
 /// or address between comparisons. Ties take the original callback.
-@derive(Copy)
 priv struct SortCallback {
-    function: Value
+    entry: Callback
     numbers: bool = false
     descending: bool = false
     left: u32 = NIL
@@ -30,21 +29,21 @@ priv struct SortCallback {
 }
 
 priv fn sort_callback(rt: Runtime, f: Value) -> SortCallback {
-    let plain = SortCallback { function:f }
+    let plain = SortCallback { entry:Callback.new(f) }
     if rt.class_of(f) != CLASS_FUNCTION || rt.host.tools.recording_coverage ||
         rt.depth == 0 || rt.depth >= rt.max_depth || rt.frames.len() >= 16000 ||
         rt.no_gc == 0 || rt.open || rt.gc_stress || rt.recursion_guard && rt.depth >= rt.native_limit { return plain }
     let info = rt.funcs[rt.hidden(f,0).ix()]
     if rt.units[info.unit].realm != rt.realm || rt.top.to_u64()+4+info.regs.to_u64() > rt.max_stack { return plain }
-    if info.leaf == ((BIN+1) | (1<<16)) { return SortCallback { function:f, numbers:true } }
-    if info.leaf == ((BIN+1) | (1<<8)) { return SortCallback { function:f, numbers:true, descending:true } }
+    if info.leaf == ((BIN+1) | (1<<16)) { return SortCallback { entry:Callback.new(f), numbers:true } }
+    if info.leaf == ((BIN+1) | (1<<8)) { return SortCallback { entry:Callback.new(f), numbers:true, descending:true } }
     if !info.callback || info.prefix != 2 { return plain }
     let .Some(sites) = compare_sites(rt, info.start+2, info.end, info.first_site) else { return plain }
-    SortCallback { function:f, left:sites.0, right:sites.1 }
+    SortCallback { entry:Callback.new(f), left:sites.0, right:sites.1 }
 }
 
 /// Below zero when `x` goes before `y`.
-priv fn sort_order(mut rt: Runtime, f: SortCallback, x: Value, y: Value) -> f64 needs { jsjit.RunGenerated } fails { Throw } {
+priv fn sort_order(mut rt: Runtime, mut f: SortCallback, x: Value, y: Value) -> f64 needs { jsjit.RunGenerated } fails { Throw } {
     if f.numbers && x.is_int() && y.is_int() && rt.fuel > 0 && !rt.terminated && !rt.out_of_memory {
         rt.fuel -= 1
         return if f.descending { y.as_num() - x.as_num() } else { x.as_num() - y.as_num() }
@@ -62,7 +61,7 @@ priv fn sort_order(mut rt: Runtime, f: SortCallback, x: Value, y: Value) -> f64 
             }
         }
     }
-    let result = rt.call_rooted(f.function, UNDEFINED, [x, y])?
+    let result = f.entry.invoke(mut rt, [x, y], .Rooted)?
     let v = rt.to_number(result)?
     if v.is_nan() { 0.0 } else { v }
 }
@@ -71,9 +70,8 @@ priv fn sort_order(mut rt: Runtime, f: SortCallback, x: Value, y: Value) -> f64 
 priv fn tim_sort(mut rt: Runtime, fn_value: Value, mut a: Vec<Value>) needs { jsjit.RunGenerated } fails { Throw } {
     let n = a.len()
     if n < 2 { return }
-    let f = sort_callback(rt,fn_value)
-    let t = Tim { f }
-    if n < SORT_SHORT { insert_sorted(mut rt, f, mut a, 0, 0, n)?; return }
+    let t = Tim { f: sort_callback(rt,fn_value) }
+    if n < SORT_SHORT { insert_sorted(mut rt, mut t.f, mut a, 0, 0, n)?; return }
     // The shortest run is a share of the whole; what doesn't divide evenly is spread over the runs.
     let shift: u64 = 0
     while n >> shift >= SORT_MIN_MERGE { shift += 1 }
@@ -84,10 +82,10 @@ priv fn tim_sort(mut rt: Runtime, fn_value: Value, mut a: Vec<Value>) needs { js
         rest += n
         let least = rest >> shift
         rest -= least << shift
-        let len = count_run(mut rt, f, mut a, low, n)?
+        let len = count_run(mut rt, mut t.f, mut a, low, n)?
         if len < least {
             let force = std.num.min(least, n - low)
-            insert_sorted(mut rt, f, mut a, low, low + len, low + force)?
+            insert_sorted(mut rt, mut t.f, mut a, low, low + len, low + force)?
             len = force
         }
         // Neighbours are merged by how deep the border between them lies in a halving of the whole ("powersort").
@@ -124,11 +122,11 @@ priv fn border_depth(start: u64, len: u64, next: u64, n: u64) -> u64 {
 }
 
 /// How far what starts at `low` is in order already; a strictly falling stretch is turned round.
-priv fn count_run(mut rt: Runtime, f: SortCallback, mut a: Vec<Value>, low: u64, high: u64) -> u64 needs { jsjit.RunGenerated } fails { Throw } {
+priv fn count_run(mut rt: Runtime, mut f: SortCallback, mut a: Vec<Value>, low: u64, high: u64) -> u64 needs { jsjit.RunGenerated } fails { Throw } {
     if low + 1 == high { return 1 }
-    let falls = sort_order(mut rt, f, a[low + 1], a[low])? < 0.0
+    let falls = sort_order(mut rt, mut f, a[low + 1], a[low])? < 0.0
     let at = low + 2
-    while at < high && (sort_order(mut rt, f, a[at], a[at - 1])? < 0.0) == falls { at += 1 }
+    while at < high && (sort_order(mut rt, mut f, a[at], a[at - 1])? < 0.0) == falls { at += 1 }
     if falls {
         let l = low
         let r = at - 1
@@ -143,14 +141,14 @@ priv fn count_run(mut rt: Runtime, f: SortCallback, mut a: Vec<Value>, low: u64,
     at - low
 }
 
-priv fn insert_sorted(mut rt: Runtime, f: SortCallback, mut a: Vec<Value>, low: u64, start: u64, high: u64) needs { jsjit.RunGenerated } fails { Throw } {
+priv fn insert_sorted(mut rt: Runtime, mut f: SortCallback, mut a: Vec<Value>, low: u64, start: u64, high: u64) needs { jsjit.RunGenerated } fails { Throw } {
     for i in (if start == low { start + 1 } else { start })..high {
         let pivot = a[i]
         let l = low
         let r = i
         while l < r {
             let mid = l + ((r - l) >> 1)
-            if sort_order(mut rt, f, pivot, a[mid])? < 0.0 { r = mid } else { l = mid + 1 }
+            if sort_order(mut rt, mut f, pivot, a[mid])? < 0.0 { r = mid } else { l = mid + 1 }
         }
         let k = i
         while k > l { a[k] = a[k - 1]; k -= 1 }
@@ -162,15 +160,15 @@ priv fn next_offset(offset: u64, most: u64) -> u64 { std.num.min(offset * 2 + 1,
 
 /// Where `key` goes in the `len` sorted values from `base`, before those equal to it (`left`) or after them. The search
 /// starts at `hint` and doubles its steps.
-priv fn gallop(mut rt: Runtime, f: SortCallback, a: Vec<Value>, key: Value, base: u64, len: u64, hint: u64, left: bool) -> u64 needs { jsjit.RunGenerated } fails { Throw } {
+priv fn gallop(mut rt: Runtime, mut f: SortCallback, a: Vec<Value>, key: Value, base: u64, len: u64, hint: u64, left: bool) -> u64 needs { jsjit.RunGenerated } fails { Throw } {
     let last: u64 = 0
     let offset: u64 = 1
     // Whether `key` lies to the right of the value at `i`.
-    let right = beyond(mut rt, f, a[base + hint], key, left)?
+    let right = beyond(mut rt, mut f, a[base + hint], key, left)?
     if right {
         let most = len - hint
         while offset < most {
-            if !beyond(mut rt, f, a[base + hint + offset], key, left)? { break }
+            if !beyond(mut rt, mut f, a[base + hint + offset], key, left)? { break }
             last = offset
             offset = next_offset(offset, most)
         }
@@ -179,7 +177,7 @@ priv fn gallop(mut rt: Runtime, f: SortCallback, a: Vec<Value>, key: Value, base
     } else {
         let most = hint + 1
         while offset < most {
-            if beyond(mut rt, f, a[base + hint - offset], key, left)? { break }
+            if beyond(mut rt, mut f, a[base + hint - offset], key, left)? { break }
             last = offset
             offset = next_offset(offset, most)
         }
@@ -191,13 +189,13 @@ priv fn gallop(mut rt: Runtime, f: SortCallback, a: Vec<Value>, key: Value, base
     }
     while last < offset {
         let mid = last + ((offset - last) >> 1)
-        if beyond(mut rt, f, a[base + mid], key, left)? { last = mid + 1 } else { offset = mid }
+        if beyond(mut rt, mut f, a[base + mid], key, left)? { last = mid + 1 } else { offset = mid }
     }
     offset
 }
 
-priv fn beyond(mut rt: Runtime, f: SortCallback, x: Value, key: Value, left: bool) -> bool needs { jsjit.RunGenerated } fails { Throw } {
-    if left { sort_order(mut rt, f, x, key)? < 0.0 } else { !(sort_order(mut rt, f, key, x)? < 0.0) }
+priv fn beyond(mut rt: Runtime, mut f: SortCallback, x: Value, key: Value, left: bool) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    if left { sort_order(mut rt, mut f, x, key)? < 0.0 } else { !(sort_order(mut rt, mut f, key, x)? < 0.0) }
 }
 
 priv fn merge_at(mut rt: Runtime, mut t: Tim, mut a: Vec<Value>, i: u64) needs { jsjit.RunGenerated } fails { Throw } {
@@ -206,11 +204,11 @@ priv fn merge_at(mut rt: Runtime, mut t: Tim, mut a: Vec<Value>, i: u64) needs {
     t.runs[i] = (from, la + lb, border)
     let _ = t.runs.remove(i + 1) catch { _ => (0u64, 0u64, 0u64) }
     // What is at its place already at either end stays out of it.
-    let skip = gallop(mut rt, t.f, a, a[base], from, la, 0, false)?
+    let skip = gallop(mut rt, mut t.f, a, a[base], from, la, 0, false)?
     from += skip
     la -= skip
     if la == 0 { return }
-    lb = gallop(mut rt, t.f, a, a[from + la - 1], base, lb, lb - 1, true)?
+    lb = gallop(mut rt, mut t.f, a, a[from + la - 1], base, lb, lb - 1, true)?
     if lb == 0 { return }
     if la <= lb { merge_low(mut rt, mut t, mut a, from, la, base, lb)? } else { merge_high(mut rt, mut t, mut a, from, la, base, lb)? }
 }
@@ -239,7 +237,7 @@ priv fn merge_low(mut rt: Runtime, mut t: Tim, mut a: Vec<Value>, from: u64, lef
     let again = false
     while lb > 0 && la > 1 {
         if !galloping {
-            if sort_order(mut rt, t.f, a[j], temp[i])? < 0.0 {
+            if sort_order(mut rt, mut t.f, a[j], temp[i])? < 0.0 {
                 a[dest] = a[j]
                 j += 1
                 lb -= 1
@@ -265,7 +263,7 @@ priv fn merge_low(mut rt: Runtime, mut t: Tim, mut a: Vec<Value>, from: u64, lef
         }
         again = false
         t.gallop = std.num.max(1u64, t.gallop - 1)
-        wins = gallop(mut rt, t.f, temp, a[j], i, la, 0, false)?
+        wins = gallop(mut rt, mut t.f, temp, a[j], i, la, 0, false)?
         for k in 0..wins { a[dest + k] = temp[i + k] }
         dest += wins
         i += wins
@@ -276,7 +274,7 @@ priv fn merge_low(mut rt: Runtime, mut t: Tim, mut a: Vec<Value>, from: u64, lef
         j += 1
         lb -= 1
         if lb == 0 { break }
-        losses = gallop(mut rt, t.f, a, temp[i], j, lb, 0, true)?
+        losses = gallop(mut rt, mut t.f, a, temp[i], j, lb, 0, true)?
         for k in 0..losses { a[dest + k] = a[j + k] }
         dest += losses
         j += losses
@@ -314,7 +312,7 @@ priv fn merge_high(mut rt: Runtime, mut t: Tim, mut a: Vec<Value>, from: u64, le
     while la > 0 && lb > 1 {
         if !galloping {
             dest -= 1
-            if sort_order(mut rt, t.f, temp[j - 1], a[i - 1])? < 0.0 {
+            if sort_order(mut rt, mut t.f, temp[j - 1], a[i - 1])? < 0.0 {
                 i -= 1
                 a[dest] = a[i]
                 la -= 1
@@ -339,7 +337,7 @@ priv fn merge_high(mut rt: Runtime, mut t: Tim, mut a: Vec<Value>, from: u64, le
         }
         again = false
         t.gallop = std.num.max(1u64, t.gallop - 1)
-        wins = la - gallop(mut rt, t.f, a, temp[j - 1], from, la, la - 1, false)?
+        wins = la - gallop(mut rt, mut t.f, a, temp[j - 1], from, la, la - 1, false)?
         for _k in 0..wins { dest -= 1; i -= 1; a[dest] = a[i] }
         la -= wins
         if la == 0 { break }
@@ -348,7 +346,7 @@ priv fn merge_high(mut rt: Runtime, mut t: Tim, mut a: Vec<Value>, from: u64, le
         a[dest] = temp[j]
         lb -= 1
         if lb == 1 { break }
-        losses = lb - gallop(mut rt, t.f, temp, a[i - 1], 0, lb, lb - 1, true)?
+        losses = lb - gallop(mut rt, mut t.f, temp, a[i - 1], 0, lb, lb - 1, true)?
         for _k in 0..losses { dest -= 1; j -= 1; a[dest] = temp[j] }
         lb -= losses
         if lb <= 1 { break }

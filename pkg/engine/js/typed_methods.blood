@@ -198,6 +198,7 @@ priv fn typed_from_string(mut rt: Runtime, ctor: Value, text: Value, map: Value,
         }
     }
     let result = typed_target(mut rt, ctor, n)?
+    let cb = Callback.new(map, receiver)
     let at = 0u32
     for i in 0..n {
         // The callback may collect, which moves the text.
@@ -205,7 +206,7 @@ priv fn typed_from_string(mut rt: Runtime, ctor: Value, text: Value, map: Value,
         let end = char_end(rt, now, at)
         let val = rt.substring(text, at, end)
         at = end
-        if !map.is_undefined() { val = rt.call(map, receiver, [val, Value.uint(i)])? }
+        if !map.is_undefined() { val = cb.invoke(mut rt, [val, Value.uint(i)], .Held)? }
         typed_write(mut rt, result, i, val)?
         if i % 4096 == 0 { rt.poll()? }
     }
@@ -223,9 +224,10 @@ priv fn typed_static(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.R
     let values = typed_iter_values(mut rt, x, method)?
     let n = if id == 72 { a.argc.to_u64() } else if method.is_undefined() { rt.length_of(x)? } else { values.len() }
     let result = typed_target(mut rt, ctor, n)?
+    let cb = Callback.new(map, rt.arg(a, 2))
     for i in 0..n {
         let val = if id == 72 { rt.arg(a, i.to_u32()) } else if method.is_undefined() { rt.get(x, Key.index(i.to_u32()))? } else { values[i] }
-        if !map.is_undefined() { val = rt.call(map, rt.arg(a, 2), [val, Value.uint(i)])? }
+        if !map.is_undefined() { val = cb.invoke(mut rt, [val, Value.uint(i)], .Held)? }
         typed_write(mut rt, result, i, val)?
     }
     result
@@ -238,6 +240,7 @@ priv fn typed_each(mut rt: Runtime, id: u32, a: Args, v: Value, len: u64, kind: 
     if !rt.is_callable(f) { fail rt.type_error("Expected a callable") }
     let right = id == 106 || id == 107 || id == 109
     let reduce = id == 108 || id == 109
+    let cb = Callback.new(f, if reduce { UNDEFINED } else { receiver })
     let acc = receiver
     let result = if id == 102 { typed_species(mut rt, v, kind, len)? } else { UNDEFINED }
     let selected: Vec<Value> = []
@@ -247,10 +250,10 @@ priv fn typed_each(mut rt: Runtime, id: u32, a: Args, v: Value, len: u64, kind: 
         let x = typed_read(mut rt, v, i)
         if reduce {
             if j == 0 && a.argc < 2 { acc = x }
-            else { acc = rt.call(f, UNDEFINED, [acc, x, Value.uint(i), v])? }
+            else { acc = cb.invoke(mut rt, [acc, x, Value.uint(i), v], .Held)? }
             continue
         }
-        let r = rt.call(f, receiver, [x, Value.uint(i), v])?
+        let r = cb.invoke(mut rt, [x, Value.uint(i), v], .Held)?
         let test_result = rt.truthy(r)
         match id {
             100 => { if !test_result { return FALSE } }
@@ -279,9 +282,9 @@ priv fn typed_each(mut rt: Runtime, id: u32, a: Args, v: Value, len: u64, kind: 
     }
 }
 
-priv fn typed_compare(mut rt: Runtime, f: Value, x: Value, y: Value) -> Ordering needs { jsjit.RunGenerated } fails { Throw } {
-    if !f.is_undefined() {
-        let r = rt.call(f, UNDEFINED, [x, y])?
+priv fn typed_compare(mut rt: Runtime, mut cb: Callback, x: Value, y: Value) -> Ordering needs { jsjit.RunGenerated } fails { Throw } {
+    if !cb.function.is_undefined() {
+        let r = cb.invoke(mut rt, [x, y], .Held)?
         let n = rt.to_number(r)?
         return if n < 0.0 { .Less } else if n > 0.0 { .Greater } else { .Equal }
     }
@@ -296,15 +299,15 @@ priv fn typed_compare(mut rt: Runtime, f: Value, x: Value, y: Value) -> Ordering
 }
 
 /// Sort `from..to`, the same in both, into `out`.
-priv fn halves(mut rt: Runtime, f: Value, mut work: Vec<Value>, mut out: Vec<Value>, from: u64, to: u64) needs { jsjit.RunGenerated } fails { Throw } {
+priv fn halves(mut rt: Runtime, mut cb: Callback, mut work: Vec<Value>, mut out: Vec<Value>, from: u64, to: u64) needs { jsjit.RunGenerated } fails { Throw } {
     if to - from < 2 { return }
     let mid = from + ((to - from) >> 1)
-    halves(mut rt, f, mut out, mut work, from, mid)?
-    halves(mut rt, f, mut out, mut work, mid, to)?
+    halves(mut rt, mut cb, mut out, mut work, from, mid)?
+    halves(mut rt, mut cb, mut out, mut work, mid, to)?
     let l = from
     let r = mid
     for i in from..to {
-        if l < mid && (r >= to || !(typed_compare(mut rt, f, work[l], work[r])? is .Greater)) { out[i] = work[l]; l += 1 }
+        if l < mid && (r >= to || !(typed_compare(mut rt, mut cb, work[l], work[r])? is .Greater)) { out[i] = work[l]; l += 1 }
         else { out[i] = work[r]; r += 1 }
     }
     rt.poll()?
@@ -316,13 +319,14 @@ priv fn typed_sort(mut rt: Runtime, v: Value, kind: u32, len: u64, f: Value, cop
     if !f.is_undefined() && !rt.is_callable(f) { fail rt.type_error("Expected a comparator") }
     if len > rt.heap_limit / 16 { fail rt.range_error("Too many elements") }
     let dest = if copy { typed_alloc(mut rt, rt.proto(P_INT8_ARRAY + kind), kind, len)? } else { v }
+    let cb = Callback.new(f)
     let src = Vec.with_capacity<Value>(len)
     let tmp = Vec.with_capacity<Value>(len)
     for i in 0..len { src.push(typed_read(mut rt, v, i)) }
     if !f.is_undefined() {
         // The pairs in V8's order, for comparators that break the rules: `lib_sort.blood`.
         for x in src { tmp.push(x) }
-        halves(mut rt, f, mut tmp, mut src, 0, len)?
+        halves(mut rt, mut cb, mut tmp, mut src, 0, len)?
         for i in 0..len { typed_write(mut rt, dest, i, src[i])? }
         return dest
     }
@@ -335,7 +339,7 @@ priv fn typed_sort(mut rt: Runtime, v: Value, kind: u32, len: u64, f: Value, cop
             let i = start
             let j = mid
             while i < mid || j < end {
-                if j == end || (i < mid && !(typed_compare(mut rt, f, src[i], src[j])? is .Greater)) {
+                if j == end || (i < mid && !(typed_compare(mut rt, mut cb, src[i], src[j])? is .Greater)) {
                     tmp.push(src[i])
                     i += 1
                 } else { tmp.push(src[j]); j += 1 }
