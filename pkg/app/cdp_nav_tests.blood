@@ -83,7 +83,8 @@ priv fn reloaded_after(script: str) -> str needs { jsjit.RunGenerated, std.tasks
 
 test "a reload sends the POST of the page again until its history entry changes" {
     provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
-        for script in ["", "location.reload()", "navigation.reload()", "document.open(); document.write('new'); document.close()"] {
+        for script in ["", "location.reload()", "history.go(0)", "document.open(); document.write('new'); document.close()",
+            "location.reload(); history.pushState(0, '', '/x')", "location.reload(); history.replaceState(0, '', '/x')"] {
             assert reloaded_after(script)? == "POST https://a.test/post q=1 text/x-form"
         }
         for script in ["a.click()", "a.click(); a.click()", "location.hash = 's'", "location.replace('#s')", "navigation.navigate('#s')"] {
@@ -94,12 +95,30 @@ test "a reload sends the POST of the page again until its history entry changes"
 
 test "a reload sends GET once pushState, replaceState or an intercepted navigation made the entry" {
     provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
-        for script in ["history.pushState(0, '', location.href); location.reload()", "navigation.onnavigate = e => e.intercept(); navigation.reload()"] {
+        for script in ["history.pushState(0, '', location.href); location.reload()", "navigation.onnavigate = e => e.intercept(); navigation.reload()",
+            "navigation.reload()", "navigation.reload({state: 1})", "navigation.onnavigate = () => 1; navigation.reload()"] {
             assert reloaded_after(script)? == "GET https://a.test/post"
         }
         for script in ["history.replaceState(0, '', '#s')", "history.pushState(0, '', location.href); a.click()",
             "navigation.onnavigate = e => e.intercept(); a.click()", "navigation.onnavigate = e => e.intercept(); location.replace('#s')"] {
             assert reloaded_after(script)? == "GET https://a.test/post#s"
+        }
+    }
+}
+
+test "a reload after going back from a fragment sends the POST unless the page took the step over" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for taken in [false, true] {
+            let Posted { c, p } = posted("https://a.test/post")?
+            defer p.close()
+            post_answer(mut c, mut p)
+            let _ = p.set_content("<p>ok", "https://a.test/post")
+            p.wait(.Load, 1000)?
+            let _ = p.evaluate("var went = ''; location.hash = 's'; navigation.onnavigate = e => { went += e.navigationType; if ($taken) e.intercept() }; history.back(); 1")?
+            p.wait(.Delay(40), 2000)?
+            assert p.evaluate("went + location.hash")? == "\"traverse\""
+            sync_phases(mut c, mut p)
+            assert reloaded(mut c, mut p)? == if taken { "GET https://a.test/post" } else { "POST https://a.test/post q=1 text/x-form" }
         }
     }
 }
@@ -222,6 +241,53 @@ test "a client's reload of a POST comes from who submitted it, the page's own fr
             let _ = reloaded(mut c, mut p)?
             assert initiator(p)? == own
         }
+    }
+}
+
+test "the page's own reload of a POST is a form that the page submits" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        let first = "POST by https://evil.test/form origin=https://evil.test cookies= referer=https://evil.test/"
+        let own = "POST by https://a.test/post origin=https://a.test cookies=strict=1; lax=1 referer=https://a.test/post"
+        let boxed = "POST by about:blank origin=null cookies= referer="
+        for how in ["location.reload()", "history.go(0)"] {
+            for (policy, sends) in [
+                ("sandbox allow-scripts allow-forms", boxed.clone()), ("sandbox allow-scripts allow-forms; form-action 'self'", boxed.clone())
+                ("sandbox allow-scripts allow-forms allow-same-origin", own.clone()), ("form-action 'self'", own.clone()), ("form-action 'none'", "")
+                ("form-action https://x.test", ""), ("sandbox allow-scripts", ""), ("sandbox allow-scripts allow-same-origin", "")
+            ] {
+                let Posted { c, p } = posted("https://a.test/post", "https://evil.test")?
+                defer p.close()
+                post_answer(mut c, mut p, 200, "content-security-policy", policy)
+                let _ = p.evaluate("$how; 1")?
+                page_wishes(mut c, mut p)
+                assert initiator(p)? == sends
+                assert c.nav.is_some() == (sends != "")
+                if sends == own && policy.contains("form-action") {
+                    post_answer(mut c, mut p, 307, "location", "https://b.test/end")
+                    assert may_go(p)? == (false, true)
+                    continue
+                }
+                if sends != "" { post_answer(mut c, mut p) }
+                // A reload that the page may not make leaves the first POST to the client's.
+                let _ = reloaded(mut c, mut p)?
+                assert initiator(p)? == if sends == "" { first } else { sends }
+            }
+        }
+    }
+}
+
+test "a refused reload leaves the navigation under way as it was" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        let Posted { c, p } = posted("https://a.test/post")?
+        defer p.close()
+        post_answer(mut c, mut p, 200, "content-security-policy", "form-action 'none'")
+        let _ = p.evaluate("location.replace('/next'); 1")?
+        page_wishes(mut c, mut p)
+        let .Some(nav) = c.nav.clone() else { assert false; return }
+        assert nav.url == "https://a.test/next" && p.host.view.arrival is .Replace
+        let _ = p.evaluate("location.reload(); 1")?
+        page_wishes(mut c, mut p)
+        assert c.nav is .Some(now) && now.req == nav.req && p.host.view.arrival is .Replace
     }
 }
 

@@ -16,12 +16,16 @@ priv fn same_but_fragment(a: str, b: str) -> bool {
 
 priv fn same_resource(a: str, b: str) -> bool { a[..a.find("#") ?? a.len()] == b[..b.find("#") ?? b.len()] }
 
-/// Who loads the page again. A client repeats the request of whoever made it first; a page asks for itself.
-priv enum Reloader { None, Client, Page }
+/// The POST that a reload of `url` repeats, asked for when `Scripts.entries` was `entries`. It is as first made, so
+/// `Origin`, `SameSite` and the restrictions of the form follow from who submitted it. The body is for no other address.
+priv fn kept_post(c: Cdp, url: str, entries: u32) -> Option<net.Request> {
+    if c.post is .Some(saved) && saved.1 == entries && same_resource(saved.0.url, url) { return .Some(saved.0.clone()) }
+    .None
+}
 
 /// Start going somewhere. The old document stays until the new one's response is here. Gives the
 /// answer to `Page.navigate` when there is one already.
-priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: str, session: u32, cmd: i64, force_load: bool = false, policy: str = "", reload: Reloader = .None) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
+priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: str, session: u32, cmd: i64, force_load: bool = false, policy: str = "", again: Option<net.Request> = .None) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     // A client's own navigation adds to the history, whatever a script had begun.
     if session != 0 { let doc = c.frames[frame].doc; p.host.view_at(doc) { v => v.arrival = .Auto } }
     let u = std.url.parse(url) catch { std.Malformed { .. } => fail cdp_fail("Cannot navigate to invalid URL") }
@@ -146,19 +150,9 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
         req.method = f.method.clone()
         req.headers = f.headers.clone()
         take_body(mut req, f)
-    } else if !(reload is .None) && c.post is .Some(saved) && saved.1 == p.host.view.scripts.entries && same_resource(saved.0.url, target) {
-        // The address is compared because the body is for no other.
-        if reload is .Client {
-            // `Origin`, `SameSite` and the restrictions of the form follow from who submitted it.
-            req = saved.0.clone()
-            req.url = target.clone()
-        } else {
-            req.method = saved.0.method.clone()
-            req.headers = saved.0.headers.clone()
-            req.body = saved.0.body.clone()
-            req.blob_upload = saved.0.blob_upload
-            req.disk_parts = saved.0.disk_parts.clone()
-        }
+    } else if again is .Some(post) {
+        req = post.clone()
+        req.url = target.clone()
     }
     let post: Option<net.Request> = if req.method == "POST" { .Some(req.clone()) } else { .None }
     let asker = req.referrer.clone()
@@ -564,9 +558,15 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
             let source = g.2.clone()
             c.frames[i].go = .None
             if i == 0 && c.nav is .Some(active) && active.cmd != 0 { continue }
+            let again: Option<net.Request> = .None
+            if i == 0 && source.reload != 0 && kept_post(c, url, source.reload) is .Some(post) {
+                again = p.host.resubmit(post, source)
+                // One that is refused changes nothing, for a navigation under way either.
+                if again.is_none() { p.host.view.arrival = if c.nav.is_some() { source.before } else { .Auto }; continue }
+            }
             let repeat = url == c.frames[i].url
             c.requested = "scriptInitiated"
-            let _ = try navigate(mut c, mut p, i.to_u32(), url, source.url, 0, 0, repeat, source.policy, if source.reload { .Page } else { .None })
+            let _ = try navigate(mut c, mut p, i.to_u32(), url, source.url, 0, 0, repeat, source.policy, again)
             c.requested = ""
         }
     }
