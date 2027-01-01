@@ -13,6 +13,21 @@ It connects by the bare `ws://` address, by HTTP discovery, by the full browser 
 
 Pages get 60 frames a second, as on a screen. Tests that wait for frames, like Playwright before each click, can start the browser with `--disable-frame-rate-limit`: `requestAnimationFrame` callbacks, animations and observers then run up to 1000 times a second, each still in a whole frame with its own time stamp. Animations take as long as before. A page that animates all the time uses more CPU.
 
+## TLS client certificates
+
+Configure a single identity when launching the server. Every client of
+that server can use it for the specified host, across all ports and
+browser contexts. Only give trusted clients access to this endpoint.
+
+```sh
+blood-browser serve --cdp --port 9222 --client-cert-host portal.example \
+  --client-cert /path/to/client.pem --client-key /path/to/client.key
+```
+
+See [PEM setup](../pkg/tls12/README.md#tls-12-and-13-client-certificates). Client authentication requires server certificate
+verification and either TLS 1.2 with ECDHE or TLS 1.3. The launch flags are incompatible with
+`--ignore-certificate-errors`.
+
 ## PDF headers and footers
 
 `Page.printToPDF` ignores the HTML in `headerTemplate` and `footerTemplate`. With `displayHeaderFooter: true`, Blood Browser uses the document title and page numbers instead, if the margins are large enough.
