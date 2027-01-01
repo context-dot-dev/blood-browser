@@ -626,3 +626,32 @@ t('a worker session cannot clear the focus of its page', async ({ cdp, eq }) => 
   eq(await state(), [true,false]);
   await cdp.send('Target.closeTarget', {targetId:other.targetId});
 });
+
+t('window.stop cancels an outstanding location navigation after a redirect', async ({ cdp, eq, ok }) => {
+  let requested;
+  const held = new Promise(resolve => { requested = resolve; });
+  const site = http.createServer((req, res) => {
+    if (req.url === '/via') return res.writeHead(302, { location: '/next' }).end();
+    if (req.url === '/next') return requested(res);
+    res.setHeader('content-type', 'text/html');
+    res.end('<title>First</title>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const p = await cdp.page();
+    const url = 'http://127.0.0.1:' + site.address().port + '/';
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url });
+    await p.wait('Page.loadEventFired');
+    const evaluate = async expression => (await p.send('Runtime.evaluate', { expression })).result.value;
+    await evaluate("location.href='/via';1");
+    const response = await held;
+    await evaluate('window.stop();1');
+    for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
+    ok(response.destroyed);
+    eq(await evaluate('location.href'), url);
+    await evaluate("location.href='/later';1");
+    for (let i = 0; i < 50 && await evaluate('location.pathname') !== '/later'; i++) await sleep(20);
+    eq(await evaluate('location.pathname'), '/later');
+  } finally { site.closeAllConnections(); site.close(); }
+});
