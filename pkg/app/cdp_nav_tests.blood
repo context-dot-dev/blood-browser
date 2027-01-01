@@ -207,6 +207,64 @@ priv fn replay_lifecycle(mut c: Cdp, mut p: web.Page, seen: Steps) -> Vec<str> n
     names
 }
 
+test "Page.stopLoading stops the committed document without cancelling API requests" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "about:blank" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let url = "http://127.0.0.1:8080/stream"
+    let _ = navigate(mut c, mut p, 0, url, "", 0, 0)?
+    let .Some(nav) = c.nav else { assert false }
+    let id = nav.req
+    nav_head(mut c, mut p, net.Head { url, status: 200, status_text: "OK", protocol: "http/1.1", redirected: false,
+        headers: [net.Header { name: "content-type", value: "text/html" }] })
+    assert c.nav.is_none() && p.host.loads.get_view(id).is_some()
+    let api = id + 100
+    p.host.loads.insert(api, web.Pending { doc: p.top, what: .Bound { api: 0, token: 1 } })
+    p.host.active += 1
+    provide { std.tasks.PoolTasks } {
+        let _ = page_domain(mut c, mut p, 0, 1, "Page.stopLoading", .Null)?
+        assert p.host.view.stopped && p.host.loads.get_view(id).is_none()
+        assert p.host.loads.get_view(api).is_some() && p.host.active == 1
+        // Repeated stops and already queued document bytes cannot revive the load.
+        let _ = page_domain(mut c, mut p, 0, 2, "Page.stopLoading", .Null)?
+    }
+    p.host.on_event(.Data { id: net.ReqId { raw: id }, bytes: std.bytes.of_str("<p>too late</p>") })
+    assert !p.html().contains("too late")
+    assert p.host.loads.get_view(api).is_some() && p.host.active == 1
+    }
+}
+
+test "a stop after DOMContentLoaded settles idle deadlines and permits a fresh document.open" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let _ = p.set_content("<p>old</p>", "about:blank")
+    c.frames[0].seen = Steps { commit:true, dom:true }
+    c.frames[0].loading = true
+    p.host.view.stopped = true
+    p.host.quiet_since = 0
+    p.host.quiet_two_since = 0
+    let before = std.perf.now_ns()
+    assert next_look(c,p) < before + 100_000_000
+    sync_phases(mut c,mut p)
+    assert !c.frames[0].loading && !c.frames[0].seen.load
+    assert c.frames[0].seen.almost && c.frames[0].seen.idle
+    assert next_look(c,p) > before + 1_000_000_000
+    let _ = p.evaluate("document.open();document.write('<p>new</p>');document.close();1")?
+    assert !p.host.view.stopped
+    sync_phases(mut c,mut p)
+    assert c.frames[0].opens == 1
+    }
+}
+
 test "Page.setLifecycleEventsEnabled replays networkAlmostIdle independently of networkIdle" {
     provide { jsjit.RunGenerated.Off } {
     let c = Cdp {

@@ -1,13 +1,13 @@
 // Do two builds lay out every document of a directory the same, also after edits?
-//   PLAYWRIGHT=/dir/with/node_modules node tests/layout/builds.mjs /path/old /path/new ~/.cache/layout-wpt css/css-grid css/CSS2 [--edits 6] [--jobs 12] [--shard 0/4]
+//   PLAYWRIGHT=/dir/with/node_modules node tests/layout/builds.mjs /path/old /path/new ~/.cache/layout-wpt css/css-grid css/CSS2 [--edits 6] [--large-edits] [--jobs 12] [--shard 0/4]
 // Loads each .html, .htm, .xht and .svg file below the directories in both builds and compares all rectangles and sizes that
 // scripts can read, then again after each of a few seeded edits. Nothing may differ. No reference browser is needed.
 import fs from 'node:fs';
 import path from 'node:path';
-import { boxes, differs, edit } from '../../bench/sites/boxes.mjs';
+import { boxes, differs, edit, largeEdits } from '../../bench/sites/boxes.mjs';
 import { args, count as integer, playwright } from '../../bench/sites/lib.mjs';
 
-const o = args(['jobs', 'edits', 'shard'], true), [before, after, root, ...dirs] = o._;
+const o = args(['jobs', 'edits', 'shard', 'large-edits'], true), [before, after, root, ...dirs] = o._;
 if (!dirs.length) throw Error('Expected BEFORE AFTER ROOT DIR [...]');
 const edits = integer(o.edits ?? 6, 'edits', 0), jobs = integer(o.jobs ?? 8, 'jobs');
 const shard = o.shard ?? '0/1', [part, parts] = shard.split('/').map(Number);
@@ -197,7 +197,7 @@ async function trace(p, f, state, hasHarness) {
       return [];
     }
   }
-  await p.evaluate(async rendered => {
+  const still = await p.evaluateHandle(async rendered => {
     if (rendered) {
       await document.fonts?.ready;
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -207,20 +207,38 @@ async function trace(p, f, state, hasHarness) {
     const still = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
     still.textContent = '*, ::before, ::after { animation: none !important; transition: none !important }';
     (document.head ?? document.documentElement).append(still);
+    // A standalone SVG has no head or body. Pass the exact node back
+    // when it is inside the edit root, without adding a marker to the DOM.
+    return (document.body ?? document.documentElement).contains(still) ? still : null;
   }, waiting || harness);
-  async function sample(step) {
-    const rows = JSON.parse(await p.evaluate(boxes));
-    if (!rows.length) throw Error('Empty geometry');
-    if (process.env.LAYOUT_TRACE_COVERAGE && rows.some(row => row[0] === '#document')) state.child = true;
-    out.push([step, rows]);
-  }
-  await sample('load');
-  if (!await p.evaluate(() => !!(document.body ?? document.documentElement).querySelector('*'))) return out;
-  for (let i = 0; i < edits && !state.unsupported; i++) {
-    const what = await p.evaluate(edit, i);
-    await sample(`edit ${i}: ${what}`);
-  }
-  return out;
+  try {
+    async function sample(step) {
+      const rows = JSON.parse(await p.evaluate(boxes));
+      if (!rows.length) throw Error('Empty geometry');
+      if (process.env.LAYOUT_TRACE_COVERAGE && rows.some(row => row[0] === '#document')) state.child = true;
+      out.push([step, rows]);
+    }
+    await sample('load');
+    const steps = await p.evaluate(style => {
+      const root = document.body ?? document.documentElement;
+      if (!style) return !!root.querySelector('*');
+      return Array.from(root.querySelectorAll('*')).some(e => e !== style && !e.contains(style));
+    }, still) ? edits : 0;
+    for (let i = 0; i < steps && !state.unsupported; i++) {
+      const what = await p.evaluate(edit, { index: i, still });
+      await sample(`edit ${i}: ${what}`);
+    }
+    if (o['large-edits'] && !state.unsupported) {
+      const change = await p.evaluateHandle(largeEdits, still);
+      try {
+        for (const step of ['remove', 'replace', 'restore']) {
+          await change.evaluate((apply, action) => apply(action), step);
+          await sample('large ' + step);
+        }
+      } finally { await change.dispose(); }
+    }
+    return out;
+  } finally { await still.dispose(); }
 }
 
 async function worker() {

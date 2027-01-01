@@ -161,11 +161,12 @@ pub linear struct Tools {
 }
 
 /// Whether the page is in a tab or window that nobody sees. As in Chrome, emulated focus keeps it visible.
-pub fn Host.out_of_sight(h: Host) -> bool {
-    if !h.tools.minimized { return false }
-    let window = h.window_of(h.at)
-    !h.tools.sessions.any({ s => s.window == window && s.keep_visible })
+pub fn Host.out_of_sight(h: Host) -> bool { h.window_out_of_sight(h.window_of(h.at)) }
+pub fn Host.window_out_of_sight(h: Host, window: u32) -> bool {
+    h.tools.minimized && !h.tools.sessions.any({ s => s.window == window && s.keep_visible })
 }
+/// What `document.hidden` answers in document `doc`.
+pub fn Host.doc_hidden(h: Host, doc: u32) -> bool { frame_view(h, doc).hidden || h.window_out_of_sight(h.window_of(doc)) }
 
 /// Visibility is held by every requesting session. Focus follows the
 /// last command, even when it repeats an earlier enable.
@@ -179,10 +180,9 @@ pub fn Tools.emulate_focus(mut t: Tools, window: u32, session: u32, enabled: boo
     }
 }
 
-pub fn Host.out_of_focus(h: Host) -> bool {
-    if !h.tools.minimized { return false }
-    let window = h.window_of(h.at)
-    !h.tools.sessions.any({ s => s.window == window && s.force_focus })
+pub fn Host.out_of_focus(h: Host) -> bool { h.window_out_of_focus(h.window_of(h.at)) }
+pub fn Host.window_out_of_focus(h: Host, window: u32) -> bool {
+    h.tools.minimized && !h.tools.sessions.any({ s => s.window == window && s.force_focus })
 }
 
 /// Only live documents in this tab, never workers, sibling popups or parked pages.
@@ -762,9 +762,21 @@ pub fn Page.name_frame(mut p: Page, doc: u32, id: str) {
     if context != NO_SLOT { p.host.tools.frame_names.insert(context, base.own(id)) }
 }
 
+/// The initial window is numbered zero even before a popup creates the tops list.
+priv fn closes_dialog_window(h: Host, window: u32, f: [u8]) -> bool {
+    if f.len() < 5 || f[0] != FRAME_FRONT { return false }
+    let number = if top_index(h, window) is .Some(i) { h.tops[i].number }
+        else if window == 0 && h.tops.is_empty() { 0u32 } else { return false }
+    if std.bytes.load_u32_le(f, 1) != number { return false }
+    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return false }
+    json_text(v, "op") is "unload" | "close_window"
+}
+
 pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog {
     let d = Dialog { kind: base.own(kind), message: base.own(message), fallback: base.own(fallback) }
     let window = h.window_of(h.at)
+    // A resumed script may ask again before the page loop consumes the close.
+    for f in h.tools.wire { if closes_dialog_window(h, window, f) { return d } }
     let name = if h.view.context == NO_SLOT { "" } else { h.tools.frame_names.lookup(h.view.context) ?? "" }
     let opening = "{\"url\":${quoted(h.doc.url)},\"frameId\":${quoted(name)},\"message\":${quoted(message)},\"type\":\"$kind\",\"hasBrowserHandler\":false,\"defaultPrompt\":${quoted(fallback)}}"
     // The script that opened a popup can call it before any client has heard of the window.
@@ -787,6 +799,12 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
                         .Read | .Go => continue
                         .Waiting => {}
                     }
+                }
+                // A close for this window must end its modal wait. Keep the control
+                // frame for the normal loop to perform departure and cleanup.
+                if closes_dialog_window(h, window, bytes) {
+                    h.tools.wire.push(move bytes)
+                    break
                 }
                 answered = dialog_answer(mut h, mut d, bytes)
                 if !answered { h.tools.wire.push(move bytes) }
