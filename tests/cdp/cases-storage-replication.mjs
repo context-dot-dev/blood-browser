@@ -91,3 +91,27 @@ t('localStorage retains a peer write while another tab is blocked in script', as
     await new Promise(resolve => site.close(resolve));
   }
 });
+
+t('localStorage delivers ordered bursts to a same-origin popup', async ({ page, base, eq }) => {
+  await page.goto(base + '/');
+  await page.evaluate(() => {
+    window.peer = window.open('/');
+    window.echoes = 0;
+    addEventListener('storage', () => echoes++);
+  });
+  await page.waitForFunction(() => peer.location.href === location.href && peer.document.readyState === 'complete');
+  await page.evaluate(() => {
+    void peer.localStorage.length;
+    peer.addEventListener('storage', e => window.heard.push(e.newValue));
+  });
+  for (const count of [3, 1024, 1025, 3000]) {
+    await page.evaluate(n => {
+      window.heard = [];
+      for (let i = 1; i <= n; i++) localStorage.setItem('n', `${n}:${i}`);
+      localStorage.setItem('n', `${n}:${n}`); // unchanged: no extra event
+    }, count);
+    await page.waitForFunction(n => heard.length >= n, count);
+    eq(await page.evaluate(() => [heard, peer.localStorage.n, echoes]),
+      [Array.from({ length: count }, (_, i) => `${count}:${i + 1}`), `${count}:${count}`, 0]);
+  }
+});
