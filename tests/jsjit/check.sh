@@ -23,6 +23,9 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 # Compare the checked-in stubs, including both search variants, with
 # the reference assembly. The PR validation lane installs binutils.
-if command -v clang >/dev/null && command -v objdump >/dev/null; then
+# The stubs are x86-64 on every host: run this only where clang can
+# assemble for that target and objdump can read the object it makes.
+if command -v objdump >/dev/null && objdump -i 2>/dev/null | grep -q elf64-x86-64 &&
+    printf 'ret\n' | clang --target=x86_64-unknown-linux-gnu -c -x assembler - -o "$d/probe.o" 2>/dev/null; then
     python3 ../../bench/js/abi/templates.py
 fi

@@ -11,7 +11,8 @@ result = [header]
 with tempfile.TemporaryDirectory() as work:
     obj = Path(work) / 'frame.o'
     for name, source, *extra in [('native', 'native.s'), ('return', 'return.s'), ('search', 'search.s', '-mrelax-all'), ('find', 'search.s', '-mrelax-all', '-Wa,-defsym,FIND=1')]:
-        subprocess.run(['clang', '-c', *extra, root / source, '-o', obj], check=True)
+        # The sources are x86-64 whatever the host is; objdump has to read such an object.
+        subprocess.run(['clang', '--target=x86_64-unknown-linux-gnu', '-c', *extra, root / source, '-o', obj], check=True)
         lines = subprocess.check_output(['objdump','-Mintel','--insn-width=16','-d',obj], text=True)
         result.append(f'pub fn X64.{name}_stub(mut m:X64) {{\n')
         for line in lines.splitlines():
