@@ -66,6 +66,9 @@ pub const TF_TRIALS:u64 = 3
 /// In the word of trials: judged once and kept. What still leaves then has no
 /// remedy, and `learn` is asked for one at few of the exits.
 priv const TF_SETTLED:u64 = 0x1_0000_0000
+/// The caller has seen a second or third script target. Coalesce
+/// observations until the next eligible entry or back edge.
+priv const TF_EXTEND:u64 = 0x2_0000_0000
 
 priv const ROW_CONTROL:u64 = 0
 priv const ROW_DECODED:u64 = 1
@@ -106,9 +109,9 @@ priv const PUBLISH_TRIES:u64 = 3
 
 pub fn init_tier(mut rt:Runtime) {
     if !rt.tier.is_empty() { return }
-    rt.tier.push(Vec.filled<u64>(TW_FUNCTIONS,0))
+    rt.tier.push(Vec.filled<u64>(TW_FUNCTIONS+1,0))
     rt.tier[ROW_CONTROL][TW_FUNCS_AT] = TW_FUNCTIONS
-    rt.tier[ROW_CONTROL][TW_TARGETS_AT] = TW_FUNCTIONS
+    rt.tier[ROW_CONTROL][TW_TARGETS_AT] = TW_FUNCTIONS+1
     for _ in 0..4 { rt.tier.push([]) }
 }
 
@@ -117,21 +120,9 @@ pub fn init_tier(mut rt:Runtime) {
 /// their beginnings are control words for that.
 priv fn tier_room(mut rt:Runtime,n:u32) {
     let old = rt.tier[ROW_CONTROL][TW_FUNCS]
-    if n >= old {
-        let count = std.num.max(std.num.max(old*2,256),n.to_u64()+1)
-        let funcs_at = TW_FUNCTIONS+count*TF_WORDS
-        let targets_at = funcs_at+count*TD_WORDS
-        let from_funcs = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
-        let from_targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
-        let length = rt.tier[ROW_CONTROL][TW_TARGETS]
-        let row = Vec.filled<u64>(targets_at+length,0)
-        for i in 0..TW_FUNCTIONS+old*TF_WORDS { row[i] = rt.tier[ROW_CONTROL][i] }
-        for i in 0..old*TD_WORDS { row[funcs_at+i] = rt.tier[ROW_CONTROL][from_funcs+i] }
-        for i in 0..length { row[targets_at+i] = rt.tier[ROW_CONTROL][from_targets+i] }
-        row[TW_FUNCS] = count
-        row[TW_FUNCS_AT] = funcs_at
-        row[TW_TARGETS_AT] = targets_at
-        rt.tier[ROW_CONTROL] = move row
+    if n >= old || site_words(rt.tier[ROW_CONTROL]) < std.num.min(rt.code.len(),SITE_LIMIT) {
+        let count = if n >= old { std.num.max(std.num.max(old*2,256),n.to_u64()+1) } else { old }
+        grow_sites(mut rt,count,rt.code.len())
     }
     let end = rt.tier[ROW_CONTROL][TW_TARGETS_AT]+rt.code.len()
     while rt.tier[ROW_CONTROL].len() < end { rt.tier[ROW_CONTROL].push(0) }
@@ -264,7 +255,7 @@ priv fn publish_function(mut rt:Runtime, f:Func, trace:bool, n:u32) -> (Baseline
             return (move plan,at)
         }
         jsjit.RunGenerated.reset()
-        forget_tier(mut rt)
+        forget_addresses(mut rt)
         rt.tier[ROW_CONTROL][TW_GENERATION] = jsjit.RunGenerated.generation()
         rt.tier[ROW_CONTROL][TW_FAILURES] += 1
     }
@@ -276,11 +267,26 @@ priv fn publish_function(mut rt:Runtime, f:Func, trace:bool, n:u32) -> (Baseline
 /// arena, so there is nothing to release: `rt.tier = []` is always safe.
 pub fn forget_tier(mut rt:Runtime) {
     if rt.tier.is_empty() { return }
+    // Before recycling any function or bytecode numbers, invalidate
+    // both compiled callers and observations that could name them.
+    let at = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
+    for i in at-1-site_words(rt.tier[ROW_CONTROL])..at-1 { rt.tier[ROW_CONTROL][i] = 0 }
+    forget_addresses(mut rt)
+}
+
+/// Arena reset alone changes no bytecode or function identity.
+priv fn forget_addresses(mut rt:Runtime) {
+    if rt.tier.is_empty() { return }
     rt.tier[ROW_CONTROL][TW_ATTEMPTS] = tier_attempts(rt)
     for i in 0..rt.funcs.len() {
         if rt.funcs[i].heat >= HEAT_SPARES { rt.funcs[i].heat = 1 }
     }
-    for i in TW_FUNCTIONS..rt.tier[ROW_CONTROL].len() { rt.tier[ROW_CONTROL][i] = 0 }
+    // Site observations contain no machine pointers. Don't re-enable
+    // an unstable site just because the arena changed generations.
+    let at = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
+    let last = at-1-site_words(rt.tier[ROW_CONTROL])
+    for i in TW_FUNCTIONS..last { rt.tier[ROW_CONTROL][i] = 0 }
+    for i in at..rt.tier[ROW_CONTROL].len() { rt.tier[ROW_CONTROL][i] = 0 }
     for i in 0..rt.tier[ROW_TRIAL_NS].len() { rt.tier[ROW_TRIAL_NS][i] = 0 }
     rt.tier[ROW_CONTROL][TW_LAUNCHER] = 0
     rt.tier[ROW_BUILT].clear()
@@ -418,7 +424,7 @@ priv fn tier_current(mut rt:Runtime) -> bool needs { jsjit.RunGenerated } {
 
 @cold
 priv fn renew_tier(mut rt:Runtime,now:u64,policy:u64) {
-    forget_tier(mut rt)
+    forget_addresses(mut rt)
     rt.tier[ROW_CONTROL][TW_POLICY] = policy
     rt.tier[ROW_CONTROL][TW_GENERATION] = now
 }
@@ -455,8 +461,13 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
     // The PC is already saved by the interpreter or the step. The
     // launcher gate validates the generation before any code runs.
     if info.heat >= HEAT_SPARES {
-        return rt.frames[fi].flags & FRAME_RESUMED == 0 && rt.realm == info.realm &&
-            !rt.host.tools.recording_coverage && tier_target(rt,pc) != 0
+        if rt.frames[fi].flags & FRAME_RESUMED != 0 || rt.realm != info.realm ||
+            rt.host.tools.recording_coverage || tier_target(rt,pc) == 0 { return false }
+        let at = TW_FUNCTIONS+n.to_u64()*TF_WORDS+TF_TRIALS
+        if !heat || rt.tier[ROW_CONTROL][at] & TF_EXTEND == 0 { return true }
+        rt.tier[ROW_CONTROL][at] &= ~TF_EXTEND
+        unpublish(mut rt,n)
+        rt.funcs[n].heat = 1
     }
     if info.heat == 0 {
         if info.async_fn || info.generator || std.mem.size_of<Frame>() != 56 {
@@ -554,7 +565,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                 if packet == std.u64.MAX {
                     if spares { rt.frames.truncate(fi+1) }
                     rt.frames[fi].pc = pc
-                    forget_tier(mut rt)
+                    forget_addresses(mut rt)
                     break
                 }
             }
@@ -809,6 +820,10 @@ priv fn retire_tier(mut rt:Runtime,n:u32,counter:u64,early:bool) needs { jsjit.R
 @cold
 priv fn now_known(mut rt:Runtime,n:u32,pc:u32,q:u8) needs { jsjit.RunGenerated } {
     rt.tier[ROW_DECODED][pc.to_u64()*3+2] &= ~STEP_BLIND
+    // First native target at a blind call. Don't charge every later
+    // native exit for gathering feedback that cannot change the plan.
+    let origin = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
+    rt.tier[ROW_CONTROL][origin-2-pc.to_u64()] |= SEEN_NATIVE
     if !has_place(q) { return }
     let counter = TW_FUNCTIONS+n.to_u64()*TF_WORDS
     let trials = (rt.tier[ROW_CONTROL][counter+TF_TRIALS] & (TF_SETTLED-1))+1

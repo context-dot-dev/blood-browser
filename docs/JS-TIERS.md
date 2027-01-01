@@ -156,9 +156,10 @@ control row; decoded instructions (three words each: word and a, b and
 c, opcode and next PC); compile time of the running trial, when profiling.
 The control row has the control words, then from word 44 four counters per
 function (native work, avoided boundary credits, side exit costs,
-trials and a settled bit), then eight descriptor words per function (start/regs,
+trials, a settled bit and a request to extend call sites), then eight descriptor words per function (start/regs,
 first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
-object header, flags: 2 for a constructor that is not derived), then a native address per bytecode position.
+object header, flags: 2 for a constructor that is not derived), call feedback growing backwards
+from word 35's origin, a direct-transfer counter, then a native address per bytecode position.
 The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 
 | Word | Meaning |
@@ -212,8 +213,8 @@ interpreter at the exit PC. Counters are moved to the page's statistics when
 Blood.getJitStats asks, for every document's heap.
 
 The attempts word is written **per block entered, not per bytecode**: when a call
-enters the function (at the bytecode after the copied arguments, which every
-call passes) and at each loop back-edge. Each adds about the number of
+enters the function (at the bytecode after the copied arguments, or
+by the caller on its behalf if the direct entry copies past that point) and at each loop back-edge. Each adds about the number of
 bytecodes of its block, at the cost of adding one (`BLOCK_LENGTHS` in
 baseline.blood), because judge_trial compares what bytecodes save with what
 exits cost. A backedge adds the length of the loop, up to 100 operations,
@@ -252,6 +253,20 @@ to four spare vector slots are exposed. Depth is explicit in control;
 on exit truncate to live depth before anything can observe roots. GC
 continues to scan frame.new_target directly, without a second root list.
 A full suffix exits rather than growing under a live pointer.
+
+### Call selection
+
+Keep the existing inline and forwarding forms first. For an ordinary
+non-tail script call prefer a valid positive feedback chain to a guess:
+the interpreter has observed those script targets. The first can be a
+warm-up candidate; every arm requires a published target at the instant
+of transfer. If no chain is emitted, try the native pad with actual
+receiver/slot or register evidence, not a method name alone. Otherwise
+use the generic transfer, which can seed an empty script site. A veto
+disables script specialization, not native handling. Both kinds of
+specialization fall back to the generic transfer on a guard miss; do
+not cascade speculative checks or replay a committed operation.
+The return stub and feedback word layout are unchanged.
 
 ### Ordinary native calls
 
@@ -310,6 +325,69 @@ the caller PC through the trusted table. No native return address lives
 in the JS stack or frame. See bench/js/abi for annotated reference
 assembly; templates.py checks the fixed bytes against clang/objdump.
 The runtime emits and publishes code in Blood without an external tool.
+
+### Direct script transfers
+
+The interpreter samples script callees during warmup, by bytecode PC.
+Feedback is a hint, not a proof or a complete census. One word at
+`control[control[35] - 2 - pc]` holds three 19-bit Func numbers plus one
+(zero means absent), in observation order. The sign bit is a sticky
+veto; the other high bits can distinguish native, bound, foreign and
+construct observations. The counter at `control[35] - 1` counts all
+successful direct transfers, not individual arms. Space doubles up to
+one word per compilable PC (at most 8 MiB), and moves only between
+entries. Arity and construction are fixed by the instruction/site. No
+heap object is retained.
+
+The first script can seed the site during interpreter warmup, before
+the callee has machine code. A blind site learns at its first native
+exit, and a generic call compiled before any observations can seed its
+slot for later compilation. The extra slots are for published links:
+a cold script that cannot answer in generated code takes the ordinary
+path without using up an additional arm. The fourth distinct eligible
+target permanently vetoes all three. No target is evicted or reordered.
+
+The emitted code compares the site word to zero once. If positive, it
+checks the actual closure and tries the Func numbers in order. A match
+takes one independent sequence of guards and frame stores. Lack of
+target, fuel or room takes the ordinary template with the original
+callee and receiver, not the next arm. A non-script or a sloppy receiver
+requiring boxing vetoes the site. On a new script identity the shared
+EXTEND_SITE routine records a linkable target and sets carry clear only
+for a new admission. It restores the stack before the actual call.
+
+On admission the caller sets bit 33 of its trials word. Continue with
+the generic template, without forcing a side exit. At its next eligible
+heat check the caller can be republished for all its new targets at
+once. This does not reset its cost window or erase a retirement. The
+request is not a target or return address. The original code remains
+immutable and every continuation still resolves its PC in the current
+table. In particular, a caller can be live below a recursive invocation
+which recompiles it.
+
+The direct arm compares the live class
+and Func number, not closure identity. Realm and bytecode layout belong
+to that Func. It reads the actual environment, never a captured constant.
+It checks the entire callee range and spare frame, then installs the same
+two PCs, window, arguments, slots, handler depth and counters as an
+ordinary transfer. The generation gate is unchanged; the destination
+is read from the live target table, not a patched function address.
+
+For simple parameters, a disjoint initial undefined CLEAR and canonical
+ARGs for supplied actuals can be replayed in order at entry. Neither
+throws nor calls or polls. No original label is removed. Missing ARGs,
+defaults, TDZ initialization and parameter environments still run in the
+body. Profiling keeps its per-instruction entries. Tail calls and NEW
+remain generic. RET cannot establish how the frame was entered or that
+the caller is still published: use the same return template even after a
+direct call. There is no second frame ABI or stack of return addresses.
+
+Changing only the machine-code generation invalidates addresses but
+preserves the meaning of bytecode and Func indices. **Before reusing
+any unit, Func, site or bytecode indices, call `forget_tier` on that
+runtime**, not the internal address-only reset. This clears both the
+observations and the compiled callers that relied on them. A recycled
+number on its own is not an identity guard.
 
 Named accessors leave for `step_property`. The shape and epoch guard the
 location of a pair, not a data word or a particular function. This applies

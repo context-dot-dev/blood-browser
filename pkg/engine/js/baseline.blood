@@ -172,7 +172,8 @@ priv const SEARCH:u32 = 31
 priv const FIND_TEXT:u32 = 32
 /// Math.round of a double in RAX.
 priv const ROUND:u32 = 33
-priv const ROUTINES:u32 = 34
+priv const EXTEND_SITE:u32 = 34
+priv const ROUTINES:u32 = 35
 
 /// Whether the driver hands over the text of strings: `rt.latin` and
 /// `rt.wide` as the last two slices of `RunGenerated.enter`, which puts
@@ -287,7 +288,7 @@ priv fn Lower.defer_to(mut c:Lower, kind:u32, k:u32, x:Operand, y:Operand, dst:u
 }
 
 @inline
-priv fn Lower.call(mut c:Lower, routine:u32) {
+fn Lower.call(mut c:Lower, routine:u32) {
     if c.common.is_empty() || c.common[routine] == 0 { c.m.call(c.routines+routine) } else { c.m.call_out(c.common[routine]) }
 }
 /// Go on in a routine, which returns to our caller.
@@ -856,7 +857,7 @@ priv fn Lower.refuse(mut c:Lower, no:u32) { c.m.bind(no); c.m.stc(); c.m.ret() }
 
 /// R10D: the tag of a value.
 @inline
-priv fn Lower.tag(mut c:Lower, dst:u8, src:u8) { c.m.mov(true,dst,src); c.m.shift(jsjit.SHR,true,dst,48) }
+fn Lower.tag(mut c:Lower, dst:u8, src:u8) { c.m.mov(true,dst,src); c.m.shift(jsjit.SHR,true,dst,48) }
 
 /// A realm's functions share their routines: the code in front of a processor
 /// is smaller than what it runs, and every function had its own copies. They
@@ -889,7 +890,7 @@ priv fn Lower.write_pool(mut c:Lower) {
 /// Emit what is used. A routine only calls ones that come later here.
 priv fn Lower.write_routines(mut c:Lower, rt:Runtime) {
     let base = c.routines
-    for r in [NAMED,PLUS,MINUS,TIMES,OVER,WRITE_KEYED,READ_KEYED,WRITE_NAMED,ASK,READ_NAMED,EXTEND,STEP,FIND,FLOOR,CEIL,ROUND,BOX,LOOSE,SAME,DOUBLES,INTS,INT,TRUTH,NULLISH,TYPEOF,HANDLERS,ENTRY,FUNCTION,ARGUMENT,UNIT,ORDER,TEXT,SEARCH,FIND_TEXT] {
+    for r in [NAMED,PLUS,MINUS,TIMES,OVER,WRITE_KEYED,READ_KEYED,WRITE_NAMED,ASK,READ_NAMED,EXTEND,STEP,FIND,FLOOR,CEIL,ROUND,BOX,LOOSE,SAME,DOUBLES,INTS,INT,TRUTH,NULLISH,TYPEOF,HANDLERS,ENTRY,FUNCTION,ARGUMENT,UNIT,ORDER,TEXT,SEARCH,FIND_TEXT,EXTEND_SITE] {
         if !c.m.used(base+r) { continue }
         c.m.bind(base+r)
         match r {
@@ -938,6 +939,7 @@ priv fn Lower.write_routines(mut c:Lower, rt:Runtime) {
             ORDER => c.text_routine(true)
             SEARCH => c.m.search_stub()
             FIND_TEXT => c.m.find_stub()
+            EXTEND_SITE => c.extend_site()
             ROUND => c.round_routine()
             _ => c.handlers_routine()
         }
@@ -2680,6 +2682,13 @@ priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
         if d.op == INVOKE { c.transfer(0,window,d.a,0,255) } else { c.transfer(0,window+1,d.a,argc-1,0) }
         return true
     }
+    // Observed script identities outrank a predicted native. Each
+    // specialization has exactly one fallback: ordinary transfer.
+    let seen = if mode == 0 && c.call_stub != 0 && c.pc < SITE_LIMIT { call_feedback(rt,c.pc) } else { SITE_STOP }
+    if seen != 0 && seen < SITE_STOP && c.direct_call_site(rt,f,d,window,argc,parameter,seen,this) {
+        c.transfer(mode,window,d.a,argc,parameter)
+        return true
+    }
     let candidate = Value { bits:first }
     if predicted && d.op != NEW && candidate.is_object() && candidate.ix() < rt.heap.len() && rt.kind_of(candidate.ix()) == CLASS_NATIVE {
         let raw = rt.heap[candidate.ix()+2]
@@ -2692,6 +2701,7 @@ priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
         }
     }
     if this == NIL { c.constant(RSI,UNDEFINED.bits) } else { c.m.slot(true,RSI,this) }
+    if seen == 0 { c.learn_target() }
     c.transfer(mode,window,d.a,argc,parameter)
     true
 }
@@ -3748,6 +3758,25 @@ priv fn Lower.sum_up(mut c:Lower, group:u32, first:u32, reason:u32) {
     c.m.jump(ALWAYS,c.shared+reason)
 }
 
+/// The same credit when the caller replays the leading CLEAR and ARGs.
+priv fn entry_weight(rt:Runtime, f:Func, entry:u32) -> u32 {
+    // Half the words is a rough estimate for a branching
+    // function. Don't discount the straight-line prefix: even
+    // a short helper can execute twice that many instructions.
+    let weight = std.num.clamp((f.end-entry)/2,1u32,60u32)
+    let prefix = 0u32
+    let pos = entry
+    while weight < 60 && pos < f.end && prefix < 60 {
+        let w = rt.code[pos]
+        let op = w & 127
+        prefix += 1
+        // RARE includes switches, whose tables are not code.
+        if op is RET | EXIT | JMP | JT | JF | JEMPTY | JDEF | JNULL | JFCMP | LOOP_LT | RAISE | RARE { break }
+        pos += if w & 128 == 0 { 1 } else { 4 }
+    }
+    std.num.max(weight,prefix)
+}
+
 pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=0) -> Baseline {
     // Prototypes, intrinsics and the lexical scope below are the realm's.
     if rt.realm != rt.units[f.unit].realm { return Baseline {} }
@@ -3801,21 +3830,7 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
         // The driver's profile subtracts exits from this word and divides
         // by it, so with profiling on it counts bytecodes, not blocks.
         if profile { c.count(1) } else if pc == entry {
-            // Half the words is a rough estimate for a branching
-            // function. Don't discount the straight-line prefix: even
-            // a short helper can execute twice that many instructions.
-            let weight = std.num.clamp((f.end-entry)/2,1u32,60u32)
-            let prefix = 0u32
-            let pos = entry
-            while weight < 60 && pos < f.end && prefix < 60 {
-                let w = rt.code[pos]
-                let op = w & 127
-                prefix += 1
-                // RARE includes switches, whose tables are not code.
-                if op is RET | EXIT | JMP | JT | JF | JEMPTY | JDEF | JNULL | JFCMP | LOOP_LT | RAISE | RARE { break }
-                pos += if w & 128 == 0 { 1 } else { 4 }
-            }
-            c.count(std.num.max(weight,prefix))
+            c.count(entry_weight(rt,f,entry))
         }
         let reason = c.instruction(rt,f,d)
         if reason <= 1 {
