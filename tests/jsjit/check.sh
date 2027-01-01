@@ -21,3 +21,8 @@ if [ "$(uname -s)" = Linux ]; then
             -fms-omit-default-lib -nostdlibinc "../../pkg/jsjit/$src.c" -o "$d/$src.obj"
     done
 fi
+# Compare the checked-in stubs, including both search variants, with
+# the reference assembly. The PR validation lane installs binutils.
+if command -v clang >/dev/null && command -v objdump >/dev/null; then
+    python3 ../../bench/js/abi/templates.py
+fi

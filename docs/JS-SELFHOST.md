@@ -95,7 +95,6 @@ instructions: 197 for the call of the comparator, about 50 in it, the rest in th
 
     blood test pkg/engine/js pkg/jsjit
     node bench/js/selfhost-test.mjs jsbench [gc]          # against the natives and node, also under forced collection
-    node bench/js/callbacks.mjs base=OLD new=NEW          # ns per callback, the method and the loop
     node bench/js/tiergap/instructions.mjs --engines F    # instructions per kernel call
     BLOOD_JS_JIT=baseline jsbench realm 400               # median and fastest ns, heap bytes of an empty realm
 

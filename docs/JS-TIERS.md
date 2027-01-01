@@ -18,8 +18,6 @@ emitter, guards and lifetime protocol.
     /tmp/jsbench codegen file.js setup.js sizes   # code size by opcode, compile time, hash of all code
     python3 bench/js/encodings.py
     python3 bench/js/instructions.py off=BIN on=BIN:baseline keep=BIN:baseline:exit=0
-    python3 bench/js/instructions.py off=BIN on=BIN:baseline --kernels bench/js/exits-kernels.js
-    python3 bench/js/exits.py /tmp/jsbench
     python3 bench/js/abi/templates.py
 
 The file evaluates to a repeatable zero-argument function. Setup, three
@@ -122,6 +120,17 @@ for lazy closures, scope slots, array holes and frozen stores, shape,
 prototype epoch and constructor prototype data slots precede commit.
 
 ## SysV contract
+
+The first argument of `bb_code_run` is a generation. It is checked before
+calling the installed launcher and is **not** passed on to it. Refusal
+returns all ones (`UINT64_MAX`); reason 255 is reserved so that this is
+never an ordinary exit.
+
+The call stub receives the callee in RAX, receiver in RSI and resume PC
+in R11D. R10D holds four bytes, high to low: parameter, argument count,
+destination and window. The return stub receives the result in RSI.
+The register and slice convention below describes the launcher and
+the code it enters, not the C wrapper.
 
 Entry receives full stack (RDI, RSI), heap (RDX, RCX), fuel R8, mutable
 control R9 (length at rsp+8) and the frame suffix above the return floor
@@ -291,5 +300,4 @@ and `target_word` in the driver, both stubs, and `selfhost_published`.
 More polymorphic sites, callbacks from pkg/engine/web natives, and native
 code for resumed activations. Before optimizing, measure dispatch
 bypasses separately and add deoptimization maps and explicit safepoints
-against this same frame/stack representation. Stage 2a's historical
-census and limitations are in JS-STAGE2A.md.
+against this same frame/stack representation.

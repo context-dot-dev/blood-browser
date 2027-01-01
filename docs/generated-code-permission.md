@@ -83,9 +83,7 @@ Nowhere in `pkg/app` or in the engine's own code. A search for `RunGenerated.Off
 | `bench/js/dom`, `bench/memory` | probes of the interpreter and of memory |
 | `tests/apps`, `canvas`, `fetchapi`, `layout/sites`, `platform`, `relayout`, `sites`, `wasm` | roots of test programs |
 
-Anywhere else it takes the compiled tier from every script below it. `tests/jsfuzz/reach.mjs BROWSER` runs one hot
-loop through 21 entry points (message ports, listeners, observers, custom elements, other windows) and
-says which of them reach compiled code: all should.
+Anywhere else it takes the compiled tier from every script below it.
 
 ### Do not call `std.perf.rss_bytes` in the engine
 
