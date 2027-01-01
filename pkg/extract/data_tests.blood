@@ -12,6 +12,42 @@ test "selector fields are scoped to each match, with captures and replacements" 
     assert select(d, spec) == "{\"rows\":[{\"id\":1,\"label\":\"Buy\",\"url\":\"https://example.org/b\",\"price\":23},{\"id\":2,\"label\":null,\"url\":null,\"price\":40}],\"prices\":[\"23\",\"40\"],\"missing\":null}"
 }
 
+test "repeated fields query each scope with their own first or all setting" {
+    let d = page("<section><b>one</b><b>two</b></section><section><div><b>deep</b></div></section><section><b>three</b></section>")
+    let spec = r#"{"rows":{"selector":"section","all":true,"fields":{"first":":scope > b","each":{"selector":":scope > b","all":true},"bad":{"selector":"[","all":true}}}}"#
+    assert select(d, spec) == r#"{"rows":[{"first":"one","each":["one","two"],"bad":null},{"first":null,"each":[],"bad":null},{"first":"three","each":["three"],"bad":null}]}"#
+}
+
+test "array limits apply per field and per parent even for the same selector" {
+    let d = page("<section><b>A</b><b>B</b></section><section><b>C</b></section><section><b>D</b></section>")
+    let spec = r#"{"rows":{"selector":"section","all":true,"limit":2,"fields":{"one":{"selector":"b","list":true,"limit":1},"each":{"selector":"b","all":true},"none":{"all":true,"limit":0}}}}"#
+    assert select(d, spec) == r#"{"rows":[{"one":["A"],"each":["A","B"],"none":[]},{"one":["C"],"each":["C"],"none":[]}]}"#
+    let edge = r#"{"zero":{"selector":"b","all":true,"limit":0},"bad":{"selector":"b","all":true,"limit":-1},"first":{"selector":"b","limit":0}}"#
+    assert select(d, edge) == r#"{"zero":[],"bad":null,"first":"A"}"#
+}
+
+test "nested fields still match outside selector cache limits" {
+    let d = page("<section><b>A</b></section><section><b>B</b></section>")
+    let prefix = r#"{"rows":{"selector":"section","all":true,"fields":{"#
+    let ending = "}}}"
+    let fields = ""
+    // Valid and invalid selectors on either side of the byte limit.
+    for n in [256u64,257] {
+        let pad = " ".repeat(n - 1)
+        fields.push("\"s$n\":\"b$pad\",\"bad$n\":{\"selector\":\"[$pad\",\"all\":true},")
+    }
+    let spec = "$prefix$fields\"last\":\"b\"$ending"
+    assert select(d, spec) == r#"{"rows":[{"s256":"A","bad256":null,"s257":"A","bad257":null,"last":"A"},{"s256":"B","bad256":null,"s257":"B","bad257":null,"last":"B"}]}"#
+    let many = ""
+    let missing = ""
+    for i in 0..16 {
+        many.push("\"k$i\":\".x$i\",")
+        missing.push("\"k$i\":null,")
+    }
+    let full = "$prefix$many\"last\":\"b\",\"bad\":{\"selector\":\"[\",\"all\":true}$ending"
+    assert select(d, full) == "{\"rows\":[{$missing\"last\":\"A\",\"bad\":null},{$missing\"last\":\"B\",\"bad\":null}]}"
+}
+
 test "text fields keep their own visibility and styles across nested rows" {
     let d = page(r#"<article><b class=up>one</b><i>2</i></article>
         <article class=sr-only><b>skip</b><i>3</i></article>
@@ -42,6 +78,14 @@ test "absolute extraction distinguishes an empty URL from a missing attribute" {
     assert select(d, r#"{"raw":{"selector":"a","attr":"href"}}"#) == r#"{"raw":""}"#
 }
 
+test "nested absolute fields use the current document base on each selection" {
+    let d = page("<base href='../menu/'><li><a href='soup'>Soup</a><li><a href='#pie'>Pie</a>")
+    let spec = r#"{"rows":{"selector":"li","all":true,"fields":{"url":{"selector":"a","attr":"href","absolute":true},"raw":{"selector":"a","attr":"href"}}}}"#
+    assert select(d, spec) == r##"{"rows":[{"url":"https://example.org/menu/soup","raw":"soup"},{"url":"https://example.org/menu/#pie","raw":"#pie"}]}"##
+    d.base_url = "https://other.test/today/"
+    assert select(d, spec) == r##"{"rows":[{"url":"https://other.test/today/soup","raw":"soup"},{"url":"https://other.test/today/#pie","raw":"#pie"}]}"##
+}
+
 test "title selector extracts document title text even inside head" {
     let d = page("<html><head><title>  Test   Title  </title></head><body><h1>Heading</h1><p>Paragraph</p></body></html>")
     assert select(d, "{\"title\":\"title\",\"head_title\":\"head title\",\"h1\":\"h1\",\"p\":\"p\"}") == "{\"title\":\"Test Title\",\"head_title\":\"Test Title\",\"h1\":\"Heading\",\"p\":\"Paragraph\"}"
@@ -65,6 +109,29 @@ test "data grids, spans and CSV quoting" {
     let d = page("<table><tr><th>A<th>B<tr><td rowspan=2>one<td>a,b<tr><td>&quot;ok&quot;</table>")
     assert tables(d, .None, .Json) == "[[[\"A\",\"B\"],[\"one\",\"a,b\"],[\"one\",\"\\\"ok\\\"\"]]]"
     assert tables(d, .None, .Csv) == "A,B\r\none,\"a,b\"\r\none,\"\"\"ok\"\"\"\r\n"
+}
+
+test "table extraction reads signed positive spans and skips leading zeros" {
+    let d = page("<table><tr><th>A<th>B<th>C<tr><td rowspan=0000000001 colspan=' +2'>both<td>last<tr><td>x<td>y<td>z</table>")
+    assert tables(d, .None, .Json) == r#"[[["A","B","C"],["both","","last"],["x","y","z"]]]"#
+    assert markdown(d, .None, Options {}) == "| A | B | C |\n| --- | --- | --- |\n| both |  | last |\n| x | y | z |\n"
+    let spans = page("<table><tr><td rowspan=+2>A<td colspan=0000000002>B<tr><td>C<td>D<tr><td>E<td>F<td>G</table>")
+    assert tables(spans, .None, .Csv) == "A,B,\r\nA,C,D\r\nE,F,G\r\n"
+}
+
+test "zero and invalid span prefixes stay distinct" {
+    let d = page("<table><tr><td rowspan=+0000000000 colspan='+'>x</table><img width='+1' height=00000000000099999999999999999999>")
+    let cell = d.find(d.root, base.atom.TD)
+    assert num_attr(d, cell, base.atom.ROWSPAN, 1) == 0
+    assert num_attr(d, cell, base.atom.COLSPAN, 1) == 1
+    let img = d.find(d.root, base.atom.IMG)
+    assert num_attr(d, img, base.atom.WIDTH, 99) == 99
+    assert num_attr(d, img, base.atom.HEIGHT, 99) > 1
+}
+
+test "padded dimensions keep real images and still skip tracking pixels" {
+    let d = page("<img src=/pie.jpg alt=Pie width=000000000640><img src=/pixel height=0000000001>")
+    assert markdown(d, .None, Options {}) == "![Pie](https://example.org/pie.jpg)\n"
 }
 
 test "microdata properties follow tree order across itemref and descendants" {
@@ -92,6 +159,17 @@ test "microdata preserves foreign itemref behavior with HTML references" {
     assert props.get("ingredient")?.encode() == r#"[{"types":[],"id":"","properties":{"ingredient":["first","last"]}},"middle"]"#
 }
 
+test "repeated itemprop names contribute once per element, not once per value" {
+    let d = page(r#"<article itemscope itemtype="https://schema.org/Recipe">
+        <li itemprop="recipeIngredient name recipeIngredient">salt</li>
+        <li itemprop="recipeIngredient">salt</li>
+        <li itemprop="recipeIngredient">water</li></article>"#)
+    let m = std.json.Value.parse(metadata(d))?
+    let p = m.get("microdata")?.at(0)?.get("properties")?
+    assert p.get("recipeIngredient")?.encode() == r#"["salt","salt","water"]"#
+    assert p.get("name")?.encode() == r#"["salt"]"#
+}
+
 test "microdata itemref orders local multiple properties with references" {
     let d = page("<p id=ref itemprop='a b'>first</p><article itemscope itemref=ref><p itemprop='a b'>second</p></article>")
     let m = std.json.Value.parse(metadata(d))?
@@ -113,6 +191,22 @@ test "metadata, alternate links, JSON-LD and nested microdata" {
     assert p.get("author")?.at(0)?.get("properties")?.get("name")?.at(0)?.as_str() == .Some("Sam")
 }
 
+test "microdata resolves present empty URL attributes but not missing ones" {
+    let d = page(r#"<base href="/menu?q#top"><article itemscope itemtype="https://schema.org/Recipe" itemid="">
+        <a itemprop=url href="">Here</a><a itemprop=url>Missing</a><a itemprop=url href="javascript:void(0)">Inert</a>
+        <img itemprop=image src=" "><img itemprop=image>
+        <object itemprop=video data=""></object><object itemprop=video></object>
+        </article><article itemscope></article>"#)
+    let m = std.json.Value.parse(metadata(d))?
+    let items = m.get("microdata")?
+    assert option(items.at(0)?, "id") == "https://example.org/menu?q"
+    assert option(items.at(1)?, "id") == ""
+    let props = items.at(0)?.get("properties")?
+    assert props.get("url")?.encode() == r#"["https://example.org/menu?q","",""]"#
+    for k in ["image", "video"] { assert props.get(k)?.encode() == r#"["https://example.org/menu?q",""]"# }
+    assert option(m, "canonical") == ""
+}
+
 test "JSON-LD script types match the MIME essence, not a substring" {
     let d = page(r#"<script type=' application/LD+JSON ; charset=utf-8'>{"name":"Soup"}</script>
         <script type='application/ld+json-extra'>{"name":"Suffix"}</script>
@@ -128,6 +222,61 @@ test "selective reading values prose over link lists, but not a tiny teaser over
     assert text(d, .None, o) == "Few things are more useful in a workshop than good lighting and a solid table."
     let short = page("<article>Teaser</article><p>The actual post goes here, outside any article or main wrapper.</p>")
     assert text(short, .None, o).contains("actual post")
+}
+
+test "a class or ID name takes neither the main element nor an article out of the reading" {
+    let o = Options { main_only: true }
+    let rest = "<div class=footer-widgets><p>Trail Notes is a small team that has written about walking since 1998. We print a yearly guide, run a mailing list and answer letters from readers. Write to us about broken gates and missing signs.</p></div>"
+    let story = "The path follows the river for six miles and climbs to the old mill. Bring water, good shoes and a paper map, since phones lose signal in the valley. The last bus back leaves the mill at five."
+    for wrap in ["<div class=content-sidebar-wrap><main>", "<div id=menu><div class=cookie-page><main class=newsletter>", "<div class=content-sidebar-wrap><div role=main class=paywall>", "<article class='post category-cookies'>"] {
+        let d = page("$wrap<h1>River walk</h1><p>$story</p><div class=sidebar><article>Side story</article></div><ul class=related-posts><li><article>Next walk</article></ul></article></main></div></div>$rest")
+        assert text(d, .None, o) == "River walk\n\n$story"
+        assert markdown(d, .None, o) == "# River walk\n\n$story\n"
+    }
+    // The wrapper can be in the shadow tree whose slot shows the main element.
+    let d = page("<my-page><template shadowrootmode=open><div class=content-sidebar-wrap><slot></slot></div></template><main><h1>River walk</h1><p>$story</p></main></my-page>$rest")
+    assert text(d, .None, o) == "River walk\n\n$story"
+    // A main element that only waits in a template protects nothing around it.
+    // Neither does one that is hidden, itself or by what is around it.
+    for inside in ["<template><main></main></template>", "<main hidden></main>", "<div hidden><main></main><div role=main></div></div>", "<dialog><main>Hi</main></dialog>"] {
+        let d = page("<div class=cookie-banner>$inside$rest</div><p>Short post</p>")
+        assert text(d, .None, o).contains("Short post")
+    }
+    let d = page("<div class=content-sidebar-wrap><main><p>$story</p><p><a href='/map'>Map</a></p></main></div>")
+    assert links(d, .None, o).len() == 1
+    // The tag and the role still count.
+    let d = page("<main><p>$story</p><aside><article>Side story</article></aside><article role=complementary>Card</article></main>")
+    assert text(d, .None, o) == story
+}
+
+test "main-only keeps the article column next to an explicit sidebar" {
+    let o = Options { main_only: true }
+    for wrap in ["id=contentSidebar", "class=content-sidebar-wrap"] {
+        let d = page("<main><article><h1>Dinner</h1><div $wrap><div class=entry-content>Mix in the <a href='/sauce'>sauce</a>.</div><aside><a href='/shop'>Shop</a></aside></div></article></main>")
+        assert text(d, .None, o).contains("Mix in the sauce.")
+        let md = markdown(d, .None, o)
+        assert md.contains("Mix in the") && !md.contains("Shop")
+        let found = links(d, .None, o)
+        assert found.len() == 1 && found[0].text == "sauce"
+    }
+    for wrap in ["class=sidebar", "class='content-sidebar newsletter'", "class=content-sidebar-paywall", "id=contentSidebar role=complementary"] {
+        let d = page("<main>Story<div $wrap><div>Noise</div><aside>Side</aside></div></main>")
+        assert text(d, .None, o) == "Story"
+    }
+    let d = page("<main>Story<div class=content-sidebar><div>Noise<aside>Nested</aside></div></div></main>")
+    assert text(d, .None, o) == "Story"
+}
+
+test "links compare numeric ports before deciding origin and duplicates" {
+    let d = page("<a href='https://example.org:0443/tea'>First</a><a href='/tea'>Second</a>")
+    let ls = links(d, .None, Options {})
+    assert ls.len() == 1 && ls[0].internal && ls[0].text == "First"
+    assert ls[0].url == "https://example.org/tea"
+    assert absolute("http://[::1]:00080/a", "") == "http://[::1]/a"
+    assert absolute("https://User:007@host:008080/", "") == "https://User:007@host:8080/"
+    assert absolute("https://[::1]:008080/", "") == "https://[::1]:8080/"
+    assert absolute("https://münchen.test:008080/", "") == "https://xn--mnchen-3ya.test:8080/"
+    assert absolute("https://host:000/", "") == "https://host:0/"
 }
 
 test "links distinguish a cross-origin base, deduplicate resolved URLs and skip inert schemes" {
@@ -164,6 +313,47 @@ test "repeated Open Graph, social fallback and alternate links" {
     assert m.get("json_ld")?.len() == 0
     assert option(m.get("icons")?.at(0)?, "url") == "https://example.org/i"
     assert option(m.get("alternates")?.at(0)?, "lang") == "fr"
+}
+
+test "a secondary generic date does not replace the publication date" {
+    let explicit = "<meta itemprop=datePublished content=2020-01-01>"
+    let generic = "<meta property=og:updated_time name=date content=2021-01-01>"
+    for text in ["$explicit$generic", "$generic$explicit"] {
+        let m = std.json.Value.parse(metadata(page(text)))?
+        assert option(m, "published") == "2020-01-01"
+        assert option(m, "modified") == "2021-01-01"
+    }
+    let only = std.json.Value.parse(metadata(page(generic)))?
+    assert option(only, "published") == "2021-01-01"
+}
+
+test "generic meta dates beat unqualified time elements while explicit time dates win" {
+    let generic = "<meta name=date content=2020-01-01>"
+    let plain_time = "<time datetime=2025-01-01>Comment</time>"
+    let pub_time = "<time itemprop=datePublished datetime=2026-01-01>Published</time>"
+    for text in ["$generic$plain_time", "$plain_time$generic"] {
+        let m = std.json.Value.parse(metadata(page(text)))?
+        assert option(m, "published") == "2020-01-01"
+    }
+    let dc = std.json.Value.parse(metadata(page("<meta name=dc.date content=2020-02-02>$plain_time")))?
+    assert option(dc, "published") == "2020-02-02"
+    for text in ["$generic$pub_time", "$pub_time$generic"] {
+        let m = std.json.Value.parse(metadata(page(text)))?
+        assert option(m, "published") == "2026-01-01"
+    }
+}
+
+test "meta tags combining property, name and itemprop populate all matching fields without duplicates" {
+    let d = page("<head><meta property='og:title' name='twitter:title' content='Both'><meta property='og:description' name='description' content='Summary'><meta itemprop='datePublished dateModified' content='2026-02-01'><meta property='OG:Image' name='og:image' itemprop='og:image twitter:image' content='Once'><meta name='Robots' itemprop='ROBOTS author' content='noindex'></head>")
+    let m = std.json.Value.parse(metadata(d))?
+    assert m.get("open_graph")?.get("title")?.encode() == r#"["Both"]"#
+    assert m.get("twitter")?.get("title")?.encode() == r#"["Both"]"#
+    assert m.get("open_graph")?.get("description")?.encode() == r#"["Summary"]"#
+    assert option(m, "description") == "Summary"
+    assert option(m, "modified") == "2026-02-01" && option(m, "published") == "2026-02-01"
+    assert m.get("open_graph")?.get("image")?.encode() == r#"["Once"]"#
+    assert m.get("twitter")?.get("image")?.encode() == r#"["Once"]"#
+    assert option(m, "robots") == "noindex" && option(m, "author") == "noindex"
 }
 
 test "rowspan ends when an appended row changes parent" {
@@ -211,4 +401,67 @@ test "consecutive appended direct rows preserve rowspan" {
     d.append(row, two)
     d.append(two, d.create_text("2"))
     assert tables(d, .None, .Json) == "[[[\"A\",\"B\"],[\"A\",\"2\"]]]"
+}
+
+test "the date of publishing is the one that says so, or else the first on the page" {
+    let event = "<p>Open on <time datetime=2031-05-01>1 May</time>"
+    let named = std.json.Value.parse(metadata(page("$event<time itemprop=datePublished datetime=2026-01-02>2 January</time>")))?
+    assert option(named, "published") == "2026-01-02"
+    let tokens = std.json.Value.parse(metadata(page("$event<time itemprop='author datePublished' datetime=2026-01-03>3 January</time>")))?
+    assert option(tokens, "published") == "2026-01-03"
+    let plain = std.json.Value.parse(metadata(page(event)))?
+    assert option(plain, "published") == "2031-05-01"
+}
+
+test "dateModified time itemprop accepts token lists without becoming published" {
+    let modified = std.json.Value.parse(metadata(page("<time itemprop='author dateModified' datetime=2026-02-03>3 February</time>")))?
+    assert option(modified, "modified") == "2026-02-03" && option(modified, "published") == ""
+    let later = std.json.Value.parse(metadata(page("<time itemprop='author dateModified' datetime=2026-02-03>3 February</time><time datetime=2026-02-04>4 February</time>")))?
+    assert option(later, "modified") == "2026-02-03" && option(later, "published") == "2026-02-04"
+}
+
+test "hidden or excluded main cannot rescue a noisy wrapper in selective reading" {
+    let o = Options { main_only: true }
+    let noise = ""
+    for _ in 0..45 { noise.push("Noise ") }
+    for decoy in ["<main class=gone>Hidden</main>", "<nav><main>Nested</main></nav>", "<div role=navigation><div role=main>Nested</div></div>", "<my-box><template shadowrootmode=open>Empty</template><main>Unslotted</main></my-box>"] {
+        let d = page("<div class=cookie-banner>$decoy<p>$noise</p></div><main>Story</main>")
+        let s = styled(mut d, ".gone{visibility:hidden}")
+        assert text(d, .Some(s), o) == "Story"
+        assert markdown(d, .Some(s), o) == "Story\n"
+    }
+    let d = page("<div class=sidebar><main class=gone><p>Story</p></main></div><footer>Footer</footer>")
+    let s = styled(mut d, ".gone{visibility:hidden}p{visibility:visible}")
+    assert text(d, .Some(s), o) == "Story"
+}
+
+test "explicit ad and related article cards are not the story in main" {
+    let o = Options { main_only: true }
+    let d = page("<main><h1>River</h1><p>Walk</p><article class=related-posts>OTHER</article><article class=advert>BUY</article></main>")
+    assert text(d, .None, o) == "River\n\nWalk"
+    assert markdown(d, .None, o) == "# River\n\nWalk\n"
+}
+
+test "unused main fallback and assigned cards do not promote noise" {
+    let o = Options { main_only: true }
+    let noise = ""
+    for _ in 0..55 { noise.push("Noise ") }
+    let banner = page("<my-box><template shadowrootmode=open><div class=cookie-banner><slot><main>Fallback</main></slot><p>$noise</p></div></template><span>Assigned</span></my-box><main>Story</main>")
+    let card = page("<my-box><template shadowrootmode=open><main>Story<slot></slot></main></template><article class=advert>$noise</article></my-box>")
+    for d in [banner, card] {
+        assert text(d, .None, o) == "Story"
+        assert markdown(d, .None, o) == "Story\n"
+    }
+}
+
+test "nested invisible main regions protect only restored text" {
+    let nest = ""
+    for _ in 0..32 { nest.push("<div role=main>") }
+    for inner in ["Hidden", "<p>Story</p>"] {
+        let d = page("<div class=cookie-banner>$nest$inner")
+        let s = styled(mut d, "div{visibility:hidden}p{visibility:visible}")
+        let tags = tag_table(d, true)
+        let keep = main_path(d, .Some(s), tags, class_flags(d))
+        assert keep.contains(d.find(d.root, base.atom.DIV).ix) == (inner != "Hidden")
+    }
 }

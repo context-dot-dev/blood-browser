@@ -52,9 +52,13 @@ export async function publishAll(version, read = metadata, upload = publish, { n
     return true;
   };
 
-  for (const name of packages) {
+  // Check every local artifact before the first irreversible upload.
+  const artifacts = packages.map(name => {
     const file = 'npm/' + name.slice(1).replaceAll('/', '-') + '-' + version + '.tgz';
     const expected = 'sha512-' + createHash('sha512').update(readFileSync(file)).digest('base64');
+    return { name, file, expected };
+  });
+  for (const { name, file, expected } of artifacts) {
     let visible = false;
     try {
       visible = await verify(name, expected);
@@ -93,7 +97,7 @@ export async function publishAll(version, read = metadata, upload = publish, { n
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const env = process.env;
   if (env.GITHUB_REPOSITORY !== 'context-dot-dev/blood-browser' || env.GITHUB_REF !== 'refs/heads/main' ||
-      env.GITHUB_EVENT_NAME !== 'push' || !env.ACTIONS_ID_TOKEN_REQUEST_URL) {
+      !['schedule', 'workflow_dispatch'].includes(env.GITHUB_EVENT_NAME) || !env.ACTIONS_ID_TOKEN_REQUEST_URL) {
     throw new Error('Publishing requires the main branch GitHub Actions OIDC job');
   }
   await publishAll(process.argv[2]);

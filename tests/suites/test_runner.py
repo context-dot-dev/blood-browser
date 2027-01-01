@@ -325,6 +325,16 @@ if not os.fork():
         self.assertEqual(data['areas']['TOTAL']['matched'], 2)
         self.assertEqual(data['blood']['seconds'], 6)
 
+        # A media-enabled shard is not comparable to a run without that tool.
+        data = json.loads(paths[0].read_text())
+        data['ffmpeg'] = '1013'
+        paths[0].write_text(json.dumps(data))
+        self.assertRaises(ValueError, combine, paths)
+        other = json.loads(paths[1].read_text())
+        other['ffmpeg'] = '1013'
+        paths[1].write_text(json.dumps(other))
+        self.assertEqual(combine(paths)['ffmpeg'], '1013')
+
         # Identical version strings do not establish identical reference builds.
         for i, path in enumerate(paths):
             shard = json.loads(path.read_text())

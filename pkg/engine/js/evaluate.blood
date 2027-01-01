@@ -3,7 +3,7 @@ namespace js
 /// An eval has its own declarative environment. In sloppy code only var and
 /// function declarations cross it, into the nearest activation (or the global).
 /// A parameter list is a separate lexical layer before the function body.
-priv fn direct_eval(mut rt: Runtime, arg: Value, frame: Frame) -> Value fails { Throw } {
+priv fn direct_eval(mut rt: Runtime, arg: Value, frame: Frame) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let arg = web.eval_code(mut rt, arg)?
     if !arg.is_string() { return arg }
     may_eval(mut rt)?
@@ -43,11 +43,11 @@ priv fn direct_eval(mut rt: Runtime, arg: Value, frame: Frame) -> Value fails { 
 }
 
 /// A page's policy may keep strings from becoming code.
-priv fn may_eval(mut rt: Runtime) fails { Throw } {
+priv fn may_eval(mut rt: Runtime) needs { jsjit.RunGenerated } fails { Throw } {
     if web.csp_eval(mut rt) is .Some(why) { fail Throw { v: rt.new_error(P_EVAL_ERROR, why) } }
 }
 
-priv fn evaluate_string(mut rt: Runtime, source: [u8], env: Value, receiver: Value, move options: js.parse.Options, within: Option<js.ast.FuncKind> = .None) -> Value fails { Throw } {
+priv fn evaluate_string(mut rt: Runtime, source: [u8], env: Value, receiver: Value, move options: js.parse.Options, within: Option<js.ast.FuncKind> = .None) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     options.web_compat = rt.host.o.scripts
     let direct = options.direct
     let tree = js.parse.parse(source, js.ast.Goal.Eval, move options) catch {
@@ -61,11 +61,80 @@ priv fn evaluate_string(mut rt: Runtime, source: [u8], env: Value, receiver: Val
         tree.in_function = true
         tree.outer_kind = kind
     }
+    if !direct && within.is_none() && reusable_wrapper(rt, tree) {
+        return run_wrapper(mut rt, move tree, "<eval>", true)?
+    }
     evaluate_tree(mut rt, move tree, env, receiver)?
 }
 
+/// Playwright repeatedly compiles both a CDP function and the expression it
+/// passes to indirect eval. Parse as usual, including policy and syntax checks.
+/// Stay below the lazy parser threshold so even nested template sites are
+/// visible. A tagged template must get a distinct identity per compilation.
+priv fn reusable_wrapper(rt: Runtime, tree: js.ast.Program) -> bool {
+    if rt.host.view.debug_evals || rt.host.tools.recording_coverage || tree.is_module ||
+        tree.text().len() >= 8192 || tree.list(tree.body).len() != 1 ||
+        !tree.list(tree.scopes[0].bindings).is_empty() { return false }
+    let stmt = tree.nodes[tree.list(tree.body)[0]]
+    if !(stmt.op is .ExprStmt) || !(tree.nodes[stmt.a].op is .Function | .Arrow) { return false }
+    for node in tree.nodes { if node.op is .Tagged { return false } }
+    true
+}
+
+/// Look only in the tail of the existing unit table. No extra roots or
+/// retained source. Match the actual import referrer as well as stack labels.
+priv fn recent_wrapper(mut rt: Runtime, tree: js.ast.Program, name: str, indirect: bool) -> Option<u32> {
+    let origin = if indirect { eval_origin(mut rt) } else { "" }
+    let referrer = NIL
+    if indirect && !rt.frames.is_empty() {
+        let caller = rt.funcs[rt.frames[rt.frames.len() - 1].func].unit
+        referrer = rt.modules.referrers.get(caller) ?? caller
+    }
+    let i = rt.units.len()
+    let stop = i.saturating_sub(16)
+    while i > stop {
+        i -= 1
+        let u: view Unit = rt.units[i]
+        if !(if indirect { u.indirect_wrapper } else { u.call_wrapper }) { continue }
+        if u.realm != rt.realm || u.wrapper_web_compat != rt.host.o.scripts ||
+            u.row != rt.origin_row || u.column != rt.origin_column || u.origin != origin { continue }
+        if indirect {
+            if (rt.modules.referrers.get(i.to_u32()) ?? NIL) != referrer { continue }
+        } else if (u.referrer ?? u.name) != name { continue }
+        if u.tree.text().eq(tree.text()) { return .Some(u.first) }
+    }
+    .None
+}
+
+priv fn run_wrapper(mut rt: Runtime, move tree: js.ast.Program, name: str, indirect: bool) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let hit = recent_wrapper(mut rt, tree, name, indirect)
+    let first = if hit is .Some(id) { id } else { link_unit(mut rt, move tree, name) }
+    rt.origin_row = 0
+    rt.origin_column = 0
+    let unit = rt.funcs[first].unit
+    // As in eval_program, the entry budget can reject a newly linked
+    // wrapper before compilation. No closure has escaped at that point.
+    defer {
+        if hit.is_none() && rt.funcs[first].start == NIL {
+            let freed = discard_body(mut rt.units[unit])
+            release_syntax(mut rt, freed)
+        }
+    }
+    let lexical = rt.realms[rt.realm].lexical
+    let result = if indirect {
+        call_eval(mut rt, first, lexical, rt.global(), rt.units[unit].tree.strict)?
+    } else {
+        let f = closure(mut rt, first, lexical)
+        rt.call_open(f, rt.global(), [])?
+    }
+    rt.units[unit].indirect_wrapper = indirect
+    rt.units[unit].call_wrapper = !indirect
+    rt.units[unit].wrapper_web_compat = rt.host.o.scripts
+    result
+}
+
 /// ShadowRealm parses in the caller but evaluates in the target realm.
-priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, receiver: Value) -> Value fails { Throw } {
+priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, receiver: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     // A named script remains observable through Debugger.scriptParsed and
     // getScriptSource even when it contains no statements. Otherwise keep
     // the empty-eval fast path: no closure, binding or import can escape.
@@ -95,6 +164,10 @@ priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, re
     let unit = rt.funcs[first].unit
     let strict = rt.units[unit].tree.strict
     if !strict { eval_bindings(mut rt, env, unit)? }
+    call_eval(mut rt, first, env, receiver, strict)?
+}
+
+priv fn call_eval(mut rt: Runtime, first: u32, env: Value, receiver: Value, strict: bool) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let scope = rt.new_object_with(NULL, CLASS_ENV, 3)
     rt.set_hidden(scope, 0, env)
     if strict { rt.set_hidden(scope, 2, Value.raw(2)) }
@@ -102,7 +175,7 @@ priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, re
     rt.call_open(f, receiver, [])?
 }
 
-priv fn eval_bindings(mut rt: Runtime, env: Value, unit: u32) fails { Throw } {
+priv fn eval_bindings(mut rt: Runtime, env: Value, unit: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let global = rt.global()
     let vars = env
     while rt.class_of(vars) == CLASS_ENV {
@@ -145,14 +218,14 @@ priv fn eval_bindings(mut rt: Runtime, env: Value, unit: u32) fails { Throw } {
 }
 
 /// The error for a name that a script declares although it is taken.
-priv fn redeclared(mut rt: Runtime, key: Key) -> Throw {
+priv fn redeclared(mut rt: Runtime, key: Key) -> Throw needs { jsjit.RunGenerated } {
     let name = rt.key_text(key)
     rt.syntax_error("Identifier '$name' has already been declared")
 }
 
 /// Check every declaration before creating even the first global. In particular a
 /// late conflict must not leave new variables or TDZ bindings in the next script.
-priv fn check_global_declarations(mut rt: Runtime, unit: u32) fails { Throw } {
+priv fn check_global_declarations(mut rt: Runtime, unit: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let scope = program_for(rt, unit).scopes[0]
     if !(scope.kind is .Script) { return }
     let global = rt.global()

@@ -16,6 +16,9 @@ priv struct Spare {
     until: u64
     received: u64 = 0
     ready: bool = false
+    /// Its page was told to leave and closed before it answered: what it still says comes before the marker.
+    leaving: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
@@ -43,7 +46,7 @@ priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys }
 
 /// A short write or any unprocessed traffic is reason to retire rather
 /// than carry an incomplete frame or a blocked script over the boundary.
-priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
+priv fn park_page(mut f: Front, t: u64, leaving: bool) -> bool needs { std.sys.Poll, Sys } {
     if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.quit || f.spares.len() >= MAX_SPARES { return false }
     let fd = f.targets[t].fd
     let pid = f.targets[t].pid
@@ -57,7 +60,7 @@ priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
     if put(fd,b,false) != b.len().to_i64() { return false }
     let token = std.sys.Token { raw: ticket | TAG_SPARE }
     std.sys.Poll.modify(mut f.poller, fd, token, std.sys.Interest.of(.Readable)) ?? return false
-    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS })
+    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS, leaving })
     f.targets[t].pid = 0
     f.targets[t].fd = -1
     f.targets[t].rx = std.bytes.Bytes.new()
@@ -65,10 +68,40 @@ priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
     true
 }
 
+/// Drop the whole frames that a leaving page sent, up to the marker, which must be the last thing it says.
+priv fn accept_after_leaving(mut f: Front, i: u64) -> bool needs { Sys } {
+    let n = Sys.recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT) catch {
+        std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
+    }
+    if n <= 0 { return false }
+    f.spares[i].rx.push_bytes(f.scratch.view_range(0, n.to_u64()))
+    let expected = turn_marker(f.spares[i].ticket, FRAME_READY)
+    let at: u64 = 0
+    while at + FRAME_HEAD <= f.spares[i].rx.len() {
+        let end = at + 4 + std.bytes.load_u32_le(f.spares[i].rx, at).to_u64()
+        if end < at + FRAME_HEAD { return false }
+        if f.spares[i].rx.view_of()[at + 4] == FRAME_READY {
+            let rest = f.spares[i].rx.len()
+            if rest - at < expected.len() { break }
+            if rest - at != expected.len() || !expected.view_range(0, expected.len()).eq(f.spares[i].rx.view_range(at, rest)) { return false }
+            f.spares[i].rx = std.bytes.Bytes.new()
+            f.spares[i].leaving = false
+            f.spares[i].ready = true
+            f.spares[i].until = std.perf.now_ns() + PARK_NS
+            return true
+        }
+        if end > f.spares[i].rx.len() { break }
+        at = end
+    }
+    f.spares[i].rx.consume(at)
+    true
+}
+
 /// Compare even split markers exactly. Unexpected data (including old
 /// events racing close) is never forwarded to the next owner.
 priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys } {
     if f.spares[i].ready || std.perf.now_ns() >= f.spares[i].until { return false }
+    if f.spares[i].leaving { return accept_after_leaving(mut f, i) }
     let n = Sys.recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 64), MSG_DONTWAIT) catch {
         std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
     }

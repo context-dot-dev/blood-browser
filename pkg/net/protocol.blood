@@ -60,6 +60,16 @@ pub struct Chain {
     pub end_ns: u64 = 0
 }
 
+/// One Content Security Policy `form-action` source list. Every enforced policy
+/// must allow a submission, on its first URL and on every redirect.
+@derive(std.Json)
+pub struct FormActionPolicy {
+    pub sources: Vec<str> = []
+    pub report: bool = false
+    pub doc: u32 = 0
+    pub page: u64 = 0
+}
+
 pub struct Request {
     pub chain: Chain = Chain {}
     pub inspect: bool = false
@@ -90,6 +100,8 @@ pub struct Request {
     pub redirect: Redirect = .Follow
     pub worker_policy: Option<CspRedirectPolicy> = .None
     pub object_policy: Option<CspRedirectPolicy> = .None
+    /// The enforced policies that also judge where a redirect lands.
+    pub csp_redirect: Option<CspRedirectPolicy> = .None
     /// URL of the page asking, for `Referer`, `Origin`, cookies and CORS. "" for a navigation.
     pub referrer: str = ""
     /// Fetch metadata never changes the client URL used to decide CORS or cookies.
@@ -113,6 +125,9 @@ pub struct Request {
     /// Send `Event.Data` as bytes arrive rather than one block with `Event.Done`. Brotli and
     /// Zstandard bodies are decoded when complete, so `Fetch` and `Xhr` streams ask for gzip only.
     pub stream: bool = false
+    /// Form submissions carry the document's `form-action` policies so redirects enforce them too.
+    pub form_action: str = ""
+    pub form_origin: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -160,6 +175,8 @@ pub struct TransferClock {
 }
 
 pub struct Head {
+    /// Final policy-filtered Referer. Synthetic responses may have no transport.
+    pub navigation_referrer: Option<str> = .None
     pub timing: Vec<TransferClock> = []
     /// Zero or one sanitized next request. The tap consumes this head,
     /// never the page. A vector keeps the ordinary response small.
@@ -198,6 +215,9 @@ pub enum Cmd {
     /// Replace or add cookies from automation: `Set-Cookie` lines with a URL.
     PutCookies(Vec<(str, str)>)
     AllCookies(ReqId)
+    /// Opt in to page-local cookie mutations, excluding replicated updates.
+    WatchCookies
+    CookieChanges(ReqId)
     /// Private worker protocol. The service passes a bounded HTTP cache
     /// between successful jobs in one session, independently of disk caching.
     RestoreHttp(str)
@@ -207,7 +227,7 @@ pub enum Cmd {
     ClearCookies
     ClearHttp
     /// Font and other local files the engine asks for by path. Answered with `Event.Done`.
-    ReadFile { id: ReqId, path: str, sample: Option<FileSample> = .None }
+    ReadFile { id: ReqId, path: str, font: Option<FontPart> = .None }
     /// A file for an `<input>`, or all that is in a folder. Answered with `Event.Uploads`.
     ReadUpload { id: ReqId, path: str }
     /// Installed fonts and the last published index, returned in one Fonts event.
@@ -240,6 +260,8 @@ pub struct UploadFile {
 }
 
 pub enum Event {
+    /// A redirect that violated the submitting document's form-action policy.
+    FormViolation { id: ReqId, doc: u32, page: u64, policy: str, origin: str, report: bool }
     Uploads { id: ReqId, files: Vec<UploadFile> }
     UploadReady(ReqId)
     /// Consumed by the active traffic tap; never by script bindings.
@@ -253,6 +275,8 @@ pub enum Event {
     Failed { id: ReqId, kind: ErrorKind, message: str, sent: Vec<Header> = [], cookies: bool = false, blocked_url: str = "" }
     Cookies { id: ReqId, text: str }
     CookieList { id: ReqId, cookies: Vec<Cookie> }
+    /// Ordered local operations published before the next cookie reply or response head.
+    CookieBatch(Vec<Cookie>)
     Fonts { id: ReqId, files: Vec<FontFile>, watch: Vec<FontFile> = [], hit: bool = false, index: Vec<u8> = [] }
     /// Response body bytes on the wire, before decompression and including
     /// HTTP/1 chunk framing. Inspector-only, sent just before Done.
@@ -264,9 +288,8 @@ pub enum Event {
     WsClosed { id: ReqId, code: u16, reason: str, clean: bool }
 }
 
-/// Read both ends of a file of the given size, returning the head followed by the tail.
-@derive(Copy)
-pub struct FileSample { pub size: u64, pub head: u64, pub tail: u64 }
+/// What to read of a font file: names, metrics and coverage of every face, or all tables of the faces at these offsets.
+pub enum FontPart { Index, Faces(Vec<u64>) }
 
 @derive(Eq)
 pub struct FontFile {
@@ -489,4 +512,18 @@ pub fn Handle.close(move h: Handle) {
 
 pub fn Boot.disabled(ms: f64, seed: [u8; 32]) -> Boot {
     Boot { waker: .None, epoch_ms: ms, epoch_ns: std.perf.now_ns(), seed }
+}
+
+pub fn is_xml_type(t: str) -> bool { t == "text/xml" || t == "application/xml" || t.ends_with("+xml") }
+
+pub fn is_text_type(t: str) -> bool {
+    if t.starts_with("text/") || t.ends_with("+json") { return true }
+    t == "application/json" || t == "application/javascript" || t == "application/x-javascript" || t == "application/ecmascript"
+        || t == "application/x-sh" || t == "application/manifest+json" || t == "application/yaml" || t == "application/toml"
+}
+
+/// Keep interrupted document handling consistent with the navigation loader.
+pub fn download_type(headers: Vec<Header>) -> bool {
+    let (t, _) = document_type(headers)
+    !t.is_empty() && !t.starts_with("image/") && !is_xml_type(t) && !is_text_type(t)
 }

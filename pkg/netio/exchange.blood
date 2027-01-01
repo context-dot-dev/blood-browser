@@ -82,7 +82,11 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
     }
     // Both cache hits and inspected network redirects pass through here.
     if io.jobs[ji].hops > 0 && io.jobs[ji].req.object_policy is .Some(policy) && !policy.allows(io.jobs[ji].url) {
-        io.job_fail(j, .Blocked, "Object redirect blocked by Content Security Policy")
+        io.job_fail(j, .Blocked, "Object redirect blocked by Content Security Policy", true)
+        return
+    }
+    if io.jobs[ji].hops > 0 && io.jobs[ji].req.csp_redirect is .Some(policy) && !policy.allows(io.jobs[ji].url) {
+        io.job_fail(j, .Blocked, "Redirect blocked by Content Security Policy", true)
         return
     }
     if host_in_list(bare_host(host), io.config.block_hosts) { io.job_fail(j, .Blocked, "$host is blocked"); return }
@@ -107,6 +111,10 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
     }
     if blocks_mixed_content(io.jobs[ji].req.mode, io.jobs[ji].req.dest, io.jobs[ji].page, io.jobs[ji].url, io.jobs[ji].req.chain) {
         io.job_fail(j, .Blocked, "Mixed Content: the page at '${io.jobs[ji].req.referrer}' was loaded over HTTPS, but requested an insecure resource '${io.jobs[ji].url.text}'. This request has been blocked; the content must be served over HTTPS.")
+        return
+    }
+    if !io.form_allowed(ji) {
+        io.job_fail(j, .Blocked, "Blocked form submission by the Content Security Policy directive 'form-action'")
         return
     }
     io.jobs[ji].status = 0
@@ -294,7 +302,7 @@ priv fn Io.sent_headers(io: Io, ji: u64, protocol: str) -> Vec<Header> {
     sent
 }
 
-pub fn Io.job_fail(mut io: Io, j: u32, kind: net.ErrorKind, message: str, worker_csp: bool = false) needs { std.sys.Net, std.sys.Poll } {
+pub fn Io.job_fail(mut io: Io, j: u32, kind: net.ErrorKind, message: str, csp_blocked: bool = false) needs { std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
     if io.jobs[ji].phase == .Free { return }
     if io.jobs[ji].cors && kind != .Aborted && !io.permissions.is_empty() {
@@ -308,18 +316,19 @@ pub fn Io.job_fail(mut io: Io, j: u32, kind: net.ErrorKind, message: str, worker
     let cookies = io.jobs[ji].cookies
     if kind == .ProxyAuth && !io.jobs[ji].req.inspect { io.refuse(id, .Proxy, "the proxy rejected the credentials") }
     else {
-        let blocked_url = if worker_csp { io.jobs[ji].url.text.clone() } else { "" }
+        let blocked_url = if csp_blocked { io.jobs[ji].url.text.clone() } else { "" }
         io.emit(.Failed { id, kind, message: net.own(message), sent: move sent, cookies, blocked_url: move blocked_url })
     }
     io.job_free(j)
 }
 
-/// The answer was cut short. A page shows what came of a document; anything else fails.
+/// A partial document can still render. An attachment keeps its navigation
+/// destination, but completing it here would save a truncated file.
 pub fn Io.job_cut(mut io: Io, j: u32, why: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
     if io.jobs[ji].phase == .Free { return }
     let page = io.jobs[ji].req.dest == .Document || io.jobs[ji].req.dest == .Frame
-    if page && io.jobs[ji].phase == .Body && io.jobs[ji].total > 0 {
+    if page && !io.jobs[ji].attachment && io.jobs[ji].phase == .Body && io.jobs[ji].total > 0 {
         io.jobs[ji].keep = []
         io.job_end(j)
         return
@@ -347,7 +356,7 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
     if io.sends_cookies(ji) {
         let rel = io.cookie_rel(ji)
         let nav = io.jobs[ji].req.dest == .Document
-        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.jar.set_line(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url)) } }
+        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.set_cookie(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url)) } }
     }
     io.jobs[ji].hollow = false
     if status != 304 && !io.check_opaque(j,status,headers) { return false }
@@ -369,13 +378,8 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
             let prev = request_referer(io.jobs[ji].req,page,io.jobs[ji].url)
             io.jobs[ji].req.referer_source = move prev
         }
-        let policy = header_all(headers,"referrer-policy")
-        for token in policy.split(",") {
-            let value = net.lower(token.trim())
-            if value is "no-referrer" | "no-referrer-when-downgrade" | "origin" | "same-origin" | "origin-when-cross-origin" | "strict-origin" | "strict-origin-when-cross-origin" | "unsafe-url" {
-                io.jobs[ji].req.referer_policy = move value
-            }
-        }
+        let policy = response_referrer_policy(headers)
+        if !policy.is_empty() { io.jobs[ji].req.referer_policy = move policy }
         io.jobs[ji].conn = NONE
         io.job_redirect(j, status, to, reason, headers, protocol)
         return false
@@ -400,6 +404,10 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
         if move Decoding.from_header(header_all(headers, "content-encoding"), io.config.max_body) is .Some(d) { io.jobs[ji].decoding.push(move d) }
     }
     io.jobs[ji].status = status
+    if io.jobs[ji].req.dest is .Document | .Frame {
+        let field = header_get(headers, "content-disposition") ?? ""
+        io.jobs[ji].attachment = net.download_type(headers) || std.text.eq_ignore_ascii_case(field[..field.find(";") ?? field.len()].trim(), "attachment")
+    }
     io.jobs[ji].phase = .Body
     if io.jobs[ji].issuer { return true }
     // The cache may take sent headers to key a variant.
@@ -447,8 +455,14 @@ pub fn Io.emit_head(io: Io, ji: u64, status: u16, reason: str, headers: Vec<net.
             parallel: j.parallel, reused: j.reused, resumed, cross: j.rel is .Cross, hops: j.hops
         })
     }
+    // The final hop may have a reduced source or a different policy. Pass
+    // the filtered result even for a cache hit, including an explicit "".
+    let referrer: Option<str> = .None
+    if io.jobs[ji].req.mode is .Navigate && io.jobs[ji].page is .Some(page) {
+        referrer = .Some(request_referer(io.jobs[ji].req, page, io.jobs[ji].url))
+    }
     io.emit(.Head { id: io.jobs[ji].id, head: net.Head {
-        timing: move timing, wire: move wire, status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), redirected: io.jobs[ji].hops > 0
+        navigation_referrer: move referrer, timing: move timing, wire: move wire, status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), redirected: io.jobs[ji].hops > 0
         headers: move list, protocol: net.own(protocol), opaque: io.job_opaque(ji), cors:io.jobs[ji].cors, cookies: io.jobs[ji].cookies
         corp_blocked: io.job_opaque(ji) && corp_blocks(headers, io.jobs[ji].url, io.jobs[ji].rel)
     } })

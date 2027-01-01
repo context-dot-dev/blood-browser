@@ -39,10 +39,16 @@ export function shard(items, spec, id = (x) => x.id) {
 
 export async function pool(items, n, work) {
   if (!Number.isInteger(n) || n < 1) throw Error('jobs must be a positive integer');
-  let next = 0;
+  let next = 0, failure;
+  // Stop scheduling on the first error, but drain active slots before callers clean up.
   await Promise.all(Array.from({ length: Math.max(1, Math.min(n, items.length)) }, async (_, slot) => {
-    while (next < items.length) { const i = next++; await work(items[i], i, slot); }
+    while (!failure && next < items.length) {
+      const i = next++;
+      try { await work(items[i], i, slot); }
+      catch (error) { failure ??= { error }; }
+    }
   }));
+  if (failure) throw failure.error;
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

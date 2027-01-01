@@ -21,6 +21,9 @@ export function decode(buf) {
   const raw = zlib.inflateSync(Buffer.concat(idat));
   const ch = CH[type], bpp = Math.max(1, (ch * depth) >> 3), stride = Math.ceil((w * ch * depth) / 8);
   if (raw.length < (stride + 1) * h) throw new Error('PNG data too short');
+  // Grayscale and truecolor tRNS store one exact color key in 16-bit fields.
+  const key = trns && (type === 0 || type === 2)
+    ? Array.from({ length: ch }, (_, k) => trns.readUInt16BE(k * 2)) : null;
   const out = Buffer.alloc(w * h * 4);
   let prev = Buffer.alloc(stride);
   for (let y = 0, q = 0; y < h; y++) {
@@ -36,13 +39,15 @@ export function decode(buf) {
     }
     let o = y * w * 4;
     if (depth === 8 && type === 6) { cur.copy(out, o); }
-    else if (depth === 8 && type === 2) for (let i = 0; i < stride; i += 3, o += 4) { out[o] = cur[i]; out[o + 1] = cur[i + 1]; out[o + 2] = cur[i + 2]; out[o + 3] = 255; }
+    else if (depth === 8 && type === 2 && !key) for (let i = 0; i < stride; i += 3, o += 4) { out[o] = cur[i]; out[o + 1] = cur[i + 1]; out[o + 2] = cur[i + 2]; out[o + 3] = 255; }
     else for (let x = 0; x < w; x++, o += 4) {
-      const s = (k) => depth === 16 ? cur[(x * ch + k) * 2] : depth === 8 ? cur[x * ch + k]
+      const sample = (k) => depth === 16 ? cur.readUInt16BE((x * ch + k) * 2) : depth === 8 ? cur[x * ch + k]
         : (cur[(x * depth) >> 3] >> (8 - depth - ((x * depth) & 7))) & ((1 << depth) - 1);
+      const s = (k) => depth === 16 ? sample(k) >> 8 : sample(k);
       if (type === 3) { const i = s(0); out[o] = plte[i * 3]; out[o + 1] = plte[i * 3 + 1]; out[o + 2] = plte[i * 3 + 2]; out[o + 3] = trns && i < trns.length ? trns[i] : 255; }
       else if (type === 0 || type === 4) { const g = depth < 8 ? Math.round(s(0) * 255 / ((1 << depth) - 1)) : s(0); out[o] = out[o + 1] = out[o + 2] = g; out[o + 3] = type === 4 ? s(1) : 255; }
       else { out[o] = s(0); out[o + 1] = s(1); out[o + 2] = s(2); out[o + 3] = type === 6 ? s(3) : 255; }
+      if (key && key.every((value, k) => sample(k) === value)) out[o + 3] = 0;
     }
     prev = cur;
   }

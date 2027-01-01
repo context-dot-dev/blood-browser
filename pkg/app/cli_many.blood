@@ -10,6 +10,9 @@ priv fn as_output(end: End) -> Output {
     }
 }
 
+/// For `--console`: a page's own process gives up at the deadline too, and then needs a moment to say what happened.
+priv const CONSOLE_GRACE: u64 = 2_000_000_000
+
 priv enum BatchStep { Print(Finished), GiveUp, Wait }
 
 /// What to do after page `done`. Results that are in come before giving up: once every slot is empty,
@@ -21,8 +24,12 @@ priv fn batch_step(mut p: Pool, done: u64) -> BatchStep {
     if p.stats.spawn_failed >= 3 && count(p, .Empty) == p.config.size { .GiveUp } else { .Wait }
 }
 
+priv fn signal_exit(sig: std.sys.Signal) -> u8 {
+    (128 + sig.number()).to_u8()
+}
+
 /// A sliding window bounds both process count and out-of-order results behind a slow URL.
-priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+priv fn many(mut b: Batch, setup_us: u64) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError, std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let width = std.num.min(b.width, b.urls.len())
@@ -33,30 +40,60 @@ priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys,
     let code: u8 = 0
     let events: Vec<std.sys.PollEvent> = []
     while done < b.urls.len() {
+        match move wait_page(b, mut p, mut poller, mut next, done, mut events)? {
+            .Ok(f) => {
+                done += 1
+                code = std.num.max(code, finish_page(mut b, done, as_output(f.end), setup_us)?)
+            }
+            .Err(status) => return status
+        }
+    }
+    code
+}
+
+/// Only mask termination signals while we can poll for them. A blocked stdout
+/// write must still be interruptible; workers also watch for abrupt parent death.
+priv fn wait_page(b: Batch, mut p: Pool, mut poller: std.sys.Poller, mut next: u64, done: u64,
+    mut events: Vec<std.sys.PollEvent>) -> Result<Finished, u8>
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    defer {
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+            std.sys.Poll.deregister_fd(mut poller, fd) ?? ()
+        }
+    }
+    loop {
+        if std.sys.Signals.try_recv(signals)? is .Some(sig) { return .Err(signal_exit(sig)) }
         p.tick(mut poller)
         p.fill(mut poller)
-        while next < b.urls.len() && next < done + width {
+        while next < b.urls.len() && next < done + p.config.size {
             let .Some(slot) = p.idle() else { break }
             let job = b.job.clone()
             job.url = b.urls[next].clone()
             next += 1
+            if job.console { p.workers[slot].grace = CONSOLE_GRACE }
             p.give(mut poller, slot, next, job.encode(), std.perf.now_ns() + job.timeout_ms * 1_000_000)
         }
         match move batch_step(mut p, done) {
-            .Print(f) => {
-                done += 1
-                code = std.num.max(code, emit(b, done, as_output(f.end))?)
-                continue
-            }
+            .Print(f) => return .Ok(move f)
             .GiveUp => {
                 std.sys.Stdio.eprintln("blood-browser: couldn't start page workers")
-                return 6
+                return .Err(6)
             }
             .Wait => {}
         }
         events.clear()
         let _ = std.sys.Poll.wait(mut poller, mut events, p.pause())?
-        for e in events { p.on_event(mut poller, e) }
+        for e in events {
+            if e.token.raw == 1 {
+                if std.sys.Signals.try_recv(signals)? is .Some(sig) { return .Err(signal_exit(sig)) }
+            } else if e.token.raw & WORKER_TOKEN != 0 {
+                p.on_event(mut poller, e)
+            }
+        }
     }
-    code
 }

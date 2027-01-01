@@ -57,19 +57,31 @@ priv fn wd_modifier(ch: u32) -> u64 {
     match ch { 0xe008 | 0xe050 => MOD_SHIFT, 0xe009 | 0xe051 => MOD_CTRL, 0xe00a | 0xe052 => MOD_ALT, 0xe03d | 0xe053 => MOD_META, _ => 0 }
 }
 
-priv fn send_keys(mut rt: js.Runtime, text: str) {
+// Keep physical keys separate while reporting their combined modifier state.
+priv fn held_modifier(ch: u32) -> u64 {
+    let mask = wd_modifier(ch)
+    if ch >= 0xe050 { mask << 4 } else { mask }
+}
+
+priv fn send_keys(mut rt: js.Runtime, text: str) needs { jsjit.RunGenerated } {
     let mods: u64 = 0
     for ch in text.chars() {
-        let mask = wd_modifier(ch)
-        if ch == 0xe000 { mods = 0; continue }
+        let mask = held_modifier(ch)
+        if ch == 0xe000 { release_modifiers(mut rt, mods); mods = 0; continue }
         mods ^= mask
-        let key = wd_key(ch, mods)
+        let key = wd_key(ch, mods | (mods >> 4))
         if mask == 0 || mask & mods != 0 { web.user_key_down(mut rt, key) }
         if mask == 0 || mask & mods == 0 { web.user_key_up(mut rt, key) }
     }
-    for ch in [0xe008u32, 0xe009, 0xe00a, 0xe03d] {
-        let mask = wd_modifier(ch)
-        if mask & mods != 0 { mods ^= mask; web.user_key_up(mut rt, wd_key(ch, mods)) }
+    release_modifiers(mut rt, mods)
+}
+
+/// Let go of the modifier keys in `held`.
+priv fn release_modifiers(mut rt: js.Runtime, held: u64) needs { jsjit.RunGenerated } {
+    let mods = held
+    for ch in [0xe008u32, 0xe009, 0xe00a, 0xe03d, 0xe050, 0xe051, 0xe052, 0xe053] {
+        let mask = held_modifier(ch)
+        if mask & mods != 0 { mods ^= mask; web.user_key_up(mut rt, wd_key(ch, mods | (mods >> 4))) }
     }
 }
 
@@ -156,7 +168,7 @@ priv fn click_center(mut p: web.Page, a: NodeAt) -> base.Point fails { DriverErr
     fail inactive()
 }
 
-priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: std.json.Value) -> str fails { DriverError } {
+priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: std.json.Value) -> str needs { jsjit.RunGenerated } fails { DriverError } {
     let n = a.node
     p.host.enter(a.doc)
     let tag = tag_of(p.host.doc, n)
@@ -215,6 +227,15 @@ priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: st
     }
     let _ = element_center(mut p, a)?
     if disabled { fail inactive() }
+    // Without the focus the keys would go to whatever has it now. Only the page itself takes them without.
+    let page = tag is "body" | "html"
+    let target = n
+    if action == "value" && !page && !(tag == "input" && kind == "color") {
+        p.host.enter(a.doc)
+        target = web.user_keys_to(mut p.host, n)
+        p.host.enter(p.top)
+        if target.is_none() { fail inactive() }
+    }
     let text = if action == "value" { wd_string(v, "text")? } else { "" }
     follow_focus(mut p, a.doc)
     let h = p.open_heap(a.doc) ?? fail no_window()
@@ -222,7 +243,7 @@ priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: st
         p.close_heap(h)
         return "null"
     }
-    web.user_focus(mut p.runtimes[h.ix], n)
+    if action == "value" { web.user_focus_end(mut p.runtimes[h.ix], target) } else { web.user_focus(mut p.runtimes[h.ix], target) }
     if action == "clear" {
         if tag == "textarea" { web.HTMLTextAreaElement_set_value(mut p.runtimes[h.ix], n, "") }
         else if editable { web.set_text_content(mut p.runtimes[h.ix], n, "") }
@@ -230,7 +251,15 @@ priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: st
         let target = web.node_target(p.runtimes[h.ix].host.doc, n)
         if !editable { let _ = web.fire_event(mut p.runtimes[h.ix], target, "change", true, false, false) }
         web.HTMLOrSVGOrMathMLElement_blur(mut p.runtimes[h.ix], n)
-    } else { c.touched = true; send_keys(mut p.runtimes[h.ix], text) }
+    } else if tag == "input" && kind == "color" {
+        // No key types a color. The standard has its value set as it is.
+        c.touched = true
+        let _ = try web.HTMLInputElement_set_value(mut p.runtimes[h.ix], n, text)
+    } else {
+        c.touched = true
+        if page { web.user_focus_page(mut p.runtimes[h.ix], n) }
+        send_keys(mut p.runtimes[h.ix], text)
+    }
     p.close_heap(h)
     "null"
 }
@@ -249,13 +278,13 @@ priv fn control_scroll(mut p: web.Page, a: NodeAt) {
     p.host.enter(p.top)
 }
 
-priv fn option_click(mut p: web.Page, a: NodeAt) fails { DriverError } {
+priv fn option_click(mut p: web.Page, a: NodeAt) needs { jsjit.RunGenerated } fails { DriverError } {
     p.host.enter(a.doc)
     let select = p.host.doc.at(a.node).parent
     if select.is_some() && tag_of(p.host.doc,select) == "optgroup" { select = p.host.doc.at(select).parent }
     if select.is_none() || tag_of(p.host.doc,select) != "select" { fail inactive() }
     let multi = attr_of(p.host.doc,select,"multiple").is_some()
-    let disabled = attr_of(p.host.doc,a.node,"disabled").is_some() || attr_of(p.host.doc,select,"disabled").is_some()
+    let disabled = web.option_disabled(p.host.doc,a.node) || web.control_disabled(p.host.doc,select)
     p.host.enter(p.top)
     let owner = NodeAt { doc: a.doc, node: select }
     control_scroll(mut p,owner)

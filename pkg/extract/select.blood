@@ -30,8 +30,23 @@ priv fn enabled(v: std.json.Value, key: str) -> bool {
 priv struct Selection {
     budget: u64 = 100_000
     text: TextLookup = TextLookup {}
+    base: Option<Base> = .None
     pattern: str = ""
     matcher: Option<regex.Matcher> = .None
+    selectors: Map<str, Option<css.SelectorList>> = Map.new()
+}
+
+// A nested field repeats for each parent. Share the parse, never the matches:
+// :scope, the match limit and the remaining field budget belong to this call.
+priv fn query_field(d: dom.Document, root: base.NodeId, sel: str, limit: u64, mut state: Selection) -> Option<Vec<base.NodeId>> {
+    if state.selectors.get_view(sel) is .Some(parsed) {
+        let .Some(q) = parsed else { return .None }
+        return .Some(css.query_up_to(d, root, q, limit))
+    }
+    let parsed = (try css.parse_selector(sel)).ok()
+    let hits = if parsed is .Some(q) { .Some(css.query_up_to(d, root, q, limit)) } else { .None }
+    if state.selectors.len() < 16 && sel.len() <= 256 { state.selectors.insert(sel.clone(), move parsed) }
+    hits
 }
 
 priv fn fields(d: dom.Document, styles: Option<view css.Styles>, root: base.NodeId, obj: std.json.Value, mut out: std.bytes.Bytes, depth: u64, mut state: Selection) {
@@ -48,8 +63,15 @@ priv fn fields(d: dom.Document, styles: Option<view css.Styles>, root: base.Node
         let hits: Vec<base.NodeId> = []
         if state.budget > 0 {
             state.budget -= 1
-            if sel == ":scope" || (sel.is_empty() && v.is_object()) { hits.push(root) }
-            else if (try css.parse_selector(sel)).ok() is .Some(q) { hits = css.query(d, root, q, !all) }
+            let limit = if !all { 1u64 } else if v.get_view("limit") is .Some(n) {
+                let .Some(count) = n.as_u64() else { out.push_str("null"); continue }
+                count
+            } else { std.u64.MAX }
+            if sel == ":scope" || (sel.is_empty() && v.is_object()) { if limit > 0 { hits.push(root) } }
+            else if depth > 0 {
+                let .Some(found) = query_field(d, root, sel, limit, mut state) else { out.push_str("null"); continue }
+                hits = move found
+            } else if (try css.parse_selector(sel)).ok() is .Some(q) { hits = css.query_up_to(d, root, q, limit) }
             else { out.push_str("null"); continue }
         }
         if all { out.push_byte('[') } else if hits.len() == 0 { out.push_str("null") }
@@ -110,9 +132,12 @@ priv fn field_value(d: dom.Document, styles: Option<view css.Styles>, n: base.No
         let attr = d.attr(n, a) ?? return "null"
         s = base.own(attr)
         if enabled(v, "absolute") {
+            // Nested fields share the document base, even when it is unusable.
+            if state.base.is_none() { state.base = .Some(base_of(d, "")) }
+            let .Some(b) = state.base else { return "null" }
             // A missing attribute returned null above. An empty reference still names the document.
             let out = std.bytes.Bytes.new()
-            if resolve(mut out, base_of(d, ""), s) is .Inert { s = "" }
+            if resolve(mut out, b, s) is .Inert { s = "" }
             else { s = out.into_str_lossy() }
         }
     } else if kind == "html" || kind == "outer_html" {
@@ -124,7 +149,8 @@ priv fn field_value(d: dom.Document, styles: Option<view css.Styles>, n: base.No
         if node.kind is .Element && node.name == base.atom.TITLE {
             s = collapse(d.text_content(n))
         } else {
-            s = text_with_lookup(d, styles, Options {}, n, mut state.text)
+            let (value, _) = text_with_lookup(d, styles, Options {}, n, mut state.text)
+            s = move value
         }
     } else { return "null" }
     let pattern = option(v, "regex")

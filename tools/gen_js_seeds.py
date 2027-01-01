@@ -35,6 +35,17 @@ for name in text.split(b'\n')[:-1]:
     names.append((h, first, at, n))
     at += n + 1
 
+# Mirror slot_tag and linear probing in lexer_names.blood for the smallest Names table.
+slots = [0] * 256
+if len(names) > len(slots) // 2:
+    raise ValueError('Too many seeds for the initial Names table; increase its capacity')
+for index, (h, _, _, n) in enumerate(names, start=1):
+    tag = (h >> 36) << 4 | min(n, 9)
+    slot = h % len(slots)
+    while slots[slot]:
+        slot = (slot + 1) % len(slots)
+    slots[slot] = (tag << 32) | index
+
 
 def table(name, kind, values, per):
     rows = [', '.join(values[i:i + per]) for i in range(0, len(values), per)]
@@ -46,4 +57,5 @@ out.append(table('SEED_HASH', 'u64', [f'0x{n[0]:016X}' for n in names], 6)[:-1])
 out.append(table('SEED_WORD', 'u64', [f'0x{n[1]:016X}' for n in names], 6)[:-1])
 out.append(table('SEED_FROM', 'u32', [str(n[2]) for n in names], 24)[:-1])
 out.append(table('SEED_LEN', 'u32', [str(n[3]) for n in names], 32))
+out.append(table('SEED_SLOTS_256', 'u64', [f'0x{s:016X}' if s else '0' for s in slots], 8))
 open(os.path.join(js, 'lexer_seeds.blood'), 'w').write('\n'.join(out))

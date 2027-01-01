@@ -10,9 +10,10 @@ pub enum TapNote {
     ProxyPrompt { id: ReqId, challenge: str }
     Pause(ReqId)
     Buffered(ReqId)
-    /// A request the page made. `held` ones wait in `Tap.held` until someone sends or answers them.
+    /// `held` records the decision at start. A synchronous wait can empty `Tap.held` before delivery.
     Start { id: ReqId, req: Request, held: bool, at: f64 }
-    Head { id: ReqId, head: Head, at: f64 }
+    /// Keep the document slot of a file after its frame releases the load.
+    Head { id: ReqId, head: Head, at: f64, file_doc: Option<u32> = .None }
     Data { id: ReqId, bytes: Vec<u8>, at: f64 }
     Done { id: ReqId, bytes: Vec<u8>, at: f64 }
     Failed { id: ReqId, kind: ErrorKind, message: str, sent: Vec<Header> = [], cookies: bool = false, at: f64 }
@@ -30,11 +31,44 @@ pub struct Tap {
     pub mode: TapMode = .Off
     pub notes: Vec<TapNote> = []
     pub held: Vec<(ReqId, Request)> = []
+    pub strict_interception: bool = false
     /// Set while the event loop itself waits. Any other wait is a script or a layout that can't go on
     /// without an answer, so nothing may be held then.
     pub patient: bool = false
     /// Keep the bytes of answers in the notes, not only that they came.
     pub bodies: bool = false
+
+}
+
+/// Note that a request starts.
+pub fn Tap.start(mut t: Tap, id: ReqId, req: Request, held: bool, at: f64) {
+    // Every hop of a redirect starts again under the same id.
+    if req.dest is .Frame { let _ = t.gate.frames.insert(id.raw) }
+    t.notes.push(.Start { id, req: req.clone(), held, at })
+}
+
+/// The bytes of request `id` need no keeping from now on. True when they were kept for its frame.
+priv fn Tap.drop_frame(mut t: Tap, id: u64) -> bool {
+    t.gate.frames.remove(id)
+}
+
+/// The answer to a frame's request `id` is a file, for whoever reads the note of it.
+pub fn Tap.mark_file(mut t: Tap, id: u64, doc: u32) {
+    for i in 0..t.notes.len() {
+        let marked: Option<TapNote> = if t.notes[i] is .Head { id: whose, head, at, .. } && whose.raw == id {
+            .Some(.Head { id: whose, head: head.clone(), at, file_doc: .Some(doc) })
+        } else { .None }
+        if move marked is .Some(n) { t.notes[i] = move n; return }
+    }
+}
+
+/// A page to show, whose bytes only matter to clients that ask for them.
+priv fn plain_page(head: Head) -> bool {
+    for f in head.headers {
+        if f.name == "content-disposition" { return false }
+    }
+    let (kind, _) = document_type(head.headers)
+    kind == "text/html"
 }
 
 /// The id of messages that come through the event channel without being network traffic: what a
@@ -47,16 +81,22 @@ priv fn tapped_start(mut h: Handle, id: ReqId, move req: Request) {
     let at = clock(h)
     req.inspect = h.tap.bodies
     let held = h.tap.mode is .Hold && !req.url.starts_with("data:")
-    h.tap.notes.push(.Start { id, req: req.clone(), held, at })
+    h.tap.start(id, req, held, at)
     if held { h.tap.held.push((id, move req)) } else { shaped_send(mut h, id, move req) }
 }
 
-/// How long a wait inside a script or a layout may last before held requests are let go for it.
+/// How long a wait inside a script or a layout may last before resolving held requests.
 priv const TAP_PATIENCE: u64 = 500_000_000
 
 priv fn tapped_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
     if h.tap.patient || h.tap.held.is_empty() || timeout_ns <= TAP_PATIENCE { return plain_next(h, timeout_ns) }
     if plain_next(h, TAP_PATIENCE) is .Some(ev) { return .Some(ev.clone()) }
+    if h.tap.strict_interception {
+        for r in std.mem.take(mut h.tap.held) {
+            h.tap.gate.ready.push(.Failed { id: r.0, kind: .Timeout, message: "request interception timed out" })
+        }
+        return .None
+    }
     let_go(mut h)
     plain_next(h, timeout_ns - TAP_PATIENCE)
 }
@@ -88,6 +128,7 @@ pub fn Handle.release(mut h: Handle, id: ReqId, change: Option<Request>) -> bool
 
 /// Forget a held request: the caller answers it.
 pub fn Handle.withhold(mut h: Handle, id: ReqId) -> bool {
+    let _ = h.tap.drop_frame(id.raw)
     let n = h.tap.held.len()
     h.tap.held.retain { r => r.0 != id }
     h.tap.held.len() < n
@@ -97,10 +138,19 @@ priv fn tapped_event(mut h: Handle, ev: Event) {
     let at = clock(h)
     match ev {
         .Done { id, .. } | .Failed { id, .. } if id.raw >= LOCAL_ID => {}
-        .Head { id, head } => h.tap.notes.push(.Head { id, head: head.clone(), at })
-        .Data { id, bytes } => h.tap.notes.push(.Data { id, bytes: if h.tap.bodies { bytes.clone() } else { [] }, at })
-        .Done { id, bytes } => h.tap.notes.push(.Done { id, bytes: if h.tap.bodies { bytes.clone() } else { [] }, at })
-        .Failed { id, kind, message, sent, cookies } => h.tap.notes.push(.Failed { id, kind, message: message.clone(), sent: sent.clone(), cookies, at })
+        .Head { id, head } => {
+            if plain_page(head) { let _ = h.tap.drop_frame(id.raw) }
+            h.tap.notes.push(.Head { id, head: head.clone(), at })
+        }
+        .Data { id, bytes } => h.tap.notes.push(.Data { id, bytes: if h.tap.bodies || h.tap.gate.frames.contains(id.raw) { bytes.clone() } else { [] }, at })
+        .Done { id, bytes } => {
+            let kept = h.tap.drop_frame(id.raw) || h.tap.bodies
+            h.tap.notes.push(.Done { id, bytes: if kept { bytes.clone() } else { [] }, at })
+        }
+        .Failed { id, kind, message, sent, cookies } => {
+            let _ = h.tap.drop_frame(id.raw)
+            h.tap.notes.push(.Failed { id, kind, message: message.clone(), sent: sent.clone(), cookies, at })
+        }
         .EncodedSize { id, bytes } => h.tap.notes.push(.EncodedSize { id, bytes })
         .WsHandshake { id, status, reason, raw } => h.tap.notes.push(.WsHandshake { id, status, reason: reason.clone(), raw: raw.clone() })
         .WsMessage { id, text, bytes } if id != WIRE => h.tap.notes.push(.WsFrame { id, sent: false, text, bytes: bytes.clone() })

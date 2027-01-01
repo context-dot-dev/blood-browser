@@ -2,10 +2,132 @@
 namespace web
 
 test "a script with the policy's nonce as a property runs, one without doesn't" {
+    provide { jsjit.RunGenerated.Off } {
     let p = input_page("<div id=d></div>")?
     defer p.close()
     let _ = p.set_content("<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-Ab1' 'unsafe-eval'\"></head><body></body>", "https://events.test/")
     let _ = try p.wait(.Load, 1000)
     let _ = p.evaluate("var log=[]; 1")?
     assert goes(mut p, "var put=x=>log.push(String(x)),add=n=>{const s=document.createElement('script');if(n)s.nonce=n;s.text='put(\"'+n+'\")';document.head.append(s);return s};add('Ab1');add('');add('ab1');put(add('Ab1').nonce)", "Ab1|Ab1|Ab1")?
+    }
+}
+
+test "sandbox without allow-scripts still runs client rAF and timers while keeping page scripts blocked" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    p.host.view.sandbox_scripts = true
+    let _ = p.set_content("<!doctype html><script>window.__pageRan=true</script><form method=post action=/x><button>Go</button></form>", "https://sandbox.test/")
+    let _ = try p.wait(.Load, 1000)
+    // Open heap as CDP does, then schedule nested rAF and setTimeout under tools.asked.
+    let .Some(h) = p.open_heap(p.top) else { assert false; return }
+    p.runtimes[h.ix].host.tools.asked = true
+    let _ = p.runtimes[h.ix].eval_script("window.__steps=[]; requestAnimationFrame(() => { window.__steps.push('raf1'); requestAnimationFrame(() => { window.__steps.push('raf2'); setTimeout(() => { window.__steps.push('timer'); }, 0); }); });", "client")?
+    p.runtimes[h.ix].host.tools.asked = false
+    // A timer not scheduled by the client (ours=false) in realm 0 must remain blocked.
+    let _ = p.runtimes[h.ix].eval_script("setTimeout(() => { window.__steps.push('blocked'); }, 0); requestAnimationFrame(() => __steps.push('blockedFrame')); requestIdleCallback(() => __steps.push('blockedIdle'), {timeout: 1});", "page")?
+    p.close_heap(h)
+    let until = deadline_in(1000)
+    for _i in 0..40 {
+        let _ = p.pump(until)
+        if p.evaluate("window.__steps.length")? == "3" { break }
+    }
+    assert p.evaluate("Boolean(window.__pageRan) + '|' + window.__steps.join(',')")? == "\"false|raf1,raf2,timer\""
+    }
+}
+
+test "client timers do not grant page callbacks permission to evaluate strings" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-Ab1'\"><script nonce=Ab1>var result='pending'; function report(){try{eval('1');result='ran'}catch(e){result=e.name}}</script>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    p.host.tools.on = true
+    let .Some(h) = p.open_heap(p.top) else { assert false; return }
+    p.runtimes[h.ix].host.tools.asked = true
+    let _ = p.runtimes[h.ix].eval_script("setTimeout(report, 0)", "client")?
+    p.runtimes[h.ix].host.tools.asked = false
+    p.close_heap(h)
+    p.wait(.Function("result !== 'pending'"), 1000)?
+    assert p.evaluate("result")? == "\"EvalError\""
+    }
+}
+
+test "sandbox client awaits keep scheduling local to each promise reaction" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<p>fixture")?
+    defer p.close()
+    p.host.tools.on = true
+    p.host.view.sandbox_scripts = true
+    let .Some(h) = p.open_heap(p.top) else { assert false; return }
+    let _ = p.runtimes[h.ix].eval_script("""
+        var done='pending', wake, unrelated=false, ran=false;
+        new Promise(r=>wake=r).then(()=>{ran=true;setTimeout(()=>unrelated=true,0)});
+        """, "page")?
+    p.runtimes[h.ix].host.tools.asked = true
+    let _ = p.runtimes[h.ix].eval_script("""
+        (async()=>{
+            await new Promise(requestAnimationFrame);
+            wake();
+            await new Promise(r=>setTimeout(r,0));
+            done='ok';
+        })()
+        """, "client")?
+    p.runtimes[h.ix].host.tools.asked = false
+    p.close_heap(h)
+    p.wait(.Function("done==='ok'"), 1000)?
+    p.wait(.Delay(30), 1000)?
+    assert p.evaluate("[done,ran,unrelated].join()")? == "\"ok,true,false\""
+    }
+}
+
+test "sandbox delivers client fetch responses without admitting unrelated page fetches" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<p>fixture")?
+    defer p.close()
+    p.host.tools.on = true
+    p.host.view.sandbox_scripts = true
+    let .Some(h) = p.open_heap(p.top) else { assert false; return }
+    let _ = p.runtimes[h.ix].eval_script("var log=[];fetch('/page').then(()=>log.push('page'));1", "page")?
+    let page = net.ReqId { raw: p.runtimes[h.ix].host.io.next_id }
+    p.runtimes[h.ix].host.tools.asked = true
+    let _ = p.runtimes[h.ix].eval_script("fetch('/client').then(r=>r.text()).then(t=>log.push(t));1", "client")?
+    p.runtimes[h.ix].host.tools.asked = false
+    let client = net.ReqId { raw: p.runtimes[h.ix].host.io.next_id }
+    p.close_heap(h)
+    assert page.raw != client.raw
+    for id in [page, client] {
+        p.host.on_event(.Head { id, head: net.Head { status: 200, status_text: "OK", url: "https://events.test/data", redirected: false, headers: [], protocol: "h2" } })
+        p.host.on_event(.Data { id, bytes: [111] })
+        p.host.on_event(.Done { id, bytes: [107] })
+    }
+    p.wait(.Function("log.includes('ok')"), 1000)?
+    assert p.evaluate("log.join()")? == "\"ok\""
+    }
+}
+
+test "sandbox client upload credit can start a timer in pull" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<p>fixture")?
+    defer p.close()
+    p.host.tools.on = true
+    p.host.view.sandbox_scripts = true
+    let .Some(h) = p.open_heap(p.top) else { assert false; return }
+    p.runtimes[h.ix].host.tools.asked = true
+    let _ = p.runtimes[h.ix].eval_script("""
+        var sent=false;
+        const body=new ReadableStream({async pull(c){
+            await new Promise(resolve=>setTimeout(resolve,0));
+            c.enqueue(new Uint8Array([42])); c.close(); sent=true;
+        }},{highWaterMark:0});
+        fetch('/upload',{method:'POST',duplex:'half',body}); 1
+        ""","client")?
+    p.runtimes[h.ix].host.tools.asked = false
+    let id = net.ReqId { raw: p.runtimes[h.ix].host.io.next_id }
+    p.close_heap(h)
+    assert p.evaluate("sent")? == "false"
+    p.host.on_event(.UploadReady(id))
+    p.wait(.Function("sent"), 1000)?
+    assert !p.host.scheduler.client_callback && !p.host.tools.asked
+    }
 }

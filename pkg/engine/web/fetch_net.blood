@@ -3,7 +3,7 @@ namespace web
 priv const API_FETCH: u32 = 0x46455443
 priv const API_BEACON: u32 = 0x42454143
 
-priv fn pump_network(mut p: Page) -> bool {
+priv fn pump_network(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     let ev = p.host.bound.remove(0) catch { NotFound {} => return false }
     if ev.doc >= p.host.documents() { return true }
     let back = p.host.at
@@ -13,13 +13,22 @@ priv fn pump_network(mut p: Page) -> bool {
     true
 }
 
+priv fn report_blocked_redirect(mut h: Host, api: u32, event: net.Event) {
+    if event is .Failed { kind: .Blocked, blocked_url, .. } {
+        let name = if api == API_WORKER { "worker-src" } else { "connect-src" }
+        csp_redirect_note(mut h, name, base.NO_NODE, blocked_url)
+    }
+}
+
 /// The token is a root in the initiating JS heap, never a global slot
 /// index. Host.on_event already checked the request id and document.
-priv fn network_event(mut rt: js.Runtime, move e: BoundEvent) {
+priv fn network_event(mut rt: js.Runtime, move e: BoundEvent) needs { jsjit.RunGenerated } {
+    let client_fetch = e.client_fetch
     let previous = rt.host.cause
     defer { rt.host.cause = previous }
     rt.host.cause = rt.host.live_cause(e.cause)
     let BoundEvent { api,token,event,.. } = move e
+    report_blocked_redirect(mut rt.host, api, event)
     if rt.host.observe && rt.host.cause.epoch == rt.host.observation && event is .Head | .Data | .Done {
         rt.host.cause.response = event_id(event)
     }
@@ -56,6 +65,11 @@ priv fn network_event(mut rt: js.Runtime, move e: BoundEvent) {
     let root = js.Root { ix:token }
     let obj = rt.rooted(root)
     let h = value_handle(rt,obj)
+    // Upload credit can synchronously pull the client's stream. Carry only
+    // scheduling provenance, not the evaluation privileges of tools.asked.
+    let client = client_fetch && event is .UploadReady(_)
+    let previous_client = std.mem.replace(mut rt.host.scheduler.client_callback, client)
+    defer { rt.host.scheduler.client_callback = previous_client }
     fetch_event(mut rt,h,move event) catch { js.Throw { v } => fetch_failure(mut rt,h,v) }
     if last {
         let q = rt.host.slots.request.at[h.ix].quota
@@ -66,12 +80,12 @@ priv fn network_event(mut rt: js.Runtime, move e: BoundEvent) {
     }
 }
 
-priv fn fetch_signal(mut rt: js.Runtime, parent: Handle) -> js.Value {
+priv fn fetch_signal(mut rt: js.Runtime, parent: Handle) -> js.Value needs { jsjit.RunGenerated } {
     let h = if parent.is_some() { AbortSignal_any(mut rt,[parent]) } else { add_abort_signal(mut rt,AbortSignal {}) }
     wrap_abort_signal(mut rt,h)
 }
 
-priv fn fetch_unlisten(mut rt: js.Runtime, h: Handle) {
+priv fn fetch_unlisten(mut rt: js.Runtime, h: Handle) needs { jsjit.RunGenerated } {
     let listener = rt.host.slots.request.at[h.ix].listener
     if listener.is_undefined() { return }
     let signal = unwrap(rt,Request_signal(rt,h))
@@ -79,7 +93,7 @@ priv fn fetch_unlisten(mut rt: js.Runtime, h: Handle) {
     rt.host.slots.request.at[h.ix].listener = js.UNDEFINED
 }
 
-priv fn fetch_failure(mut rt: js.Runtime, h: Handle, err: js.Value) {
+priv fn fetch_failure(mut rt: js.Runtime, h: Handle, err: js.Value) needs { jsjit.RunGenerated } {
     if rt.host.slots.request.at[h.ix].uploading {
         let body = value_handle(rt,rt.host.slots.request.at[h.ix].body)
         rt.host.slots.request.at[h.ix].uploading = false
@@ -94,7 +108,7 @@ priv fn fetch_failure(mut rt: js.Runtime, h: Handle, err: js.Value) {
     rt.reject(p,err)
 }
 
-priv fn fetch_callback(mut rt: js.Runtime, h: Handle, id: u32, arg: js.Value) {
+priv fn fetch_callback(mut rt: js.Runtime, h: Handle, id: u32, arg: js.Value) needs { jsjit.RunGenerated } {
     if id == 10 {
         let sig = value_handle(rt,Request_signal(rt,h))
         if !AbortSignal_aborted(rt,sig) { return }
@@ -136,7 +150,7 @@ priv fn wire_request(rt: js.Runtime, r: Request, move body: Vec<u8>) -> net.Requ
         mode, credentials, redirect, cache, byte_fields:move byte_fields, headers:move headers, body:move body, referrer:requesting_page(rt.host.doc) }
 }
 
-priv fn fetch_start(mut rt: js.Runtime, h: Handle, move bytes: Vec<u8>) fails { js.Throw } {
+priv fn fetch_start(mut rt: js.Runtime, h: Handle, move bytes: Vec<u8>) needs { jsjit.RunGenerated } fails { js.Throw } {
     let sig = value_handle(rt,Request_signal(rt,h))
     AbortSignal_throw_if_aborted(rt,sig)?
     if Request_keepalive(rt,h) {
@@ -152,12 +166,17 @@ priv fn fetch_start(mut rt: js.Runtime, h: Handle, move bytes: Vec<u8>) fails { 
     // Opaque: the script itself asked not to be told what another origin says.
     let deaf = Request_keepalive(rt,h) || rt.host.slots.request.at[h.ix].mode is .NoCors && fetch_origin(req.url) != frame_origin(rt.host,rt.host.at)
     let id = submit_request(mut rt,move req,API_FETCH,root.ix,snapshot)
+    if rt.host.tools.asked || rt.host.scheduler.client_callback || rt.realm != 0 {
+        if rt.host.loads.index_of_opt(id.raw) is .Some(i) {
+            rt.host.loads.with_value_mut(i, { mut pending => pending.client_fetch = true })
+        }
+    }
     if deaf { mute_request(mut rt.host, id, before) }
     rt.host.slots.request.at[h.ix].id = id.raw
     if Request_keepalive(rt,h) { let _ = rt.host.network.persistent.insert(id.raw) }
 }
 
-pub fn WindowOrWorkerGlobalScope_fetch(mut rt: js.Runtime, input: RequestInfo, init: RequestInit) -> js.Value fails { js.Throw } {
+pub fn WindowOrWorkerGlobalScope_fetch(mut rt: js.Runtime, input: RequestInfo, init: RequestInit) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let h = Request_new(mut rt,input,init)?
     let req = wrap_request(mut rt,h)
     let signal = unwrap(rt,Request_signal(rt,h))
@@ -201,7 +220,7 @@ priv fn response_headers(list: Vec<net.Header>) -> Vec<net.Header> {
     out
 }
 
-priv fn fetch_head(mut rt: js.Runtime, h: Handle, head: net.Head) {
+priv fn fetch_head(mut rt: js.Runtime, h: Handle, head: net.Head) needs { jsjit.RunGenerated } {
     let manual = Request_redirect(rt,h) is .Manual && head.status is 301 | 302 | 303 | 307 | 308
     let opaque = manual || head.opaque
     let r = Response { status:0,kind:if manual { .Opaqueredirect } else { .Opaque } }
@@ -230,7 +249,7 @@ priv fn fetch_head(mut rt: js.Runtime, h: Handle, head: net.Head) {
     rt.resolve(p,v)
 }
 
-priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { js.Throw } {
+priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) needs { jsjit.RunGenerated } fails { js.Throw } {
     let sig = value_handle(rt,Request_signal(rt,h))
     if AbortSignal_aborted(rt,sig) { return }
     let done = ev is .Done
@@ -305,7 +324,7 @@ priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { j
     }
 }
 
-pub fn Navigator_send_beacon(mut rt: js.Runtime, url: str, data: Option<BodyInit>) -> bool fails { js.Throw } {
+pub fn Navigator_send_beacon(mut rt: js.Runtime, url: str, data: Option<BodyInit>) -> bool needs { jsjit.RunGenerated } fails { js.Throw } {
     let target = request_url(mut rt,url)?
     if !target.starts_with("http:") && !target.starts_with("https:") { fail rt.type_error("Invalid beacon URL") }
     let (bytes,mime) = if data is .Some(b) { extract_bytes(mut rt,b)? } else { (Vec.new<u8>(),"") }
@@ -357,7 +376,7 @@ priv fn integrity_matches(metadata: str, data: [u8]) -> bool {
 
 /// Each credit from the transport permits one more read. No outstanding
 /// reads across cancellation, and no response exposure before upload EOF.
-priv fn upload_step(mut rt: js.Runtime, h: Handle, op: u32, arg: js.Value) {
+priv fn upload_step(mut rt: js.Runtime, h: Handle, op: u32, arg: js.Value) needs { jsjit.RunGenerated } {
     let i = h.ix
     if !rt.host.slots.request.at[i].uploading { return }
     let id = net.ReqId { raw:rt.host.slots.request.at[i].id }

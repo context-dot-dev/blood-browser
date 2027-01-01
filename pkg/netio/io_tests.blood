@@ -1,15 +1,54 @@
 namespace net
 
-test "a file sample reads both ends of the listed file" {
+/// A collection of two faces with a cmap each, a shared head and a glyf far behind them.
+priv fn two_faces() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [0x74746366u32, 0x00010000, 2, 20, 80] { b.push_u32_be(v) }
+    for cmap in [200u32, 204] {
+        for v in [0x00010000u32, 0x00030000, 0] { b.push_u32_be(v) }
+        for v in [0x636D6170u32, 0, cmap, 4, 0x68656164, 0, 208, 4, 0x676C7966, 0, 100000, 6] { b.push_u32_be(v) }
+    }
+    while b.len() < 100006 { b.push_byte(0) }
+    let out = std.bytes.Bytes.into_vec(move b)
+    for (at, text) in [(200u64, "one."), (204u64, "two."), (208u64, "head"), (100000u64, "glyphs")] {
+        let from = std.bytes.of_str(text)
+        for i in 0..from.len() { out[at + i] = from[i] }
+    }
+    move out
+}
+
+priv fn table(d: [u8], face: u64, i: u64) -> str {
+    let r = face + 12 + i * 16
+    let at = std.bytes.load_u32_be(d, r + 8).to_u64()
+    if at >= d.len() { return "" }
+    std.text.from_utf8_lossy(d[at..at + std.bytes.load_u32_be(d, r + 12).to_u64()])
+}
+
+test "a font file is read without the tables and faces that aren't needed" {
     provide { std.sys.Host } {
-        let file = std.fs_ops.TempFile.create("sample")?
+        let file = std.fs_ops.TempFile.create("font")?
         defer file.remove()
-        file.write_all(b"abcdef")?
-        let s = FileSample { size: 6, head: 2, tail: 2 }
-        let bytes = read_local_file(file.path(), .Some(s))?
-        assert bytes.view_of() == b"abef"
-        file.write_all(b"g")?
-        assert (try read_local_file(file.path(), .Some(s))) is .Err(_)
+        file.write_all(two_faces())?
+        let index = read_font(file.path(), .Index)?
+        let d = index.view_of()
+        assert d.len() == 140 + 12
+        assert table(d, 20, 0) == "one." && table(d, 80, 0) == "two." && table(d, 80, 1) == "head" && table(d, 20, 2) == ""
+        let second = read_font(file.path(), .Faces([80]))?
+        d = second.view_of()
+        assert d.len() == 140 + 14 && std.bytes.load_u16_be(d, 24) == 0
+        assert table(d, 80, 0) == "two." && table(d, 80, 1) == "head" && table(d, 80, 2) == "glyphs"
+    }
+}
+
+test "a font file that isn't plain is read whole" {
+    provide { std.sys.Host } {
+        let file = std.fs_ops.TempFile.create("font")?
+        defer file.remove()
+        let bytes = two_faces()
+        // The second directory lies beyond the part that is looked at first.
+        bytes[17] = 1
+        file.write_all(bytes)?
+        assert read_font(file.path(), .Index)?.view_of() == bytes.view_of()
     }
 }
 
@@ -35,5 +74,284 @@ test "closing with queued requests joins without waiting for a peer" {
             10u64
         })
         assert n == 10 && std.perf.now_ns() - start < 5000000000
+    }
+}
+
+// No host files, wall clock or real sockets. The worker is driven one DNS event at a time.
+priv layer DnsTestHost = {
+    std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore,
+    std.sim.NetEnv, std.sim.SimRandom, std.sys.MemFs, std.sys.Process.Test
+}
+
+priv fn dns_test_io() -> Io needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let events: std.sync.Channel<net.Event> = std.sync.Channel.unbounded()
+    defer events.release()
+    let sink = events.sink()
+    defer sink.release()
+    let boot: std.sync.Channel<net.Boot> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    io_open(net.Config { allow_private: true }, sink, boot)?
+}
+
+/// Answer AAAA, leaving the A query with the test to answer later or drop.
+priv fn dns_reply_v6(dns: std.os.Fd) -> (std.sys.SocketAddr, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let a = std.bytes.Bytes.new()
+    let aaaa = std.bytes.Bytes.new()
+    let client = std.sys.Net.recv_from(dns, mut a, 512)?.addr
+    let _ = std.sys.Net.recv_from(dns, mut aaaa, 512)?
+    let _ = std.sys.Net.send_to(dns, client, dns_aaaa_answer(aaaa.into_vec()))?
+    (client, a.into_vec())
+}
+
+test "a late A resumes a failed IPv6 dial while a joining connection uses AAAA" {
+    if std.os.target() is .Windows { return }
+    provide { DnsTestHost } {
+        std.sim.Env.seed(1)
+        let io = dns_test_io()?
+        defer io.close()
+        let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+        defer std.sys.Net.close_quiet(move dns)
+
+        let first = io.conn_open(NONE, "late.test", 80, false, NONE).to_u64()
+        let (client, a) = dns_reply_v6(dns)?
+        dns_event(mut io, 0, 0)
+        assert io.conns[first].live && io.conns[first].stage == .Dialing
+        assert io.conns[first].next_addr == 1 && !io.conns[first].why.is_empty()
+
+        // IPv6 starts accepting only after the first connection got a refusal.
+        // A second connection should use the answer already in flight.
+        let v6 = std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(80), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move v6)
+        let second = io.conn_open(NONE, "late.test", 80, false, NONE).to_u64()
+        assert io.lookups.len_linear() == 1 && io.lookups[0].live
+        assert io.conns[second].stage == .Ready && io.conns[second].asking.is_empty()
+        let peer6 = std.sys.Net.accept_nonblocking(v6)?
+        defer std.sys.Net.close_quiet(move peer6)
+
+        // Redialing IPv6 would now succeed, so require an actual IPv4 accept.
+        let v4 = std.sys.Net.listen(std.sys.SocketAddr.unspecified(80), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move v4)
+        std.sim.Env.advance_ns(200_000_000)
+        io.now = std.sys.Clock.now()
+        let _ = std.sys.Net.send_to(dns, client, dns_a_answer(a))?
+        dns_event(mut io, 0, 0)
+        assert io.conns[first].stage == .Ready && io.conns[first].asking.is_empty()
+        assert io.conns[first].addrs.len() == 1 && io.conns[first].addrs[0] is .V4(_)
+        assert io.conns[second].stage == .Ready
+        let peer4 = std.sys.Net.accept_nonblocking(v4)?
+        defer std.sys.Net.close_quiet(move peer4)
+        assert io.dns.answer("late.test", io.now) is .Known(v) && v.len() == 2
+    }
+}
+
+test "a missing A reply leaves no IPv6-only cache entry after expiry" {
+    if std.os.target() is .Windows { return }
+    provide { DnsTestHost } {
+        std.sim.Env.seed(1)
+        let io = dns_test_io()?
+        defer io.close()
+        let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+        defer std.sys.Net.close_quiet(move dns)
+
+        let first = io.conn_open(NONE, "lost.test", 80, false, NONE).to_u64()
+        let (client, a) = dns_reply_v6(dns)?
+        let deadline = io.lookups[0].look.deadline_ns
+        dns_event(mut io, 0, 0)
+        assert io.dns.answer("lost.test", io.now) is .Ask
+
+        // Drop both the original A answer and the one retry.
+        std.sim.Env.advance_ns(750_000_000)
+        io.now = std.sys.Clock.now()
+        dns_tick(mut io, 0)
+        let retry = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_from(dns, mut retry, 512)?.addr == client
+        assert retry.view_of() == a.view_of()
+        std.sim.Env.advance_ns(deadline - io.now)
+        io.now = std.sys.Clock.now()
+        dns_tick(mut io, 0)
+        assert !io.lookups[0].live && !io.conns[first].live
+        assert io.dns.answer("lost.test", io.now) is .Ask
+
+        // No TTL wait: the next connection must ask again.
+        let _ = io.conn_open(NONE, "lost.test", 80, false, NONE)
+        assert io.lookups[0].live
+        let query = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(dns, mut query, 512)?
+        assert query.len() == a.len()
+    }
+}
+
+test "a SOCKS target can use IPv6 after the grace while a shared lookup keeps waiting for A" {
+    if std.os.target() is .Windows { return }
+    provide { DnsTestHost } {
+        std.sim.Env.seed(1)
+        let io = dns_test_io()?
+        defer io.close()
+        let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+        defer std.sys.Net.close_quiet(move dns)
+        let proxy = std.sys.Net.listen(std.sys.SocketAddr.localhost(1080), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move proxy)
+        io.config.proxy = .Some(Proxy { scheme: "socks5", host: "127.0.0.1", port: 1080 })
+        io.config.connect_timeout_ms = 1_000
+        let c = io.conn_open(NONE, "dual.test", 80, false, NONE)
+        let (client, a) = dns_reply_v6(dns)?
+        dns_event(mut io, 0, 0)
+        std.sim.Env.advance_ns(DNS_GRACE_NS - 1)
+        io.now = std.sys.Clock.now()
+        io.conn_tick(c)
+        assert io.conns[c.to_u64()].stage == .AskTarget
+        std.sim.Env.advance_ns(1)
+        io.now = std.sys.Clock.now()
+        io.conn_tick(c)
+        assert io.conns[c.to_u64()].stage == .SocksHello
+        assert io.conns[c.to_u64()].target is .Some(.V6(_))
+        assert io.lookups[0].live && io.dns.answer("dual.test", io.now) is .Ask
+        let peer = std.sys.Net.accept_nonblocking(proxy)?
+        defer std.sys.Net.close_quiet(move peer)
+
+        // The late reply completes the cache without changing the first connection.
+        let second = io.conn_open(NONE, "dual.test", 80, false, NONE)
+        let _ = std.sys.Net.send_to(dns, client, dns_a_answer(a))?
+        dns_event(mut io, 0, 0)
+        assert io.conns[c.to_u64()].target is .Some(.V6(_))
+        assert io.conns[second.to_u64()].target is .Some(.V4(_))
+        assert io.dns.answer("dual.test", io.now) is .Known(v) && v.len() == 2
+    }
+}
+
+test "a transient A error cannot cache an IPv6-only result" {
+    if std.os.target() is .Windows { return }
+    provide { DnsTestHost } {
+        std.sim.Env.seed(1)
+        let io = dns_test_io()?
+        defer io.close()
+        let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+        defer std.sys.Net.close_quiet(move dns)
+        let _ = io.conn_open(NONE, "transient.test", 80, false, NONE)
+        let (client, a) = dns_reply_v6(dns)?
+        dns_event(mut io, 0, 0)
+        let _ = std.sys.Net.send_to(dns, client, dns_error(a, 2))?
+        dns_event(mut io, 0, 0)
+        assert !io.lookups[0].live
+        assert io.dns.answer("transient.test", io.now) is .Ask
+    }
+}
+
+test "a public-only proxy target waits for and checks a late private A answer" {
+    if std.os.target() is .Windows { return }
+    provide { DnsTestHost } {
+        std.sim.Env.seed(1)
+        let io = dns_test_io()?
+        defer io.close()
+        let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+        defer std.sys.Net.close_quiet(move dns)
+        let proxy = std.sys.Net.listen(std.sys.SocketAddr.localhost(8080), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move proxy)
+        io.config.allow_private = false
+        io.config.proxy = .Some(Proxy { scheme: "http", host: "127.0.0.1", port: 8080 })
+        let c = io.conn_open(NONE, "mixed.test", 80, false, NONE)
+        let a = std.bytes.Bytes.new()
+        let aaaa = std.bytes.Bytes.new()
+        let client = std.sys.Net.recv_from(dns, mut a, 512)?.addr
+        let _ = std.sys.Net.recv_from(dns, mut aaaa, 512)?
+        let v6 = dns_aaaa_answer(aaaa.into_vec())
+        // Change the documentation prefix to a public address.
+        v6[v6.len() - 16] = 0x26
+        let _ = std.sys.Net.send_to(dns, client, v6)?
+        dns_event(mut io, 0, 0)
+        std.sim.Env.advance_ns(400_000_000)
+        io.now = std.sys.Clock.now()
+        io.conn_tick(c)
+        assert io.conns[c.to_u64()].live && io.conns[c.to_u64()].stage == .AskTarget
+        let v4 = dns_a_answer(a.into_vec())
+        v4[v4.len() - 4] = 10
+        let _ = std.sys.Net.send_to(dns, client, v4)?
+        dns_event(mut io, 0, 0)
+        assert !io.conns[c.to_u64()].live
+    }
+}
+
+test "a SOCKS target can fall back to late IPv4 on address failure but never on denial" {
+    if std.os.target() is .Windows { return }
+    for reply in [8u8, 2u8, 5u8] {
+        provide { DnsTestHost, std.sys.TlsRoots.Empty } {
+            std.sim.Env.seed(1)
+            let io = dns_test_io()?
+            defer io.close()
+            let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+            defer std.sys.Net.close_quiet(move dns)
+            let proxy = std.sys.Net.listen(std.sys.SocketAddr.localhost(1080), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move proxy)
+            io.config.proxy = .Some(Proxy { scheme: "socks5", host: "127.0.0.1", port: 1080 })
+            let ci = io.conn_open(NONE, "dual.test", 80, false, NONE)
+            let c = ci.to_u64()
+            let deadline = io.conns[c].deadline_ns
+            let (client, a) = dns_reply_v6(dns)?
+            dns_event(mut io, 0, 0)
+            std.sim.Env.advance_ns(DNS_GRACE_NS)
+            io.now = std.sys.Clock.now()
+            io.conn_tick(ci)
+            let peer = std.sys.Net.accept_nonblocking(proxy)?
+            defer std.sys.Net.close_quiet(move peer)
+            let gen = io.conns[c].gen
+            std.sys.Net.send(peer, b"\x05\x00")?
+            io.conn_event(ci, MAIN_ATTEMPT.to_u32(), gen, true, false)
+            assert io.conns[c].stage == .SocksReply
+            if reply == 5 {
+                // Lose the first A query. The proxy is still deciding at the retry.
+                std.sim.Env.advance_ns(750_000_000)
+                io.now = std.sys.Clock.now()
+                dns_tick(mut io, 0)
+                let retry = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_from(dns, mut retry, 512)?.addr == client
+                assert retry.view_of() == a.view_of()
+                assert io.conns[c].stage == .SocksReply
+            }
+            std.sys.Net.send(peer, [5u8, reply, 0, 1, 0, 0, 0, 0, 0, 0])?
+            io.conn_event(ci, MAIN_ATTEMPT.to_u32(), gen, true, false)
+            let _ = std.sys.Net.send_to(dns, client, dns_a_answer(a))?
+            dns_event(mut io, 0, 0)
+            if reply == 2 {
+                assert !io.conns[c].live
+            } else {
+                assert io.conns[c].live && io.conns[c].stage == .SocksHello
+                assert io.conns[c].target is .Some(.V4(_))
+                assert io.conns[c].deadline_ns == deadline && io.conns[c].gen != gen
+                let next = std.sys.Net.accept_nonblocking(proxy)?
+                std.sys.Net.close_quiet(move next)
+            }
+        }
+    }
+}
+
+test "a plain NXDOMAIN teaches the resolver before the last name is cleared" {
+    if std.os.target() is .Windows { return }
+    provide { DnsTestHost } {
+        std.sim.Env.seed(1)
+        let io = dns_test_io()?
+        defer io.close()
+        let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+        defer std.sys.Net.close_quiet(move dns)
+        let _ = io.conn_open(NONE, "missing.test", 80, false, NONE)
+        for _ in 0..2 {
+            let q = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(dns, mut q, 512)?
+            assert std.bytes.load_u16_be(q, 10) == 1
+        }
+        std.sim.Env.advance_ns(DNS_TRY_NS)
+        io.now = std.sys.Clock.now()
+        dns_tick(mut io, 0)
+        for _ in 0..2 {
+            let q = std.bytes.Bytes.new()
+            let client = std.sys.Net.recv_from(dns, mut q, 512)?.addr
+            assert std.bytes.load_u16_be(q, 10) == 0
+            let _ = std.sys.Net.send_to(dns, client, dns_error(q.into_vec(), 3))?
+        }
+        dns_event(mut io, 0, 0)
+        assert !io.lookups[0].live
+        let _ = io.conn_open(NONE, "another.test", 80, false, NONE)
+        let q = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(dns, mut q, 512)?
+        assert std.bytes.load_u16_be(q, 10) == 0
     }
 }

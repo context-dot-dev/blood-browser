@@ -2,7 +2,7 @@ namespace web
 
 /// The named property object goes *between* Window.prototype and
 /// EventTarget.prototype. It must not intercept definitions on the global.
-pub fn install_window_names(mut rt: js.Runtime, p: js.Value) {
+pub fn install_window_names(mut rt: js.Runtime, p: js.Value) needs { jsjit.RunGenerated } {
     let names = rt.new_object_with(prototype(mut rt, CLS_EVENT_TARGET), js.CLASS_HOST_EXOTIC, 2)
     rt.set_hidden(names, 0, js.Value.raw(CLS_WINDOW.to_u64() << 32))
     rt.set_tag(names, "WindowProperties")
@@ -15,7 +15,7 @@ priv fn win_named_element(d: dom.Document, n: base.NodeId) -> bool {
         e.name == base.atom.IMG || e.name == base.atom.OBJECT || e.name == base.atom.IFRAME)
 }
 
-pub fn Window_named_get(mut rt: js.Runtime, name: str) -> js.Value fails { js.Throw } {
+pub fn Window_named_get(mut rt: js.Runtime, name: str) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let id = frame_named(rt.host, name)
     if id != NO_SLOT { return peer_window(mut rt, id)? }
     let n = window_named_node(rt.host.doc, mut rt.host.view.scripts, name)
@@ -50,6 +50,17 @@ priv fn named_twice(d: dom.Document, scripts: Scripts, first: base.NodeId, name:
     false
 }
 
+priv fn refresh_named(d: dom.Document, mut scripts: Scripts) {
+    if scripts.named_shape == d.shape { return }
+    scripts.named.clear()
+    let at = d.at(d.root).first
+    while at.is_some() {
+        if win_named_element(d, at) { scripts.named.push(at) }
+        at = d.next_in(at, d.root)
+    }
+    scripts.named_shape = d.shape
+}
+
 // A failed global lookup must not walk the whole document for every
 // identifier. Use the DOM id index and a live list like document.images.
 // An earlier named element still wins over a later element of the same id.
@@ -57,15 +68,7 @@ priv fn window_named_node(d: dom.Document, mut scripts: Scripts, name: str) -> b
     if name.is_empty() { return base.NO_NODE }
     let id = d.atoms.find(name) ?? base.NO_ATOM
     let by_id = d.by_id(d.root, id)
-    if scripts.named_shape != d.shape {
-        scripts.named.clear()
-        let at = d.at(d.root).first
-        while at.is_some() {
-            if win_named_element(d, at) { scripts.named.push(at) }
-            at = d.next_in(at, d.root)
-        }
-        scripts.named_shape = d.shape
-    }
+    refresh_named(d, mut scripts)
     for n in scripts.named {
         if d.attr(n, base.atom.NAME) is .Some(s) && s == name {
             if by_id.is_none() || d.precedes(n, by_id) { return n }
@@ -91,4 +94,65 @@ pub fn Window_named_keys(d: dom.Document) -> Vec<str> {
         at = d.next_in(at, d.root)
     }
     keys
+}
+
+// -- document.name --------------------------------------------------------------------------------
+//
+// The bindings would make every document an exotic object for this, and then no `document.body` could be
+// cached. The engine asks here only when neither the document nor its prototypes have the property, so
+// a member of the browser wins over an element of that name.
+
+/// Whether `v` is a document: an object that can have a property although nothing in its chain has it.
+pub fn has_late_names(rt: js.Runtime, v: js.Value) -> bool {
+    let c = unwrap(rt, v).cls
+    c >= CLS_DOCUMENT && c <= CLS_DOCUMENT_END
+}
+
+/// Whether `document[name]` stands for `n`. An object also counts by id, and so does an image that has a name.
+priv fn document_names(d: dom.Document, n: base.NodeId, name: str) -> bool {
+    if !win_named_element(d, n) { return false }
+    let tag = d.at(n).name
+    let named = d.attr(n, base.atom.NAME) is .Some(s) && s == name
+    let by_id = d.attr(n, base.atom.ID) is .Some(s) && s == name
+    if named || !by_id { return named }
+    tag == base.atom.OBJECT || tag == base.atom.IMG && d.attr(n, base.atom.NAME) is .Some(s) && !s.is_empty()
+}
+
+priv fn document_matches(d: dom.Document, mut scripts: Scripts, root: base.NodeId, name: str, first_only: bool) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    if name.is_empty() { return out }
+    // Scripts often ask for members that no browser or only another one has.
+    let .Some(a) = d.atoms.find(name) else { return out }
+    if !d.names.contains(a.ix) { return out }
+    if root == d.root {
+        refresh_named(d, mut scripts)
+        for n in scripts.named { if document_names(d, n, name) { out.push(n); if first_only { break } } }
+        return out
+    }
+    let at = d.at(root).first
+    while at.is_some() {
+        if document_names(d, at, name) { out.push(at); if first_only { break } }
+        at = d.next_in(at, root)
+    }
+    out
+}
+
+/// What the document that object `o` is has under the name `key`, or EMPTY.
+pub fn document_named(mut rt: js.Runtime, o: u32, key: js.Key, presence: bool = false) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
+    if key.is_symbol() || !has_late_names(rt, js.Value.object(o)) { return js.EMPTY }
+    let root = unwrap(rt, js.Value.object(o)).as_node()
+    let name = rt.key_text(key)
+    let found = document_matches(rt.host.doc, mut rt.host.view.scripts, root, name, presence)
+    if found.is_empty() { return js.EMPTY }
+    if presence { return js.TRUE }
+    if found.len() > 1 {
+        let atom = rt.host.doc.atoms.intern(name)
+        return wrap_html_collection(mut rt, add_html_collection(mut rt, HTMLCollection { f: Found { kind: .DocumentNamed, root, name: atom } }))
+    }
+    let n = found[0]
+    if rt.host.doc.is_element(n, base.atom.IFRAME) {
+        let w = frame_window(mut rt, n)?
+        if !w.is_null() { return w }
+    }
+    wrap_node(mut rt, n)
 }

@@ -22,8 +22,8 @@ interface Props {
 export const getStaticProps: GetStaticProps<Props> = async () => {
   const install = [
     { id: 'linux', label: 'Linux and Mac', lang: 'bash', code: `# The finished program, in ~/.local/bin\ncurl -fsSL \\\n  https://raw.githubusercontent.com/context-dot-dev/blood-browser/main/install.sh | sh` },
-    { id: 'npx', label: 'npx', lang: 'bash', code: `# Nothing to install, with Node 20 or later\nnpx -y @context-dot-dev/blood-browser html example.com\n\n# As an MCP server for your agent\nnpx -y @context-dot-dev/blood-browser mcp` },
-    { id: 'docker', label: 'Docker', lang: 'bash', code: `docker run --rm ghcr.io/context-dot-dev/blood-browser html example.com\n\n# Browser control on port 9222\ndocker run --rm -p 127.0.0.1:9222:9222 -e BLOOD_BROWSER_TOKEN=secret \\\n  ghcr.io/context-dot-dev/blood-browser` },
+    { id: 'npx', label: 'npx', lang: 'bash', code: `# Nothing to install, with Node 20 or later\nnpx -y @context-dot-dev/blood-browser@latest html example.com\n\n# As an MCP server for your agent\nnpx -y @context-dot-dev/blood-browser@latest mcp` },
+    { id: 'docker', label: 'Docker', lang: 'bash', code: `docker run --rm --pull=always ghcr.io/context-dot-dev/blood-browser:latest html example.com\n\n# Browser control on port 9222\ndocker run --rm --pull=always -p 127.0.0.1:9222:9222 -e BLOOD_BROWSER_TOKEN=secret \\\n  ghcr.io/context-dot-dev/blood-browser:latest` },
     { id: 'source', label: 'From source', lang: 'bash', code: `git clone ${site.clone}\ncd blood-browser\n\n# What's missing, and how to get it\n./install.sh doctor\n\n# Build it: 20 GB of memory, 5 to 20 minutes\n./install.sh build` },
   ];
   return {

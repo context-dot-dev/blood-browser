@@ -78,6 +78,33 @@ export function network({site,add,api,cli}) {
     add('wire/'+(http2?'alpn':'http1'),()=>api('evaluate',{url:secure('good')+'/x/headers',
       insecure:true,http2,script:'JSON.parse(document.body.textContent).httpVersion'},http2?'2.0':'1.1'));
   }
+  // Page scripts, sockets and redirects follow the limits of the command.
+  const other = plain.replace('127.0.0.1','localhost');
+  const socket = `<p>Draft</p><script>const p=document.querySelector('p'),ws=new WebSocket('${plain.replace('http','ws')}/ws/echo');
+    ws.onopen=()=>{p.textContent='open';ws.close()};ws.onerror=()=>p.textContent='refused'</script>`;
+  for (const [name,args,want] of [
+    ['none',[],'open'],['private',['--block-private-networks'],'refused'],
+    ['origin',['--allow-origin',plain],'refused'],['socket-origin',['--allow-origin',plain.replace('http','ws')],'open']
+  ]) add('limits/socket/'+name,async()=>{
+    const c = await cli(['text',...args,'--wait-function',"document.querySelector('p').textContent!=='Draft'",'--html',socket]);
+    assert.deepEqual([c.code,c.stdout.toString().trim()],[0,want],c.stderr);
+  });
+  for (const [name,to,code] of [['same',plain,0],['other',other,4]]) add('limits/redirect/'+name,async()=>{
+    const c = await cli(['text','--allow-origin',plain,plain+'/x/redirect-to?url='+encodeURIComponent(to+'/x/status/200')]);
+    assert.equal(c.code,code,c.stderr);
+    if (code) assert.match(c.stderr,/blocked: Origin outside the configured allowlist/);
+    else assert.equal(c.stdout.toString().trim(),'Status 200');
+  });
+  for (const [name,url,why] of [['private',plain+'/','127.0.0.1 is on a private network'],['file','file:///tmp/absent.html','local files are blocked']]) add('limits/page/'+name,async()=>{
+    const c = await cli(['text','--block-private-networks',url]);
+    assert.equal(c.code,4,c.stderr);
+    assert(c.stderr.startsWith('blood-browser: page 1: blocked: '+why),c.stderr);
+  });
+  const src = site.page('/limits.js','document.querySelector("p").textContent="Final"','text/javascript');
+  for (const [name,args,want] of [['none',[],'Final'],['private',['--block-private-networks'],'Draft']]) add('limits/script/'+name,async()=>{
+    const c = await cli(['text',...args,'--html',`<p>Draft</p><script src="${src}"></script>`]);
+    assert.deepEqual([c.code,c.stdout.toString().trim()],[0,want],c.stderr);
+  });
   for (const code of [200,401,403,404,429,500,503]) {
     const url = plain+'/x/status/'+code;
     add('wire/origin-'+code,()=>api('text',{url,json:true},(out,r)=>{

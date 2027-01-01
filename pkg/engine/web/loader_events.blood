@@ -6,12 +6,14 @@ priv fn event_id(ev: net.Event) -> u64 {
         .UploadReady(id) => id.raw
         .Uploads { id, .. } => id.raw
         .Preflight(_) => 0
+        .FormViolation { id, .. } => id.raw
         .Head { id, .. } => id.raw
         .Data { id, .. } => id.raw
         .Done { id, .. } => id.raw
         .Failed { id, .. } => id.raw
         .Cookies { id, .. } => id.raw
         .CookieList { id, .. } => id.raw
+        .CookieBatch(_) => 0
         .Fonts { id, .. } => id.raw
         .EncodedSize { id, .. } | .WsHandshake { id, .. } => id.raw
         .WsOpened { id, .. } => id.raw
@@ -22,10 +24,21 @@ priv fn event_id(ev: net.Event) -> u64 {
 
 /// Handle one event. Events of loads that were given up are dropped.
 pub fn Host.on_event(mut h: Host, move ev: net.Event) {
+    if ev is .CookieBatch(cookies) { h.publish_cookie_batch(cookies); return }
     if ev is .EncodedSize { .. } | .WsHandshake { .. } { return }
     let id = event_id(ev)
     if id == net.WIRE.raw {
         if move ev is .WsMessage { bytes, .. } { h.tools.wire.push(move bytes) }
+        return
+    }
+    // DevTools owns its provisional navigation until commit. It does not
+    // yet have a loader entry. Match the source document's token instead.
+    if ev is .FormViolation { doc: source, page, origin, policy, report, .. } {
+        if source >= h.documents() || page == 0 || frame_view(h, source).form_page != page || frame_view(h, source).retired { return }
+        let back = h.at
+        h.enter(source)
+        csp_breach(mut h, "form-action", policy, origin, report, base.NO_NODE)
+        h.enter(back)
         return
     }
     if h.o.trace_turns {
@@ -34,7 +47,7 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
     }
     let last = ev is .Done | .Failed | .WsClosed | .Fonts | .Cookies | .CookieList
     let cause = Cause {}
-    let bound: Option<(u32, u32, u32)> = .None
+    let bound: Option<(u32, u32, u32, bool)> = .None
     let doc: u32 = 0
     if h.loads.get_view(id) is .Some(p) {
         doc = p.doc
@@ -45,17 +58,18 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
             h.scheduler.data_activity = now()
             h.scheduler.stir_wall = h.scheduler.data_activity
         }
-        if p.what is .Bound { api, token } { cause = p.cause; bound = .Some((p.doc, api, token)) }
+        if p.what is .Bound { api, token } { cause = p.cause; bound = .Some((p.doc, api, token, p.client_fetch)) }
     } else {
         return
     }
     timing_event(mut h, id, doc, ev)
     if bound is .Some(b) {
+        if b.1 == API_WS && ev is .WsOpened { .. } { h.tools.cookies_dirty = true }
         if ev is .Head { head, .. } && essence(header(head, "content-type")) == "text/event-stream" {
             if h.loads.index_of_opt(id) is .Some(i) { h.loads.with_value_mut(i, { mut r => r.data_start = 0 }) }
         }
         if last { finish_load(mut h, id) }
-        h.bound.push(BoundEvent { cause, doc: b.0, api: b.1, token: b.2, event: move ev })
+        h.bound.push(BoundEvent { cause, client_fetch: b.3, doc: b.0, api: b.1, token: b.2, event: move ev })
         return
     }
     let back = h.at
@@ -70,9 +84,9 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
                 preload_heard(mut h, id, ok)
             }
         }
-        .Failed { kind, message, .. } => {
+        .Failed { kind, message, blocked_url, .. } => {
             if finish_load(mut h, id) is .Some(p) {
-                on_failed(mut h, move p, kind, message)
+                on_failed(mut h, move p, kind, message, blocked_url)
                 preload_heard(mut h, id, false)
             }
         }
@@ -99,41 +113,12 @@ priv fn finish_load(mut h: Host, id: u64) -> Option<Pending> {
     move p
 }
 
-/// A response can have several Content-Type fields or one combined
-/// field. Use the last valid MIME type; a quoted parameter can contain a
-/// comma. Consecutive declarations of the same type share their charset.
 priv fn document_mime(head: net.Head) -> (str, str) {
-    let kind = ""
+    let (kind, types) = net.document_type(head.headers, true)
+    if types.is_empty() { return (move kind, charset_of(header(head, "content-type"))) }
     let charset = ""
-    for h in head.headers {
-        if h.name != "content-type" { continue }
-        let raw: view str = h.value
-        let start: u64 = 0
-        let quoted = false
-        let escape = false
-        for i in 0..raw.len()+1 {
-            if i < raw.len() {
-                let b = raw.byte(i)
-                if escape { escape = false; continue }
-                if quoted && b == 92 { escape = true; continue }
-                if b == '"' { quoted = !quoted }
-                if b != ',' || quoted { continue }
-            }
-            let at = start
-            start = i+1
-            let .Some(mime) = net.normalized_mime(raw[at..i]) else { continue }
-            let next = essence(mime)
-            if next == "*/*" { continue }
-            if next != kind { charset = "" }
-            if mime_param(mime, "charset") is .Some(label) { charset = label.clone() }
-            kind = move next
-        }
-    }
-    // Preserve the loader's handling of unsupported or absent types;
-    // a binary response isn't an invitation to parse its bytes as HTML.
-    if kind.is_empty() {
-        let raw: view str = header(head, "content-type")
-        return (essence(raw), charset_of(raw))
+    for mime in types {
+        if mime_param(mime, "charset") is .Some(label) { charset = label.clone() }
     }
     (move kind, move charset)
 }
@@ -146,7 +131,9 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
         if at is .Some(i) { h.loads.with_value_mut(i, { mut p => p.head = .Some(head.clone()) }) }
         return
     }
-    if framing_refused(h, head) is .Some(why) {
+    // Nobody frames a file that is saved, so its server can't object.
+    let file = saves_answer(h, head)
+    if !file && framing_refused(h, head) is .Some(why) {
         refuse_frame(mut h, id, head.url, why)
         return
     }
@@ -154,6 +141,11 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
     if object_refused(mut h, head, kind) {
         refuse_frame(mut h, id, head.url, "Failed to load '${head.url}' as a plugin: the server answered ${head.status.to_u32()}.")
         return
+    }
+    if file && !(h.io.tap.mode is .Off) {
+        // A client saves it, also when the frame or its page goes meanwhile.
+        h.io.tap.mark_file(id, h.at)
+        let _ = finish_load(mut h, id)
     }
     csp_document(mut h, head)
     key_cluster(mut h, head)
@@ -165,17 +157,16 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
     let doc = h.at
     let url = h.doc.url.clone()
     journal_address(mut h, doc, url)
-    let attached = std.text.eq_ignore_ascii_case(header(head, "content-disposition").trim(), "attachment")
-        || lower(header(head, "content-disposition")).starts_with("attachment;")
-    // A policy list falls back to its last understood directive.
-    for field in head.headers {
-        if field.name != "referrer-policy" { continue }
-        for item in field.value.split(",") {
-            let rule = lower(item.trim())
-            if rule is "no-referrer" | "no-referrer-when-downgrade" | "same-origin" | "origin" | "strict-origin" | "origin-when-cross-origin" | "strict-origin-when-cross-origin" | "unsafe-url" {
-                h.view.referer_policy = move rule
-            }
-        }
+    let attached = is_attachment(head)
+    if head.navigation_referrer is .Some(value) { h.view.referrer = value.clone() }
+    // Local documents keep their creator's policy. A new HTTP response
+    // replaces it (even with the default) before declaring a refresh.
+    if !url.starts_with("blob:") && !url.starts_with("data:") {
+        h.view.referer_policy = net.response_referrer_policy(head.headers)
+    }
+    // The header asks for the same as `<meta http-equiv=refresh>`, and comes before one.
+    if !attached && parse_refresh(header(head, "refresh")) is .Some(r) {
+        declare_refresh(mut h, r)
     }
     h.view.head = .Some(move head)
     if attached {
@@ -208,6 +199,7 @@ priv fn take_type(mut h: Host, kind: str, charset: str) {
         fail_document(mut h, .Unsupported, "$kind can't be shown as a page")
         return
     }
+    journal_accepted(mut h)
     h.view.shape = if is_feed(kind) { .Text } else { shape }
     h.view.phase = .Loading
     h.doc.content_type = if is_feed(kind) { "text/plain" } else { base.own(kind) }
@@ -354,30 +346,64 @@ priv fn css_charset(b: [u8]) -> str {
     std.text.from_utf8_lossy(b[10..i])
 }
 
-priv fn on_failed(mut h: Host, move p: Pending, kind: net.ErrorKind, message: str) {
+priv fn csp_redirect_note(mut h: Host, name: str, node: base.NodeId, blocked_url: str) {
+    if blocked_url.is_empty() { return }
+    let _ = csp_url(mut h, name, blocked_url, node, false, false, true)
+}
+
+priv fn on_failed(mut h: Host, move p: Pending, kind: net.ErrorKind, message: str, blocked_url: str) {
     match p.what {
         .Document => {
+            if !blocked_url.is_empty() && h.view.parent != NO_SLOT {
+                let child = h.at
+                let parent = h.view.parent
+                let owner = h.view.owner
+                h.enter(parent)
+                let object = holds_document(h.doc, owner)
+                csp_redirect_note(mut h, if object { "object-src" } else { "frame-src" }, owner, blocked_url.clone())
+                h.enter(child)
+            }
             if h.view.parent != NO_SLOT && !(kind is .Aborted) && !h.view.retired { h.note("frame: $message") }
             fail_document(mut h, .Net(kind), message)
         }
-        .Sheet(ix) => { for k in sheet_and_twins(h, ix) { sheet_lost(mut h, k, message) } }
+        .Sheet(ix) => {
+            let node = if ix.to_u64() < h.view.sheets.len() { h.view.sheets[ix].owner } else { base.NO_NODE }
+            csp_redirect_note(mut h, "style-src-elem", node, blocked_url.clone())
+            for k in sheet_and_twins(h, ix) { sheet_lost(mut h, k, message) }
+        }
         .Image(ix) => {
+            csp_redirect_note(mut h, "img-src", base.NO_NODE, blocked_url.clone())
             let url: view str = h.images[ix].url
             let short: str = url[..url.floor_char_boundary(200)]
             h.note("image $short: $message")
             image_arrived(mut h, ix, .None, "")
         }
-        .Font(ix) => h.font_arrived(ix, .None)
+        .Font(ix) => {
+            csp_redirect_note(mut h, "font-src", base.NO_NODE, blocked_url.clone())
+            h.font_arrived(ix, .None)
+        }
         .FontFile(read) => h.font_file_arrived(read, .None)
         .FontIndex => {}
         .Preload(i) => {
+            if i.to_u64() < h.view.spec.entries.len() {
+                let dest = h.view.spec.entries[i].dest
+                let name = csp_directive_for(dest)
+                if !name.is_empty() { csp_redirect_note(mut h, name, base.NO_NODE, blocked_url.clone()) }
+            }
             let owner = h.view.spec.entries[i].owner
             if owner.is_some() && h.o.scripts { h.view.scripts.resources.push((owner, false)) }
             h.view.spec.entries[i].used = true
             h.view.spec.entries[i].failed = true
         }
-        .Script(ix) => h.view.scripts.items[ix].state = .Failed
-        .Media { ix, generation } => media_arrived(mut h, ix, generation, .None)
+        .Script(ix) => {
+            let node = if ix.to_u64() < h.view.scripts.items.len() { h.view.scripts.items[ix].node } else { base.NO_NODE }
+            csp_redirect_note(mut h, "script-src-elem", node, blocked_url.clone())
+            h.view.scripts.items[ix].state = .Failed
+        }
+        .Media { ix, generation } => {
+            csp_redirect_note(mut h, "media-src", base.NO_NODE, blocked_url.clone())
+            media_arrived(mut h, ix, generation, .None)
+        }
         .Bound { .. } => {}
     }
 }
@@ -415,9 +441,23 @@ priv fn document_parsed(mut h: Host) {
     maybe_complete(mut h)
 }
 
+/// The delay counts from the end of the load, as in Chrome: nothing of the page is cut off.
+priv fn declare_refresh(mut h: Host, r: Refresh) {
+    // An omitted target reloads this document, even in the presence of a <base>.
+    let target: Option<str> = if r.url.is_empty() { .Some(h.doc.url.clone()) } else { h.resolve(r.url) }
+    let .Some(u) = target else { return }
+    // A declarative refresh must not navigate to a javascript: URL.
+    if u.starts_with("javascript:") { return }
+    let queued = (r.seconds, u.clone(), navigation_source(h))
+    if h.view.phase is .Complete { h.view.refresh = .Some(move queued) } else { h.view.declared = .Some(move queued) }
+    h.view.arrival = .Replace
+}
+
 priv fn maybe_complete(mut h: Host) {
     if !(h.view.phase is .Interactive) || !h.view.scripts.dom_ready || h.view.pending > 0 { return }
     h.view.phase = .Complete
+    let declared = std.mem.take(mut h.view.declared)
+    if h.view.refresh.is_none() { h.view.refresh = move declared }
     h.platform.realm.timing.complete = elapsed_ms(h)
     if !h.o.scripts { reload_scroll(mut h) }
     // With scripts the child window and frame element receive load before
@@ -579,7 +619,7 @@ priv fn image_document(mut h: Host, move body: Vec<u8>) {
 /// Stop this document's load blockers, not API requests or other windows.
 /// A stopped subframe releases the parent without firing the child's load.
 /// `stop()`: nothing more is loaded for this document and its frames.
-pub fn Window_stop(mut rt: js.Runtime) {
+pub fn Window_stop(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     stop_navigation(mut rt)
     let at = rt.host.at
     let docs: Vec<u32> = []
@@ -597,20 +637,44 @@ pub fn Window_stop(mut rt: js.Runtime) {
 
 priv fn stop_document(mut h: Host) {
     h.view.refresh = .None
+    h.view.declared = .None
     if h.view.phase is .Complete | .Failed | .Empty { return }
     let doc = h.at
     let ids: Vec<u64> = []
     h.loads.for_each { id, q =>
         if q.doc == doc && !(q.what is .Bound { .. } | .FontFile(_) | .FontIndex) { ids.push(id) }
+        else if q.what is .Image(ix) && h.images[ix].users.contains(doc) { ids.push(id) }
     }
     h.view.pending = 0
     for i in 0..h.view.sheets.len() { if h.view.sheets[i].state is .Loading { h.view.sheets[i].state = .Failed } }
     for i in 0..h.view.scripts.items.len() { if h.view.scripts.items[i].state is .Loading { h.view.scripts.items[i].state = .Failed } }
     h.view.stopped = true
-    h.view.phase = .Failed
+    // What there is of a document lives on: its scripts run, load more and may go elsewhere. Only `load` never comes.
+    if h.view.phase is .Loading | .Interactive {
+        h.view.phase = .Complete
+        h.view.scripts.dom_ready = true
+        h.view.scripts.interactive = true
+        h.view.scripts.loaded = true
+        h.view.load_over = true
+        if !h.view.parser.is_empty() {
+            h.view.parser.clear()
+            h.view.spec.scan.clear()
+            h.view.scripts.aborted = true
+            h.view.scripts.suspended = false
+            h.view.scripts.blocking = NO_SLOT
+            h.view.scripts.due = base.NO_NODE
+        }
+    } else { h.view.phase = .Failed }
     for id in ids {
+        if image_passed_on(mut h, id) { continue }
         h.io.cancel(net.ReqId { raw: id })
-        let _ = finish_load(mut h, id)
+        if finish_load(mut h, id) is .Some(p) && p.what is .Image(ix) {
+            // Finish existing users, but let a later request for the same picture retry, and not show here.
+            let name = base.own(h.images[ix].name())
+            let _ = h.image_ix.remove(name)
+            h.images[ix].key = "$name stopped"
+            image_arrived(mut h, ix, .None, "")
+        }
     }
     if h.view.parent != NO_SLOT { left_frame(mut h) }
 }

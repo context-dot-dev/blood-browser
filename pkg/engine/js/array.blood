@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_array(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: array_dispatch })
+    let m = rt.add_mod(NativeMod.Array)
     let p = rt.proto(P_ARRAY)
     let ctor = rt.new_ctor(m, 0, "Array", 1, p)
     rt.set_intrinsic(F_ARRAY, ctor)
@@ -30,13 +30,13 @@ priv fn install_array(mut rt: Runtime) {
     ])
 }
 
-priv fn array_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+priv fn array_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let result = array_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
     rt.ret = result
     true
 }
 
-priv fn array_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+priv fn array_call(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let this = rt.this(a)
     let x = rt.arg(a, 0)
     let y = rt.arg(a, 1)
@@ -200,9 +200,13 @@ priv fn array_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
     array_callback(mut rt, o, n, id, a)?
 }
 
-priv fn array_join(mut rt: Runtime, o: Value, n: u64, sep: Value) -> Value fails { Throw } {
+priv fn array_join(mut rt: Runtime, o: Value, n: u64, sep: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let s = if sep.is_undefined() { rt.str_unit(44) } else { rt.to_string(sep)? }
     if rt.joining.contains(o) { return EMPTY_STRING }
+    if n >= 4 && n <= 4096 && rt.class_of(o) == CLASS_ARRAY {
+        let fast = join_bytes(mut rt,o,n.to_u32(),s)?
+        if !fast.is_empty() { return fast }
+    }
     rt.joining.push(o)
     defer { rt.joining.truncate(rt.joining.len() - 1) }
     let buf = StrBuf.new()
@@ -219,7 +223,7 @@ priv fn array_join(mut rt: Runtime, o: Value, n: u64, sep: Value) -> Value fails
     rt.build(move buf)
 }
 
-priv fn array_slice(mut rt: Runtime, o: Value, lo: u64, hi: u64) -> Value fails { Throw } {
+priv fn array_slice(mut rt: Runtime, o: Value, lo: u64, hi: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let count = hi.saturating_sub(lo)
     let ctor = array_species_ctor(mut rt, o)?
     let result = array_alloc(mut rt, ctor, count)?
@@ -241,23 +245,43 @@ priv fn array_slice(mut rt: Runtime, o: Value, lo: u64, hi: u64) -> Value fails 
     result
 }
 
-priv fn array_callback(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> Value fails { Throw } {
+priv fn array_callback(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.arg(a, 0)
     if !rt.is_callable(f) { fail rt.type_error("Invalid callback") }
     let receiver = rt.arg(a, 1)
     let reduce = id == 27 || id == 28
     let acc = if a.argc >= 2 { receiver } else { EMPTY }
     let species = if id == 20 || id == 21 { array_species_ctor(mut rt, o)? } else { UNDEFINED }
-    let result = if id == 20 || id == 21 { array_alloc(mut rt, species, if id == 20 { n } else { 0 })? } else { UNDEFINED }
     let dense = rt.class_of(o) == CLASS_ARRAY
+    let batch = dense && n >= 16 && n <= jsjit.BATCH && rt.host.jit.is_some() && rt.class_of(f) == CLASS_FUNCTION &&
+        rt.funcs[rt.hidden(f, 0).ix()].batch != 0
+    // A private output needs holes only on fallback. No species code
+    // or element read may run while the length is provisional.
+    let delayed = batch && id == 20 && species.is_undefined()
+    let result = if id == 20 || id == 21 { array_alloc(mut rt, species, if id == 20 && !delayed { n } else { 0 })? } else { UNDEFINED }
     // A custom species can expose the output, even alias the input.
     let list_out = if id == 20 && species.is_undefined() { rt.elems(result.ix()) } else { 0 }
     let output: u64 = 0
+    let predicate = if n >= 64 && id >= 21 && id <= 26 && receiver.is_undefined() && rt.host.jit.is_some() {
+        string_predicate(rt, f)
+    } else { Predicate {} }
     // For `call_rooted`. The callback, its receiver and what `acc` was are arguments.
     let _ = rt.push(o)
     let _ = rt.push(result)
     let item = rt.push(UNDEFINED)
-    for j in 0..n {
+    if batch && (delayed || (id == 21 && species.is_undefined()) || (id == 27 && acc.is_int())) {
+        let v = batch_callback(mut rt, f, o, result, id, receiver, n.to_u32())?
+        if !v.is_empty() { return v }
+        if delayed {
+            list_out = rt.new_list(n.to_u32())
+            set_elems(mut rt, result.ix(), list_out)
+            rt.set_array_len(result.ix(), n.to_u32())
+        }
+    }
+    let begin = if batch && id == 24 && receiver.is_undefined() {
+        update_prefix(mut rt, f, o, n.to_u32(), item)?.to_u64()
+    } else { 0u64 }
+    for j in begin..n {
         if j % 256 == 0 { rt.poll()? }
         let i = if id >= 28 { n - j - 1 } else { j }
         // The callback can shrink or reallocate the source, remove an
@@ -278,7 +302,8 @@ priv fn array_callback(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> V
             continue
         }
         rt.put(item, v)
-        let x = rt.call_rooted(f, receiver, [v, Value.uint(i), o])?
+        let x = if predicate.method == NIL { EMPTY } else { predicate_value(mut rt, predicate, f, v) }
+        if x.is_empty() { x = rt.call_rooted(f, receiver, [v, Value.uint(i), o])? }
         let yes = rt.truthy(x)
         match id {
             20 => {
@@ -306,19 +331,19 @@ priv fn array_callback(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> V
     match id { 22 => FALSE, 23 => TRUE, 26 | 30 => Value.int(-1), _ => result }
 }
 
-priv fn delete_required(mut rt: Runtime, o: Value, k: Key) fails { Throw } {
+priv fn delete_required(mut rt: Runtime, o: Value, k: Key) needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.delete(o, k)? { fail rt.type_error("Cannot delete array element") }
 }
 
-priv fn maybe_element(mut rt: Runtime, o: Value, k: Key) -> Value fails { Throw } {
+priv fn maybe_element(mut rt: Runtime, o: Value, k: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if rt.has(o, k)? { rt.get(o, k)? } else { EMPTY }
 }
 
-priv fn write_element(mut rt: Runtime, o: Value, k: Key, v: Value) fails { Throw } {
+priv fn write_element(mut rt: Runtime, o: Value, k: Key, v: Value) needs { jsjit.RunGenerated } fails { Throw } {
     if v.is_empty() { delete_required(mut rt, o, k)? } else { rt.set(o, k, v)? }
 }
 
-priv fn rearrange(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> Value fails { Throw } {
+priv fn rearrange(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let lo = if id < 19 { 0 } else { rt.to_position(rt.arg(a, 0), n, 0)? }
     if id == 32 {
         let from = rt.to_position(rt.arg(a, 1), n, 0)?
@@ -400,9 +425,41 @@ priv fn rearrange(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> Value 
 }
 
 /// Collect first, then stable bottom-up merges. Comparator calls may change the original.
-priv fn array_sort(mut rt: Runtime, o: Value, n: u64, compare: Value, copy: bool) -> Value fails { Throw } {
-    let items: Vec<Value> = []
+priv fn array_sort(mut rt: Runtime, o: Value, n: u64, compare: Value, copy: bool) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if n > rt.heap_limit / 16 { fail rt.range_error("Array too large to sort") }
+    if !compare.is_undefined() && n <= 131072 && rt.class_of(o) == CLASS_ARRAY {
+        let f = sort_callback(rt, compare)
+        if f.numbers {
+            let list = if copy {
+                let oh = rt.heap[o.ix()]
+                let l = rt.elems(o.ix())
+                if oh & HF_LAZY == 0 && rt.shapes[oh.to_u32()].flags & SF_INDEXES == 0 && n <= rt.list_cap(l) { l } else { 0 }
+            } else { free_list(rt, o, n) }
+            if list != 0 {
+                if n < 2 {
+                    if !copy { return o }
+                    let out = rt.new_array_sized(n.to_u32())
+                    if n == 1 {
+                        let v = rt.list_get(list, 0)
+                        if !v.is_empty() { rt.list_set(rt.elems(out.ix()), 0, v); return out }
+                    } else { return out }
+                } else if !copy {
+                    if sort_dense_ints(mut rt, list, n, f.descending)? { return o }
+                } else {
+                    let all_ints = true
+                    let first = list.to_u64() + 1
+                    for i in 0..n { if rt.heap[first + i] >> 48 != TAG_INT { all_ints = false; break } }
+                    if all_ints {
+                        let out = rt.new_array_sized(n.to_u32())
+                        let dst = rt.elems(out.ix())
+                        std.buf.copy_within<u64>(mut rt.heap.items, dst.to_u64() + 1, first, n)
+                        if sort_dense_ints(mut rt, dst, n, f.descending)? { return out }
+                    }
+                }
+            }
+        }
+    }
+    let items: Vec<Value> = []
     for i in 0..n {
         if i % 256 == 0 { rt.poll()? }
         let list = if rt.class_of(o) == CLASS_ARRAY { rt.elems(o.ix()) } else { 0 }
@@ -464,10 +521,50 @@ priv fn array_sort(mut rt: Runtime, o: Value, n: u64, compare: Value, copy: bool
 }
 
 /// The order without a comparator: as text.
-priv fn in_order(mut rt: Runtime, a: Value, b: Value) -> bool fails { Throw } {
+priv fn in_order(mut rt: Runtime, a: Value, b: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if b.is_undefined() { return true }
     if a.is_undefined() { return false }
     let x = rt.to_string(a)?
     let y = rt.to_string(b)?
     !(rt.str_cmp(x, y) is .Greater)
+}
+
+/// A dense list of flat strings has no coercions or user code. Size
+/// the result once, then append in the existing Latin-1 arena. No view
+/// crosses a potential growth of that arena.
+priv fn join_bytes(mut rt: Runtime, array: Value, n: u32, separator: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let list = rt.elems(array.ix())
+    if rt.heap[separator.ix()] & (HF_WIDE|HF_ROPE) != 0 ||
+        n != rt.array_len(array.ix()) || n > rt.list_cap(list) { return EMPTY }
+    let width = rt.str_len(separator).to_u64()
+    let len = width*(n-1).to_u64()
+    let first = list.to_u64()+1
+    for bits in rt.heap[first..first+n.to_u64()] {
+        if bits>>48 != TAG_STRING { return EMPTY }
+        let h = rt.heap[bits.to_u32()]
+        if h & (HF_WIDE|HF_ROPE) != 0 { return EMPTY }
+        len += h.to_u32().to_u64()
+    }
+    if len < 2 || len > 262144 || len > rt.heap_limit/2 ||
+        rt.live_bytes+rt.debt+len+4096 > rt.heap_limit || rt.latin.len()+len > 0x7FFF_FFFF { return EMPTY }
+    let start = rt.latin.len()
+    let off = rt.heap[separator.ix()+1].to_u32().to_u64()
+    let sep = if width == 1 { rt.latin[off] } else { 0u8 }
+    latin_room(mut rt,len)
+    for i in 0u32..n {
+        if i != 0 && i&255 == 0 { rt.poll()? }
+        if i != 0 {
+            if width == 1 { rt.latin.push(sep) }
+            else if width != 0 {
+                let to = rt.latin.len()
+                std.buf.copy_within<u8>(mut rt.latin.items,to,off,width)
+            }
+        }
+        let v = rt.heap[list+1+i].to_u32()
+        let at = rt.heap[v+1].to_u32().to_u64()
+        let count = rt.heap[v].to_u32().to_u64()
+        let to = rt.latin.len()
+        if count > 0 { std.buf.copy_within<u8>(mut rt.latin.items,to,at,count) }
+    }
+    string_cell(mut rt,start.to_u32(),len.to_u32(),false)
 }

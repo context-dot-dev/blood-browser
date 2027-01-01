@@ -1,16 +1,53 @@
 namespace web
 
+/// Whether a page has written all that is kept of it, `spare` lines aside. With `PageOptions.console` the lines leave
+/// this process as JSON, where one byte can become six.
+priv fn console_full(mut rt: js.Runtime, spare: u64) -> bool {
+    let bytes: u64 = if rt.host.o.console { 1048576 } else { 4194304 }
+    if rt.host.platform.output.len() < 4096 + spare && rt.host.platform.console_bytes < bytes + spare * 1024 { return false }
+    rt.host.platform.console_left += 1
+    true
+}
+
+priv fn console_cut(text: str, limit: u64) -> str {
+    base.own(text[..text.floor_char_boundary(std.num.min(text.len(), limit))])
+}
+
+priv fn console_store(mut rt: js.Runtime, level: str, move text: str, move at: Option<(str, u32, u32)>) {
+    let entry = ConsoleLine { level: base.own(level), text: move text }
+    if at is .Some(place) {
+        entry.url = console_cut(place.0, 2048)
+        entry.line = place.1
+        entry.column = place.2
+    }
+    rt.host.platform.console_bytes += entry.text.len() + entry.url.len()
+    rt.host.platform.output.push(move entry)
+}
+
+/// An error that nobody caught, for `PageOptions.console`, in Chrome's words. Runs none of the page's code.
+/// A page that filled its console before it broke still has room for this.
+priv fn console_exception(mut rt: js.Runtime, v: js.Value, promise: bool, move at: Option<(str, u32, u32)>) needs { jsjit.RunGenerated } {
+    if !rt.host.o.console || console_full(mut rt, 256) { return }
+    let what = if rt.terminated { rt.describe(v) }
+        else if rt.class_of(v) == js.CLASS_HOST && unwrap(rt, v).cls == CLS_DOM_EXCEPTION { rt.error_summary(v) }
+        else { preview(mut rt, v, 0) }
+    if at.is_none() { at = rt.thrown_place(v) }
+    let text = if promise { "Uncaught (in promise) $what" } else { "Uncaught $what" }
+    let kept = console_cut(text, 65536)
+    console_store(mut rt, "error", move kept, move at)
+}
+
 priv fn console_line(mut rt: js.Runtime, level: str, text: str) {
-    if rt.host.platform.output.len() >= 4096 || rt.host.platform.console_bytes >= 4194304 { return }
+    if console_full(mut rt, 0) { return }
     let s = ""
     for i in 0u32..rt.host.platform.indent { s.push("  ") }
     s.push(text[..text.floor_char_boundary(std.num.min(text.len(), 65536))])
-    rt.host.platform.console_bytes += s.len()
-    rt.host.platform.output.push(ConsoleLine { level: base.own(level), text: move s })
+    let at: Option<(str, u32, u32)> = if rt.host.o.console { rt.caller_location() } else { .None }
+    console_store(mut rt, level, move s, move at)
 }
 
 /// Inspect ordinary objects without invoking user-defined getters or toString.
-priv fn preview(mut rt: js.Runtime, v: js.Value, depth: u32) -> str {
+priv fn preview(mut rt: js.Runtime, v: js.Value, depth: u32) -> str needs { jsjit.RunGenerated } {
     if v.is_symbol() { return "Symbol()" }
     if v.is_bigint() { return "${rt.to_text(v) ?? "?"}n" }
     if !v.is_object() {
@@ -40,7 +77,7 @@ priv fn preview(mut rt: js.Runtime, v: js.Value, depth: u32) -> str {
     s
 }
 
-priv fn console_format(mut rt: js.Runtime, a: js.Args, from: u32) -> str {
+priv fn console_format(mut rt: js.Runtime, a: js.Args, from: u32) -> str needs { jsjit.RunGenerated } {
     let i = from
     let s = ""
     let first = rt.arg(a, i)
@@ -80,20 +117,22 @@ priv fn console_format(mut rt: js.Runtime, a: js.Args, from: u32) -> str {
     s
 }
 
-priv fn print_args(mut rt: js.Runtime, level: str, a: js.Args) {
+priv fn print_args(mut rt: js.Runtime, level: str, a: js.Args) needs { jsjit.RunGenerated } {
     if a.argc == 0 { return }
     let line = console_format(mut rt, a, 0)
     console_line(mut rt, level, line)
 }
 
-pub fn console_assert(mut rt: js.Runtime, a: js.Args) {
+pub fn console_assert(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } {
     if rt.truthy(rt.arg(a, 0)) { return }
     let text = console_format(mut rt, a, 1)
     console_line(mut rt, "error", if text.is_empty() { "Assertion failed" } else { "Assertion failed: $text" })
 }
 pub fn console_clear(mut rt: js.Runtime) {
-    rt.host.platform.output.clear()
     rt.host.platform.indent = 0
+    // Whoever asked for the console hears all of it, like a DevTools client.
+    if rt.host.o.console { return }
+    rt.host.platform.output.clear()
     rt.host.platform.console_bytes = 0
 }
 pub fn console_count(mut rt: js.Runtime, label: str) {
@@ -104,11 +143,11 @@ pub fn console_count(mut rt: js.Runtime, label: str) {
 pub fn console_count_reset(mut rt: js.Runtime, label: str) {
     if rt.host.platform.counts.remove(label).is_none() { console_line(mut rt, "warn", "Count for '$label' does not exist") }
 }
-pub fn console_group(mut rt: js.Runtime, a: js.Args) {
+pub fn console_group(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } {
     print_args(mut rt, "group", a)
     if rt.host.platform.indent < 64 { rt.host.platform.indent += 1 }
 }
-pub fn console_group_collapsed(mut rt: js.Runtime, a: js.Args) { console_group(mut rt, a) }
+pub fn console_group_collapsed(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { console_group(mut rt, a) }
 pub fn console_group_end(mut rt: js.Runtime) {
     if rt.host.platform.indent > 0 { rt.host.platform.indent -= 1 }
 }
@@ -127,28 +166,28 @@ priv fn timer_line(mut rt: js.Runtime, label: str, suffix: str, end: bool) {
     if !suffix.is_empty() { text.push(" "); text.push(suffix) }
     console_line(mut rt, "time", text)
 }
-pub fn console_time_log(mut rt: js.Runtime, label: str, a: js.Args) {
+pub fn console_time_log(mut rt: js.Runtime, label: str, a: js.Args) needs { jsjit.RunGenerated } {
     let text = console_format(mut rt, a, 0)
     timer_line(mut rt, label, text, false)
 }
 pub fn console_time_end(mut rt: js.Runtime, label: str) { timer_line(mut rt, label, "", true) }
-pub fn WindowOrWorkerGlobalScope_report_error(mut rt: js.Runtime, e: js.Value) { Window_report_error(mut rt, e) }
-pub fn console_debug(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "debug", a) }
-pub fn console_error(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "error", a) }
-pub fn console_info(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "info", a) }
-pub fn console_log(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "log", a) }
-pub fn console_table(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "table", a) }
-pub fn console_trace(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "trace", a) }
-pub fn console_warn(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "warn", a) }
-pub fn console_dir(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "dir", a) }
-pub fn console_dirxml(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "dirxml", a) }
-pub fn console_time_stamp(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "time_stamp", a) }
-pub fn console_profile(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "profile", a) }
-pub fn console_profile_end(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "profile_end", a) }
+pub fn WindowOrWorkerGlobalScope_report_error(mut rt: js.Runtime, e: js.Value) needs { jsjit.RunGenerated } { Window_report_error(mut rt, e) }
+pub fn console_debug(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "debug", a) }
+pub fn console_error(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "error", a) }
+pub fn console_info(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "info", a) }
+pub fn console_log(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "log", a) }
+pub fn console_table(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "table", a) }
+pub fn console_trace(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "trace", a) }
+pub fn console_warn(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "warn", a) }
+pub fn console_dir(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "dir", a) }
+pub fn console_dirxml(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "dirxml", a) }
+pub fn console_time_stamp(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "time_stamp", a) }
+pub fn console_profile(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "profile", a) }
+pub fn console_profile_end(mut rt: js.Runtime, a: js.Args) needs { jsjit.RunGenerated } { print_args(mut rt, "profile_end", a) }
 
 /// Console is a data property even before the first read. The empty
 /// intermediate prototype is observable through Object.getPrototypeOf.
-pub fn install_console(mut rt: js.Runtime) {
+pub fn install_console(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     let console = prototype(mut rt, CLS_CONSOLE)
     let parent = rt.new_object()
     rt.change_proto(console.ix(), parent.ix())

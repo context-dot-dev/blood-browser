@@ -51,7 +51,8 @@ development build; elapsed times are test costs, not performance benchmarks.
   can block the page until the response or timeout.
   No service worker interception. Ordinary MessageChannel endpoints can
   transfer across worker heaps; shared-worker connection ports cannot.
-  BroadcastChannel reaches same-origin realms within one page. Frame and
+  BroadcastChannel reaches same-origin realms within one page, and through
+  the front process the other tabs of its browser context. Frame and
   worker postMessage share the same transfer graph. IndexedDB serializes
   conflicting transactions in creation order and restores only stores a
   writer modified. Registry sharing across heaps and fully live cursors

@@ -1,6 +1,7 @@
 namespace web
 
 test "committed database survives another heap, with cycles, typed data, indexes and key generator" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = js.Runtime.new()?
     defer rt.close()
     install_bindings(mut rt, false)
@@ -33,9 +34,11 @@ test "committed database survives another heap, with cycles, typed data, indexes
         }"#)?
     fresh.run_jobs()?
     assert win_eval(mut fresh,"req.result.version===2 && key===2 && row.id===1 && row===row.self && row.data[1]===7 && row.huge===1234567890123456789n && row.date.getTime()===100")? == js.TRUE
+    }
 }
 
 test "committed database survives another heap with Blob and File values" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = js.Runtime.new()?
     defer rt.close()
     install_bindings(mut rt, false)
@@ -52,9 +55,11 @@ test "committed database survives another heap with Blob and File values" {
     let _ = win_eval(mut fresh, r#"var q=indexedDB.open('db'),out='';q.onsuccess=()=>{let s=q.result.transaction('s').objectStore('s');let a=s.get('blob'),b=s.get('file');a.onsuccess=()=>{let x=a.result;out+=(x instanceof Blob)+':'+x.type+':'+x.size};b.onsuccess=()=>{let x=b.result;out+=':'+(x instanceof File)+':'+x.name+':'+x.lastModified+':'+x.type+':'+x.size}}"#)?
     fresh.run_jobs()?
     assert win_eval(mut fresh, "out==='true:text/plain:3:true:note.txt:7:text/custom:3'")? == js.TRUE
+    }
 }
 
 test "the control snapshot of a commit excludes a disjoint write that still can abort" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = js.Runtime.new()?
     defer rt.close()
     install_bindings(mut rt,false)
@@ -88,9 +93,73 @@ test "the control snapshot of a commit excludes a disjoint write that still can 
         }"#)?
     fresh.run_jobs()?
     assert win_eval(mut fresh,"a==='ok' && b===1")? == js.TRUE
+    }
+}
+
+test "IndexedDB deliveries cannot extend a missed, dirty or deleted parent" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let origin = "https://a.example"
+    receive_database(mut rt.host, DatabaseImage { origin: origin.clone(), name: "db", body: "one" }, "")
+    let initial = rt.host.tools.databases[0].chain
+    receive_database(mut rt.host, DatabaseImage { origin: origin.clone(), name: "db", body: "three" }, image_digest("two"))
+    let replacement = rt.host.tools.databases[0].chain
+    assert replacement != initial
+    rt.host.tools.databases[0].dirty = true
+    receive_database(mut rt.host, DatabaseImage { origin: origin.clone(), name: "db", body: "four" }, image_digest("three"))
+    let remote = rt.host.tools.databases[0].chain
+    assert remote != replacement
+    receive_database(mut rt.host, DatabaseImage { origin: origin.clone(), name: "db", body: "" }, image_digest("four"))
+    assert rt.host.tools.databases.is_empty()
+    receive_database(mut rt.host, DatabaseImage { origin, name: "db", body: "five" }, image_digest("four"))
+    assert rt.host.tools.databases[0].chain != remote
+    }
+}
+
+test "two unpublished IndexedDB commits keep the last published parent for an open peer" {
+    provide { jsjit.RunGenerated.Off } {
+    let writer = js.Runtime.new()?
+    defer writer.close()
+    install_bindings(mut writer, false)
+    writer.host.tools.on = true
+    writer.host.doc.url = "https://a.example/one"
+    let _ = win_eval(mut writer, "var q=indexedDB.open('db'); q.onupgradeneeded=()=>q.result.createObjectStore('rows')")?
+    writer.run_jobs()?
+
+    // Publish the initial database and open it in a separate page process.
+    assert writer.host.tools.databases.len() == 1
+    writer.host.tools.databases[0].dirty = false
+    let seed = writer.host.tools.databases[0].clone()
+    let parent = image_digest(seed.body)
+    let peer = js.Runtime.new()?
+    defer peer.close()
+    install_bindings(mut peer, false)
+    peer.host.tools.on = true
+    peer.host.doc.url = "https://a.example/two"
+    receive_database(mut peer.host, move seed, "")
+    let _ = win_eval(mut peer, "var q=indexedDB.open('db'), db; q.onsuccess=()=>{db=q.result}")?
+    peer.run_jobs()?
+    assert win_eval(mut peer, "db.objectStoreNames.contains('rows')")? == js.TRUE
+
+    // Drain both transactions without letting the controller publish between them.
+    for key in ["a", "b"] {
+        let _ = win_eval(mut writer, "q.result.transaction('rows','readwrite').objectStore('rows').put('$key','$key')")?
+        writer.run_jobs()?
+        let img: view DatabaseImage = writer.host.tools.databases[0]
+        assert img.dirty && img.parent == parent
+    }
+    let latest: view DatabaseImage = writer.host.tools.databases[0]
+    let delivery = DatabaseImage { origin: latest.origin.clone(), name: latest.name.clone(), body: latest.body.clone() }
+    receive_database(mut peer.host, move delivery, latest.parent)
+    let _ = win_eval(mut peer, "var keys=db.transaction('rows').objectStore('rows').getAllKeys()")?
+    peer.run_jobs()?
+    assert win_eval(mut peer, "keys.result.join()==='a,b'")? == js.TRUE
+    }
 }
 
 test "committed database keeps a 2.5 MiB Blob and unrelated string" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = js.Runtime.new()?
     defer rt.close()
     install_bindings(mut rt, false)
@@ -108,4 +177,112 @@ test "committed database keeps a 2.5 MiB Blob and unrelated string" {
     let _ = win_eval(mut fresh, r#"var q=indexedDB.open('large'),out='';q.onsuccess=()=>{let s=q.result.transaction('s').objectStore('s');let a=s.get('text'),b=s.get('blob');a.onsuccess=()=>out+=a.result;b.onsuccess=()=>{let x=b.result;out+=':'+x.size+':'+x.type}}"#)?
     fresh.run_jobs()?
     assert win_eval(mut fresh, "out==='kept:2621440:application/test'")? == js.TRUE
+    }
+}
+
+test "readwrite transactions without successful writes do not publish a database image" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.tools.on = true
+    rt.host.doc.url = "https://a.example/"
+    let _ = win_eval(mut rt, r#"var q=indexedDB.open('db'),completed='';
+        q.onupgradeneeded=()=>q.result.createObjectStore('s').add('seed',1)"#)?
+    rt.run_jobs()?
+    assert rt.host.tools.databases.len() == 1
+    rt.host.tools.databases[0].dirty = false
+    let revision = rt.host.tools.database_revision
+    let body = rt.host.tools.databases[0].body.clone()
+    let _ = win_eval(mut rt, r#"
+        const empty=q.result.transaction('s','readwrite');
+        empty.oncomplete=()=>completed+='e';
+        const read=q.result.transaction('s','readwrite');
+        read.objectStore('s').get(1);
+        read.oncomplete=()=>completed+='r';
+        const failed=q.result.transaction('s','readwrite');
+        failed.objectStore('s').add('duplicate',1).onerror=e=>e.preventDefault();
+        failed.oncomplete=()=>completed+='f'
+    "#)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "completed==='erf'")? == js.TRUE
+    assert rt.host.tools.database_revision == revision
+    assert !rt.host.tools.databases[0].dirty
+    assert rt.host.tools.databases[0].body == body
+    let _ = win_eval(mut rt, r#"const write=q.result.transaction('s','readwrite');
+        write.objectStore('s').put('new',2);write.oncomplete=()=>completed+='w'"#)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "completed==='erfw'")? == js.TRUE
+    assert rt.host.tools.database_revision == revision + 1
+    assert rt.host.tools.databases[0].dirty
+    assert rt.host.tools.databases[0].body != body
+    }
+}
+
+test "a stale heap cannot replace a newer image by completing a readwrite read" {
+    provide { jsjit.RunGenerated.Off } {
+    let writer = js.Runtime.new()?
+    defer writer.close()
+    install_bindings(mut writer, false)
+    writer.host.tools.on = true
+    writer.host.doc.url = "https://a.example/one"
+    let _ = win_eval(mut writer, r#"var q=indexedDB.open('db');
+        q.onupgradeneeded=()=>q.result.createObjectStore('s').add('first',1)"#)?
+    writer.run_jobs()?
+    let stale = js.Runtime.new()?
+    defer stale.close()
+    install_bindings(mut stale, false)
+    stale.host.tools.on = true
+    stale.host.doc.url = "https://a.example/two"
+    stale.host.tools.databases = writer.host.tools.databases.clone()
+    let _ = win_eval(mut stale, "var q=indexedDB.open('db')")?
+    stale.run_jobs()?
+    let _ = win_eval(mut writer, "q.result.transaction('s','readwrite').objectStore('s').add('second',2)")?
+    writer.run_jobs()?
+    // The controller delivers the new committed image, while the open
+    // connection still belongs to the older heap-local registry.
+    stale.host.tools.databases = writer.host.tools.databases.clone()
+    stale.host.tools.databases[0].dirty = false
+    let latest = stale.host.tools.databases[0].body.clone()
+    let _ = win_eval(mut stale, r#"var completed=false;
+        const t=q.result.transaction('s','readwrite');
+        t.objectStore('s').count();t.oncomplete=()=>completed=true"#)?
+    stale.run_jobs()?
+    assert win_eval(mut stale, "completed")? == js.TRUE
+    assert !stale.host.tools.databases[0].dirty
+    assert stale.host.tools.databases[0].body == latest
+    let fresh = js.Runtime.new()?
+    defer fresh.close()
+    install_bindings(mut fresh, false)
+    fresh.host.tools.on = true
+    fresh.host.doc.url = "https://a.example/three"
+    fresh.host.tools.databases = stale.host.tools.databases.clone()
+    let _ = win_eval(mut fresh, r#"var q=indexedDB.open('db'),count;
+        q.onsuccess=()=>{const r=q.result.transaction('s').objectStore('s').count();r.onsuccess=()=>count=r.result}"#)?
+    fresh.run_jobs()?
+    assert win_eval(mut fresh, "count===2")? == js.TRUE
+    }
+}
+
+test "an upgrade without record writes still publishes its schema" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.tools.on = true
+    rt.host.doc.url = "https://a.example/"
+    let _ = win_eval(mut rt, "var q=indexedDB.open('empty',2);q.onupgradeneeded=()=>q.result.createObjectStore('s')")?
+    rt.run_jobs()?
+    assert rt.host.tools.databases.len() == 1
+    assert rt.host.tools.databases[0].dirty
+    let fresh = js.Runtime.new()?
+    defer fresh.close()
+    install_bindings(mut fresh, false)
+    fresh.host.tools.on = true
+    fresh.host.doc.url = "https://a.example/"
+    fresh.host.tools.databases = rt.host.tools.databases.clone()
+    let _ = win_eval(mut fresh, "var q=indexedDB.open('empty')")?
+    fresh.run_jobs()?
+    assert win_eval(mut fresh, "q.result.version===2 && q.result.objectStoreNames.contains('s')")? == js.TRUE
+    }
 }

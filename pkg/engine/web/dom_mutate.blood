@@ -19,15 +19,15 @@ priv fn host_including_ancestor(d: dom.Document, a: base.NodeId, n: base.NodeId)
     }
 }
 
-priv fn cannot_insert(mut rt: js.Runtime, why: str) -> js.Throw { dom_error(mut rt, "HierarchyRequestError", why) }
+priv fn cannot_insert(mut rt: js.Runtime, why: str) -> js.Throw needs { jsjit.RunGenerated } { dom_error(mut rt, "HierarchyRequestError", why) }
 
 /// "Ensure pre-insert validity", and with `replacing` the slightly different check of `replaceChild`.
-priv fn check_insert(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, child: base.NodeId, replacing: bool) fails { js.Throw } {
+priv fn check_insert(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, child: base.NodeId, replacing: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
     check_place(mut rt, parent, node, child, replacing, false)?
 }
 
 /// The same; with `all`, every child of `parent` is about to go.
-priv fn check_place(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, child: base.NodeId, replacing: bool, all: bool, foreign_child: bool = false) fails { js.Throw } {
+priv fn check_place(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, child: base.NodeId, replacing: bool, all: bool, foreign_child: bool = false) needs { jsjit.RunGenerated } fails { js.Throw } {
     let pk = kind_of(rt.host.doc, parent)
     let nk = kind_of(rt.host.doc, node)
     if !(pk is .Element | .Fragment | .Document) { fail cannot_insert(mut rt, "This node can't have children") }
@@ -87,7 +87,7 @@ priv fn document_place_taken(d: dom.Document, parent: base.NodeId, child: base.N
 }
 
 /// `insertBefore`: checks, then inserts.
-pub fn pre_insert(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, child: base.NodeId) fails { js.Throw } {
+pub fn pre_insert(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, child: base.NodeId) needs { jsjit.RunGenerated } fails { js.Throw } {
     check_insert(mut rt, parent, node, child, false)?
     let before = if child == node { rt.host.doc.at(node).next } else { child }
     prepare_insertion(mut rt, parent, node, before, false)?
@@ -95,7 +95,7 @@ pub fn pre_insert(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, ch
 }
 
 /// A blur handler can move the insertion point or put the parent inside the incoming node.
-priv fn prepare_insertion(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, before: base.NodeId, recheck: bool) fails { js.Throw } {
+priv fn prepare_insertion(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, before: base.NodeId, recheck: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
     if blur_before_removal(mut rt, node)? {
         remove_node(mut rt, node)
     } else if !recheck { return }
@@ -104,7 +104,7 @@ priv fn prepare_insertion(mut rt: js.Runtime, parent: base.NodeId, node: base.No
 
 /// "Insert": put `node`, or the children of a fragment, before `before` (last when that is none).
 /// The place has been checked.
-pub fn insert_node(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, before: base.NodeId) {
+pub fn insert_node(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, before: base.NodeId) needs { jsjit.RunGenerated } {
     if rt.host.doc.nodes[node.ix].kind is .Fragment {
         if rt.host.doc.at(node).first.is_none() { return }
         if rt.host.dom.live_ranges > 0 || rt.host.dom.live_iterators > 0 { ranges_children_gone(mut rt, node) }
@@ -114,7 +114,41 @@ pub fn insert_node(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, b
         return
     }
     if rt.host.doc.nodes[node.ix].parent.is_some() { remove_node(mut rt, node) }
-    insert_all(mut rt, parent, [node], before, true)
+    insert_one(mut rt, parent, node, before, true)
+}
+
+// The last explicitly selected option inserted wins, even on prepend.
+priv fn inserted_choice(d: dom.Document, n: base.NodeId, previous: base.NodeId) -> base.NodeId {
+    if d.is_element(n, base.atom.OPTION) { return if option_marked(d, n) { n } else { previous } }
+    // Only search inserted subtrees under a select, respecting option-list boundaries.
+    if d.at(n).first.is_none() || html_tag(d, n) is "select" | "datalist" | "hr" | "selectedcontent" { return previous }
+    let owner = option_select(d, n, !d.is_element(n, base.atom.OPTGROUP))
+    if owner.is_none() { return previous }
+    let choice = previous
+    let item = option_from(d, n, d.at(n).first)
+    while item.is_some() {
+        if option_marked(d, item) && option_select(d, item) == owner { choice = item }
+        item = option_from(d, n, d.next_skipping(item, n))
+    }
+    choice
+}
+
+/// Single-node fast path for `insert_all`, avoiding a heap-allocated `[node]` Vec on every append/insert.
+priv fn insert_one(mut rt: js.Runtime, parent: base.NodeId, n: base.NodeId, before: base.NodeId, record: bool) needs { jsjit.RunGenerated } {
+    if rt.host.dom.live_ranges > 0 && before.is_some() { ranges_inserted(mut rt, parent, before, 1) }
+    let prev = if before.is_some() { rt.host.doc.at(before).prev } else { rt.host.doc.at(parent).last }
+    let owner = doc_of(rt.host.doc, parent)
+    let connected = rt.host.doc.is_connected(parent)
+    if rt.host.doc.nodes[n.ix].owner != owner { adopt_tree(mut rt, n, owner) }
+    rt.host.doc.insert_new(parent, n, before)
+    let preferred = inserted_choice(rt.host.doc, n, base.NO_NODE)
+    if rt.host.doc.shadows > 0 { slots_inserted(mut rt, parent, n) }
+    if rt.host.dom.custom.active() { custom_inserted(mut rt, n, connected) }
+    if !rt.host.dom.form_customs.is_empty() { check_forms(mut rt) }
+    if record && (rt.host.observe || rt.host.dom.watched.len() > 0) { record_children(mut rt, parent, [n], [], prev, before) }
+    if connected { after_connect(mut rt, n) }
+    else if rt.host.doc.is_element(parent, base.atom.PICTURE) { picture_filled(mut rt, parent, [n]) }
+    if connected || rt.host.doc.nodes[parent.ix].flags & dom.F_SCRIPT_STARTED == 0 { children_changed(mut rt, parent, preferred) }
 }
 
 /// The children of fragment `f`, on their way into another tree.
@@ -126,14 +160,16 @@ priv fn took_children(mut rt: js.Runtime, f: base.NodeId) -> Vec<base.NodeId> {
 }
 
 /// Insert nodes that have no parent. `record` is off when the caller records one change for more.
-priv fn insert_all(mut rt: js.Runtime, parent: base.NodeId, list: [base.NodeId], before: base.NodeId, record: bool) {
+priv fn insert_all(mut rt: js.Runtime, parent: base.NodeId, list: [base.NodeId], before: base.NodeId, record: bool) needs { jsjit.RunGenerated } {
     if rt.host.dom.live_ranges > 0 && before.is_some() { ranges_inserted(mut rt, parent, before, list.len().to_u32()) }
     let prev = if before.is_some() { rt.host.doc.at(before).prev } else { rt.host.doc.at(parent).last }
     let owner = doc_of(rt.host.doc, parent)
     let connected = rt.host.doc.is_connected(parent)
+    let preferred = base.NO_NODE
     for n in list {
         if rt.host.doc.nodes[n.ix].owner != owner { adopt_tree(mut rt, n, owner) }
-        rt.host.doc.insert(parent, n, before)
+        rt.host.doc.insert_new(parent, n, before)
+        preferred = inserted_choice(rt.host.doc, n, preferred)
     }
     if rt.host.doc.shadows > 0 { for n in list { slots_inserted(mut rt, parent, n) } }
     if rt.host.dom.custom.active() { for n in list { custom_inserted(mut rt, n, connected) } }
@@ -141,19 +177,19 @@ priv fn insert_all(mut rt: js.Runtime, parent: base.NodeId, list: [base.NodeId],
     if record && (rt.host.observe || rt.host.dom.watched.len() > 0) { record_children(mut rt, parent, list, [], prev, before) }
     if connected { for n in list { after_connect(mut rt, n) } }
     else if rt.host.doc.is_element(parent, base.atom.PICTURE) { picture_filled(mut rt, parent, list) }
-    if connected || rt.host.doc.nodes[parent.ix].flags & dom.F_SCRIPT_STARTED == 0 { children_changed(mut rt, parent) }
+    if connected || rt.host.doc.nodes[parent.ix].flags & dom.F_SCRIPT_STARTED == 0 { children_changed(mut rt, parent, preferred) }
 }
 
 /// "Post-connection steps": loads and scripts. A script may have moved the node since.
-priv fn after_connect(mut rt: js.Runtime, n: base.NodeId) {
+priv fn after_connect(mut rt: js.Runtime, n: base.NodeId) needs { jsjit.RunGenerated } {
     let from = rt.host.view.scripts.items.len()
     rt.host.inserted(n)
     queue_images(mut rt)
-    run_inserted(mut rt, from)
+    if rt.host.view.scripts.items.len() > from { run_inserted(mut rt, from) }
 }
 
 /// Inline scripts that a script put into the document run at once, before that call returns.
-priv fn run_inserted(mut rt: js.Runtime, from: u64) {
+priv fn run_inserted(mut rt: js.Runtime, from: u64) needs { jsjit.RunGenerated } {
     let i = from
     while i < rt.host.view.scripts.items.len() {
         let s: view Script = rt.host.view.scripts.items[i]
@@ -182,11 +218,11 @@ priv fn run_inserted(mut rt: js.Runtime, from: u64) {
 }
 
 /// Elements that act on their children: a script that had no text yet, a style sheet.
-priv fn children_changed(mut rt: js.Runtime, parent: base.NodeId) {
+priv fn children_changed(mut rt: js.Runtime, parent: base.NodeId, preferred: base.NodeId = base.NO_NODE) needs { jsjit.RunGenerated } {
     if !(rt.host.doc.nodes[parent.ix].kind is .Element) { return }
     let tag = rt.host.doc.nodes[parent.ix].name
     if tag == base.atom.SELECT { html_flag(mut rt.host.doc, parent, dom.F_CHECKED_DIRTY, false) }
-    select_tree_changed(mut rt.host.doc, parent)
+    select_tree_changed(mut rt.host.doc, parent, preferred)
     if tag != base.atom.STYLE && tag != base.atom.SCRIPT { return }
     let from = rt.host.view.scripts.items.len()
     rt.host.children_changed(parent)
@@ -194,7 +230,7 @@ priv fn children_changed(mut rt: js.Runtime, parent: base.NodeId) {
 }
 
 /// "Remove": take `n` out of its parent, which it has.
-pub fn remove_node(mut rt: js.Runtime, n: base.NodeId) { take_out(mut rt, n, true) }
+pub fn remove_node(mut rt: js.Runtime, n: base.NodeId) needs { jsjit.RunGenerated } { take_out(mut rt, n, true) }
 
 /// A removed modal must not keep the top layer alive if it is later reinserted.
 priv fn clear_detached_modals(mut h: Host) {
@@ -212,11 +248,11 @@ priv fn clear_detached_modals(mut h: Host) {
     }
 }
 
-priv fn take_out(mut rt: js.Runtime, n: base.NodeId, record: bool) {
+priv fn take_out(mut rt: js.Runtime, n: base.NodeId, record: bool, known: u32 = NO_SLOT) needs { jsjit.RunGenerated } {
     if registry_of(rt.host, n) == NO_SLOT && template_content(rt.host, rt.host.doc.root_of(n)) { left_template(mut rt.host, n) }
     let parent = rt.host.doc.at(n).parent
     if parent.is_none() { return }
-    if rt.host.dom.live_ranges > 0 { ranges_removing(mut rt, n) }
+    if rt.host.dom.live_ranges > 0 { ranges_removing(mut rt, n, known) }
     if rt.host.dom.live_iterators > 0 { iterators_removing(mut rt, n) }
     let prev = rt.host.doc.at(n).prev
     let next = rt.host.doc.at(n).next
@@ -240,7 +276,7 @@ priv fn take_out(mut rt: js.Runtime, n: base.NodeId, record: bool) {
 }
 
 /// Replacing light children leaves the parent and its own shadow tree intact.
-priv fn blur_replaced_children(mut rt: js.Runtime, parent: base.NodeId) -> bool {
+priv fn blur_replaced_children(mut rt: js.Runtime, parent: base.NodeId) -> bool needs { jsjit.RunGenerated } {
     let focused = retarget_node(rt.host.doc, input_focused(rt.host), parent)
     if focused.is_none() || focused == parent || !rt.host.doc.is_inclusive_ancestor(parent, focused) { return false }
     input_focus(mut rt, base.NO_NODE)
@@ -248,30 +284,32 @@ priv fn blur_replaced_children(mut rt: js.Runtime, parent: base.NodeId) -> bool 
 }
 
 /// "Replace all": `node` (none, a node or a fragment) becomes the only content of `parent`.
-pub fn replace_all(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId) {
+pub fn replace_all(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId) needs { jsjit.RunGenerated } {
     let _ = blur_replaced_children(mut rt, parent)
     let gone = remove_children(mut rt, parent)
     finish_replace_all(mut rt, parent, node, gone)
 }
 
-priv fn finish_replace_all(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, gone: Vec<base.NodeId>) {
+priv fn finish_replace_all(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, gone: Vec<base.NodeId>) needs { jsjit.RunGenerated } {
     let watching = (rt.host.observe || rt.host.dom.watched.len() > 0)
-    let added: Vec<base.NodeId> = []
-    if node.is_some() && rt.host.doc.nodes[node.ix].kind is .Fragment {
-        added = took_children(mut rt, node)
-        if watching && !added.is_empty() { record_children(mut rt, node, [], added, base.NO_NODE, base.NO_NODE) }
-    }
     if node.is_some() && !(rt.host.doc.nodes[node.ix].kind is .Fragment) {
         // One that was a child here has gone with the others.
         if rt.host.doc.at(node).parent.is_some() { remove_node(mut rt, node) }
-        added = [node]
+        insert_one(mut rt, parent, node, base.NO_NODE, false)
+        if watching { record_children(mut rt, parent, [node], gone, base.NO_NODE, base.NO_NODE) }
+        return
+    }
+    let added: Vec<base.NodeId> = []
+    if node.is_some() {
+        added = took_children(mut rt, node)
+        if watching && !added.is_empty() { record_children(mut rt, node, [], added, base.NO_NODE, base.NO_NODE) }
     }
     if !added.is_empty() { insert_all(mut rt, parent, added, base.NO_NODE, false) } else if !gone.is_empty() { children_changed(mut rt, parent) }
     if watching && (!added.is_empty() || !gone.is_empty()) { record_children(mut rt, parent, added, gone, base.NO_NODE, base.NO_NODE) }
 }
 
 /// Remove every child without recording it. Quick when nothing has to hear of single nodes.
-priv fn remove_children(mut rt: js.Runtime, parent: base.NodeId) -> Vec<base.NodeId> {
+priv fn remove_children(mut rt: js.Runtime, parent: base.NodeId) -> Vec<base.NodeId> needs { jsjit.RunGenerated } {
     let s: view DomState = rt.host.dom
     let slow = s.live_ranges > 0 || s.live_iterators > 0 || rt.host.doc.shadows > 0 || s.custom.active() || s.watched.len() > 0
     if !slow {
@@ -290,7 +328,7 @@ priv fn remove_children(mut rt: js.Runtime, parent: base.NodeId) -> Vec<base.Nod
 }
 
 /// "Replace": `node` takes the place of `child` in `parent`.
-pub fn replace_node(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, child: base.NodeId) fails { js.Throw } {
+pub fn replace_node(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, child: base.NodeId) needs { jsjit.RunGenerated } fails { js.Throw } {
     check_insert(mut rt, parent, node, child, true)?
     let before = rt.host.doc.at(child).next
     if before == node { before = rt.host.doc.at(node).next }
@@ -420,6 +458,7 @@ priv fn attrs_watched(rt: js.Runtime) -> bool { (rt.host.observe || rt.host.dom.
 
 /// Set or change an attribute and tell everyone who wants to know.
 pub fn put_attr(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Namespace, prefix: base.Atom, value: str) {
+    if name == base.atom.TYPE && ns.ns is .None { input_before_type_write(mut rt, n) }
     if name == base.atom.OPEN && ns.ns is .None && !rt.host.doc.has_attr(n, name) { queue_details(mut rt, n, false) }
     if !attrs_watched(rt) && rt.host.doc.shadows == 0 {
         rt.host.doc.set_attr_in(n, name, ns, prefix, value)
@@ -432,8 +471,25 @@ pub fn put_attr(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Nam
     attr_steps(mut rt, n, name, ns, old, .Some(base.own(value)))
 }
 
+/// Like `put_attr`, taking ownership of `value` without an extra copy on the fast path.
+pub fn put_attr_owned(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Namespace, prefix: base.Atom, move value: str) {
+    if name == base.atom.TYPE && ns.ns is .None { input_before_type_write(mut rt, n) }
+    if name == base.atom.OPEN && ns.ns is .None && !rt.host.doc.has_attr(n, name) { queue_details(mut rt, n, false) }
+    if !attrs_watched(rt) && rt.host.doc.shadows == 0 {
+        rt.host.doc.set_attr_in_owned(n, name, ns, prefix, move value)
+        if ns.ns is .None { event_attribute_changed(mut rt, n, name); rt.host.attr_changed(n, name); queue_images(mut rt) }
+        return
+    }
+    let old: Option<str> = if find_attr_ns(rt.host.doc, n, ns, name) is .Some(i) { .Some(rt.host.doc.nodes[n.ix].attrs[i].value.clone()) } else { .None }
+    if rt.host.dom.watched.len() > 0 { record_attr(mut rt, n, name, ns, old) }
+    let kept = value.clone()
+    rt.host.doc.set_attr_in_owned(n, name, ns, prefix, move value)
+    attr_steps(mut rt, n, name, ns, old, .Some(move kept))
+}
+
 pub fn drop_attr(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Namespace) {
     let .Some(i) = find_attr_ns(rt.host.doc, n, ns, name) else { return }
+    if name == base.atom.TYPE && ns.ns is .None { input_before_type_write(mut rt, n) }
     if name == base.atom.OPEN && ns.ns is .None { queue_details(mut rt, n, true) }
     let old: Option<str> = .Some(rt.host.doc.nodes[n.ix].attrs[i].value.clone())
     if rt.host.dom.watched.len() > 0 { record_attr(mut rt, n, name, ns, old) }
@@ -500,7 +556,7 @@ pub fn units_slice(s: str, from: u32, to: u32) -> str {
 }
 
 /// "Replace data": `count` units at `offset` become `data`. Every change of text goes through here.
-pub fn replace_data(mut rt: js.Runtime, n: base.NodeId, offset: u32, count: u32, data: str) fails { js.Throw } {
+pub fn replace_data(mut rt: js.Runtime, n: base.NodeId, offset: u32, count: u32, data: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     let len = units(rt.host.doc.at(n).text)
     if offset > len { fail dom_error(mut rt, "IndexSizeError", "The offset $offset is larger than the length $len") }
     let removed = std.num.min(count, len - offset)
@@ -514,18 +570,18 @@ pub fn replace_data(mut rt: js.Runtime, n: base.NodeId, offset: u32, count: u32,
 }
 
 /// Set all the text of a text, comment or processing instruction.
-pub fn set_data(mut rt: js.Runtime, n: base.NodeId, data: str) {
+pub fn set_data(mut rt: js.Runtime, n: base.NodeId, data: str) needs { jsjit.RunGenerated } {
     if rt.host.dom.live_ranges > 0 { ranges_data(mut rt, n, 0, units(rt.host.doc.at(n).text), units(data)) }
     write_text(mut rt, n, data)
 }
 
 /// `replace_data` at the end, where no range moves and nothing has to be counted.
-priv fn append_text(mut rt: js.Runtime, n: base.NodeId, data: str) {
+priv fn append_text(mut rt: js.Runtime, n: base.NodeId, data: str) needs { jsjit.RunGenerated } {
     let text = base.own(rt.host.doc.at(n).text)
     text.push(data)
     write_text(mut rt, n, text)
 }
-priv fn write_text(mut rt: js.Runtime, n: base.NodeId, text: str) {
+priv fn write_text(mut rt: js.Runtime, n: base.NodeId, text: str) needs { jsjit.RunGenerated } {
     if rt.host.dom.watched.len() > 0 { record_text(mut rt, n) }
     if rt.host.observe { observe_write(mut rt.host, n, "text", base.NO_NODE, "", text) }
     rt.host.doc.set_text(n, text)

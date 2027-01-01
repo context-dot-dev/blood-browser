@@ -1,0 +1,206 @@
+/// Content Security Policy `form-action`: where forms may send what they collect.
+namespace web
+
+priv fn form_action_page(policy: str, markup: str) -> Page needs { jsjit.RunGenerated } fails { std.sys.IoError, web.ScriptError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    let _ = p.set_content("<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"$policy\"></head><body>$markup</body>", "https://events.test/dir/page")
+    let _ = try p.wait(.Load, 1000)
+    if (try p.evaluate("var log=[], put=x=>log.push(String(x)); addEventListener('securitypolicyviolation', e=>put([e.effectiveDirective, e.blockedURI, e.disposition].join(':'))); 1")) is .Err(e) { p.close(); fail e }
+    move p
+}
+
+test "form-action: refuses another origin after the submit event and reports it" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'self'", "<form id=f action='https://other.test/leave'><button id=b>go</button></form>")?
+    defer p.close()
+    assert goes(mut p, "f.addEventListener('submit', e=>{ put('submit') }); b.click(); 1", "submit|form-action:https://other.test/leave:enforce")?
+    }
+}
+
+test "form-action: allows the page's own origin and its allowed host and path" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'self' https://api.test/sub/", "")?
+    defer p.close()
+    assert csp_url(mut p.host, "form-action", "https://events.test/same", base.NO_NODE, false, false)
+    assert csp_url(mut p.host, "form-action", "https://api.test/sub/x", base.NO_NODE, false, false)
+    assert !csp_url(mut p.host, "form-action", "https://api.test/other", base.NO_NODE, false, false)
+    assert !csp_url(mut p.host, "form-action", "https://other.test/leave", base.NO_NODE, false, false)
+    }
+}
+
+test "form-action: checks the submitter's formaction override and a direct form.submit()" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'self'", "<form id=f action='/ok'><button id=b formaction='https://other.test/out'>go</button></form><form id=g action='https://other.test/leave'></form>")?
+    defer p.close()
+    assert goes(mut p, "f.addEventListener('submit', e=>{ put('submit') }); b.click(); 1", "submit|form-action:https://other.test/out:enforce")?
+    assert goes(mut p, "g.addEventListener('submit', e=>{ put('never') }); g.submit(); 1", "form-action:https://other.test/leave:enforce")?
+    }
+}
+
+test "form-action: an absent directive allows, an empty one refuses" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("default-src 'self'", "<form id=f action='https://other.test/x'></form>")?
+    defer p.close()
+    let _ = p.evaluate("f.requestSubmit(); 1")?
+    let .Some(req) = p.take_navigation(0) else { assert false; return }
+    assert req.url.starts_with("https://other.test/x") && req.form_action.is_empty()
+    let q = form_action_page("form-action", "<form id=f action='https://other.test/x'></form>")?
+    defer q.close()
+    assert goes(mut q, "f.submit(); 1", "form-action:https://other.test/x:enforce")?
+    }
+}
+
+test "form-action: every policy must allow, not only one of them" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'self'", "<form id=f action='https://other.test/x'></form>")?
+    defer p.close()
+    p.host.view.csp.push(CspPolicy { report: false, rules: [CspRule { name: "form-action", sources: ["https://other.test"] }] })
+    assert !csp_url(mut p.host, "form-action", "https://other.test/x", base.NO_NODE, false, false)
+    assert csp_form_actions(p.host).len() == 2
+    }
+}
+
+test "form-action: a method=dialog form closes its dialog instead of navigating" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'none'", "<dialog id=d open><form id=f method=dialog><button id=b value=closed>go</button></form></dialog>")?
+    defer p.close()
+    assert goes(mut p, "b.click(); put(d.open); 1", "false")?
+    }
+}
+
+test "form-action: formdata and intercepted navigate may add a new policy" {
+    provide { jsjit.RunGenerated.Off } {
+    for hook in ["f.onformdata", "navigation.onnavigate"] {
+        let p = form_action_page("form-action 'self'", "<form id=f action='/submit'><input name=a value=b></form>")?
+        defer p.close()
+        let _ = p.evaluate("$hook=e=>{let m=document.createElement('meta');m.httpEquiv='Content-Security-Policy';m.content=\"form-action 'none'\";document.head.append(m);if(e.intercept)e.intercept({handler:()=>{}})}; f.submit(); 1")?
+        assert p.host.html_api.navigation.is_none()
+        assert !p.host.view.csp_told.is_empty()
+    }
+    }
+}
+
+test "form-action: named frame carries the policy and redirect report returns to source" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'self'", "<iframe name=dest srcdoc='<script>var a=1</script>'></iframe><form id=f action='/submit' target=dest></form>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("f.submit(); 1")?
+    for _i in 0..6 { if !p.host.io.tap.held.is_empty() { break }; let _ = p.pump(now() + 5_000_000) }
+    assert p.host.io.tap.held.len() == 1
+    let id = p.host.io.tap.held[0].0
+    let policies = std.json.decode<Vec<net.FormActionPolicy>>(p.host.io.tap.held[0].1.form_action)?
+    assert policies.len() == 1
+    let page = policies[0].page
+    assert page != 0 && page == p.host.view.form_page
+    p.host.on_event(.FormViolation { id, doc: 0, page: page + 1, policy: "form-action 'self'", origin: "https://stale.test", report: false })
+    assert p.host.view.csp_told.is_empty()
+    p.host.on_event(.FormViolation { id, doc: 0, page, policy: "form-action 'self'", origin: "https://other.test", report: true })
+    assert p.host.view.csp_told.len() == 1
+    assert p.host.view.csp_told[0].report && p.host.view.csp_told[0].blocked == "https://other.test"
+    }
+}
+
+test "form-action: DevTools takes only the full named-frame request and cancellation sends nothing" {
+    provide { jsjit.RunGenerated.Off } {
+    for cancel in [true, false] {
+        let p = form_action_page("form-action 'self'", "<iframe id=w name=dest srcdoc='<p>ready</p>'></iframe><form id=f target=dest action='/submit'><input name=x value=y></form>")?
+        defer p.close()
+        let out = std.sync.Channel.unbounded<Vec<u8>>()
+        p.host.tools.connect(out.sink(), .None)
+        out.release()
+        p.host.io.tap.mode = .Hold
+        let guard = if cancel { "e.preventDefault()" } else { "" }
+        let _ = p.evaluate("var seen=0; w.contentWindow.navigation.onnavigate=e=>{seen++; $guard}; f.submit(); 1")?
+        for _i in 0..6 { let _ = p.pump(now() + 5_000_000) }
+        assert p.evaluate("seen")? == "1"
+        let nav = p.take_navigation(1)
+        if cancel { assert nav.is_none() }
+        else {
+            let .Some(r) = nav else { assert false; return }
+            assert r.url == "https://events.test/submit?x=y" && std.json.decode<Vec<net.FormActionPolicy>>(r.form_action)?.len() == 1
+        }
+        assert p.take_refresh(1).is_none() && p.take_navigation(1).is_none()
+        assert p.host.io.tap.held.is_empty()
+    }
+    }
+}
+
+test "form-action: intercept cannot commit after the navigate handler added a policy" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'self'", "<form id=f action='/submit'></form>")?
+    defer p.close()
+    let _ = p.evaluate("navigation.onnavigate=e=>{let m=document.createElement('meta');m.httpEquiv='Content-Security-Policy';m.content=\"form-action 'none'\";document.head.append(m);e.intercept({handler(){put('ran')}})}; f.submit(); 1")?
+    assert p.host.doc.url == "https://events.test/dir/page"
+    assert !p.host.view.csp_told.is_empty() && p.host.html_api.navigation.is_none()
+    }
+}
+
+test "form-action: a blocked navigation aborts its signal without waiting for another navigation" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'none'", "<form id=f action='/submit'></form>")?
+    defer p.close()
+    let _ = p.evaluate("var signal; navigation.onnavigate=e=>{signal=e.signal}; f.submit(); 1")?
+    assert p.evaluate("signal.aborted")? == "true"
+    assert p.host.html_api.navigation.is_none()
+    }
+}
+
+test "form-action: a precommit handler may add a policy before committing" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'self'", "<form id=f action='/submit'></form>")?
+    defer p.close()
+    let _ = p.evaluate("navigation.onnavigate=e=>e.intercept({precommitHandler(){let m=document.createElement('meta');m.httpEquiv='Content-Security-Policy';m.content=\"form-action 'none'\";document.head.append(m)}}); f.submit(); 1")?
+    p.wait(.Delay(40), 2000)?
+    assert p.host.doc.url == "https://events.test/dir/page"
+    assert p.host.view.csp_told.len() == 1
+    }
+}
+
+test "form-action: report-only POST keeps the submitted entries and reports once" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = form_action_page("form-action 'self'", "<form id=f method=post action='/submit'></form>")?
+    defer p.close()
+    csp_parse(["form-action 'none'"], true, mut p.host.view.csp)
+    let _ = p.evaluate("var count=0; f.onformdata=e=>e.formData.append('n',++count); navigation.onnavigate=e=>put(e.formData.get('n')); f.submit(); 1")?
+    let .Some(req) = p.take_navigation(0) else { assert false; return }
+    assert req.method == "POST" && req.body == std.bytes.of_str("n=1")
+    let policies = std.json.decode<Vec<net.FormActionPolicy>>(req.form_action)?
+    assert policies.len() == 2 && policies[1].report
+    assert req.chain.secure_context && req.chain.form_submission
+    assert p.host.view.csp_told.len() == 1 && p.host.view.csp_told[0].report
+    assert p.evaluate("count===1 && log[0]==='1'")? == "true"
+    }
+}
+
+test "form-action: DevTools takes concurrent named GETs independently, last per frame wins" {
+    provide { jsjit.RunGenerated.Off } {
+    for mode in ["both", "blocked", "replace"] {
+        let p = form_action_page("form-action 'self'", "<iframe name=left srcdoc='<script>var ready=1</script>'></iframe><iframe name=right srcdoc='<script>var ready=2</script>'></iframe><form id=a action='/first' target=left></form><form id=b action='/second' target=right></form>")?
+        defer p.close()
+        // Without a script realm a frame goes directly to the loader, bypassing send_to.
+        assert decides_itself(p.host, 1) && decides_itself(p.host, 2)
+        let out = std.sync.Channel.unbounded<Vec<u8>>()
+        p.host.tools.connect(out.sink(), .None)
+        out.release()
+        p.host.io.tap.mode = .Hold
+        let change = if mode == "replace" { "b.target='left'" } else if mode == "blocked" { "b.action='https://other.test/out'" } else { "" }
+        // A policy added between submissions belongs only to the second request.
+        let _ = p.evaluate("a.submit(); let m=document.createElement('meta');m.httpEquiv='Content-Security-Policy';m.content='form-action https://events.test/second';document.head.append(m); $change; b.submit(); 1")?
+        for _i in 0..6 { let _ = p.pump(now() + 5_000_000) }
+        for doc in [1u32, 2u32] {
+            let nav = p.take_navigation(doc)
+            if doc == 2 && mode != "both" { assert nav.is_none(); continue }
+            let .Some(r) = nav else { assert false; return }
+            let first = doc == 1 && mode != "replace"
+            assert r.url.starts_with(if first { "https://events.test/first" } else { "https://events.test/second" })
+            assert r.form_origin == "https://events.test" && r.referrer == "https://events.test/dir/page"
+            let policies = std.json.decode<Vec<net.FormActionPolicy>>(r.form_action)?
+            assert policies.len() == (if first { 1 } else { 2 })
+            for policy in policies { assert policy.doc == 0 && policy.page != 0 && policy.page == p.host.view.form_page }
+            assert p.take_navigation(doc).is_none() && p.take_refresh(doc).is_none()
+        }
+        assert p.host.io.tap.held.is_empty()
+    }
+    }
+}

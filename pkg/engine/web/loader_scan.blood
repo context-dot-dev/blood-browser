@@ -15,6 +15,7 @@ priv fn scan(mut h: Host, done: bool) {
             if h.view.malformed && h.doc.is_element(node, base.atom.STYLE) {
                 if h.o.styles && connected(h.doc, node) { add_style(mut h, node, true) }
             } else { discover(mut h, node) }
+            if h.doc.at(node).name == base.atom.META && !h.view.handled_referrers.remove(i) { meta_referrer(mut h, node, true) }
         }
         i += 1
     }
@@ -49,6 +50,7 @@ pub fn Host.inserted(mut h: Host, top: base.NodeId) {
                 if !h.view.csp.is_empty() && h.doc.has_attr(at, base.atom.STYLE) { csp_style_attribute(mut h, at) }
                 image_connected(mut h, at, top)
             } else { discover(mut h, at) }
+            if h.doc.at(at).name == base.atom.META { meta_referrer(mut h, at) }
             if h.doc.is_element(at, base.atom.DETAILS) && h.view.scripts.template_details.remove(at.ix) {
                 note_unfolded(mut h, at)
             }
@@ -74,19 +76,26 @@ pub fn Host.sources_changed(mut h: Host, parent: base.NodeId) {
     }
 }
 
+/// Only the real base element reports violations; predictions use NO_NODE.
+priv fn allowed_base(mut h: Host, from: str, href: str, n: base.NodeId) -> Option<str> {
+    let .Some(v) = url_resolve(from, href) else { return .None }
+    if !csp_url(mut h, "base-uri", v.text, n, true, n.is_none()) || v.scheme is "data" | "javascript" { return .None }
+    .Some(v.text.clone())
+}
+
 priv fn take_base(mut h: Host, n: base.NodeId) {
+    invalidate_ahead(mut h)
     if h.view.base_node.is_none() { h.view.base_before = h.doc.base_url.clone() }
     h.view.base_node = n
     h.doc.base_url = h.view.base_before.clone()
-    let from: view str = if h.view.base_before.is_empty() { h.doc.url } else { h.view.base_before }
-    let u = url_resolve(from, attr_or_empty(h.doc, n, base.atom.HREF))
-    if u is .Some(v) && csp_url(mut h, "base-uri", v.text, n, true, false) {
-        if v.scheme != "data" && v.scheme != "javascript" { h.doc.base_url = v.text.clone() }
-    }
+    let from = if h.view.base_before.is_empty() { h.doc.url.clone() } else { h.view.base_before.clone() }
+    let href = base.own(attr_or_empty(h.doc, n, base.atom.HREF))
+    if allowed_base(mut h, from, href, n) is .Some(url) { h.doc.base_url = move url }
 }
 
 /// The `<base>` in use changed or went: the first one there is counts.
 priv fn find_base(mut h: Host) {
+    invalidate_ahead(mut h)
     h.doc.base_url = h.view.base_before.clone()
     h.view.base_node = base.NO_NODE
     let at = h.doc.root
@@ -101,10 +110,15 @@ pub fn Host.attr_changed(mut h: Host, n: base.NodeId, name: base.Atom) {
     pop_attribute(mut h, n, name)
     if name == base.atom.STYLE && !h.view.csp.is_empty() { csp_style_attribute(mut h, n) }
     selection_attribute(mut h.doc, n, name)
+    if name == base.atom.CHECKED { checked_attribute(mut h.doc, n) }
+    if name == base.atom.TYPE { number_type_changed(mut h, n) }
     if name == base.atom.WIDTH || name == base.atom.HEIGHT { canvas_resized(mut h, n) }
     let attached = connected(h.doc,n)
     let tag = h.doc.nodes[n.ix].name
-    if tag == base.atom.META && attached { h.view.phone_dirty = true }
+    if tag == base.atom.META && attached {
+        h.view.phone_dirty = true
+        if name == base.atom.NAME || name == base.atom.CONTENT { meta_referrer(mut h, n) }
+    }
     if name == base.atom.DISABLED && tag == base.atom.LINK && !h.doc.has_attr(n, name) { let _ = h.view.enabled_links.insert(n.ix) }
     // Attached or not, and also without a visual output: a script can wait for `load` before it inserts.
     if tag == base.atom.IMG && h.doc.nodes[n.ix].ns is .Html {
@@ -151,7 +165,7 @@ pub fn Host.attr_changed(mut h: Host, n: base.NodeId, name: base.Atom) {
         for i in 0..h.view.sheets.len() {
             if h.view.sheets[i].owner != n || h.view.sheets[i].dead || h.view.sheets[i].depth != 0 { continue }
             h.view.sheets[i].media = base.own(media)
-            if h.cssom.by_slot.lookup((h.at,i.to_u32())) is .Some(id) { h.cssom.sheets[id].media = css.media_list(media) }
+            if h.cssom.by_slot.lookup((h.at.to_u64() << 32) | i.to_u32().to_u64()) is .Some(id) { h.cssom.sheets[id].media = css.media_list(media) }
             h.view.sheets_dirty = true
         }
         return
@@ -239,13 +253,45 @@ priv fn discover(mut h: Host, n: base.NodeId) {
         if h.doc.has_attr(n, base.atom.HREF) && connected(h.doc, n) && (h.view.base_node.is_none() || h.doc.precedes(n, h.view.base_node)) { take_base(mut h, n) }
     } else if tag == base.atom.META && h.doc.root_of(n) == h.doc.root {
         h.view.phone_dirty = true
-        if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "content-security-policy") { csp_meta(mut h, n) }
-        if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "refresh") && h.view.refresh is .None {
+        if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "content-security-policy") {
+            csp_meta(mut h, n)
+            // Release the scanner barrier after applying (or ignoring) the meta.
+            h.view.spec.scan.clear()
+            h.view.spec.scanned = false
+        }
+        if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "refresh") && h.view.declared is .None && h.view.refresh is .None {
             if parse_refresh(attr_or_empty(h.doc, n, base.atom.CONTENT)) is .Some(r) {
-                if h.resolve(r.url) is .Some(u) { h.view.refresh = .Some((r.seconds, u.clone())); h.view.arrival = .Replace }
+                declare_refresh(mut h, r)
             }
         }
     }
+}
+
+/// Script-created nodes can still be ahead of the parser's scan cursor.
+/// Do not replay their insertion in allocation order after a later mutation.
+priv fn meta_referrer(mut h: Host, n: base.NodeId, scanning: bool = false) {
+    if meta_policy(h.doc, n) is .Some(policy) {
+        // Ordinary parser tokens also reach the scanner, DOM mutations do not.
+        if !scanning && policy != h.view.referer_policy { invalidate_ahead(mut h) }
+        h.view.referer_policy = move policy
+        if !scanning && n.ix >= h.view.seen && !h.view.parser.is_empty() {
+            let _ = h.view.handled_referrers.insert(n.ix)
+        }
+    }
+}
+
+/// HTML matches the whole lowercased content attribute, not a header list.
+/// Legacy "default" explicitly resets even a more permissive previous policy.
+priv fn meta_policy(d: dom.Document, n: base.NodeId) -> Option<str> {
+    if !(d.at(n).ns is .Html) || d.root_of(n) != d.root { return .None }
+    if !std.text.eq_ignore_ascii_case(attr_or_empty(d, n, base.atom.NAME), "referrer") { return .None }
+    let policy = lower(attr_or_empty(d, n, base.atom.CONTENT))
+    if policy is "never" { return .Some("no-referrer") }
+    if policy is "default" { return .Some("strict-origin-when-cross-origin") }
+    if policy is "always" { return .Some("unsafe-url") }
+    if policy is "origin-when-crossorigin" { return .Some("origin-when-cross-origin") }
+    if net.valid_referrer_policy(policy) { return .Some(move policy) }
+    .None
 }
 
 pub struct Refresh { pub seconds: f64, pub url: str }
@@ -539,13 +585,7 @@ pub fn media_ok(h: Host, media: str) -> bool {
 priv fn frame_sandbox(mut v: View, parent: View, doc: dom.Document, owner: base.NodeId) {
     let boxed = doc.has_attr(owner, base.atom.SANDBOX)
     let flags = if boxed { base.own(attr_or_empty(doc, owner, base.atom.SANDBOX)).ascii_lower_str() } else { "" }
-    v.sandbox_scripts = parent.sandbox_scripts || (boxed && !has_word(flags, "allow-scripts"))
-    v.boxed = parent.boxed || boxed
-    v.no_top = parent.no_top || (boxed && !has_word(flags, "allow-top-navigation"))
-    v.opaque_origin = parent.opaque_origin || (boxed && !has_word(flags, "allow-same-origin"))
-    v.no_popups = parent.no_popups || (boxed && !has_word(flags, "allow-popups"))
-    v.no_modals = parent.no_modals || (boxed && !has_word(flags, "allow-modals"))
-    v.free_popups = if boxed { (!parent.boxed || parent.free_popups) && has_word(flags, "allow-popups-to-escape-sandbox") } else { parent.free_popups }
+    sandbox_frame(mut v, parent, boxed, flags)
 }
 
 priv fn add_frame(mut h: Host, n: base.NodeId) {
@@ -590,6 +630,10 @@ priv fn add_frame(mut h: Host, n: base.NodeId) {
     }
     let refused = ""
     if text is .None && !object && !csp_url(mut h, "frame-src", url, n, true, false) { refused = url; text = .Some(""); url = "about:blank" }
+    // Explicit about:blank is an inline document too. Filter its own
+    // referrer with the element policy, but inherit the creator's policy
+    // for later requests just like a frame without a src attribute.
+    if url == "about:blank" && text.is_none() { text = .Some("") }
     let size = base.Size { w: number_attr(h.doc, n, base.atom.WIDTH, 300.0), h: number_attr(h.doc, n, base.atom.HEIGHT, 150.0) }
     let v = View.new(h.o, size)
     frame_sandbox(mut v, h.view, h.doc, n)
@@ -600,8 +644,12 @@ priv fn add_frame(mut h: Host, n: base.NodeId) {
     v.asleep = asleep
     v.refused = refused
     // What has no address of its own keeps to the rules of the page that made it.
-    if text is .Some(_) || url.starts_with("data:") || url.starts_with("blob:") { v.csp = h.view.csp.clone() }
+    if text is .Some(_) || url.starts_with("data:") || url.starts_with("blob:") {
+        v.csp = h.view.csp.clone()
+        v.referer_policy = h.view.referer_policy.clone()
+    }
     let referrer = h.doc.url.clone()
+    let nav_policy = navigation_referrer_policy(h.doc, n, h.view.referer_policy.clone())
     let fallback = if h.doc.base_url.is_empty() { h.doc.url.clone() } else { h.doc.base_url.clone() }
     let ix = h.add_document(move v)
     h.parked[ix].view.context = ix
@@ -615,15 +663,15 @@ priv fn add_frame(mut h: Host, n: base.NodeId) {
     if url == "about:blank" { h.parked[ix].view.blank = true }
     h.enter(ix)
     if text is .Some(t) {
-        h.view.referrer = referrer.clone()
+        h.view.referrer = document_referrer_policy(referrer, url, nav_policy)
         h.doc.base_url = move fallback
         h.set_content(t, url)
         if code is .Some(c) {
             h.view.initial_script_url = true
-            h.view.script_urls.push(c.clone())
+            h.view.script_urls.push((c.clone(), NavigationSource {}))
         }
     } else {
-        h.navigate(url, referrer, frame_blob)
+        h.navigate(url, referrer, frame_blob, nav_policy)
     }
     h.enter(parent)
 }

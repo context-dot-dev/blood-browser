@@ -1,20 +1,15 @@
 namespace app
 
-/// A deliberately small, best-effort update notice. It runs only in an
-/// interactive foreground terminal and never changes command output or exit
-/// status. The shell installer remains the only updater we trust.
-priv const UPDATE_STATE: str = "update-check"
 priv const UPDATE_DAY_NS: u64 = 86_400_000_000_000
 
-priv fn update_skip(args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Stdio } {
-    if args.len() == 0 || std.os.target() is .Windows || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return true }
-    if std.sys.Env.var("CI") != .None || std.sys.Env.var("BLOOD_BROWSER_NO_UPDATE_NOTIFIER") != .None { return true }
+priv fn interactive_update(args: Vec<str>) -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return false }
+    if !(args[0] is "text" | "html" | "markdown" | "screenshot" | "pdf") || wants_cdp(args) || wants_driver(args) { return false }
     for arg in args {
-        if arg is "version" | "--version" | "-V" | "help" | "--help" | "-h" | "doctor" | "reference" | "mcp" | "serve" | "--json" | "--timings" | "--mcp" { return true }
+        if arg is "--json" | "--timings" | "--mcp" | "-" | "--stdin" || arg.starts_with("--format") { return false }
     }
-    false
+    true
 }
-
 
 /// `ps` reports the CLI parent's process and terminal foreground groups. Any
 /// uncertainty is non-interactive: never read a background terminal.
@@ -31,97 +26,134 @@ priv fn foreground_terminal() -> bool needs { std.sys.Process } {
     pgid > 0 && pgid == tpgid
 }
 
-/// Claim the interval before doing anything that might touch the network.
-/// A malformed, missing, or future timestamp is safely replaced. Atomic
-/// writes make concurrent shells converge without making a failed check retry.
-priv fn claim_update_check() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    let home = std.sys.Env.var(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "XDG_CACHE_HOME" })
-        ?? (std.sys.Env.var("HOME") ?? "")
-    if home == "" { return false }
-    let root = if std.os.target() is .Windows { "${home}/blood-browser" } else if std.sys.Env.var("XDG_CACHE_HOME") != .None { "${home}/blood-browser" } else { "${home}/.cache/blood-browser" }
-    let path = std.path.join(root, UPDATE_STATE)
-    let now = std.sys.Clock.wall().ns.to_u64()
-    let old = try { std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
-    if old > 0 && old <= now && now - old < UPDATE_DAY_NS { return false }
-    if !foreground_terminal() { return false }
-    if (try std.sys.Fs.make_dir_all(root)).is_err() { return false }
-    let lock = "$path.lock"
-    let stale = std.sys.command("/bin/sh")
-    std.sys.arg(mut stale, "-c")
-    std.sys.arg(mut stale, "find \"$$1\" -prune -mmin +5 -exec rmdir {} \\; 2>/dev/null || true")
-    std.sys.arg(mut stale, "lock")
-    std.sys.arg(mut stale, lock)
-    let _ = std.sys.Process.run_status(stale) ?? return false
-    let acquire = std.sys.command("/bin/sh")
-    std.sys.arg(mut acquire, "-c")
-    std.sys.arg(mut acquire, "mkdir \"$$1\" 2>/dev/null")
-    std.sys.arg(mut acquire, "lock")
-    std.sys.arg(mut acquire, lock)
-    let held = std.sys.Process.run_status(acquire) ?? return false
-    if !(held.status is .Code { code: 0 }) { return false }
-    defer { let release = std.sys.command("/bin/sh"); std.sys.arg(mut release, "-c"); std.sys.arg(mut release, "rmdir \"$$1\" 2>/dev/null || true"); std.sys.arg(mut release, "lock"); std.sys.arg(mut release, lock); let _ = try std.sys.Process.run_status(release) }
-    let now = std.sys.Clock.wall().ns.to_u64()
-    let again = try { std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
-    if again > 0 && again <= now && now - again < UPDATE_DAY_NS { return false }
-    if (try std.sys.Fs.write_atomic(path, "$now\n")).is_err() { return false }
-    true
+priv fn recent_check(path: str, now: u64) -> bool needs { std.sys.Fs } {
+    let old = parse_version_part((std.sys.Fs.read_text(path) ?? "").trim()) ?? return false
+    old <= now && now - old < UPDATE_DAY_NS
 }
 
-
-priv fn managed_install(prefix: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let receipt = std.sys.Fs.read_text("$prefix/bin/.blood-browser-installer") ?? return false
-    let sh = std.sys.command("/bin/sh")
-    std.sys.arg(mut sh, "-c")
-    std.sys.arg(mut sh, "test -w \"$$2\" && test -x \"$$2\" || exit 1; (sha256sum \"$$1\" 2>/dev/null || shasum -a 256 \"$$1\") | awk '{print $$1}'")
-    std.sys.arg(mut sh, "hash")
-    std.sys.arg(mut sh, path)
-    std.sys.arg(mut sh, "$prefix/bin")
-    let out = std.sys.Process.run_status(sh) ?? return false
-    out.status is .Code { code: 0 } && receipt.trim() == out.stdout.trim() && receipt.trim() != ""
+/// Claim before contacting GitHub, including failed attempts. Keep state
+/// local to this installation, not shared between prefixes or users.
+priv fn claim_update_check(path: str, prompt: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.wall().ns.to_u64()
+    if recent_check(path, now) || prompt && !foreground_terminal() { return false }
+    let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() || recent_check(path, std.sys.Clock.wall().ns.to_u64()) { return false }
+    (try std.sys.Fs.write_atomic(path, "$now\n")).is_ok()
 }
 
-priv fn maybe_offer_update(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    if update_skip(args) { return }
-    let self_path = std.sys.Process.self_path() ?? return
-    let prefix = installer_prefix(self_path) ?? return
-    if !(std.sys.Fs.exists("$prefix/bin/.blood-browser-installer") ?? false) { return }
-    if !claim_update_check() { return }
-    // curl is a fixed, conventional installer dependency. Its timeout keeps
-    // this optional check below the reference CLI's half-second budget.
-    let curl = std.sys.which("curl", .BinaryOnly) ?? return
-    let cmd = std.sys.command(curl)
-    std.sys.arg(mut cmd, "-qfsSL")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "0.5")
-    std.sys.arg(mut cmd, "https://api.github.com/repos/context-dot-dev/blood-browser/releases/latest")
+/// Never execute a downloaded installer. Stage beside the target, check
+/// the exact asset, start it, then recheck consent and ownership before rename.
+priv const UPDATE_SH: str = r#"
+set -eu
+cd "$1/bin"
+tag=$2 mode=$3 old=$4
+receipt=.blood-browser-installer
+if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi
+digest() { $sum <"$1" | awk '{print $1}'; }
+owned() {
+    test "$old" = "$mode ${old##* }" || test "$old" = "${old##* }" || return 1
+    test -O . && test -O blood-browser && test -O "$receipt" &&
+    test -f blood-browser && test ! -L blood-browser &&
+    test -f "$receipt" && test ! -L "$receipt" &&
+    test "$(cat "$receipt")" = "$old" &&
+    test "$(digest blood-browser)" = "${old##* }"
+}
+owned || exit 1
+if test "$tag" = check; then exit 0; fi
+case "$(uname -sm)" in
+    'Linux x86_64') platform=linux-x64 ;;
+    'Linux aarch64'|'Linux arm64') platform=linux-arm64 ;;
+    'Darwin arm64') platform=macos-arm64 ;;
+    *) exit 1 ;;
+esac
+asset=blood-browser-$platform.gz
+d=$(mktemp -d ./.blood-update.XXXXXXXX)
+trap 'rm -rf "$d"' EXIT
+for name in SHA256SUMS "$asset"; do
+    curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "$d/$name" \
+        "https://github.com/context-dot-dev/blood-browser/releases/download/$tag/$name"
+done
+hash=$(digest "$d/$asset")
+test "${#hash}" = 64
+grep -Fx "$hash  $asset" "$d/SHA256SUMS" >/dev/null
+gunzip -c "$d/$asset" >"$d/new"
+chmod 755 "$d/new"
+test "$("$d/new" version)" = "blood-browser ${tag#v}"
+hash=$(digest "$d/new")
+test "${#hash}" = 64
+echo "$mode $hash" >"$d/receipt"
+owned || exit 1
+ln blood-browser "$d/previous"
+mv -f "$d/new" blood-browser
+if ! mv -f "$d/receipt" "$receipt"; then
+    if test "$(digest blood-browser)" = "$hash"; then mv -f "$d/previous" blood-browser; fi
+    exit 1
+fi
+"#
+
+priv fn maybe_offer_update(args: Vec<str>, allow_prompt: bool) needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 0 || std.sys.Env.var("CI") != .None || std.sys.Env.var("BLOOD_BROWSER_NO_UPDATE_NOTIFIER") != .None { return }
+    for arg in args {
+        if arg is "version" | "--version" | "-V" | "help" | "--help" | "-h" | "doctor" | "reference" { return }
+    }
+    if std.os.target() is .Windows { let _ = Sys.check_updates(); return }
+    let prefix = installer_prefix(std.sys.Process.self_path() ?? return) ?? return
+    let path = "$prefix/bin/.blood-browser-installer"
+    let info = std.sys.Fs.lstat(path) ?? return
+    if !(info.kind is .File) || info.len > 80 { return }
+    let receipt = (std.sys.Fs.read_text(path) ?? return).trim()
+    let auto = receipt.starts_with("auto ")
+    // Older releases stored only the digest: keep interactive consent.
+    if !auto && (receipt.len() != 64 && !receipt.starts_with("prompt ") || !allow_prompt || !interactive_update(args)) { return }
+    if !claim_update_check("$path.check", !auto) { return }
+    // Only hash on due checks. Fail closed before the first network request.
+    if !run_update(prefix, "check", auto, receipt) { return }
+    let cmd = std.sys.command("curl")
+    for a in ["-qfsSL", "--proto", "=https", "--max-filesize", "1000000", "--max-time", "0.5", "https://api.github.com/repos/context-dot-dev/blood-browser/releases/latest"] { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, 500_000_000)
     let out = std.sys.Process.run_status(cmd) ?? return
     if !(out.status is .Code { code: 0 }) || out.timed_out || out.stdout.len() > 1_000_000 { return }
     let release: std.json.Value = std.json.decode(out.stdout) ?? return
+    for key in ["draft", "prerelease"] {
+        if release.get_view(key) is .Some(flag) && flag.as_bool() != .Some(false) { return }
+    }
     let tag = release.get_view("tag_name") ?? return
     let tag = tag.as_str() ?? return
-    if !stable_release(tag) || !newer_release(tag, VERSION) { return }
-    if !managed_install(prefix, self_path) { std.sys.Stdio.eprintln("Update available, but this installation is protected. Run the installer manually with a writable prefix."); return }
-    if !foreground_terminal() { return }
-    std.sys.Stdio.eprintln("\nUpdate available: v$VERSION → $tag. Update now? [Y/n]")
-    let input = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {
-        if (input.to_str() ?? "").ends_with("\n") { break }
+    if !tag.starts_with("v") || !stable_release(tag) || !newer_release(tag, VERSION) { return }
+    if !auto {
+        if !foreground_terminal() { return }
+        std.sys.Stdio.eprintln("\nUpdate available: v$VERSION → $tag. Update now? [y/N]")
+        let input = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {
+            if (input.to_str() ?? "").ends_with("\n") { break }
+        }
+        let answer = input.to_str() ?? return
+        if !answer.ends_with("\n") { return }
+        let answer = answer.trim().ascii_lower_str()
+        if answer != "y" && answer != "yes" { return }
     }
-    let answer = input.to_str() ?? return
-    if !answer.ends_with("\n") { return }
-    let answer = answer.trim().ascii_lower_str()
-    if answer != "" && answer != "y" && answer != "yes" { return }
-    if !managed_install(prefix, self_path) { return }
+    let updated = run_update(prefix, tag, auto, receipt)
+    if auto { return }
+    if updated { std.sys.Stdio.eprintln("Updated to $tag") }
+    else { std.sys.Stdio.eprintln("Update failed; run the installer manually.") }
+}
+
+priv fn run_update(prefix: str, tag: str, auto: bool, receipt: str) -> bool needs { std.sys.Process } {
     let shell = std.sys.command("/bin/sh")
     std.sys.arg(mut shell, "-c")
-    std.sys.arg(mut shell, "set -eu; d=$$(mktemp -d); trap 'rm -rf \"$$d\"' EXIT; curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 30 -o \"$$d/install.sh\" \"https://raw.githubusercontent.com/context-dot-dev/blood-browser/$$1/install.sh\"; /bin/sh \"$$d/install.sh\" install --version \"$$1\" --prefix \"$$2\"; test \"$(\"$$2/bin/blood-browser\" version)\" = \"blood-browser $${1#v}\"")
+    if auto && tag != "check" {
+        std.sys.arg(mut shell, r#"trap '' HUP; /bin/sh -c "$@" </dev/null >/dev/null 2>&1 &"#)
+        std.sys.arg(mut shell, "background")
+    }
+    std.sys.arg(mut shell, UPDATE_SH)
     std.sys.arg(mut shell, "update")
-    std.sys.arg(mut shell, tag)
     std.sys.arg(mut shell, prefix)
-    let result = std.sys.Process.run_status(shell) ?? return
-    if result.status is .Code { code: 0 } { std.sys.Stdio.eprintln("Updated to $tag") }
-    else { std.sys.Stdio.eprintln("Update failed; inspect installer output.") }
+    std.sys.arg(mut shell, tag)
+    std.sys.arg(mut shell, if auto { "auto" } else { "prompt" })
+    std.sys.arg(mut shell, receipt)
+    let result = std.sys.Process.run_status(shell) ?? return false
+    result.status is .Code { code: 0 }
 }
 
 priv fn parse_version_part(s: str) -> Option<u64> {

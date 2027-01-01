@@ -142,22 +142,31 @@ test('registry reads bypass the CDN cache and allow only a new Windows package t
   assert.ok(seen.every(url => /^\/@context-dot-dev%2fblood-browser[-a-z0-9]*\?fresh=/.test(url)), seen.join('\n'));
 });
 
-test('the npm entry point rejects forks, PRs and other refs before reading tarballs', () => {
+test('the npm entry point allows only scheduled and manual main branch OIDC jobs', () => {
   const env = {
     GITHUB_REPOSITORY: 'context-dot-dev/blood-browser',
     GITHUB_REF: 'refs/heads/main',
-    GITHUB_EVENT_NAME: 'push',
+    GITHUB_EVENT_NAME: 'schedule',
     ACTIONS_ID_TOKEN_REQUEST_URL: 'https://example.invalid',
   };
+  // Stop at publishAll's version check, before any file or registry access.
+  const run = change => spawnSync(process.execPath, ['packaging/npm/publish.mjs', 'invalid'], {
+    encoding: 'utf8', env: { ...env, ...change },
+  });
+  for (const event of ['schedule', 'workflow_dispatch']) {
+    const result = run({ GITHUB_EVENT_NAME: event });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Invalid release version/);
+  }
   for (const change of [
+    { GITHUB_EVENT_NAME: 'push' },
+    { GITHUB_EVENT_NAME: '' },
     { GITHUB_REPOSITORY: 'fork/blood-browser' },
     { GITHUB_EVENT_NAME: 'pull_request' },
     { GITHUB_REF: 'refs/heads/feature' },
     { ACTIONS_ID_TOKEN_REQUEST_URL: '' },
   ]) {
-    const result = spawnSync(process.execPath, ['packaging/npm/publish.mjs', '0.1.2'], {
-      encoding: 'utf8', env: { ...env, ...change },
-    });
+    const result = run(change);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /requires the main branch GitHub Actions OIDC job/);
   }
@@ -237,4 +246,36 @@ test('Publish workflow gates on the durable completed-publication ref and suppor
       assert.match(child, /\(github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_dispatch'\)/);
     }
   }
+});
+
+test('a missing launcher prevents all platform uploads', async t => {
+  sandbox(t);
+  mkdirSync('npm');
+  for (const platform of ['win32-x64', 'linux-x64', 'linux-arm64', 'darwin-arm64']) {
+    writeFileSync('npm/context-dot-dev-blood-browser-' + platform + '-0.1.2.tgz', platform);
+  }
+  const unexpected = () => assert.fail('contacted the registry before checking all tarballs');
+  await assert.rejects(publishAll('0.1.2', unexpected, unexpected), { code: 'ENOENT' });
+});
+
+test('one-click links and Claude plugin launch the same latest MCP package', () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const json = path => JSON.parse(read(path));
+  const links = json('./mcp/links.json');
+  const config = { command: 'npx', args: ['-y', '@context-dot-dev/blood-browser@latest', 'mcp'] };
+  assert.deepEqual(links.config, config);
+  for (const url of [links.cursor, links.cursorDeepLink]) {
+    const encoded = new URL(url).searchParams.get('config');
+    assert.deepEqual(JSON.parse(Buffer.from(encoded, 'base64').toString()), config);
+  }
+  const stdio = { type: 'stdio', ...config };
+  assert.deepEqual(JSON.parse(new URL(links.vscode).searchParams.get('config')), stdio);
+  assert.deepEqual(JSON.parse(decodeURIComponent(links.vscodeDeepLink.split('?')[1])), { name: 'blood-browser', ...stdio });
+  for (const path of ['../README.md', '../apps/web/content/docs/mcp.mdx']) {
+    for (const url of [links.cursor, links.vscode]) assert.ok(read(path).includes(url), path);
+  }
+  const plugin = json('./claude-plugin/.claude-plugin/plugin.json');
+  const listing = json('../.claude-plugin/marketplace.json').plugins.find(p => p.name === plugin.name);
+  assert.equal(listing.version, plugin.version);
+  assert.deepEqual(json('./claude-plugin/.mcp.json').mcpServers[plugin.name], config);
 });

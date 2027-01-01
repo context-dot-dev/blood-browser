@@ -20,8 +20,12 @@ pub enum Task {
     HtmlResources
     /// Outermost `<svg>` elements of a document that has loaded: parser_events.blood.
     Drawings(Vec<base.NodeId>)
+    /// The parser stands at the start tag of a custom element: parser_events.blood.
+    Elements
     /// The parser made slots: their first nodes are a change.
     Slots
+    /// The page has loaded: a field with `autofocus` needn't wait for the next frame.
+    Autofocus
     Print
     /// Another entry of the same document's history.
     Traverse { url: str, state: Option<WireGraph> }
@@ -29,13 +33,13 @@ pub enum Task {
     AskTravel { url: str, slot: u64, same: bool }
     /// The document goes, or is asked whether it may: win_unload.blood.
     Unload { ask: bool }
-    ScriptUrl(str)
+    ScriptUrl((str, NavigationSource))
 }
 
 @derive(Copy, Eq, Show)
 pub enum Callback {
     Microtask, Timer, Animation, Idle
-    Abort, Rejection, Handled, Transfer, Details, ScriptFailure
+    Abort, Rejection, Handled, Transfer, Details, ScriptFailure, ImportAgain
     Timed
     WebData, Service
     Platform, DatabaseCommit
@@ -55,6 +59,8 @@ priv struct Alarm {
 }
 
 pub struct Scheduler {
+    /// Nested callbacks inherit client scheduling, not the evaluation's CSP privileges.
+    pub client_callback: bool = false
     priv alarms: Vec<Alarm> = []
     priv micro: Vec<(u32, u32)> = []
     priv next: u32 = 0
@@ -67,6 +73,12 @@ pub struct Scheduler {
     priv frames: Map<u32,(u64,u64)> = Map.new()
     /// The tick that the last frame of a document was for: `frame_slot`.
     priv ticks: Map<u32,u64> = Map.new()
+    /// The same of the last frame that the page could notice: `page_slot`.
+    priv heard_ticks: Map<u32,u64> = Map.new()
+    /// Work a page could notice even if no script ran, as determined by run_frame.
+    priv observable: bool = true
+    /// Changes on script entry, listener delivery and nested callback requests. Shared across heaps.
+    priv frame_activity: u64 = 0
     priv checking: bool = false
     priv turn: u64 = 0
     /// Next refresh deadline for the document currently dispatching a frame.
@@ -97,15 +109,24 @@ pub struct Scheduler {
     priv code_idle: u64 = 0
 }
 
+/// The value is a generation, not a call count: a listener can also run script.
+@inline
+pub fn Scheduler.note_activity(mut s: Scheduler) { s.frame_activity = s.frame_activity.wrapping_add(1) }
+
 priv const FRAME_NS: u64 = 16_666_667
 
 /// When a frame that the current document asks for at `t` is due. Ticks come at the rate of a screen, and each has room
 /// for one frame. As in Chrome, a page that had none since the last tick gets that one at once, with the tick's time
 /// stamp: only a page that already draws has to wait for the next, and one that is still being parsed.
-priv fn frame_slot(h: Host, t: u64) -> u64 {
+priv fn frame_slot(h: Host, t: u64) -> u64 { slot_after(h, t, h.scheduler.ticks.lookup(h.at)) }
+/// The same for what a script asks for. A frame that the engine made for itself, in which no script was called or could
+/// have been, takes nothing from the page: to it that tick had no frame yet. So a callback needn't wait for the next tick
+/// only because focus was looked after in this one. Two callbacks still never share a tick.
+priv fn page_slot(h: Host, t: u64) -> u64 { slot_after(h, t, h.scheduler.heard_ticks.lookup(h.at)) }
+priv fn slot_after(h: Host, t: u64, last: Option<u64>) -> u64 {
     let epoch = h.scheduler.epoch
-    let tick = t - t.saturating_sub(epoch) % FRAME_NS
-    if h.view.phase is .Loading || h.scheduler.ticks.lookup(h.at) is .Some(last) && last >= tick { return tick + FRAME_NS }
+    let tick = t - t.saturating_sub(epoch) % h.o.frame_ns
+    if h.view.phase is .Loading || last is .Some(x) && x >= tick { return tick + h.o.frame_ns }
     // A newly navigated child can start partway through a page tick. Its first
     // callbacks still share a deadline, just after its own performance origin.
     std.num.max(tick, std.num.max(epoch, performance_epoch(h)) + 1)
@@ -125,14 +146,19 @@ pub fn Host.schedule(mut h: Host, kind: Callback, handle: u32, delay_ms: u32, re
     let at = match kind {
         // Requests in one task cannot be separated by a rendering
         // opportunity, even if a slow script spans a vsync boundary.
-        .Animation if turn != 0 && !h.hurry => turn + FRAME_NS
+        .Animation if turn != 0 && !h.hurry => turn + h.o.frame_ns
         // A callback may request the next frame after doing more than a frame of work.
         // Keep the deadline of the next tick. The pump coalesces missed ticks.
-        .Animation if !h.hurry && h.scheduler.frame_due != 0 && h.scheduler.frame_doc == h.at => h.scheduler.frame_due
+        .Animation if !h.hurry && h.scheduler.frame_due != 0 && h.scheduler.frame_doc == h.at => {
+            // Even a bound native can ask for this callback. Once a request
+            // waits for the next tick, no later request may take this one.
+            h.scheduler.note_activity()
+            h.scheduler.frame_due
+        }
         .Animation => {
             // Advancing changes the cadence, not the shared frame clock.
             // Independent deadlines split callbacks from a single turn.
-            if h.hurry { t + ADVANCE_FRAME_NS - (t - epoch) % ADVANCE_FRAME_NS } else { frame_slot(h, t) }
+            if h.hurry { t + ADVANCE_FRAME_NS - (t - epoch) % ADVANCE_FRAME_NS } else { page_slot(h, t) }
         }
         .Idle => if delay_ms == 0 { std.u64.MAX } else { t + delay_ms.to_u64() * 1000000 }
         _ => t + delay_ms.to_u64() * 1_000_000
@@ -160,6 +186,7 @@ pub fn reset_page(mut p: Page) {
     p.host.bindings = Bindings {}
     p.host.dom = DomState {}
     p.host.reset()
+    renew_jit(mut p.host)
 }
 
 /// Lend the page's state to heap `ix`, which keeps what belongs to itself.
@@ -192,16 +219,19 @@ priv fn render_times(s: Stages) -> (u64, u64) {
 
 /// A frame gets its own JS heap on first use. While a task runs, natives see
 /// the page's actual Host via rt.host. Each heap retains its own wrapper table.
-priv fn dispatch(mut p: Page, move task: Task) -> bool {
+priv fn dispatch(mut p: Page, move task: Task) -> bool needs { jsjit.RunGenerated } {
     if p.host.view.gone { return false }
     if p.host.cssom.at_rest {
         p.host.cssom.at_rest = false
         p.host.cssom.motion_dirty = true
     }
-    if p.host.unsettled && !(task is .Evaluate(_) | .Awaited) { return false }
+    if p.host.unsettled && !(task is .Evaluate(_) | .Awaited | .Predicate(_)) { return false }
     // With scripts off, page code never runs, but the caller's own may: input handling, evaluate and wait conditions.
     let asked = task is .Input(_) | .Evaluate(_) | .Awaited | .Predicate(_)
-    if (p.host.view.sandbox_scripts || !p.host.o.scripts) && !asked && !(p.host.tools.on && task is .None) { return false }
+    let client = p.host.tools.on && p.host.view.scripts.realm != NO_SLOT &&
+        (task is .Frame { .. } | .Callback { kind: .Timer | .Idle, .. } ||
+            (task is .Network(e) && e.client_fetch))
+    if (p.host.view.sandbox_scripts || !p.host.o.scripts) && !asked && !client && !(p.host.tools.on && task is .None) { return false }
     // Take the idle boundary *before* handing the last response back to
     // JavaScript: a polling promise can start its next fetch in the same turn.
     if p.host.settling && task is .Network(_) | .Callback { .. } | .Frame { .. } {
@@ -278,7 +308,7 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
     success
 }
 
-priv fn checkpoint(mut p: Page) {
+priv fn checkpoint(mut p: Page) needs { jsjit.RunGenerated } {
     if p.host.scheduler.checking || p.host.scheduler.micro.is_empty() { return }
     p.host.scheduler.checking = true
     let back = p.host.at
@@ -299,7 +329,7 @@ priv fn checkpoint(mut p: Page) {
     p.host.scheduler.checking = false
 }
 
-priv fn fire(mut p: Page, name: str, target: base.NodeId) {
+priv fn fire(mut p: Page, name: str, target: base.NodeId) needs { jsjit.RunGenerated } {
     if !p.host.o.scripts || (target.is_some() && target.ix >= p.host.doc.nodes.len()) { return }
     // An onload or onerror attribute may itself be the first code on a page.
     if p.host.view.scripts.realm == NO_SLOT {
@@ -324,7 +354,7 @@ priv fn ready_before(a: Alarm, previous: Alarm, t: u64) -> bool {
 }
 
 /// Run one due task before sleeping. Idle work gives ready I/O a chance first.
-priv fn next_task(mut p: Page, until: u64) -> u64 {
+priv fn next_task(mut p: Page, until: u64) -> u64 needs { jsjit.RunGenerated } {
     if !p.host.o.scripts || p.host.unsettled { return until }
     checkpoint(mut p)
     let t = p.host.page_now()
@@ -352,7 +382,7 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
         // The caller sleeps against a real deadline. Frozen time cannot wake it.
         if idle == n { return if frozen { until } else { wake } }
         if p.host.io.next(0) is .Some(ev) {
-            p.host.on_event(move ev)
+            page_event(mut p, move ev)
             return 0
         }
         pick = idle
@@ -366,17 +396,19 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
     // it must share a timestamp; don't synthesize missed frames.
     let stamp = t
     let next_refresh: u64 = 0
+    let this_tick: u64 = 0
     if a.kind is .Animation {
         let edge = std.num.min(t, limit.saturating_sub(1))
         let epoch = p.host.scheduler.epoch
-        let tick = edge - edge.saturating_sub(epoch) % FRAME_NS
+        let tick = edge - edge.saturating_sub(epoch) % p.host.o.frame_ns
         // A throttled observer frame can fall between ticks. Keep the
         // next callback on the document's existing refresh grid.
-        next_refresh = tick + FRAME_NS
+        next_refresh = tick + p.host.o.frame_ns
         // A frame consumes its document's tick in both wall-clock and virtual-time
         // modes. Otherwise observer work rescheduled while advancing can reuse an
         // already elapsed tick forever.
         p.host.scheduler.ticks.insert(a.doc, tick)
+        this_tick = tick
         // The first tick is the moment the document began, and many scripts take a time stamp of 0 for none.
         stamp = if p.host.hurry { a.at } else { std.num.max(a.at, if tick <= epoch { edge } else { tick }) }
     }
@@ -415,7 +447,14 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
         p.host.scheduler.frame_doc = a_doc
         p.host.scheduler.frame_due = next_refresh
         let began = now()
+        // Include the task's final job checkpoint. A listener can undo every visible
+        // change (even restore focus) after requesting a callback for the next tick.
+        let before = p.host.scheduler.frame_activity
+        p.host.scheduler.observable = true
         let _ = dispatch(mut p, .Frame { handles, stamp_ms })
+        if p.host.scheduler.observable || p.host.scheduler.frame_activity != before {
+            p.host.scheduler.heard_ticks.insert(a_doc, this_tick)
+        }
         let ended = now()
         rest_worker(mut p.host, a_doc, ended, ended.saturating_sub(began))
         p.host.scheduler.frame_doc = saved_doc
@@ -460,7 +499,7 @@ pub struct ScriptError { pub message: str }
 
 /// The runner returns JSON via Host.result, or an error message on failure.
 /// The value of a script as JSON. A promise is waited for, while the page goes on: timers, requests and all.
-pub fn Page.evaluate(mut p: Page, source: str) -> str fails { ScriptError } {
+pub fn Page.evaluate(mut p: Page, source: str) -> str needs { jsjit.RunGenerated } fails { ScriptError } {
     p.host.result = ""
     p.host.awaited = .None
     if !dispatch(mut p, .Evaluate(base.own(source))) {
@@ -483,10 +522,11 @@ pub fn Page.evaluate(mut p: Page, source: str) -> str fails { ScriptError } {
     std.mem.take(mut p.host.result)
 }
 
-priv fn wait_function(mut p: Page, source: str, until: u64) fails { LoadError } {
+priv fn wait_function(mut p: Page, source: str, until: u64) needs { jsjit.RunGenerated } fails { LoadError } {
     loop {
-        if settle_limit(mut p.host, false) { return }
+        // The caller can still inspect the final document after callbacks stop.
         if dispatch(mut p, .Predicate(base.own(source))) { return }
+        if settle_limit(mut p.host, false) { fail late("the function to return a truthy value") }
         let t = now()
         if t >= until { fail late("the function to return a truthy value") }
         let _ = p.pump(settle_wake(p.host, std.num.min(until, t + FRAME_NS)))
@@ -495,7 +535,7 @@ priv fn wait_function(mut p: Page, source: str, until: u64) fails { LoadError } 
 
 /// An action can return a DOM node, a cycle, or no value at all. Only the
 /// final eval output needs JSON serialization.
-pub fn Page.execute(mut p: Page, source: str) fails { LoadError } {
+pub fn Page.execute(mut p: Page, source: str) needs { jsjit.RunGenerated } fails { LoadError } {
     if !p.host.o.scripts { fail LoadError { kind: .Unsupported, message: "JavaScript is disabled" } }
     p.host.result = ""
     if !dispatch(mut p, .Execute(base.own(source))) {

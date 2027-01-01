@@ -50,7 +50,7 @@ pub fn MutationObserver_new(mut rt: js.Runtime, callback: js.Value) -> Handle {
     add_mutation_observer(mut rt, MutationObserver { callback, number: rt.host.dom.observers })
 }
 
-pub fn MutationObserver_observe(mut rt: js.Runtime, this: Handle, target: base.NodeId, options: MutationObserverInit) fails { js.Throw } {
+pub fn MutationObserver_observe(mut rt: js.Runtime, this: Handle, target: base.NodeId, options: MutationObserverInit) needs { jsjit.RunGenerated } fails { js.Throw } {
     let filtered = options.attribute_filter.is_some()
     let attributes = options.attributes ?? (options.attribute_old_value.is_some() || filtered)
     let text = options.character_data ?? options.character_data_old_value.is_some()
@@ -71,6 +71,7 @@ pub fn MutationObserver_observe(mut rt: js.Runtime, this: Handle, target: base.N
         return
     }
     rt.host.dom.watched.push(move w)
+    rt.host.dom.watch_prefix = rt.host.dom.watched.len()
     rt.host.doc.nodes[target.ix].flags |= dom.F_WATCHED
     if rt.host.slots.mutation_observer.at[this.ix].root is .None {
         let o = wrap_mutation_observer(mut rt, this)
@@ -79,7 +80,7 @@ pub fn MutationObserver_observe(mut rt: js.Runtime, this: Handle, target: base.N
     }
 }
 
-pub fn MutationObserver_disconnect(mut rt: js.Runtime, this: Handle) {
+pub fn MutationObserver_disconnect(mut rt: js.Runtime, this: Handle) needs { jsjit.RunGenerated } {
     if !rt.host.html_api.bridge.twins.is_empty() { let o = wrap_mutation_observer(mut rt, this); far_disconnect(mut rt, o, CLS_MUTATION_OBSERVER) }
     let gone: Vec<base.NodeId> = []
     for w in rt.host.dom.watched { if w.observer == this { gone.push(w.on) } }
@@ -93,8 +94,19 @@ pub fn MutationObserver_disconnect(mut rt: js.Runtime, this: Handle) {
     }
 }
 
+// Every watch after the last ordinary registration is on a removed
+// node. Retaining a subset can only move entries earlier. A node below
+// the lowest removed ID thus only needs the original prefix, even if a
+// whole list of siblings was detached before the observer microtask.
+@inline
+priv fn watch_limit(s: DomState, n: base.NodeId) -> u64 {
+    let count = s.watched.len()
+    if s.watch_prefix < count && n.ix < s.transient_floor { return s.watch_prefix }
+    count
+}
+
 priv fn unflag(mut h: Host, n: base.NodeId) {
-    for w in h.dom.watched { if w.on == n { return } }
+    for i in 0..watch_limit(h.dom, n) { if h.dom.watched[i].on == n { return } }
     h.doc.nodes[n.ix].flags &= ~dom.F_WATCHED
 }
 
@@ -113,7 +125,8 @@ priv fn interested(h: Host, target: base.NodeId, kind: u8, name: base.Atom, plai
     let at = target
     while at.is_some() {
         if h.doc.nodes[at.ix].flags & dom.F_WATCHED != 0 {
-            for w in h.dom.watched {
+            for j in 0..watch_limit(h.dom, at) {
+                let w: view Watch = h.dom.watched[j]
                 if w.on != at || (at != target && !w.subtree) { continue }
                 let wants = match kind { REC_CHILDREN => w.children, REC_ATTR => w.attributes, _ => w.text }
                 if !wants { continue }
@@ -190,11 +203,12 @@ priv fn transient_watches(mut rt: js.Runtime, n: base.NodeId, parent: base.NodeI
     let at = parent
     while at.is_some() {
         if rt.host.doc.nodes[at.ix].flags & dom.F_WATCHED != 0 {
-            for w in rt.host.dom.watched {
+            for i in 0..watch_limit(rt.host.dom, at) {
+                let w: view Watch = rt.host.dom.watched[i]
                 if w.on != at || !w.subtree { continue }
-                let c = w.clone()
+                let c: Watch = rt.host.dom.watched[i].clone()
                 c.on = n
-                c.source = if w.source.is_some() { w.source } else { at }
+                if !c.source.is_some() { c.source = at }
                 made.push(move c)
             }
         }
@@ -204,12 +218,18 @@ priv fn transient_watches(mut rt: js.Runtime, n: base.NodeId, parent: base.NodeI
     rt.host.doc.nodes[n.ix].flags |= dom.F_WATCHED
     // They end with the next microtask, whether or not anything is recorded.
     for w in made { if !rt.host.dom.notify.contains(w.observer) { rt.host.dom.notify.push(w.observer) } }
+    // A retain may have emptied the transient suffix and shortened the prefix.
+    if rt.host.dom.watched.len() <= rt.host.dom.watch_prefix {
+        rt.host.dom.watch_prefix = rt.host.dom.watched.len()
+        rt.host.dom.transient_floor = std.u32.MAX
+    }
+    if n.ix < rt.host.dom.transient_floor { rt.host.dom.transient_floor = n.ix }
     rt.host.dom.watched.append_move(move made)
     queue_notify(mut rt)
 }
 
 /// "Notify mutation observers".
-priv fn notify_observers(mut rt: js.Runtime) {
+priv fn notify_observers(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     rt.host.dom.notify_queued = false
     let list = std.mem.take(mut rt.host.dom.notify)
     list.sort_by { a, b => rt.host.slots.mutation_observer.at[a.ix].number.cmp(rt.host.slots.mutation_observer.at[b.ix].number) }

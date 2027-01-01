@@ -10,7 +10,7 @@ pub fn MessagePort.trace(p: MessagePort, mut m: Trace) {
     for event in p.pending { m.value(event) }
 }
 
-pub fn MessageChannel_new(mut rt: js.Runtime) -> Handle {
+pub fn MessageChannel_new(mut rt: js.Runtime) -> Handle needs { jsjit.RunGenerated } {
     let a = add_message_port(mut rt, MessagePort {})
     let first = wrap_message_port(mut rt, a)
     let b = add_message_port(mut rt, MessagePort { peer: first })
@@ -31,7 +31,7 @@ priv fn message_object(mut rt: js.Runtime, data: js.Value, origin: str, source: 
     event
 }
 
-pub fn MessagePort_start(mut rt: js.Runtime, this: Handle) {
+pub fn MessagePort_start(mut rt: js.Runtime, this: Handle) needs { jsjit.RunGenerated } {
     rt.host.slots.message_port.at[this.ix].started = true
     let events = std.mem.take(mut rt.host.slots.message_port.at[this.ix].pending)
     let target = wrap_message_port(mut rt, this)
@@ -46,7 +46,7 @@ pub fn MessagePort_close(mut rt: js.Runtime, this: Handle) {
     rt.host.slots.message_port.at[this.ix] = MessagePort { closed: true }
 }
 
-pub fn MessagePort_post_message(mut rt: js.Runtime, this: Handle, message: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
+pub fn MessagePort_post_message(mut rt: js.Runtime, this: Handle, message: js.Value, transfer: Vec<js.Value>) needs { jsjit.RunGenerated } fails { js.Throw } {
     let source = wrap_message_port(mut rt, this)
     if transfer.contains(source) { fail clone_error(mut rt) }
     let route = rt.host.slots.message_port.at[this.ix].route
@@ -72,7 +72,7 @@ pub fn MessagePort_post_message(mut rt: js.Runtime, this: Handle, message: js.Va
     let e = message_object(mut rt, data, "", js.NULL, list)
     win_event(mut rt, target, "message", e)
 }
-pub fn MessagePort_post_message_2(mut rt: js.Runtime, this: Handle, message: js.Value, opts: StructuredSerializeOptions) fails { js.Throw } {
+pub fn MessagePort_post_message_2(mut rt: js.Runtime, this: Handle, message: js.Value, opts: StructuredSerializeOptions) needs { jsjit.RunGenerated } fails { js.Throw } {
     MessagePort_post_message(mut rt, this, message, opts.transfer)?
 }
 
@@ -84,7 +84,7 @@ pub fn BroadcastChannel_new(mut rt: js.Runtime, move name: str) -> Handle {
 }
 pub fn BroadcastChannel_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.broadcast_channel.at[this.ix].name.clone() }
 pub fn BroadcastChannel_close(mut rt: js.Runtime, this: Handle) { rt.host.slots.broadcast_channel.at[this.ix].closed = true }
-pub fn BroadcastChannel_post_message(mut rt: js.Runtime, this: Handle, message: js.Value) fails { js.Throw } {
+pub fn BroadcastChannel_post_message(mut rt: js.Runtime, this: Handle, message: js.Value) needs { jsjit.RunGenerated } fails { js.Throw } {
     if rt.host.slots.broadcast_channel.at[this.ix].closed { fail win_error(mut rt, "InvalidStateError", "Channel is closed") }
     let data = clone_value(mut rt, message)?
     let name = BroadcastChannel_name(rt, this)
@@ -112,10 +112,85 @@ pub fn BroadcastChannel_post_message(mut rt: js.Runtime, this: Handle, message: 
             post_worker(mut rt.host, dest.0, move mail)
         }
     }
+    broadcast_out(mut rt, data, name)
     broadcast_here(mut rt, data, name, origin, this.ix, rt.host.platform.realm.broadcast_id)?
 }
 
-priv fn broadcast_here(mut rt: js.Runtime, data: js.Value, name: str, origin: str, skip: u32, limit: u64) fails { js.Throw } {
+/// A message on its way to the other tabs of the browser context. `body`
+/// is the graph that database snapshots use: it holds no JS handles.
+pub struct BroadcastNote {
+    pub origin: str
+    pub name: str
+    pub body: str
+}
+
+/// The origin that decides which tabs may share a channel. A sandboxed
+/// document has none, whatever its address says.
+priv fn broadcast_origin(h: Host) -> str {
+    let i = h.platform.realm.worker_ix
+    if i < h.platform.workers.len() { return h.platform.workers[i].origin.clone() }
+    frame_origin(h, h.at)
+}
+
+priv fn pack_broadcast(mut rt: js.Runtime, data: js.Value) -> str needs { jsjit.RunGenerated } fails { NotFound, js.Throw } {
+    let b = Pack { format: .Broadcast }
+    let _ = pack_cell(mut rt, mut b, data, 0)?
+    let body = std.json.encode<Vec<SavedCell>>(b.nodes)
+    if body.len() > IMAGE_MAX { fail NotFound {} }
+    body
+}
+
+priv fn unpack_broadcast(mut rt: js.Runtime, body: str) -> js.Value needs { jsjit.RunGenerated } fails { NotFound, js.Throw } {
+    let cells = std.json.decode<Vec<SavedCell>>(body) ?? fail NotFound {}
+    let live = live_cells(mut rt, cells, .Broadcast)?
+    if live.is_empty() { js.UNDEFINED } else { live[0] }
+}
+
+/// Keep `data`, which is a clone already, for the controller to pass on.
+priv fn broadcast_out(mut rt: js.Runtime, data: js.Value, name: str) needs { jsjit.RunGenerated } {
+    if !rt.host.tools.on { return }
+    let origin = broadcast_origin(rt.host)
+    if origin.is_empty() || origin == "null" { return }
+    if rt.host.tools.broadcast_fields.len() / 3 >= 4096 { rt.host.note("BroadcastChannel queue full"); return }
+    let body = pack_broadcast(mut rt, data) ?? ""
+    if body.is_empty() { rt.host.note("BroadcastChannel message too large or unsupported for other tabs"); return }
+    let size = origin.len() + name.len() + body.len()
+    if rt.host.tools.broadcast_bytes + size > 8388608 { rt.host.note("BroadcastChannel queue full"); return }
+    rt.host.tools.broadcast_bytes += size
+    rt.host.tools.broadcast_fields.push(move origin)
+    rt.host.tools.broadcast_fields.push(name.clone())
+    rt.host.tools.broadcast_fields.push(move body)
+}
+
+pub fn Host.take_broadcasts(mut h: Host) -> Vec<BroadcastNote> {
+    h.tools.broadcast_bytes = 0
+    let fields = std.mem.take(mut h.tools.broadcast_fields)
+    let notes: Vec<BroadcastNote> = Vec.with_capacity(fields.len() / 3)
+    for i in 0..(fields.len() / 3) {
+        let origin = std.mem.take(mut fields[i * 3])
+        let name = std.mem.take(mut fields[i * 3 + 1])
+        let body = std.mem.take(mut fields[i * 3 + 2])
+        notes.push(BroadcastNote { origin: move origin, name: move name, body: move body })
+    }
+    notes
+}
+
+/// Queue a message from another tab for every matching document and worker.
+/// The caller has enforced browser-context routing.
+pub fn Host.receive_broadcast(mut h: Host, origin: str, name: str, body: str) {
+    if !h.o.scripts || origin.is_empty() || origin == "null" || body.is_empty() { return }
+    let back = h.at
+    for d in 0u32..h.documents() {
+        h.enter(d)
+        if h.view.retired { continue }
+        if h.platform.realm.broadcasts.lookup(name) is .Some(limit) && broadcast_origin(h) == origin {
+            post_worker(mut h, d, WorkerMail { kind: .Broadcast, worker: NO_SLOT, channel: base.own(name), origin: base.own(origin), before: limit, packed: base.own(body) })
+        }
+    }
+    h.enter(back)
+}
+
+priv fn broadcast_here(mut rt: js.Runtime, data: js.Value, name: str, origin: str, skip: u32, limit: u64) needs { jsjit.RunGenerated } fails { js.Throw } {
     let order: Vec<(u64, u32)> = []
     for ix in 0u32..rt.host.slots.broadcast_channel.at.len().to_u32() {
         let c: view BroadcastChannel = rt.host.slots.broadcast_channel.at[ix]
@@ -133,7 +208,7 @@ priv fn broadcast_here(mut rt: js.Runtime, data: js.Value, name: str, origin: st
     }
 }
 
-pub fn Window_post_message(mut rt: js.Runtime, message: js.Value, target: str, transfer: Vec<js.Value>) fails { js.Throw } {
+pub fn Window_post_message(mut rt: js.Runtime, message: js.Value, target: str, transfer: Vec<js.Value>) needs { jsjit.RunGenerated } fails { js.Throw } {
     let origin = doc_location_origin(rt.host.doc)
     let accepted = true
     if target != "*" && target != "/" {
@@ -146,6 +221,6 @@ pub fn Window_post_message(mut rt: js.Runtime, message: js.Value, target: str, t
     let e = message_object(mut rt, copy, origin, rt.global(), list)
     win_event(mut rt, rt.global(), "message", e)
 }
-pub fn Window_post_message_2(mut rt: js.Runtime, message: js.Value, opts: WindowPostMessageOptions) fails { js.Throw } {
+pub fn Window_post_message_2(mut rt: js.Runtime, message: js.Value, opts: WindowPostMessageOptions) needs { jsjit.RunGenerated } fails { js.Throw } {
     Window_post_message(mut rt, message, opts.target_origin, opts.base.transfer)?
 }

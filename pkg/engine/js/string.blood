@@ -1,8 +1,8 @@
 /// Non-RegExp String methods. All indices and lengths are UTF-16 code units.
 namespace js
 
-priv fn install_strings(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: string_dispatch })
+priv fn install_strings(mut rt: Runtime) needs { jsjit.RunGenerated } {
+    let m = rt.add_mod(NativeMod.String)
     let p = rt.new_object_with(rt.proto(P_OBJECT), CLASS_STRING, 1)
     rt.set_hidden(p, 0, EMPTY_STRING)
     rt.set_intrinsic(P_STRING, p)
@@ -63,13 +63,41 @@ priv fn install_strings(mut rt: Runtime) {
     }
 }
 
-priv fn string_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
-    let v = string_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+priv fn string_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
+    // With primitive strings and no position there are no coercion hooks.
+    let a = Args { base, argc }
+    let receiver = rt.this(a)
+    if receiver.is_string() {
+        if id == 27 || id == 28 {
+            let c = rt.chars(receiver)
+            if !c.wide && is_ascii(rt.narrow(c)) {
+                rt.ret = ascii_case(mut rt, receiver, c, id == 27)
+                return true
+            }
+        } else if (id == 13 || id == 14 || id == 16) && argc == 1 {
+            let needle = rt.arg(a, 0)
+            if needle.is_string() {
+                let text = rt.chars(receiver)
+                let pat = rt.chars(needle)
+                if !text.wide && !pat.wide && text.len <= 64 {
+                    if id == 16 { rt.ret = Value.bool(match_units(rt, text, pat, 0)); return true }
+                    let at = match find_bytes(rt.narrow(text), rt.narrow(pat), 0) {
+                        .At(i) => i.to_i32()
+                        .Nowhere => -1
+                        .Slow(_) => -1 // impossible: at most 64 * 64 bytes compared
+                    }
+                    rt.ret = if id == 13 { Value.bool(at >= 0) } else { Value.int(at) }
+                    return true
+                }
+            }
+        }
+    }
+    let v = string_call(mut rt, id, a) catch { Throw { v } => { return rt.threw(v) } }
     rt.ret = v
     true
 }
 
-priv fn string_static(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+priv fn string_static(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let first = rt.arg(a, 0)
     if id == 0 {
         if first.is_symbol() && rt.new_target.is_undefined() { return describe_symbol(mut rt, first)? }
@@ -111,7 +139,7 @@ priv fn string_static(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw 
     rt.build(move b)
 }
 
-priv fn append_string(mut rt: Runtime, mut b: StrBuf, s: Value) fails { Throw } {
+priv fn append_string(mut rt: Runtime, mut b: StrBuf, s: Value) needs { jsjit.RunGenerated } fails { Throw } {
     if b.len() + rt.str_len(s).to_u64() > std.num.min(rt.heap_limit, MAX_STRING.to_u64()) { fail rt.range_error("Invalid string length") }
     b.push_value(mut rt, s)
 }
@@ -126,7 +154,7 @@ priv fn string_point(rt: Runtime, c: Chars, i: u32) -> u32 {
 }
 
 
-priv fn string_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+priv fn string_call(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if id <= 3 { return string_static(mut rt, id, a)? }
     let receiver = rt.this(a)
     if id <= 6 {
@@ -202,7 +230,7 @@ priv fn string_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } 
     string_html(mut rt, id - 35, s, arg)?
 }
 
-priv fn string_pad(mut rt: Runtime, id: u32, s: Value, count: Value, pad: Value) -> Value fails { Throw } {
+priv fn string_pad(mut rt: Runtime, id: u32, s: Value, count: Value, pad: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let len = rt.str_len(s).to_u64()
     let n: u64 = 0
     let fill = s
@@ -241,7 +269,7 @@ priv fn match_units(rt: Runtime, c: Chars, pattern: Chars, at: u32) -> bool {
     true
 }
 
-priv fn string_search(mut rt: Runtime, id: u32, s: Value, arg: Value, pos: Value) -> Value fails { Throw } {
+priv fn string_search(mut rt: Runtime, id: u32, s: Value, arg: Value, pos: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if (id == 12 || id == 13 || id == 16) && arg.is_object() {
         let marker = rt.get(arg, js.sym.AT_MATCH)?
         if (if marker.is_undefined() { rt.class_of(arg) == CLASS_REGEXP } else { rt.truthy(marker) }) {
@@ -282,14 +310,38 @@ priv fn string_search(mut rt: Runtime, id: u32, s: Value, arg: Value, pos: Value
     }
 }
 
+/// The store may move on reservation. Fold only in the newly
+/// appended tail, never in the (possibly shared) input.
+@overflow(wrap)
+priv fn ascii_case(mut rt: Runtime, s: Value, c: Chars, lower: bool) -> Value {
+    let first: u8 = if lower { 'A' } else { 'a' }
+    let src = rt.latin[c.off.to_u64()..c.off.to_u64() + c.len.to_u64()]
+    let changed = false
+    for b in src {
+        if b - first <= 25 { changed = true; break }
+    }
+    if !changed { return s }
+    let off = rt.latin.len()
+    append_latin(mut rt, c.off, c.len)
+    let bytes = rt.latin.slice_mut(off, off+c.len.to_u64())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        bytes[i] = if b - first <= 25 { b ^ 32 } else { b }
+    }
+    string_cell(mut rt, off.to_u32(), c.len, false)
+}
+
 /// unorm takes Unicode scalar strings. Split only at lone surrogates,
 /// preserving every unmatched code unit across normalization and casing.
-priv fn unicode_map(mut rt: Runtime, id: u32, s: Value, arg: Value) -> Value fails { Throw } {
+priv fn unicode_map(mut rt: Runtime, id: u32, s: Value, arg: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let opt = if id == 18 {
         if arg.is_undefined() { "NFC" } else { rt.to_text(arg)? }
     } else if (id == 25 || id == 26) && arg.is_string() { rt.to_utf8(arg) } else { "" }
     if id == 18 && opt != "NFC" && opt != "NFD" && opt != "NFKC" && opt != "NFKD" { fail rt.range_error("Invalid normalization form") }
     let c = rt.chars(s)
+    if (id == 27 || id == 28) && c.len > 1 && !c.wide && is_ascii(rt.narrow(c)) {
+        return ascii_case(mut rt, s, c, id == 27)
+    }
     let units: Vec<u16> = []
     let i: u32 = 0
     let start: u32 = 0
@@ -315,7 +367,7 @@ priv fn unicode_map(mut rt: Runtime, id: u32, s: Value, arg: Value) -> Value fai
     rt.str_utf16(units)
 }
 
-priv fn string_html(mut rt: Runtime, index: u32, s: Value, arg: Value) -> Value fails { Throw } {
+priv fn string_html(mut rt: Runtime, index: u32, s: Value, arg: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let tags: [str; 13] = ["a","big","blink","b","tt","font","font","i","a","small","strike","sub","sup"]
     let attr = match index { 0 => "name", 5 => "color", 6 => "size", 8 => "href", _ => "" }
     let b = StrBuf.new()
@@ -344,7 +396,7 @@ priv fn string_html(mut rt: Runtime, index: u32, s: Value, arg: Value) -> Value 
 
 /// Prefix function for UTF-16 units. For lastIndexOf scan forward up
 /// through the last possible matching end and retain overlapping hits.
-priv fn search_linear(mut rt: Runtime, text: Chars, pat: Chars, start: u32, reverse: bool) -> i32 fails { Throw } {
+priv fn search_linear(mut rt: Runtime, text: Chars, pat: Chars, start: u32, reverse: bool) -> i32 needs { jsjit.RunGenerated } fails { Throw } {
     let first = if reverse { 0 } else { start }
     let end = if reverse { std.num.min(start + pat.len, text.len) } else { text.len }
     if end - first < pat.len { return -1 }

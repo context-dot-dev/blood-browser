@@ -106,7 +106,10 @@ const checks = {
   'about/troubleshooting': [out=>assert.equal(JSON.parse(out.slice(out.indexOf('{'))).content,'Local check')],
   install: [/prerequisites/, /system font files: [1-9]/],
   cli: ['Final', 'Draft', '# Field notes\n\nTake **care**.\n', png('notes.png',640,360), '2', json({drinks:['Tea','Coffee']})],
-  playwright: ['cdp-server', 'Saved\n'],
+  playwright: ['cdp-server', (out,cwd)=>{
+    assert.equal(out,'Saved\n');
+    png('page.png',1280,720)(out,cwd);
+  }],
   migrate: ['cdp-server','1\n1\n'],
   puppeteer: ['cdp-server', '["Tea","Coffee"]\n'],
 };

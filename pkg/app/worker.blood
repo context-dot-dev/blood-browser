@@ -10,6 +10,8 @@ pub const WORKER_ARG: str = "__worker"
 /// descriptor numbers.
 pub shareable extern service Sys {
     @target(os: "windows")
+    fn check_updates() -> i32 = "blood_windows_update";
+    @target(os: "windows")
     fn resolve_root(der: [u8]) -> i32 = "blood_windows_chain";
     @target(os: "linux")
     fn parent_pid() -> i32 = "getppid";
@@ -66,12 +68,86 @@ pub struct Rlimit { cur: u64, max: u64 }
 pub struct TaskInfo { virtual_bytes: u64, resident_bytes: u64, rest: [u64; 10] }
 
 const MSG_NOSIGNAL: i32 = if std.os.target() is .MacOs { 0x80000 } else { std.os.MSG_NOSIGNAL }
-const MSG_DONTWAIT: i32 = if std.os.target() is .MacOs { 0x80 } else { 0x40 }
+const MSG_DONTWAIT: i32 = if std.os.target() is .Linux { 0x40 } else { 0x80 }
+const MSG_PEEK: i32 = 2
 const PR_SET_PDEATHSIG: i32 = 1
 const PR_SET_DUMPABLE: i32 = 4
 const PR_SET_NO_NEW_PRIVS: i32 = 38
 const RLIMIT_DATA: i32 = 2
 const RLIMIT_CORE: i32 = 4
+
+/// Non-destructive check for peer EOF on a Unix socket. Returns true when the peer closed its end
+/// or the socket errored, without consuming queued bytes.
+priv fn peer_closed(fd: i32) -> bool needs { Sys } {
+    let probe: [u8; 1] = [0; 1]
+    loop {
+        let n: i64 = try { Sys.recv(fd, mut probe, MSG_PEEK | MSG_DONTWAIT)? } catch {
+            std.os.Errno { code } =>
+                if code == std.os.EINTR { -2 }
+                else if code == std.os.EAGAIN { -3 }
+                else { -1 }
+        }
+        if n == -2 { continue }
+        if n == -3 { return false }
+        return n <= 0
+    }
+}
+
+/// Watches `fd` until the peer closes it (calling `on_close`) or `wake_r` becomes readable/closed.
+priv fn watch_parent_fd(fd: i32, wake_r: i32, on_close: () -> ()) needs { std.sys.Poll, Sys } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() { return }
+    if (try std.sys.Poll.register(mut poller, wake_r, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))).is_err() { return }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        events.clear()
+        if (try std.sys.Poll.wait(mut poller, mut events, .None)).is_err() { return }
+        for e in events {
+            if e.token.raw == 2 { return }
+            if e.token.raw == 1 {
+                if e.hangup || e.error || peer_closed(fd) { on_close() }
+                return
+            }
+        }
+    }
+}
+
+/// On platforms without PR_SET_PDEATHSIG (macOS), watch descriptor 0 on a background task while a
+/// job runs so the worker exits immediately via `_exit(0)` if the parent dies mid-job.
+priv fn render_worker_watched(job: Job, mut fonts: web.WorkerFonts) -> Output
+    needs { jsjit.RunGenerated, std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Env, Sys, jsjit.Native } {
+    if std.os.target() is .Linux { return render_assigned(job, mut fonts) }
+    let .Ok((wr, ww)) = try std.os.unix_pair() else { return render_assigned(job, mut fonts) }
+    let wake_r = std.os.into_raw(move wr)
+    let wake_w = std.os.into_raw(move ww)
+    let out = scope {
+        let watcher = fork { watch_parent_fd(0, wake_r, { => std.sys.ProcSys._exit(0) }) }
+        let res = render_assigned(job, mut fonts)
+        let _ = Sys.close(wake_w)
+        std.tasks.Task.join_ok(move watcher)
+        move res
+    }
+    let _ = Sys.close(wake_r)
+    move out
+}
+
+priv fn render_pooled_watched(job: Job, zone: str, move io: net.Handle, mut fonts: web.WorkerFonts, mode:str) -> (Output, net.Handle)
+    needs { jsjit.RunGenerated, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Stdio, Sys, jsjit.Native } {
+    if std.os.target() is .Linux { return render_pooled(job, zone, move io, mut fonts, mode) }
+    let .Ok((wr, ww)) = try std.os.unix_pair() else { return render_pooled(job, zone, move io, mut fonts, mode) }
+    let wake_r = std.os.into_raw(move wr)
+    let wake_w = std.os.into_raw(move ww)
+    let out = scope {
+        let watcher = fork { watch_parent_fd(0, wake_r, { => std.sys.ProcSys._exit(0) }) }
+        let res = render_pooled(job, zone, move io, mut fonts, mode)
+        let _ = Sys.close(wake_w)
+        std.tasks.Task.join_ok(move watcher)
+        move res
+    }
+    let _ = Sys.close(wake_r)
+    move out
+}
 
 /// Fills `into` from descriptor 0. False at end of input or on an error.
 priv fn read_full(mut into: [u8]) -> bool needs { Sys } {
@@ -130,7 +206,7 @@ const MAX_FRAME: u64 = 0xF000_0000
 
 /// Serves jobs until the pool closes the other end. `args` are the output limit and the hard memory
 /// limit in bytes.
-pub fn worker_main(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.sys.Env, Sys } {
+pub fn worker_main(args: Vec<str>) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Env, Sys, jsjit.Native } {
     let max_output = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
     let hard = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
     if max_output == 0 {
@@ -142,7 +218,8 @@ pub fn worker_main(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, 
         let scripts = std.sys.Env.var("BLOOD_JS_CACHE") != .Some("0")
         let replay = std.sys.Env.var("BLOOD_REPLAY_TASKS") == .Some("1")
         let timezone = std.sys.Env.var("TZ") ?? ""
-        return net.with_io(net.Config {}, { move io => page_loop(move io,max_output,scripts,replay,timezone) })
+        let mode = std.sys.Env.var("BLOOD_JS_JIT") ?? ""
+        return net.with_io(net.Config {}, { move io => page_loop(move io,max_output,scripts,replay,timezone,mode) })
     }
     // An empty frame says we are up.
     if !write_frame([]) { return 0 }
@@ -157,16 +234,17 @@ pub fn worker_main(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, 
         let out = try {
             let text = std.bytes.Bytes.into_str(move frame)?
             let job = Job.decode(text)?
-            render_worker(job, mut fonts)
+            render_worker_watched(job, mut fonts)
         } catch { std.Malformed { .. } | BadFrame {} => Output.failed(.BadJob, "the job didn't decode") }
         if out.body.len() > max_output {
-            out = Output.failed(.TooLarge, "the result is ${out.body.len()} bytes, over the limit of $max_output")
+            let why = "the result is ${out.body.len()} bytes, over the limit of $max_output"
+            out.refuse(.TooLarge, why)
         }
         if !write_answer(out) { return 0 }
     }
 }
 
-priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,timezone:str) -> u8 needs { std.sys.Clock, std.tasks.Tasks, Sys } {
+priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,timezone:str,mode:str) -> u8 needs { jsjit.RunGenerated, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Stdio, Sys, jsjit.Native } {
     let io = move pipe
     let head: [u8; 4] = [0; 4]
     let fonts = web.WorkerFonts.new(true)
@@ -187,12 +265,13 @@ priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,t
             }
             let out = if move parsed is .Some(job) {
                 let zone = if job.timezone.is_empty() { timezone.clone() } else { job.timezone.clone() }
-                let (o,next) = render_pooled(job,zone,move io,mut fonts)
+                let (o,next) = render_pooled_watched(job,zone,move io,mut fonts,mode)
                 io = move next
                 move o
             } else { Output.failed(.BadJob, "the job didn't decode") }
             if out.body.len() > max_output {
-                out = Output.failed(.TooLarge, "the result is ${out.body.len()} bytes, over the limit of $max_output")
+                let why = "the result is ${out.body.len()} bytes, over the limit of $max_output"
+                out.refuse(.TooLarge, why)
             }
             if !write_answer(out) { break }
         }
@@ -201,8 +280,9 @@ priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,t
     code
 }
 
-/// Darwin has no PR_SET_PDEATHSIG: a closed socket ends the worker
-/// between jobs. RSS enforcement stays in the supervisor on both OSes.
+/// Darwin has no PR_SET_PDEATHSIG: a closed socket ends the worker between jobs, and
+/// `watch_parent_fd` monitors descriptor 0 during a job. RSS enforcement stays in the supervisor
+/// on both OSes.
 priv fn worker_limits(hard: u64) needs { Sys } {
     let _ = Sys.setrlimit(RLIMIT_CORE, Rlimit { cur: 0, max: 0 })
     if std.os.target() is .Linux {
