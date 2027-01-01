@@ -270,8 +270,8 @@ its high half. It never contains a callable pointer for the pad.
 
 RET is the transfer to permanent code. Only after the poison frame, if
 present, and owner gate have unwound and the slice borrow has ended can
-the native run. The ordinary landing in tier_pad.blood skips decoding and
-tier_step. Profile and exit stress take a common receipt first. Both
+the native run. The landing in tier_pad.blood skips call decoding and
+tier_step. All packets share the mandatory receipt. Both paths
 publish live depth, top, bump, handlers, fuel and the return PC before
 any safepoint. The rooted window supplies the callee to quick_call or
 native_window, as in step_call. A throw unwinds from this committed call;

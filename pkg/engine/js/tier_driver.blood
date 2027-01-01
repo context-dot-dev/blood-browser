@@ -560,24 +560,8 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
             }
             let reason = (packet>>24)&255
             let at = (packet>>32).to_u32()
-            // A native request comes directly back to the permanent
-            // pad. Only the instrumented path below needs the general
-            // receipt for its site counters and stress collection.
-            if reason == PAD_REASON && !watched {
-                if !land_native(mut rt,entry,packet,cost,window)? { return EMPTY }
-                let live = rt.frames.len()-1
-                let ran = rt.frames[live].func
-                if live != fi || ran != func {
-                    spares = tier_calls(rt,ran) || (live > entry && tier_calls(rt,rt.frames[live-1].func))
-                }
-                fi = live
-                func = ran
-                base = rt.frames[fi].base
-                pc = rt.frames[fi].pc
-                hot = false
-                packet = std.u64.MAX
-                continue
-            }
+            // Every transfer ends the same synchronous borrow. Publish
+            // the live activation once, including on a native request.
             let live = entry+c[TW_DEPTH]-1
             let ran = rt.frames[live].func
             let running_base = rt.frames[live].base
@@ -590,36 +574,25 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
             rt.top = left.top.to_u32()
             if left.handler != 0 { take_handlers(mut rt,entry) }
             if rt.fuel > 0 { rt.fuel = (packet & 0xffffff).to_i32() }
-            if watched {
-                if profiling {
-                    // Count only completed launches. An exception can
-                    // restart dispatch at a handler rather than a root.
-                    let from = if origin == 0 && (fi != entry || pc > rt.funcs[func].start + rt.funcs[func].prefix.to_u32()) { 1u64 } else { origin }
-                    if rt.host.jit_stats.len() < PROFILE_PAD_END { ensure_profile(mut rt.host.jit_stats) }
-                    rt.host.jit_stats[PROFILE_ORIGIN + from] += 1
-                    origin = 3
-                    let started = rt.tier[ROW_CONTROL][TW_ENTERED_AT]
-                    if stamp != 0 && started >= stamp {
-                        rt.host.jit_stats[last+2] += 1
-                        rt.host.jit_stats[last+3] += started-stamp
-                    }
-                    let op = decode_base(rt,at).op
-                    profile_call_exit(mut rt,live,at,reason,op)
-                    last = profile_bucket(mut rt.host.jit_stats,at,op,reason&7)
-                    rt.host.jit_stats[last+1] += 1
-                    stamp = rt.tier[ROW_CONTROL][TW_LEFT_AT]
+            if profiling {
+                // Count only completed launches. An exception can
+                // restart dispatch at a handler rather than a root.
+                let from = if origin == 0 && (fi != entry || pc > rt.funcs[func].start + rt.funcs[func].prefix.to_u32()) { 1u64 } else { origin }
+                if rt.host.jit_stats.len() < PROFILE_PAD_END { ensure_profile(mut rt.host.jit_stats) }
+                rt.host.jit_stats[PROFILE_ORIGIN + from] += 1
+                origin = 3
+                let started = rt.tier[ROW_CONTROL][TW_ENTERED_AT]
+                if stamp != 0 && started >= stamp {
+                    rt.host.jit_stats[last+2] += 1
+                    rt.host.jit_stats[last+3] += started-stamp
                 }
-                if reason == PAD_REASON {
-                    if !land_watched(mut rt,live,left,window)? { return EMPTY }
-                    fi = live
-                    func = rt.frames[fi].func
-                    base = rt.frames[fi].base
-                    spares = tier_calls(rt,func) || (fi > entry && tier_calls(rt,rt.frames[fi-1].func))
-                    pc = rt.frames[fi].pc
-                    hot = false
-                    packet = std.u64.MAX
-                    continue
-                }
+                let op = decode_base(rt,at).op
+                profile_call_exit(mut rt,live,at,reason,op)
+                last = profile_bucket(mut rt.host.jit_stats,at,op,reason&7)
+                rt.host.jit_stats[last+1] += 1
+                stamp = rt.tier[ROW_CONTROL][TW_LEFT_AT]
+            }
+            if watched && reason != PAD_REASON {
                 rt.frames[live].pc = at
                 if rt.no_gc == 0 && rt.tier[ROW_CONTROL][TW_STRESS] != 0 {
                     // The first 200 exits, then every 512th, in nested entries too.
@@ -666,6 +639,15 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                 // longer run so a burst of misses need not sink it.
                 if (misses >> left.settled) >= window { judge_trial(mut rt,func,false) }
                 else if misses == window >> 2 && left.settled == 0 { judge_trial(mut rt,func,true) }
+                // A pad packet is already committed. No decoding,
+                // property lookup or step. A collection, including
+                // exit stress, prevents reusing these loop locals.
+                if reason == PAD_REASON {
+                    if !land_native(mut rt,fi)? { return EMPTY }
+                    pc = rt.frames[fi].pc
+                    hot = false
+                    continue
+                }
                 next = tier_step(mut rt,step_at(rt.tier[ROW_DECODED],at,fi,base,misses <= window>>2))?
             }
             if next == STEP_OTHER {
