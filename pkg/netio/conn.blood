@@ -102,15 +102,29 @@ priv fn conn_token(ci: u32, gen: u32, attempt: u64) -> std.sys.Token {
     std.sys.Token { raw: TOKEN_CONN | (gen.to_u64() << 32) | (attempt << 24) | ci.to_u64() }
 }
 
+// A port in NO_PROXY qualifies just that entry. Leave unbracketed IPv6
+// literals to the normal host matcher.
+priv fn bypass_at_port(host: str, port: u16, rules: Vec<str>) -> bool {
+    for rule in rules {
+        let at = rule.rfind(":") ?? continue
+        let name = rule[..at]
+        if name.contains(":") && !name.ends_with("]") { continue }
+        if (std.num.parse_u64(rule[at+1..]) ?? 65536) == port.to_u64() && host_in_list(bare_host(host), [net.own(name)]) { return true }
+    }
+    false
+}
+
 /// Which way to a server the settings ask for.
 priv fn via_for(cfg: net.Config, host: str, port: u16, secure: bool, tunnel: bool) -> Via {
     match cfg.proxy_to(secure) {
         .None => .Direct
         .Some(p) => {
-            if cfg.browser_proxy {
+            if cfg.browser_proxy || cfg.browser_patterns_only {
                 if browser_bypass(host, port, secure, cfg.no_proxy) { return .Direct }
-                if p.scheme == "socks5" { return .SocksNames }
-            } else if host_in_list(bare_host(host), cfg.no_proxy) { return .Direct }
+                if cfg.browser_proxy && p.scheme == "socks5" { return .SocksNames }
+            } else if (cfg.implicit_loopback && proxy_local(net.lower(bare_host(host)))) ||
+                host_in_list(bare_host(host), cfg.no_proxy) ||
+                (cfg.split_proxy && bypass_at_port(host, port, cfg.no_proxy)) { return .Direct }
             if p.scheme == "socks5" { .Socks } else if p.scheme == "socks5h" { .SocksNames } else if tunnel { .Tunnel } else { .Plain }
         }
     }
@@ -144,6 +158,10 @@ pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, 
     io.open += 1
     if group != NONE { io.groups[group.to_u64()].conns.push(slot) }
     io.soon(io.conns[slot.to_u64()].deadline_ns)
+    if via != .Direct && io.conn_route(slot) is .Some(p) && p.invalid {
+        io.conn_fail(slot, .Proxy, "invalid environment proxy URL")
+        return slot
+    }
     let first = if io.conns[slot.to_u64()].stage == .AskTarget { net.own(host) } else { io.dial_host(slot) }
     io.conn_ask(slot, first)
     slot
@@ -864,4 +882,28 @@ pub fn Io.proxy_challenge(mut io: Io, ci: u32, headers: Vec<Header>) needs { std
         }
     }
     io.conn_fail(ci, .Proxy, "the proxy rejected the credentials")
+}
+
+test "NO_PROXY port entries match only the selected destination" {
+    assert bypass_at_port("sub.example.test", 8080, ["example.test:8080"])
+    assert !bypass_at_port("sub.example.test", 80, ["example.test:8080"])
+    assert bypass_at_port("[::1]", 80, ["[::1]:80"])
+    assert !bypass_at_port("::1", 80, ["::1:80"])
+}
+
+test "inherited Chrome PDF proxies keep native bypass and SOCKS resolution" {
+    let c = Config { split_proxy: true, implicit_loopback: true, no_proxy: ["example.test:443"],
+        secure_proxy: .Some(Proxy { scheme: "socks5", host: "localhost", port: 1080 }) }
+    assert via_for(c, "sub.example.test", 443, true, true) == .Direct
+    assert via_for(c, "sub.example.test", 8443, true, true) == .Socks
+    assert via_for(c, "127.0.0.1", 443, true, true) == .Direct
+    c.implicit_loopback = false
+    c.browser_patterns_only = true
+    c.no_proxy.push("<-loopback>")
+    assert via_for(c, "127.0.0.1", 443, true, true) == .Socks
+    assert via_for(c, "sub.example.test", 443, true, true) == .Socks
+    assert via_for(c, "example.test", 443, true, true) == .Direct
+    c.browser_patterns_only = false
+    c.browser_proxy = true
+    assert via_for(c, "sub.example.test", 443, true, true) == .SocksNames
 }

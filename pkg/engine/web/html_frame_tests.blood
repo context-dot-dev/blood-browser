@@ -68,6 +68,60 @@ test "HTML: WindowProxy identity survives srcdoc navigation but not detachment" 
     }
 }
 
+test "HTML: the window of a removed frame stays at its last document" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe id=f></iframe><iframe id=g></iframe><iframe id=outer srcdoc='<iframe id=inner></iframe>'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    // One that never navigated keeps its only document, also once its element has a new window.
+    assert p.evaluate("var el=document.querySelector('#g'), g=el.contentWindow; g.k=5; el.remove(); [g.k,g.closed]")? == "[5,true]"
+    assert p.evaluate("document.body.append(el); [el.contentWindow===g,typeof el.contentWindow.k,g.k,g.closed]")? == "[false,\"undefined\",5,true]"
+
+    let _ = p.evaluate("var f=document.querySelector('#f'), w=f.contentWindow, heard=0; w.old=1; f.srcdoc='<script>z=1</script>'; 1")?
+    p.wait(.Function("w.z === 1"), 2000)?
+    let _ = p.evaluate("f.srcdoc='<script>z=2; onmessage=()=>parent.heard++</script>'; 1")?
+    p.wait(.Function("w.z === 2"), 2000)?
+    assert p.evaluate("var d=f.contentDocument; f.remove(); [typeof w.old,w.z,w.document===d,w.closed,w.parent]")? == "[\"undefined\",2,true,true,null]"
+    // Nobody is there to hear a message.
+    let _ = p.evaluate("var later=0; w.postMessage(1,'*'); setTimeout(()=>later=1,20); 1")?
+    p.wait(.Function("later === 1"), 2000)?
+    assert p.evaluate("heard")? == "0"
+    assert p.evaluate("document.body.append(f); f.contentWindow.z=3; [f.contentWindow===w,w.z]")? == "[false,2]"
+
+    let _ = p.evaluate("var o=document.querySelector('#outer'), i=o.contentDocument.querySelector('#inner'), iw=i.contentWindow; iw.old=1; i.srcdoc='<script>z=7</script>'; 1")?
+    p.wait(.Function("iw.z === 7"), 2000)?
+    let _ = p.evaluate("o.remove(); 1")?
+    assert p.evaluate("[iw.z,typeof iw.old,iw.closed]")? == "[7,\"undefined\",true]"
+    }
+}
+
+test "a removed frame's context resolves to its last document, also after its parent was given back" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.set_content("<iframe></iframe>", "https://example.test/")
+    let n = h.doc.find(h.doc.root, base.atom.IFRAME)
+    if !h.view.frames.contains(n.ix) { add_frame(mut h, n) }
+    let first = h.view.frames.lookup(n.ix) ?? NO_SLOT
+    assert frame_current(h, first) == first
+    h.doc.set_attr(n, base.atom.SRCDOC, "two")
+    replace_child_frame(mut h, n)
+    h.doc.set_attr(n, base.atom.SRCDOC, "three")
+    replace_child_frame(mut h, n)
+    let last = h.view.frames.lookup(n.ix) ?? NO_SLOT
+    assert last == first + 2 && frame_current(h, first) == last && frame_current(h, first + 1) == last
+
+    retire_frame(mut h, n)
+    assert frame_current(h, first) == last && frame_current(h, first + 1) == last && frame_current(h, last) == last
+    // Put back, the element has a context of its own.
+    add_frame(mut h, n)
+    let again = h.view.frames.lookup(n.ix) ?? NO_SLOT
+    assert again == last + 1 && frame_current(h, again) == again && frame_current(h, first) == last
+    // `hollow` empties the frame list of a parent whose frames were never taken out one by one.
+    h.view.frames.clear()
+    assert frame_current(h, first) == last && frame_current(h, again) == again
+}
+
 test "HTML: inspector entry uses the same live cross-frame objects as tasks" {
     provide { jsjit.RunGenerated.Off } {
     let p = input_page("<iframe srcdoc='<title>first</title>'></iframe>")?
@@ -276,5 +330,42 @@ test "HTML: an answer for a frame that is long gone doesn't find its lists empty
     p.host.on_event(.Failed { id: net.ReqId { raw: 900002 }, kind: .Dns, message: "late" })
     assert !p.host.loads.contains(900001) && !p.host.loads.contains(900002)
     assert p.evaluate("loads")? == "120"
+    }
+}
+
+test "synchronous access to new frame windows reuses swept heaps" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<body>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var held, batch = () => {
+            for (let i=0; i<32; i++) {
+                const f=document.createElement('iframe');
+                document.body.append(f);
+                const w=f.contentWindow;
+                if (w.previous !== undefined || w.Array === Array) return false;
+                w.previous=i;
+                held=w;
+                f.remove();
+            }
+            return true;
+        }
+    """)?
+    assert p.evaluate("batch()")? == "true"
+    sweep_documents(mut p)
+    assert !p.host.free_heaps.is_empty()
+    let heaps = p.runtimes.len_linear()
+    assert p.evaluate("var last=held; batch() && last !== held && last.previous===31")? == "true"
+    assert p.runtimes.len_linear() <= heaps + KEEP_RETIRED
+    }
+}
+
+test "HTML: dropped transfers to a removed frame leave no stream links" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    assert p.evaluate("var f=document.querySelector('iframe'),w=f.contentWindow; f.remove(); var t=new TransformStream(), b=new ArrayBuffer(8); w.postMessage([t,b],'*',[t,b]); [t.readable.locked,t.writable.locked,b.byteLength]")? == "[true,true,0]"
+    assert p.host.network.links.is_empty()
     }
 }

@@ -42,12 +42,18 @@ priv fn direct_eval(mut rt: Runtime, arg: Value, frame: Frame) -> Value needs { 
     evaluate_string(mut rt, source, env, receiver, move options, if in_function { .Some(kind) } else { .None })?
 }
 
+/// Linking and compiling evaluated code may ask for a collection, by emptying the fuel. Calling that code then
+/// polls and fills it up again, where nothing can be collected, and so would every further evaluation of a loop.
+/// Ask again on the way out, for the next call or back edge.
+priv fn ask_again(mut rt: Runtime) { if rt.full_due || rt.gc_due { rt.fuel = 0 } }
+
 /// A page's policy may keep strings from becoming code.
 priv fn may_eval(mut rt: Runtime) needs { jsjit.RunGenerated } fails { Throw } {
     if web.csp_eval(mut rt) is .Some(why) { fail Throw { v: rt.new_error(P_EVAL_ERROR, why) } }
 }
 
 priv fn evaluate_string(mut rt: Runtime, source: [u8], env: Value, receiver: Value, move options: js.parse.Options, within: Option<js.ast.FuncKind> = .None) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    defer { ask_again(mut rt) }
     options.web_compat = rt.host.o.scripts
     let direct = options.direct
     let tree = js.parse.parse(source, js.ast.Goal.Eval, move options) catch {
@@ -81,7 +87,7 @@ priv fn reusable_wrapper(rt: Runtime, tree: js.ast.Program) -> bool {
     true
 }
 
-/// Look only in the tail of the existing unit table. No extra roots or
+/// Look only at the units linked last. No extra roots or
 /// retained source. Match the actual import referrer as well as stack labels.
 priv fn recent_wrapper(mut rt: Runtime, tree: js.ast.Program, name: str, indirect: bool) -> Option<u32> {
     let origin = if indirect { eval_origin(mut rt) } else { "" }
@@ -90,16 +96,16 @@ priv fn recent_wrapper(mut rt: Runtime, tree: js.ast.Program, name: str, indirec
         let caller = rt.funcs[rt.frames[rt.frames.len() - 1].func].unit
         referrer = rt.modules.referrers.get(caller) ?? caller
     }
-    let i = rt.units.len()
-    let stop = i.saturating_sub(16)
-    while i > stop {
-        i -= 1
+    let k = if rt.spare.is_empty() { 0u64 } else { rt.spare[SPARE_RECENT].len() }
+    while k > 0 {
+        k -= 1
+        let i = rt.spare[SPARE_RECENT][k].to_u32()
         let u: view Unit = rt.units[i]
         if !(if indirect { u.indirect_wrapper } else { u.call_wrapper }) { continue }
         if u.realm != rt.realm || u.wrapper_web_compat != rt.host.o.scripts ||
             u.row != rt.origin_row || u.column != rt.origin_column || u.origin != origin { continue }
         if indirect {
-            if (rt.modules.referrers.get(i.to_u32()) ?? NIL) != referrer { continue }
+            if (rt.modules.referrers.get(i) ?? NIL) != referrer { continue }
         } else if (u.referrer ?? u.name) != name { continue }
         if u.tree.text().eq(tree.text()) { return .Some(u.first) }
     }

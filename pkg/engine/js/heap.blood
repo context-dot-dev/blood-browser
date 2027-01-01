@@ -40,7 +40,7 @@ pub const HF_PRIVATE: u64 = 0x0100_0000_0000
 pub const HF_NEG: u64 = 0x0100_0000_0000
 /// Scopes: slot 0 holds the object of a `with`, or of the variables a sloppy `eval` declared.
 pub const HF_OBJECT_SCOPE: u64 = 0x0100_0000_0000
-/// Scopes: slot 0 holds the number of a `ScopeInfo`, so names can be looked up at run time.
+/// Scopes: slot 0 holds the number of its names, so they can be looked up at run time.
 pub const HF_NAMED_SCOPE: u64 = 0x0200_0000_0000
 /// Scopes: a function's, where `var` in a sloppy `eval` goes.
 pub const HF_VAR_SCOPE: u64 = 0x0400_0000_0000
@@ -779,8 +779,31 @@ priv fn shed_syntax(mut rt: Runtime) {
     rt.shed_at = rt.metadata_bytes + SYNTAX_KEPT
 }
 
+/// A full collection that kept most of a substantial allocation burst
+/// is likely to repeat expensive marking for little gain. Give the next
+/// burst extra room, but only while both memory limits are far away.
+priv fn budget_after_growth(mut rt: Runtime, previous: u64, debt: u64, size: u64) {
+    let live = rt.live_bytes
+    if rt.gc_stress || debt < rt.gc_min || live < rt.gc_min || live.saturating_sub(previous) <= debt / 2 { return }
+    let limit = page_limit(rt)
+    if size == 0 || size >= limit / 2 { return }
+    let cap = std.num.min(limit, rt.heap_limit)
+    let budget = live + std.num.min(live / 2, 8_388_608)
+    if live + budget >= cap - cap / 4 { return }
+    rt.gc_at = budget
+    // RSS includes native allocations. Without room for those too, the
+    // process growth check can request the very same full collection.
+    rt.gc_size = std.num.max(rt.gc_size, std.num.min(limit / 2, size + 67_108_864))
+}
+
+/// Whether a full collection should look for evaluated code that nothing can reach: not for a little of it.
+priv fn much_metadata(rt: Runtime) -> bool {
+    rt.metadata_bytes >= SYNTAX_KEPT || rt.gc_stress || rt.over || heap_pressure(rt)
+}
+
 priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } {
     let t0 = std.perf.now_ns()
+    let much = !partial && much_metadata(rt)
     if !partial { shed_syntax(mut rt) }
     rt.retire(rt.bump, rt.bump_end)
     rt.bump = 0
@@ -794,6 +817,13 @@ priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } 
     drain_marks(mut rt, mut waiting)
     if partial { mark_older(mut rt); drain_marks(mut rt, mut waiting) }
     mark_ephemerons(mut rt, mut waiting)
+    // Count reclaimed code against growth, not as a smaller starting heap.
+    let previous = rt.live_bytes
+    let debt = rt.debt
+    if much {
+        release_evaluated(mut rt)
+        rt.shed_at = rt.metadata_bytes + SYNTAX_KEPT
+    }
     // Forget atoms nobody uses. Symbols of `Symbol.for` are in `roots`.
     for i in 0..rt.atoms.len() {
         let c = rt.atoms[i]
@@ -806,16 +836,20 @@ priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } 
     rt.gc_due = false
     rt.sifted_from = if partial { rt.entry.handed } else { 0 }
     rt.sifted_to = rt.handed
-    if !partial { rt.gc_at = std.num.max(rt.gc_min, rt.live_bytes) }
+    if !partial {
+        rt.gc_baseline = std.num.max(rt.gc_min, rt.live_bytes)
+        rt.gc_at = rt.gc_baseline
+    }
     let size = jsjit.RunGenerated.resident_bytes() ?? 0
     rt.gc_size = enough(size)
+    if !partial { budget_after_growth(mut rt, previous, debt, size) }
     rt.gc_ns += std.perf.now_ns() - t0
     // A partial collection counts the older generation as live, even
     // when it is no longer reachable after the native returns. A full
     // collection can clear that provisional failure. Never resume the
     // interrupted task: only set_deadline can clear terminated.
     if !partial && rt.full_due && rt.live_bytes <= rt.heap_limit { rt.out_of_memory = false }
-    rt.full_due = partial && (rt.full_due || heap_pressure(rt) || rt.live_bytes > rt.gc_at.saturating_mul(2))
+    rt.full_due = partial && (rt.full_due || heap_pressure(rt) || rt.live_bytes > rt.gc_baseline.saturating_mul(2))
     if rt.live_bytes > rt.heap_limit { rt.out_of_memory = true }
 }
 
