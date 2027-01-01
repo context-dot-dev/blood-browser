@@ -31,10 +31,13 @@ export function boxes() {
 }
 
 /// In the page: edit number `i`. Nothing here depends on geometry, so both builds do the same.
-export function edit(i) {
+export function edit(arg) {
+  const { index: i, still } = typeof arg === 'number' ? { index: arg } : arg;
   let s = Math.imul(i + 1, 0x9e3779b1) | 1;
   const next = n => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) % n; };
-  const all = (document.body ?? document.documentElement).querySelectorAll('*'), pick = () => all[next(all.length)];
+  const elements = (document.body ?? document.documentElement).querySelectorAll('*');
+  const all = still ? Array.from(elements).filter(e => e !== still && !e.contains(still) && !still.contains(e)) : elements;
+  const pick = () => all[next(all.length)];
   if (!all.length) return 'empty';
   const e = pick(), f = pick(), held = window.__held ??= [];
   const css = ['display:none', 'width:137px', 'padding:3px 7px', 'color:red', 'float:left', 'position:absolute;top:5px;left:9px',
@@ -52,7 +55,7 @@ export function edit(i) {
     case 4: { const t = document.createTreeWalker(e, 4).nextNode(); if (t) t.data = t.data.slice(next(9)) + ' some other words'; return 'text'; }
     case 5: { const c = f.cloneNode(f.querySelectorAll('*').length < 200); e.parentNode.insertBefore(c, e); return 'insert'; }
     case 6: if (e.querySelectorAll('*').length < 300) { held.push([e, e.parentNode]); e.remove(); } return 'remove';
-    case 7: { const h = held.pop(); if (h?.[1].isConnected) h[1].append(h[0]); return 'put back'; }
+    case 7: { const h = held.pop(); if (h?.[1].isConnected) h[1].insertBefore(h[0], still?.parentNode === h[1] ? still : null); return 'put back'; }
     default: e.setAttribute(['hidden', 'aria-expanded', 'data-x', 'dir', 'title'][next(5)], ['true', 'rtl'][next(2)]); return 'attribute';
   }
 }
@@ -67,4 +70,53 @@ export function differs(a, b) {
     for (let k = 0; k < Math.max(x.length, y.length); k++) if (text(x[k]) !== text(y[k])) { n++; first ??= `box ${k}: ${text(x[k])?.slice(0, 160)} is now ${text(y[k])?.slice(0, 160)}`; }
     return `${a[i]?.[0]}: ${n} of ${x.length} boxes differ, ${first}`;
   }
+}
+
+/// Keep the original nodes on the page, not serialized across the protocol.
+/// The largest proper subtree is rooted at a direct child; count descendants
+/// in one pass, including text and the contents of open shadow roots.
+export function largeEdits(still) {
+  const root = document.body ?? document.documentElement;
+  const children = Array.from(root.childNodes);
+  const anchor = still && children.find(n => n === still || n.contains(still));
+  const original = children.filter(n => n !== anchor);
+  let largest, max = 0;
+  for (const child of original) {
+    const stack = [child];
+    let size = 0;
+    while (stack.length) {
+      const node = stack.pop();
+      size++;
+      for (const next of node.childNodes) stack.push(next);
+      if (node.shadowRoot) stack.push(node.shadowRoot);
+    }
+    if (size > max) { largest = child; max = size; }
+  }
+  function replacement() {
+    const next = document.createElementNS(root.namespaceURI, root.localName === 'svg' ? 'g' : 'div');
+    next.textContent = 'replacement';
+    return next;
+  }
+  return step => {
+    if (step === 'remove') {
+      if (largest) root.removeChild(largest);
+    } else if (anchor) {
+      // Keep the harness node connected, including during replacement.
+      for (const child of Array.from(root.childNodes)) if (child !== anchor) root.removeChild(child);
+      if (step === 'replace') root.insertBefore(replacement(), anchor);
+      else {
+        let before = anchor;
+        for (const child of children) {
+          if (child === anchor) before = null;
+          else root.insertBefore(child, before);
+        }
+      }
+    } else if (step === 'replace') {
+      root.replaceChildren(replacement());
+    } else {
+      const fragment = document.createDocumentFragment();
+      for (const child of original) fragment.appendChild(child);
+      root.replaceChildren(fragment);
+    }
+  };
 }
