@@ -39,6 +39,8 @@ pub struct Engine {
     priv pending: UaCache = UaCache {}
     priv author_start: u32 = 1
     priv registrations: Vec<Registration> = []
+    priv has_tree_sheets: bool = false
+    priv has_shared_sheets: bool = false
     priv cyclic: Map<str,Vec<str>> = Map.new()
     priv script_regs: Vec<Registration> = []
     priv index: Index
@@ -133,7 +135,10 @@ priv fn holder(sheets: Vec<Sheet>, i: u32, author_start: u32) -> u32 {
     let same = sheets[i].same
     if same == OWN_RULES { i } else { author_start + same }
 }
-priv fn rule_at(e: Engine, r: RuleKey) -> view Rule from { e } { e.sheets[holder(e.sheets,r.sheet,e.author_start)].rules[r.rule] }
+priv fn rule_at(e: Engine, r: RuleKey) -> view Rule from { e } {
+    let sh = if e.has_shared_sheets { holder(e.sheets,r.sheet,e.author_start) } else { r.sheet }
+    e.sheets[sh].rules[r.rule]
+}
 
 /// For simple selectors the bucket lookup already did the entire match.
 priv fn bucket_match(sel: Selector, c: Compound) -> bool {
@@ -316,13 +321,20 @@ pub fn Engine.set_user_sheets(mut e: Engine, move sheets: Vec<Sheet>) {
 // Do not format and retain a second copy of every declaration just to
 // identify repeated blocks. Hashes choose a candidate, never equality.
 @overflow(wrap)
+priv fn block_hash_str(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let b: [u8] = s
+    for i in 0..b.len() { h = (h ^ b[i].to_u64()) * 1099511628211 }
+    h
+}
+@overflow(wrap)
 priv fn block_fingerprint(b:Block) -> u64 {
     let h:u64 = 14695981039346656037
     for decl in b.declarations {
         h = (h ^ decl.id.to_u64()) * 1099511628211
         if decl.important { h ^= 1 }
-        h = (h ^ hash_lower(decl.name).to_u64()) * 1099511628211
-        h = (h ^ hash_lower(decl.value).to_u64()) * 1099511628211
+        if decl.id == 0 { h = (h ^ block_hash_str(decl.name)) * 1099511628211 }
+        h = (h ^ block_hash_str(decl.value)) * 1099511628211
     }
     h
 }
@@ -445,6 +457,8 @@ priv fn reindex(mut e: Engine) {
     e.frames.clear()
     e.has_keyframes = false
     e.registrations.clear()
+    e.has_tree_sheets = false
+    e.has_shared_sheets = false
     e.cyclic.clear()
     e.escapes = Escapes {}
     e.reads_forms = false
@@ -455,6 +469,8 @@ priv fn reindex(mut e: Engine) {
         let origin: u8 = if i == 0 { 0 } else if i < e.author_start { 1 } else { 2 }
 
         let sh = e.sheets[i]
+        if sh.tree.is_some() { e.has_tree_sheets = true }
+        if sh.same != OWN_RULES { e.has_shared_sheets = true }
         let held = e.sheets[holder(e.sheets,i.to_u32(),e.author_start)]
         for at in held.at_rules {
             if at.name is "keyframes" | "-webkit-keyframes" { e.has_keyframes = true }
@@ -525,9 +541,12 @@ priv fn reindex(mut e: Engine) {
     for i in 0..e.sheets.len() { e.print_names.push(i) }
 }
 priv fn collect(e: Engine, d: dom.Document, n: base.NodeId, refs: [Ref], tree: base.NodeId, bloom: PathFilter, subject: u64, ordinal: u32, st: Styles, mut hits: Vec<Hit>, mut left: u64, mut budget: Work) {
-    let root = d.at(n).parent == d.root
-    let host = d.at(n).shadow.is_some()
-    let flags = d.at(n).flags
+    let el = d.at(n)
+    let root = el.parent == d.root
+    let host = el.shadow.is_some()
+    let flags = el.flags
+    let plain_tree = !e.has_tree_sheets && tree == d.root
+    let ask_cont = e.asks_containers
     for i in 0..refs.len() {
         // Direct and projected entries have neither requirement. Reject
         // misses before copying the hit and checking element state.
@@ -537,6 +556,7 @@ priv fn collect(e: Engine, d: dom.Document, n: base.NodeId, refs: [Ref], tree: b
         if ix != 0 && bloom.bits[ix >> 6] & (1u64 << (ix & 63)) == 0 { continue }
         let candidate = refs[i]
         if candidate.direct {
+            if plain_tree { hits.push(candidate.hit); continue }
             let sh = e.sheets[candidate.hit.r.sheet]
             if candidate.hit.r.origin == 0 || sh.tree == tree || (sh.tree.is_none() && tree == d.root) { hits.push(candidate.hit) }
             continue
@@ -548,19 +568,23 @@ priv fn collect(e: Engine, d: dom.Document, n: base.NodeId, refs: [Ref], tree: b
         let sel = rule.selectors.items[r.sel]
         let given = share(left)
         budget.left = given
-        let sheet = e.sheets[r.sheet]
-        let origin = if sheet.tree.is_some() { sheet.tree } else { d.root }
         let encapsulation:u8 = LOCAL_TREE
-        if !candidate.projected && r.origin != 0 {
-            if origin != tree {
-                if d.at(n).shadow != origin { continue }
-                if !host_test(sel.parts[sel.parts.len()-1]) && (rule.scopes.is_empty() || !sel.anchored) { continue }
-                encapsulation = LOCAL_TREE + 1
-            } else if candidate.host { continue }
-        }
-        let anchor = origin
+        let anchor = d.root
+        if !plain_tree {
+            let sheet = e.sheets[r.sheet]
+            let origin = if sheet.tree.is_some() { sheet.tree } else { d.root }
+            if !candidate.projected && r.origin != 0 {
+                if origin != tree {
+                    if el.shadow != origin { continue }
+                    if !host_test(sel.parts[sel.parts.len()-1]) && (rule.scopes.is_empty() || !sel.anchored) { continue }
+                    encapsulation = LOCAL_TREE + 1
+                } else if candidate.host { continue }
+            }
+            anchor = origin
+        } else if !candidate.projected && r.origin != 0 && candidate.host { continue }
         let distance = std.u32.MAX
         if !rule.scopes.is_empty() {
+            let sheet = e.sheets[r.sheet]
             let anchored = sel.anchored
             for i in 0..rule.scopes.len() {
                 let last = i+1 == rule.scopes.len()
@@ -575,14 +599,15 @@ priv fn collect(e: Engine, d: dom.Document, n: base.NodeId, refs: [Ref], tree: b
             while element.is_some() && !(d.at(element).kind is .Element) { element = d.at(element).next }
             if element.is_some() { anchor = element }
         }
-        let hit = if candidate.projected { projected(d, n, tree, sheet, sel, anchor, mut budget, mut encapsulation) }
+        let hit = if candidate.projected { projected(d, n, tree, e.sheets[r.sheet], sel, anchor, mut budget, mut encapsulation) }
             else { right_at(d, n, sel, sel.parts.len() - 1, anchor, 0, mut budget, ordinal,true) }
         left = left.saturating_sub((given - budget.left).to_u64())
         if !hit { continue }
         let ok = true
-        for cond in rule.conditions {
-
-            if cond.0 == "container" && sel.pseudo is .None && !container_list(e,st,d,query_parent(d,n),cond.1) { ok = false }
+        if ask_cont && sel.pseudo is .None {
+            for cond in rule.conditions {
+                if cond.0 == "container" && !container_list(e,st,d,query_parent(d,n),cond.1) { ok = false; break }
+            }
         }
         if ok { hits.push(Hit { r, encapsulation, distance, spec: sel.spec, pseudo: sel.pseudo }) }
     }
@@ -596,6 +621,7 @@ priv fn rank(a: Hit, b: Hit, important: bool) -> Ordering {
     if a.r.sheet != b.r.sheet { return a.r.sheet.cmp(b.r.sheet) }
     a.r.rule.cmp(b.r.rule)
 }
+@inline
 priv fn physical(id: u16, rtl: bool, wm: WritingMode) -> u16 {
     if id < N_LONG || id >= N_LOGICAL_END { return id }
     let spec = LOGICAL[id - N_LONG]

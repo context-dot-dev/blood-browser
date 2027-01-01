@@ -25,21 +25,44 @@ priv struct Winners {
     rtl: bool = false
     wm: WritingMode = .HorizontalTb
 }
+@inline
+priv fn clone_val(v: Val) -> Val {
+    match v {
+        .Kw(k) => .Kw(k)
+        .Num(x) => .Num(x)
+        .Dim { v: x, u } => .Dim { v: x, u }
+        .Color(c) => .Color(c)
+        .Wide(w) => .Wide(w)
+        .Global(k) => .Global(k)
+        .Comma => .Comma
+        .Slash => .Slash
+        .Var(i) => .Var(i)
+        .Pending { short, text } => .Pending { short, text }
+        _ => v.clone()
+    }
+}
 priv fn win(mut w: Winners, fields: [Field], origin: u8, layer_id: u32, phase: u64, base_url:str) {
-    for f in fields {
-        let early = f.id is prop.DIRECTION | prop.WRITING_MODE
-        if early != (phase == 1) { continue }
-        let p = physical(f.id, w.rtl, w.wm)
+    let want_early = phase == 1
+    let no_blocked = w.blocked.is_empty()
+    let no_reverted = w.reverted.is_empty()
+    let no_base = base_url.is_empty()
+    for i in 0..fields.len() {
+        let fid = fields[i].id
+        let early = fid is prop.DIRECTION | prop.WRITING_MODE
+        if early != want_early { continue }
+        let p = if fid < N_LONG { fid } else { physical(fid, w.rtl, w.wm) }
         if w.reader && !reader_long(p) { continue }
-        if has_field(w.props, p) || (!w.blocked.is_empty() && (w.blocked.contains((p, origin, layer_id)) || w.blocked.contains((p, origin, 0)))) { continue }
-        if !w.reverted.is_empty() && w.reverted.contains((w.rule_id,p)) { continue }
-        if f.v is .Global(kw.REVERT_RULE) { w.reverted.push((w.rule_id,p)); continue }
-        if f.v is .Global(kw.REVERT) { w.blocked.insert((p, origin, 0)); continue }
-        if f.v is .Global(kw.REVERT_LAYER) { w.blocked.insert((p, origin, layer_id)); continue }
+        if has_field(w.props, p) || (!no_blocked && (w.blocked.contains((p, origin, layer_id)) || w.blocked.contains((p, origin, 0)))) { continue }
+        if !no_reverted && w.reverted.contains((w.rule_id,p)) { continue }
+        if fields[i].v is .Global(k) {
+            if k == kw.REVERT_RULE { w.reverted.push((w.rule_id,p)); no_reverted = false; continue }
+            if k == kw.REVERT { w.blocked.insert((p, origin, 0)); no_blocked = false; continue }
+            if k == kw.REVERT_LAYER { w.blocked.insert((p, origin, layer_id)); no_blocked = false; continue }
+        }
         if origin != 0 && ((p >= prop.BORDER_TOP_STYLE && p <= prop.BORDER_BOTTOM_LEFT_RADIUS)
-            || (p >= prop.BACKGROUND_COLOR && p <= prop.BACKGROUND_CLIP && p != prop.BACKGROUND_REPEAT) || (p >= prop.BORDER_IMAGE_OUTSET && p <= prop.BORDER_IMAGE_WIDTH) || p == prop.BOX_SHADOW && !(f.v is .Kw(kw.NONE))
+            || (p >= prop.BACKGROUND_COLOR && p <= prop.BACKGROUND_CLIP && p != prop.BACKGROUND_REPEAT) || (p >= prop.BORDER_IMAGE_OUTSET && p <= prop.BORDER_IMAGE_WIDTH) || p == prop.BOX_SHADOW && !(fields[i].v is .Kw(kw.NONE))
             // Asking for a menu's button draws it as a styled one, whatever else the page sets.
-            || p == prop.APPEARANCE && f.v is .Kw(kw.MENULIST_BUTTON)) {
+            || p == prop.APPEARANCE && fields[i].v is .Kw(kw.MENULIST_BUTTON)) {
             w.styled_frame = true
             // A shadow alone leaves buttons as they are.
             if p != prop.BOX_SHADOW && p != prop.APPEARANCE { w.author_frame = true }
@@ -49,7 +72,7 @@ priv fn win(mut w: Winners, fields: [Field], origin: u8, layer_id: u32, phase: u
         // Static fields were resolved when parsing the sheet. Dynamic
         // expansions can be reused across sheets, so keep the cached fields
         // relative and resolve only the winner against its use site.
-        let v = if base_url.is_empty() { f.v.clone() } else { absolutize(f.v,base_url) }
+        let v = if no_base { clone_val(fields[i].v) } else { absolutize(fields[i].v,base_url) }
         write_field(mut w.props, p, move v)
     }
 }
@@ -154,6 +177,7 @@ priv struct VarCache {
     addresses: Vec<u32> = []
     entries: Map<(u32,u32,bool),VarEntry> = Map.new()
     parsed: Map<(u32,bool,u16,u32),ParsedFields> = Map.new()
+    scratch_imp: Vec<Hit> = []
     // Registration conversion follows substitution. Keep its input separate
     // from the computed style: descendants inherit the latter, not the former.
     raw: Map<u32,Map<str,str>> = Map.new()
@@ -161,6 +185,36 @@ priv struct VarCache {
     units: Map<(u32,u64,u64,u64),u32> = Map.new()
     remaining: u64 = 65536
     pending: u32 = NO_STYLE
+}
+
+@inline
+priv fn rank_before(a: Hit, b: Hit, important: bool) -> bool {
+    // True when `a` is stronger than `b` (descending cascade order).
+    if a.r.origin != b.r.origin { return if important { a.r.origin < b.r.origin } else { a.r.origin > b.r.origin } }
+    if a.encapsulation != b.encapsulation { return if important { a.encapsulation > b.encapsulation } else { a.encapsulation < b.encapsulation } }
+    if a.r.layer_id != b.r.layer_id { return if important { a.r.layer_id < b.r.layer_id } else { a.r.layer_id > b.r.layer_id } }
+    if a.spec != b.spec { return a.spec > b.spec }
+    if a.distance != b.distance { return a.distance < b.distance }
+    if a.r.sheet != b.r.sheet { return a.r.sheet > b.r.sheet }
+    a.r.rule > b.r.rule
+}
+
+priv fn sort_hits(mut hits: Vec<Hit>, imp: bool) {
+    let n = hits.len()
+    if n <= 1 { return }
+    if n <= 32 {
+        for i in 1..n {
+            let cur = hits[i]
+            let j = i
+            while j > 0 && rank_before(cur, hits[j - 1], imp) {
+                hits[j] = hits[j - 1]
+                j -= 1
+            }
+            if j != i { hits[j] = cur }
+        }
+        return
+    }
+    hits.sort_by { a, b => rank(b, a, imp) }
 }
 
 /// What `display: k` comes to on elements that can't have it: a form field is a box in the line or on its own, and
@@ -186,24 +240,44 @@ priv fn cascade(mut cache: VarCache, e: Engine, d: dom.Document, n: base.NodeId,
     let inline = Block {}
     let hint = Block {}
     if pseudo is .None {
-        if d.attr(n, base.atom.STYLE) is .Some(v) && (d.unstyled.is_empty() || !d.unstyled.contains(n.ix)) { inline = document_declarations(v, d.quirks, e.reader) }
-        hint = hints(d, n, e.media)
+        let el = d.at(n)
+        let style_ix: u64 = std.u64.MAX
+        let lang_ix: u64 = std.u64.MAX
+        let has_bg = false
+        let has_hint_attr = false
+        for ai in 0..el.attrs.len() {
+            let a = el.attrs[ai]
+            if a.ns is .None {
+                if a.name == base.atom.STYLE { if style_ix == std.u64.MAX { style_ix = ai } }
+                else if a.name == base.atom.LANG { if lang_ix == std.u64.MAX { lang_ix = ai } }
+                else {
+                    if a.name == base.atom.BACKGROUND { has_bg = true }
+                    if !has_hint_attr && cascade_attr(a.name) { has_hint_attr = true }
+                }
+            }
+        }
+        if style_ix != std.u64.MAX && (d.unstyled.is_empty() || !d.unstyled.contains(n.ix)) {
+            inline = document_declarations(el.attrs[style_ix].value, d.quirks, e.reader)
+            if !inline.declarations.is_empty() { resolve_urls(mut inline, document_base) }
+        }
+        let need_hints = has_hint_attr || el.ns is .Svg || d.quirks is .Yes ||
+            el.name == base.atom.TD || el.name == base.atom.TH || el.name == base.atom.FRAMESET || el.name == base.atom.IMG
+        if need_hints { hint = hints(d, n, e.media) }
         // The anonymous disclosure slot is not in the DOM. Mirror its
         // skipped state on the contents for text and extraction callers.
-        let up = d.at(n).parent
-        if up.is_some() && d.is_element(up,base.atom.DETAILS) && !d.is_element(n,base.atom.SUMMARY) {
+        let up = el.parent
+        if up.is_some() && d.is_element(up,base.atom.DETAILS) && el.name != base.atom.SUMMARY {
             let slot = style_id(st,up,.DetailsContent)
             if slot < st.pool.len() && st.pool[slot].content_visibility_hidden {
                 let _ = hint.set_property("content-visibility","hidden",false)
             }
         }
-        if d.has_attr(n, base.atom.BACKGROUND) { resolve_urls(mut hint, document_base) }
-        if d.attr(n, base.atom.LANG) is .Some(lang) {
+        if has_bg && !hint.declarations.is_empty() { resolve_urls(mut hint, document_base) }
+        if lang_ix != std.u64.MAX {
             let quoted = ""
-            push_quoted(mut quoted, lang)
+            push_quoted(mut quoted, el.attrs[lang_ix].value)
             let _ = hint.set_property("-webkit-locale", quoted, false)
         }
-        resolve_urls(mut inline, document_base)
     }
     let w = Winners { reader: e.reader, vars: Map.new(), props: Fields {}, custom: Set.new(), blocked: Set.new() }
     if parent != NO_STYLE {
@@ -268,38 +342,65 @@ priv fn cascade(mut cache: VarCache, e: Engine, d: dom.Document, n: base.NodeId,
     }
     if phases & 1 == 0 && !w.url_sources.is_empty() { resolve_registered_urls(mut w,e,document_base) }
     if fields != 0 { w.props.keys.reserve(fields); w.props.values.reserve(fields) }
-    let sorted = false
+    let has_inline = !inline.declarations.is_empty()
+    let has_hint = !hint.declarations.is_empty()
+    let imp_hits = std.mem.take(mut cache.scratch_imp)
+    imp_hits.clear()
+    if phases & 4 != 0 {
+        for h in hits {
+            if h.pseudo == pseudo && h.r.phases & 4 != 0 { imp_hits.push(h) }
+        }
+        sort_hits(mut imp_hits, true)
+    }
+    sort_hits(mut hits, false)
     for phase in 0..3 {
         if (phase == 0 && phases & 1 == 0) || (phase == 1 && phases & 2 == 0) { continue }
         for pass in 0..2 {
             let imp = pass == 0
             if imp && phases & 4 == 0 { continue }
-            // All phases use the same ranking except for the importance
-            // reversal. Keep the order across skipped important passes.
-            if imp || !sorted { hits.sort_by { a, b => rank(b, a, imp) } }
-            sorted = !imp
-            let inlined = false
-            let hinted = false
-            for h in hits {
-                if h.pseudo != pseudo { continue }
-                if !inlined && ((!imp && h.encapsulation >= LOCAL_TREE) || (imp && h.r.origin == 2 && h.encapsulation <= LOCAL_TREE)) {
-                    pass_block(mut cache, st, d, n, inline, imp, mut w, phase, 2, 1, std.u64.MAX, document_base)
-                    inlined = true
+            let inlined = !has_inline
+            let hinted = !has_hint
+            if imp {
+                for h in imp_hits {
+                    if phase == 0 && h.r.phases & 1 == 0 { continue }
+                    if phase == 1 && h.r.phases & 2 == 0 { continue }
+                    if !inlined && h.r.origin == 2 && h.encapsulation <= LOCAL_TREE {
+                        pass_block(mut cache, st, d, n, inline, true, mut w, phase, 2, 1, std.u64.MAX, document_base)
+                        inlined = true
+                    }
+                    let origin = h.r.origin
+                    let layer = if h.r.layer_id == std.u32.MAX { std.u32.MAX - h.encapsulation.to_u32() } else { h.r.layer_id }
+                    let sh_ix = if e.has_shared_sheets { holder(e.sheets,h.r.sheet,e.author_start) } else { h.r.sheet }
+                    let sheet = e.sheets[sh_ix]
+                    let base_url:view str = if sheet.base_url.is_empty() { document_base } else { sheet.base_url }
+                    pass_block(mut cache,st,d,n,sheet.rules[h.r.rule].block,true,mut w,phase,origin,layer,(h.r.sheet.to_u64() << 32) | h.r.rule.to_u64(),base_url)
                 }
-                if !imp && !hinted && h.r.origin != 2 {
-                    pass_block(mut cache, st, d, n, hint, false, mut w, phase, 2, 2, std.u64.MAX-1, document_base)
-                    hinted = true
+                if !inlined { pass_block(mut cache, st, d, n, inline, true, mut w, phase, 2, 1, std.u64.MAX, document_base) }
+            } else {
+                for h in hits {
+                    if h.pseudo != pseudo { continue }
+                    if !inlined && h.encapsulation >= LOCAL_TREE {
+                        pass_block(mut cache, st, d, n, inline, false, mut w, phase, 2, 1, std.u64.MAX, document_base)
+                        inlined = true
+                    }
+                    if !hinted && h.r.origin != 2 {
+                        pass_block(mut cache, st, d, n, hint, false, mut w, phase, 2, 2, std.u64.MAX-1, document_base)
+                        hinted = true
+                    }
+                    if phase == 0 && h.r.phases & 1 == 0 { continue }
+                    if phase == 1 && h.r.phases & 2 == 0 { continue }
+                    let origin = h.r.origin
+                    // Unlayered declarations in different encapsulation contexts
+                    // have distinct rollback boundaries, just like named layers.
+                    let layer = if h.r.layer_id == std.u32.MAX { std.u32.MAX - h.encapsulation.to_u32() } else { h.r.layer_id }
+                    let sh_ix = if e.has_shared_sheets { holder(e.sheets,h.r.sheet,e.author_start) } else { h.r.sheet }
+                    let sheet = e.sheets[sh_ix]
+                    let base_url:view str = if sheet.base_url.is_empty() { document_base } else { sheet.base_url }
+                    pass_block(mut cache,st,d,n,sheet.rules[h.r.rule].block,false,mut w,phase,origin,layer,(h.r.sheet.to_u64() << 32) | h.r.rule.to_u64(),base_url)
                 }
-                let origin = h.r.origin
-                // Unlayered declarations in different encapsulation contexts
-                // have distinct rollback boundaries, just like named layers.
-                let layer = if h.r.layer_id == std.u32.MAX { std.u32.MAX - h.encapsulation.to_u32() } else { h.r.layer_id }
-                let sheet = e.sheets[holder(e.sheets,h.r.sheet,e.author_start)]
-                let base_url:view str = if sheet.base_url.is_empty() { document_base } else { sheet.base_url }
-                pass_block(mut cache,st,d,n,sheet.rules[h.r.rule].block,imp,mut w,phase,origin,layer,(h.r.sheet.to_u64() << 32) | h.r.rule.to_u64(),base_url)
+                if !inlined { pass_block(mut cache, st, d, n, inline, false, mut w, phase, 2, 1, std.u64.MAX, document_base) }
+                if !hinted { pass_block(mut cache, st, d, n, hint, false, mut w, phase, 2, 2, std.u64.MAX-1, document_base) }
             }
-            if !inlined { pass_block(mut cache, st, d, n, inline, imp, mut w, phase, 2, 1, std.u64.MAX, document_base) }
-            if !imp && !hinted { pass_block(mut cache, st, d, n, hint, false, mut w, phase, 2, 2, std.u64.MAX-1, document_base) }
         }
         if phase == 0 && !w.url_sources.is_empty() { resolve_registered_urls(mut w,e,document_base) }
         if phase == 0 && !w.custom.is_empty() {
@@ -341,6 +442,7 @@ priv fn cascade(mut cache: VarCache, e: Engine, d: dom.Document, n: base.NodeId,
         if read_field(w.props, prop.DIRECTION) is .Some(v) { w.rtl = key(v) == kw.RTL }
         if read_field(w.props, prop.WRITING_MODE) is .Some(v) { w.wm = as_writingmode(key(v)) }
     }
+    cache.scratch_imp = move imp_hits
     if !reused && can_share && !w.saw_attr && w.tainted.is_empty() && (!e.registrations.is_empty() || phases & 1 != 0) {
         // compute keeps exactly this entry before the next cascade.
         let source = if w.owner == NO_STYLE { next_slot(st) } else { w.owner }
