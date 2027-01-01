@@ -196,6 +196,24 @@ if (process.argv.includes('--js')) {
   check('js: timer before networkidle', (await run('markdown', `${base}/js`, '--wait-until', 'networkidle')).out.toString().includes('from a timer'));
   const v = await run('eval', `${base}/js`, '--script', 'document.title + document.querySelectorAll("li").length');
   check('js: eval', v.out.toString().trim() === '"After3"', v.out + v.err);
+  const defaults = await run('eval', '--html', '<form><select><option>A<option>B</select></form>', '--script', `
+    const s = document.querySelector('select');
+    s.value = 'B';
+    const copy = s.cloneNode(true);
+    const original = s.value;
+    s.selectedIndex = -1;
+    const fallback = s.cloneNode(true).value;
+    const b = s.options[1];
+    b.defaultSelected = true;
+    s.value = 'A';
+    b.setAttribute('selected', 'selected');
+    const beforeReset = s.value;
+    const option = b.cloneNode(true);
+    s.form.reset();
+    [copy.value, original, fallback, option.selected, beforeReset, s.value]
+  `);
+  check('js: cloned selects and options use defaults, not live selection',
+    defaults.out.toString().trim() === '["A","B","A",true,"A","B"]', defaults.out + defaults.err);
   const leaf = await run('eval', `${base}/js`, '--script', `let add=(a,b)=>a+b, sub=(a,b)=>a-b; [add(2,3),sub(2,3),add(2147483647,1),sub(-2147483648,1),add(1.5,2),add('x',2),[1,2147483647,1.5,'x'].map(x=>x+1).join(','),[-2147483648,1].map(x=>x-1).join(',')].join('|')`);
   check('js: numeric leaf add/sub, overflow, doubles and fallback', leaf.out.toString().trim() === '"5|-1|2147483648|-2147483649|3.5|x2|2,2147483648,2.5,x1|-2147483649,0"', leaf.out + leaf.err);
   const long = '<p id=p></p><script>for(let i=0;i<200;i++)alert("x");p.innerHTML="<span>1</span> ".repeat(100000);p.offsetHeight</script>';
