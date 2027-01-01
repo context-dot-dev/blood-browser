@@ -77,6 +77,10 @@ const check = (name, ok, detail = '') => { ok ? pass++ : fail++; console.log(`${
 for (const [label, env, flags, expected] of [
   ['bare URL', { http_proxy: base }, [], 'proxy'],
   ['uppercase', { HTTP_PROXY: base }, [], 'proxy'],
+  ['invalid unused scheme', { HTTPS_PROXY: 'invalid://unused' }, [], 'direct'],
+  ['invalid bypassed', { http_proxy: 'invalid://unused' }, ['--no-proxy', '*'], 'direct'],
+  ['matching port', { http_proxy: base, NO_PROXY: new URL(base).host }, [], 'direct'],
+  ['other port', { http_proxy: base, NO_PROXY: '127.0.0.1:1' }, [], 'proxy'],
   ['scheme isolation', { HTTPS_PROXY: base }, [], 'direct'],
   ['fallback', { ALL_PROXY: base }, [], 'proxy'],
   ['bypass', { http_proxy: base, NO_PROXY: '127.0.0.1' }, [], 'direct'],
@@ -87,6 +91,30 @@ for (const [label, env, flags, expected] of [
   const r = await runWith(env, 'markdown', ...flags, `${base}/route`);
   check(`CLI proxy: ${label}`, r.code === 0 && r.out.toString().trim() === expected, r.err || r.out);
 }
+
+const brokenProxy = { ALL_PROXY: 'invalid://private-marker' };
+const localProxy = await runWith(brokenProxy, 'text', 'data:text/plain,local');
+check('CLI proxy: data needs no route', localProxy.code === 0 && localProxy.out.toString().trim() === 'local', localProxy.err);
+const broken = await runWith(brokenProxy, 'markdown', `${base}/route`);
+check('CLI proxy: selected route fails without echoing the setting',
+  broken.code === 4 && broken.err.includes('proxy_failed') && !broken.err.includes('private-marker'));
+
+const capture = path.join(dir, 'proxy.pdf');
+const routes = [];
+const record = req => routes.push(req.url);
+server.on('request', record);
+for (const [label, flags, expected] of [
+  ['implicit loopback', [], '/route'],
+  ['inherited', ['--proxy-bypass-list=<-loopback>'], `${base}/route`],
+  ['disabled', ['--proxy-bypass-list=<-loopback>', '--no-proxy-server'], '/route'],
+]) {
+  routes.length = 0;
+  fs.rmSync(capture, { force: true });
+  const r = await runWith({ http_proxy: base }, '--headless', ...flags, `--print-to-pdf=${capture}`, `${base}/route`);
+  check(`Chrome PDF proxy: ${label}`, r.code === 0 && fs.existsSync(capture) &&
+    fs.readFileSync(capture).subarray(0, 5).toString() === '%PDF-' && routes[0] === expected, r.err || routes);
+}
+server.off('request', record);
 
 // Exercise the real batch loop. Only result 2 points at a directory.
 fs.mkdirSync(path.join(dir, 'result-2.txt'));
