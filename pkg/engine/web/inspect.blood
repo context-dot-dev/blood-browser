@@ -38,7 +38,7 @@ pub struct Dialog {
 }
 
 /// A client session as far as code inside a script must know: who hears of dialogs.
-pub struct ToolSession { pub window: u32 = 0, pub ix: u32, pub sid: str, pub page: bool = false }
+pub struct ToolSession { pub window: u32 = 0, pub ix: u32, pub sid: str, pub page: bool = false, pub keep_visible: bool = false, pub force_focus: bool = false }
 
 /// Empty origin denotes a context-wide rule. Empty name sets the fallback
 /// for an origin's allow-list. These are policy values, not OS permissions.
@@ -60,7 +60,6 @@ pub linear struct Tools {
     pub window_x: i32 = 0
     pub window_y: i32 = 0
     pub minimized: bool = false
-    pub force_focus: bool = false
     /// Emulated delay in ms and bytes per second down, for `navigator.connection`. 0 is no limit.
     pub net_delay: f64 = 0.0
     pub net_down: f64 = 0.0
@@ -84,6 +83,11 @@ pub linear struct Tools {
     pub storage_overflow: Vec<StorageMutation> = []
     pub storage_index: Map<(str,str),u64> = Map.new()
     pub storage_sequence: u64 = 0
+    /// `BroadcastChannel` messages awaiting the other tabs of the browser context.
+    /// Flat (origin, name, body) triples: adding Vec<BroadcastNote> to the
+    /// Page type graph trips Blood 0.0.21's closure check on unrelated callbacks.
+    priv broadcast_fields: Vec<str> = []
+    pub broadcast_bytes: u64 = 0
     pub databases: Vec<DatabaseImage> = []
     /// Stays with the live page across restores, including database deletions.
     pub database_revision: u64 = 0
@@ -100,6 +104,8 @@ pub linear struct Tools {
     /// What `navigator` says instead of the truth, "" for that.
     pub agent: str = ""
     pub language: str = ""
+    /// All that `navigator.languages` lists, `language` first.
+    pub languages: Vec<str> = []
     pub platform: str = ""
     pub client_hints: std.json.Value = .Null
     pub offline: bool = false
@@ -152,6 +158,38 @@ pub linear struct Tools {
     priv wake: u64 = 0
     /// Out to the front process, from inside a dialog.
     pub out: Option<ToolSink> = .None
+}
+
+/// Whether the page is in a tab or window that nobody sees. As in Chrome, emulated focus keeps it visible.
+pub fn Host.out_of_sight(h: Host) -> bool {
+    if !h.tools.minimized { return false }
+    let window = h.window_of(h.at)
+    !h.tools.sessions.any({ s => s.window == window && s.keep_visible })
+}
+
+/// Visibility is held by every requesting session. Focus follows the
+/// last command, even when it repeats an earlier enable.
+pub fn Tools.emulate_focus(mut t: Tools, window: u32, session: u32, enabled: bool) {
+    // Worker and child-frame sessions do not own page focus.
+    if !t.sessions.any({ s => s.window == window && s.ix == session }) { return }
+    for s in mut t.sessions {
+        if s.window != window { continue }
+        if s.ix == session { s.keep_visible = enabled }
+        s.force_focus = s.ix == session && enabled
+    }
+}
+
+pub fn Host.out_of_focus(h: Host) -> bool {
+    if !h.tools.minimized { return false }
+    let window = h.window_of(h.at)
+    !h.tools.sessions.any({ s => s.window == window && s.force_focus })
+}
+
+/// Only live documents in this tab, never workers, sibling popups or parked pages.
+pub fn Page.visibility_target(p: Page, doc: u32) -> bool {
+    if !p.has_heap(doc) || frame_top(p.host, doc) != p.top { return false }
+    let v: view View = frame_view(p.host, doc)
+    !v.retired && !v.gone && !v.hidden
 }
 
 /// Shares the channel to the writer thread. `Host.close` releases it.
@@ -226,7 +264,7 @@ pub struct Heap { pub ix: u32, pub doc: u32, priv back: u32, priv realm: u32 }
 
 /// Open the heap of document `doc`, making it when no script has run there yet. `None` when scripts
 /// are off or the heap can't be made. Each needs its `close_heap`; they don't nest.
-pub fn Page.open_heap(mut p: Page, doc: u32) -> Option<Heap> {
+pub fn Page.open_heap(mut p: Page, doc: u32) -> Option<Heap> needs { jsjit.RunGenerated } {
     if doc >= p.host.documents() { return .None }
     let back = p.host.at
     p.host.enter(doc)
@@ -252,7 +290,7 @@ pub fn Page.open_heap(mut p: Page, doc: u32) -> Option<Heap> {
 
 /// Open the heap of document `doc` in the world with this key, which is made when it's new. What runs
 /// until `close_heap` sees that world's globals. The key "" is the page itself.
-pub fn Page.open_world(mut p: Page, doc: u32, key: str) -> Option<Heap> {
+pub fn Page.open_world(mut p: Page, doc: u32, key: str) -> Option<Heap> needs { jsjit.RunGenerated } {
     let h = p.open_heap(doc)?
     if key.is_empty() { return .Some(h) }
     match open_world(mut p.runtimes[h.ix], key) {
@@ -262,7 +300,7 @@ pub fn Page.open_world(mut p: Page, doc: u32, key: str) -> Option<Heap> {
 }
 
 /// Run the promise jobs that came up, and give the page its state back.
-pub fn Page.close_heap(mut p: Page, h: Heap) {
+pub fn Page.close_heap(mut p: Page, h: Heap) needs { jsjit.RunGenerated } {
     p.runtimes[h.ix].no_gc -= 1
     p.runtimes[h.ix].tidy()
     p.runtimes[h.ix].realm = 0
@@ -277,17 +315,20 @@ pub fn Page.close_heap(mut p: Page, h: Heap) {
 }
 
 /// Where a script asked the document `doc` to go, and forget it. A `<meta>` refresh waits its time.
-pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str)> {
+pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str, NavigationSource)> {
+    // Named GETs must be taken as requests, never as URL-only refreshes.
+    if frame_view(p.host, doc).refresh is .Some(q) && q.2.form.is_some() { return .None }
     let back = p.host.at
     p.host.enter(doc)
-    let r = std.mem.replace(mut p.host.view.refresh, Option<(f64, str)>.None)
+    let r = std.mem.take(mut p.host.view.refresh)
+    if r is .Some(queued) { p.host.view.initiator = queued.2.doc }
     p.host.enter(back)
     r
 }
 
 /// A child-frame navigation has committed. Keep the existing request id:
 /// an attachment or failed request must not destroy the previous document.
-pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, move head: net.Head, start_ns: u64) -> u32 {
+pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, move head: net.Head, start_ns: u64) -> u32 needs { jsjit.RunGenerated } {
     if doc == 0 || doc >= p.host.documents() { return doc }
     let back = p.host.at
     let gone: Vec<u64> = []
@@ -315,7 +356,7 @@ pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, mo
 
 /// Do what became possible without waiting for an event: scripts whose documents are ready, the load
 /// event. True when something was done.
-pub fn Page.catch_up(mut p: Page) -> bool { script_tasks(mut p) }
+pub fn Page.catch_up(mut p: Page) -> bool needs { jsjit.RunGenerated } { script_tasks(mut p) }
 
 /// Minimal installations may ship IANA links only in the source index.
 /// Resolve a single link, never a path supplied by a remote client.
@@ -398,22 +439,50 @@ pub fn Host.blob_bytes(h: Host, url: str) -> Option<Vec<u8>> {
 
 
 /// Ask the document whether it may go: false when a `beforeunload` handler objects.
-priv fn user_unload(mut rt: js.Runtime) -> bool {
+priv fn user_unload(mut rt: js.Runtime) -> bool needs { jsjit.RunGenerated } {
     let h = new_event(mut rt, CLS_BEFORE_UNLOAD_EVENT, "beforeunload", EventInit { cancelable: true })
     let free = dispatch_event(mut rt, WINDOW, h, true)
     let asked = BeforeUnloadEvent_return_value(mut rt, h)
     free && !rt.truthy(asked)
 }
 
+/// A full batch can arrive during a script, before buffered replies go out.
+/// Put both full batches and the remaining changes on the same writer in order.
+pub fn Tools.send_cookie_changes(t: Tools, win: u32, changes: Vec<net.Cookie>) {
+    if !t.on || t.out.is_none() || changes.is_empty() { return }
+    t.tell_front(win,"{\"op\":\"cookie_changes\",\"list\":${std.json.encode(changes)}}")
+}
+
+pub fn Host.publish_cookie_batch(h: Host, cookies: Vec<net.Cookie>) {
+    let win = if top_index(h,h.window_of(h.at)) is .Some(i) { h.tops[i].number } else { 0 }
+    h.tools.send_cookie_changes(win,cookies)
+}
+
+/// A synchronous wait can defer HTTP batches with unrelated responses. Drain
+/// those batches before newer ones or the remaining network journal tail.
+pub fn Host.drain_cookie_batches(mut h: Host) {
+    if !h.backlog.any({ ev => ev is .CookieBatch(_) }) { return }
+    let deferred = std.mem.take(mut h.backlog)
+    for event in move deferred {
+        if event is .CookieBatch(batch) { h.publish_cookie_batch(batch) }
+        else { h.backlog.push(move event) }
+    }
+}
+
 /// Every cookie the page's jar holds. Other events that come first wait in the backlog.
-pub fn Page.all_cookies(mut p: Page) -> Vec<net.Cookie> {
+pub fn Page.all_cookies(mut p: Page) -> Vec<net.Cookie> { page_cookies(mut p,false) }
+/// Drain only local script and HTTP mutations. Replicated cookies never enter this journal.
+pub fn Page.cookie_changes(mut p: Page) -> Vec<net.Cookie> { page_cookies(mut p,true) }
+priv fn page_cookies(mut p: Page, changes: bool) -> Vec<net.Cookie> {
+    p.host.drain_cookie_batches()
     let id = p.host.io.fresh_id()
-    p.host.io.send(.AllCookies(id))
+    p.host.io.send(if changes { .CookieChanges(id) } else { .AllCookies(id) })
     let until = now() + 2_000_000_000
     while now() < until {
         let t = now()
         if p.host.io.next(if until > t { until - t } else { 0 }) is .Some(ev) {
             match ev {
+                .CookieBatch(cookies) => { p.host.drain_cookie_batches(); p.host.publish_cookie_batch(cookies) }
                 .CookieList { id: x, cookies } if x == id => return cookies.clone()
                 _ => p.host.backlog.push(ev.clone())
             }
@@ -433,13 +502,13 @@ pub fn Page.unroot(mut p: Page, doc: u32, r: js.Root) {
 }
 
 /// Run promise jobs, and report what nobody caught.
-priv fn tools_jobs(mut rt: js.Runtime) {
-    rt.run_jobs() catch { js.Throw { v } => report_event_error(mut rt, v) }
+priv fn tools_jobs(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
+    every_job(mut rt) catch { js.Throw { v } => report_event_error(mut rt, v) }
     event_rejections(mut rt)
 }
 
 /// Tell clients of an exception that nobody caught and no script prevented.
-pub fn tools_exception(mut rt: js.Runtime, v: js.Value, promise: bool) {
+pub fn tools_exception(mut rt: js.Runtime, v: js.Value, promise: bool) needs { jsjit.RunGenerated } {
     if !rt.host.tools.on { return }
     let text = rt.format_uncaught(v)
     let value = rt.root(v)
@@ -450,7 +519,7 @@ pub fn tools_exception(mut rt: js.Runtime, v: js.Value, promise: bool) {
 }
 
 /// The calls that led here, as an error made now would have them.
-priv fn stack_here(mut rt: js.Runtime) -> str {
+priv fn stack_here(mut rt: js.Runtime) -> str needs { jsjit.RunGenerated } {
     let e = rt.new_error(js.P_ERROR, "")
     rt.format_uncaught(e)
 }
@@ -465,7 +534,7 @@ const TOOL_AVAILABILITY: u32 = 201
 const TOOL_REQUEST_DEVICE: u32 = 202
 
 /// A heap was just set up: the console, dialogs, bindings, then the preload scripts.
-priv fn tools_fresh(mut rt: js.Runtime) {
+priv fn tools_fresh(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !rt.host.tools.on { return }
     if rt.host.tools.zone is .Some(z) { rt.date_zone = z.clone() }
     tools_world(mut rt)
@@ -502,11 +571,25 @@ priv fn inert_world(script: ToolScript) -> bool {
     true
 }
 
+priv fn tool_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.platform.realm.tool_mod == NO_SLOT {
+        rt.host.platform.realm.tool_mod = rt.add_mod(js.NativeMod.ToolCall)
+    }
+    rt.host.platform.realm.tool_mod
+}
+
+priv fn auth_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.platform.realm.auth_mod == NO_SLOT {
+        rt.host.platform.realm.auth_mod = rt.add_mod(js.NativeMod.VirtualAuthCall)
+    }
+    rt.host.platform.realm.auth_mod
+}
+
 /// The same for the world that runs, without the scripts.
-priv fn tools_world(mut rt: js.Runtime) {
+priv fn tools_world(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !rt.host.tools.on { return }
     let window = rt.host.platform.realm.worker_cls == 0
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     let g = rt.global()
     let c = rt.new_object()
     for i in 0..CONSOLE_CALLS.len() {
@@ -533,32 +616,32 @@ priv fn tools_world(mut rt: js.Runtime) {
 
 /// Make `globalThis[name]` report its calls. The heap must have been made with tools on.
 pub fn tools_bind(mut rt: js.Runtime, name: str) {
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     let n = rt.str(name)
     let f = rt.new_native_with(m, TOOL_BINDING, name, 1, [n])
     rt.define_global(name, f)
 }
 
 /// Also run for fresh documents while an adapter override is active.
-pub fn expose_adapter(mut rt: js.Runtime) {
+pub fn expose_adapter(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) { return }
     let nav = Window_navigator(mut rt)
     let key = rt.key("bluetooth")
     if (rt.get_own(nav.ix(),key) ?? return).is_some() { return }
     let radio = rt.new_object()
     rt.set_tag(radio,"Bluetooth")
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     rt.install(radio,m,[js.Def { name: "getAvailability", id: TOOL_AVAILABILITY }, js.Def { name: "requestDevice", id: TOOL_REQUEST_DEVICE, len: 0 }])
     rt.define(nav,key,radio)
 }
 
-priv fn tool_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+pub fn tool_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let a = js.Args { base, argc }
     rt.ret = tool_native(mut rt, id, a) catch { js.Throw { v } => return rt.threw(v) }
     true
 }
 
-priv fn tool_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.Throw } {
+priv fn tool_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let doc = rt.host.at
     if id == TOOL_AVAILABILITY {
         let win = rt.host.window_of(doc)
@@ -582,8 +665,11 @@ priv fn tool_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails {
         let kind: str = match id - TOOL_DIALOGS { 0 => "alert", 1 => "confirm", _ => "prompt" }
         let message = if a.argc == 0 { "" } else { rt.to_text(rt.arg(a, 0))? }
         let fallback = if kind != "prompt" || a.argc < 2 { "" } else { rt.to_text(rt.arg(a, 1))? }
-        // A page on its way out gets no answer, as in Chrome.
-        let d = if rt.host.view.leaving { Dialog { kind: base.own(kind), message, fallback } } else { ask_dialog(mut rt.host, kind, message, fallback) }
+        // These bindings replace the window methods. Don't notify the client
+        // for sandboxed dialogs or a page on its way out.
+        let d = if rt.host.view.no_modals || rt.host.view.leaving {
+            Dialog { kind: base.own(kind), message, fallback }
+        } else { ask_dialog(mut rt.host, kind, message, fallback) }
         return match id - TOOL_DIALOGS {
             0 => js.UNDEFINED
             1 => js.Value.bool(d.accepted)
@@ -752,7 +838,7 @@ pub fn Host.load_times(h: Host) -> (u64, u64) {
 }
 
 /// Collect the heap of document `doc` now, if it has one.
-pub fn Page.collect_garbage(mut p: Page, doc: u32) {
+pub fn Page.collect_garbage(mut p: Page, doc: u32) needs { jsjit.RunGenerated } {
     if doc >= p.host.documents() || frame_view(p.host, doc).scripts.realm == NO_SLOT { return }
     let .Some(h) = p.open_heap(doc) else { return }
     p.runtimes[h.ix].kept_clear()
@@ -920,7 +1006,7 @@ priv fn guest_frame(mut h: Host, window: u32, f: [u8], opening: Option<str>, mut
 priv fn json_text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
 /// A frame handle supplied as a script argument must have WindowProxy
 /// identity and the same origin checks as a window.frames entry.
-pub fn tool_window(mut rt: js.Runtime, doc: u32) -> js.Value fails { js.Throw } {
+pub fn tool_window(mut rt: js.Runtime, doc: u32) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     peer_window(mut rt,doc)?
 }
 
@@ -957,13 +1043,13 @@ pub struct TestRegistration {
     pub backup: bool = false, pub eligible: bool = false, pub blob: str = ""
 }
 
-pub fn expose_test_credentials(mut rt: js.Runtime) {
+pub fn expose_test_credentials(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) { return }
     let win = rt.host.window_of(rt.host.at)
     let u = std.url.parse(rt.host.doc.url) ?? return
     if !(u.host is "localhost" | "127.0.0.1" | "[::1]" || u.host.ends_with(".localhost")) { return }
     if !rt.host.tools.local_identity && !rt.host.tools.test_devices.any({ d => d.window == win }) { return }
-    let m = rt.add_mod(js.NativeMod { f: virtual_auth_call })
+    let m = auth_module(mut rt)
     let nav = Window_navigator(mut rt)
     let key = rt.key("credentials")
     if (rt.get_own(nav.ix(),key) ?? return).is_some() { return }

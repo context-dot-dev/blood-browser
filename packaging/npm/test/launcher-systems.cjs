@@ -15,7 +15,7 @@ const cases = [
   ['win32', 'arm64', packages['@context-dot-dev/blood-browser-win32-x64']
     ? /^blood-browser: the Windows program requires x86-64/
     : /^blood-browser: there is no Windows program yet\./],
-  ['darwin', 'x64', /^blood-browser: the Mac program needs Apple silicon\. On an Intel Mac use Docker/],
+  ['darwin', 'x64', /^blood-browser: the Mac program needs Apple silicon\. On an Intel Mac use Docker: docker run --rm --pull=always/],
   ['freebsd', 'x64', /^blood-browser: there is no program for freebsd on x64\./],
   ['linux', 'ia32', /^blood-browser: there is no program for linux on ia32\./],
   ['linux', 'ppc64', /^blood-browser: there is no program for linux on ppc64\./],

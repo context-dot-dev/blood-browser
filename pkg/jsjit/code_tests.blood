@@ -1,0 +1,271 @@
+namespace jsjit
+
+// Deterministic refusal of each system operation, even on a host without JIT.
+priv layer Code.Refuse: Code {
+    fn map(size: u64) -> u64 { std.u64.MAX }
+    fn writable(at: u64, size: u64) -> bool { false }
+    fn copy(at: u64, bytes: [u8]) { assert false }
+    fn executable(at: u64, size: u64) -> bool { assert false; false }
+    fn release(at: u64, size: u64) -> bool { false }
+}
+
+priv layer Code.DenyExec: Code {
+    fn map(size: u64) -> u64 { ARENA_CHUNK }
+    fn writable(at: u64, size: u64) -> bool { true }
+    fn copy(at: u64, bytes: [u8]) {}
+    fn executable(at: u64, size: u64) -> bool { false }
+    fn release(at: u64, size: u64) -> bool { true }
+}
+
+test "a refused map consumes no space" {
+    provide { Code.Refuse } {
+        let a = Arena {}
+        assert Arena.publish(mut a, [0xc3]) == 0
+        assert a.chunks.is_empty() && a.used == ARENA_CHUNK
+    }
+}
+
+test "a refused write retires the generation even when unmapping fails" {
+    provide { Code.Refuse } {
+        let a = Arena { chunks: [ARENA_CHUNK], used: 16 }
+        assert Arena.publish(mut a, [0xc3]) == 0
+        assert a.generation != 1
+        assert a.chunks.len() == 1
+        assert Arena.place(mut a, 16) == 0
+    }
+}
+
+test "a refused seal on a shared page retires earlier entries before returning" {
+    provide { Code.DenyExec } {
+        let a = Arena { chunks: [ARENA_CHUNK], used: 16 }
+        assert Arena.publish(mut a, [0xc3]) == 0
+        assert a.generation != 1 && a.chunks.is_empty()
+    }
+}
+
+test "a failed release remains accounted for and is retried on reset" {
+    let a = Arena { chunks: [ARENA_CHUNK], used: 16 }
+    provide { Code.Refuse } {
+        assert !Arena.reset(mut a)
+        assert a.generation != 1 && a.chunks.len() == 1
+    }
+    provide { Code.DenyExec } {
+        assert Arena.reset(mut a) && a.chunks.is_empty()
+    }
+}
+
+test "the generation cannot wrap back to a live entry" {
+    provide { Code.DenyExec } {
+        let a = Arena { generation: std.u64.MAX }
+        assert !Arena.reset(mut a)
+        assert !Arena.reset(mut a) && a.generation == 0
+        assert Arena.place(mut a, 16) == 0
+    }
+}
+
+priv layer Code.Accept: Code {
+    fn map(size: u64) -> u64 { ARENA_CHUNK }
+    fn writable(at: u64, size: u64) -> bool { true }
+    fn copy(at: u64, bytes: [u8]) {}
+    fn executable(at: u64, size: u64) -> bool { true }
+    fn release(at: u64, size: u64) -> bool { true }
+}
+
+test "arena refuses impossible lengths and packs only complete aligned functions" {
+    provide { Code.Accept } {
+        let a = Arena {}
+        assert Arena.publish(mut a, []) == 0
+        assert Arena.place(mut a, ARENA_CHUNK + 1) == 0
+        assert Arena.place(mut a, std.u64.MAX) == 0 && a.chunks.is_empty()
+        let bytes = Vec.zeroed_u8(ARENA_CHUNK + 1)
+        assert Arena.publish(mut a, bytes) == 0 && a.chunks.is_empty()
+        assert Arena.publish(mut a, bytes[..ARENA_CHUNK-16]) == ARENA_CHUNK
+        assert a.used == ARENA_CHUNK - 16
+        assert Arena.publish(mut a, bytes[..16]) == 2 * ARENA_CHUNK - 16
+        assert a.used == ARENA_CHUNK && a.chunks.len() == 1
+        assert Arena.publish(mut a, bytes[..1]) != 0
+        assert a.used == 16 && a.chunks.len() == 2
+        // This would straddle two chunks. It must start in a new one instead.
+        assert Arena.publish(mut a, bytes[..ARENA_CHUNK-1]) == ARENA_CHUNK
+        assert a.used == ARENA_CHUNK && a.chunks.len() == 3
+        for _ in 3..ARENA_CHUNKS {
+            assert Arena.publish(mut a, bytes[..ARENA_CHUNK]) != 0
+        }
+        assert Arena.publish(mut a, [0xc3]) == 0
+        assert a.chunks.len() == ARENA_CHUNKS && a.used == ARENA_CHUNK
+        assert Arena.reset(mut a)
+        assert Arena.publish(mut a, [0xc3]) != 0 && a.generation == 2
+    }
+}
+
+priv fn constant_code(value: u64) -> Vec<u8> {
+    let m = X64.new()
+    m.imm(RAX, value)
+    m.ret()
+    assert m.resolve()
+    move m.bytes
+}
+
+// A function crossing a page boundary must execute on both pages. After
+// filling the last byte of a chunk, the following function starts in the next.
+priv fn live_chunks() needs { GeneratedABI, Code, PageProcess, std.sys.Fs } {
+    let m = X64.new()
+    for _ in 0..4096 { m.emit([0x90]) }
+    m.imm(RAX, 57)
+    m.ret()
+    assert m.resolve()
+    let .Some(across) = publish(m.bytes) else { assert false; return }
+    assert across.offset == 16
+    let state: [u64; 35] = [0; 35]
+    assert GeneratedABI.take(mut state) == 1
+    GeneratedABI.put(state)
+    assert protection(state[3]) == "r-xp" && protection(state[3] + 4096) == "r-xp"
+    assert protection(state[3] + 8192) == "---p"
+    assert PageProcess.enter(across) == .Some(57)
+
+    let tail = constant_code(58)
+    tail.resize_u8(ARENA_CHUNK - state[1], 0)
+    let .Some(last) = publish(tail) else { assert false; return }
+    let body = constant_code(59)
+    let .Some(site) = reserve(body.len()) else { assert false; return }
+    assert site.offset == ARENA_CHUNK
+    let .Some(next) = publish(body, .Some(site)) else { assert false; return }
+    assert last.offset == state[1] && next.offset == ARENA_CHUNK
+    assert PageProcess.enter(last) == .Some(58) && PageProcess.enter(next) == .Some(59)
+    assert PageProcess.enter(across) == .Some(57)
+    assert reset()
+    assert PageProcess.enter(next).is_none() && PageProcess.enter(last).is_none()
+}
+
+priv fn linked_entries() needs { GeneratedABI, Code, PageProcess } {
+    assert reserve(0).is_none() && reserve(ARENA_CHUNK + 1).is_none()
+    let .Some(target) = publish(constant_code(73)) else { assert false; return }
+    let .Some(r) = reserve(5) else { assert false; return }
+    let m = X64.new()
+    assert r.jump(mut m, target) && m.resolve() && r.link(mut m)
+    // An incorrect length must not consume the slot.
+    assert publish([0xc3], .Some(r)).is_none()
+    let .Some(jump) = publish(m.bytes, .Some(r)) else { assert false; return }
+    assert jump.offset == r.offset && PageProcess.enter(jump) == .Some(73)
+    assert publish(m.bytes, .Some(r)).is_none()
+
+    let .Some(c) = reserve(8) else { assert false; return }
+    let caller = X64.new()
+    caller.push(RBX)
+    assert c.call(mut caller, jump)
+    caller.pop(RBX)
+    caller.ret()
+    assert caller.resolve() && !r.link(mut caller) && c.link(mut caller)
+    let .Some(call) = publish(caller.bytes, .Some(c)) else { assert false; return }
+    assert PageProcess.enter(call) == .Some(73)
+
+    let .Some(lost) = reserve(5) else { assert false; return }
+    assert publish(constant_code(74)).is_some()
+    assert publish(m.bytes, .Some(lost)).is_none()
+    assert reset()
+    let .Some(old) = reserve(5) else { assert false; return }
+    assert reset()
+    let .Some(now) = reserve(5) else { assert false; return }
+    assert old.offset == now.offset && old.generation != now.generation
+    assert publish(m.bytes, .Some(old)).is_none()
+    assert !now.jump(mut m, target) && !now.call(mut m, call)
+    assert reset()
+}
+
+// Use one root for all live checks: the process owns one arena, not one
+// per test. The policy tests above also run on hosts that refuse execution.
+test "only a live publication can enter, including two functions sharing a page" {
+    provide { std.Unsafe, std.sys.SystemFs } {
+    provide { GeneratedABI } {
+    provide { Code.Live, PageProcess.Live } {
+        let one = constant_code(0x1234)
+        GeneratedABI.allow(0)
+        assert publish(one).is_none() && reserve(1).is_none()
+        GeneratedABI.allow(1)
+        defer GeneratedABI.allow(0)
+        if GeneratedABI.allowed() == 1 {
+            assert reset()
+            assert publish([]).is_none()
+            assert publish(Vec.zeroed_u8(ARENA_CHUNK + 1)).is_none()
+            let .Some(first) = publish(one) else { assert false; return }
+            assert PageProcess.enter(first) == .Some(0x1234)
+            let .Some(second) = publish(constant_code(0x5678)) else { assert false; return }
+            assert first.offset == 0 && second.offset == 16
+            assert PageProcess.enter(second) == .Some(0x5678)
+            assert PageProcess.enter(first) == .Some(0x1234)
+            // While editing, even this thread cannot enter or take the arena again.
+            let state: [u64; 35] = [0; 35]
+            assert GeneratedABI.take(mut state) == 1
+            assert PageProcess.enter(first).is_none()
+            assert publish(one).is_none() && reserve(1).is_none() && !reset()
+            GeneratedABI.put(state)
+            assert PageProcess.enter(first) == .Some(0x1234)
+            assert reset()
+            assert PageProcess.enter(first).is_none()
+            let .Some(next) = publish(one) else { assert false; return }
+            assert next.generation != first.generation && next.offset == first.offset
+            assert PageProcess.enter(first).is_none()
+            assert PageProcess.enter(next) == .Some(0x1234)
+            let crossing = Vec.zeroed_u8(4096)
+            provide { Code.RefuseSeal } {
+                assert publish(crossing).is_none()
+            }
+            assert PageProcess.enter(next).is_none()
+            let .Some(fresh) = publish(one) else { assert false; return }
+            assert fresh.generation != next.generation
+            assert PageProcess.enter(fresh) == .Some(0x1234)
+            provide { Code.Refuse } {
+                assert publish(one).is_none()
+            }
+            assert PageProcess.enter(fresh).is_none()
+            assert publish(one).is_none() // quarantined until the release succeeds
+            assert reset()
+            let .Some(start) = publish(one) else { assert false; return }
+            live_chunks()
+            assert PageProcess.enter(start).is_none()
+            linked_entries()
+        }
+    }
+    }
+    }
+}
+
+priv fn maps_number(text: str) -> u64 {
+    let v = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        v = v * 16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64()
+    }
+    v
+}
+
+priv fn protection(at: u64) -> str needs { std.sys.Fs } {
+    let maps = std.sys.Fs.read_text("/proc/self/maps") ?? ""
+    for line in maps.lines() {
+        let fields = line.split(" ")
+        let ends = fields[0].split("-")
+        if ends.len() == 2 && maps_number(ends[0]) <= at && at < maps_number(ends[1]) {
+            return fields[1].clone()
+        }
+    }
+    ""
+}
+
+// Inspect the real pages during the copy, then simulate an OS refusal
+// to restore execute permission. No older entry may survive that refusal.
+priv layer Code.RefuseSeal: Code needs { GeneratedABI, std.sys.Fs } {
+    fn map(size: u64) -> u64 { assert false; std.u64.MAX }
+    fn writable(at: u64, size: u64) -> bool {
+        assert size == 8192
+        assert protection(at) == "r-xp"
+        assert protection(at + 4096) == "---p"
+        GeneratedABI.writable(at, size) == 1
+    }
+    fn copy(at: u64, bytes: [u8]) {
+        assert protection(at) == "-w-p"
+        assert protection(at + bytes.len() - 1) == "-w-p"
+        GeneratedABI.copy(at, bytes)
+    }
+    fn executable(at: u64, size: u64) -> bool { false }
+    fn release(at: u64, size: u64) -> bool { GeneratedABI.release(at, size) == 1 }
+}

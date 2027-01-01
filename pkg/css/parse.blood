@@ -181,8 +181,8 @@ priv fn fit(s: Src, g: u16, mut at: u32, end: u32, mut out: Vec<Val>, d: u32) ->
         .T(ty) => {
             skip_ws(s, mut at, end)
             if at >= end { return false }
-            if parse_type(s, ty, mut at, end, d + 1) is .Some(v) {
-                out.push(v.clone())
+            if move parse_type(s, ty, mut at, end, d + 1) is .Some(v) {
+                out.push(move v)
                 return true
             }
             false
@@ -230,14 +230,14 @@ priv fn fit(s: Src, g: u16, mut at: u32, end: u32, mut out: Vec<Val>, d: u32) ->
             let items: Vec<Val> = []
             let save = at
             while items.len() < max.to_u64() {
-                let one: Vec<Val> = []
-                if !fit(s, k, mut at, end, mut one, d + 1) || one.is_empty() {
+                if move fit_one(s, k, mut at, end, d + 1) is .Some(v) {
+                    items.push(move v)
+                    save = at
+                    if !eat_comma(s, mut at, end) { break }
+                } else {
                     at = save
                     break
                 }
-                items.push(collapse(move one))
-                save = at
-                if !eat_comma(s, mut at, end) { break }
             }
             let n = items.len()
             out.push(.Commas(move items))
@@ -372,6 +372,95 @@ pub fn parse_longhand(s: Src, prop: u16, from: u32, end: u32) -> Option<Val> {
     .Some(move v)
 }
 
+/// Fast path for grammar nodes that yield a single `Val` directly, avoiding
+/// allocating and freeing a temporary `Vec<Val>` on every longhand declaration.
+priv fn fit_one(s: Src, g: u16, mut at: u32, end: u32, d: u32) -> Option<Val> {
+    if d > MAX_DEPTH { return .None }
+    match GRAMMAR[g] {
+        .Fail => .None
+        .Kws { from, n } => {
+            skip_ws(s, mut at, end)
+            if at >= end || !(s.toks[at].kind is .Ident) { return .None }
+            let k = tok_kw(s, at)
+            if k == 0 { return .None }
+            for i in 0..n { if GRAMMAR_KIDS[from + i] == k {
+                at += 1
+                return .Some(Val.Kw(k))
+            } }
+            .None
+        }
+        .T(ty) => {
+            skip_ws(s, mut at, end)
+            if at >= end { return .None }
+            parse_type(s, ty, mut at, end, d + 1)
+        }
+        .Alt { from, n } => {
+            let a0 = at
+            for i in 0..n {
+                let kid = GRAMMAR_KIDS[from + i]
+                if GRAMMAR[kid] is .Opt(_) | .Rep { min: 0, .. } | .All { .. } {
+                    let out: Vec<Val> = []
+                    if fit(s, kid, mut at, end, mut out, d + 1) {
+                        return if out.is_empty() { .None } else { .Some(collapse(move out)) }
+                    }
+                } else if move fit_one(s, kid, mut at, end, d + 1) is .Some(v) {
+                    return .Some(move v)
+                }
+                at = a0
+            }
+            .None
+        }
+        .Commas { g: k, min, max } => {
+            let items: Vec<Val> = []
+            let save = at
+            while items.len() < max.to_u64() {
+                if move fit_one(s, k, mut at, end, d + 1) is .Some(v) {
+                    items.push(move v)
+                    save = at
+                    if !eat_comma(s, mut at, end) { break }
+                } else {
+                    at = save
+                    break
+                }
+            }
+            if items.len() < min.to_u64() { return .None }
+            .Some(Val.Commas(move items))
+        }
+        .Fn { name, g: k } => {
+            skip_ws(s, mut at, end)
+            if at >= end || !(s.toks[at].kind is .Func) || tok_kw(s, at) != name { return .None }
+            let close = skip_one(s, at, end)
+            let stop = inner_end(s, close)
+            let i = at + 1
+            let args: Vec<Val> = []
+            if name is kw.CIRCLE | kw.ELLIPSE | kw.POLYGON | kw.INSET | kw.XYWH {
+                let .Some(shape) = basic_shape_args(s, name, i, stop, d + 1) else { return .None }
+                args = move shape
+                i = stop
+            } else if !fit(s, k, mut i, stop, mut args, d + 1) { return .None }
+            skip_ws(s, mut i, stop)
+            if i != stop { return .None }
+            at = close
+            .Some(Val.Fn { name, args: move args })
+        }
+        .Comma => {
+            if !eat_comma(s, mut at, end) { return .None }
+            .Some(Val.Comma)
+        }
+        .Slash => {
+            skip_ws(s, mut at, end)
+            if at >= end || !is_delim(s, at, '/') { return .None }
+            at += 1
+            .Some(Val.Slash)
+        }
+        _ => {
+            let out: Vec<Val> = []
+            if !fit(s, g, mut at, end, mut out, d) || out.is_empty() { return .None }
+            .Some(collapse(move out))
+        }
+    }
+}
+
 /// Longhand `prop` at `at`, leaving what follows. `at` is put back when nothing fits.
 priv fn parse_part(s: Src, prop: u16, mut at: u32, end: u32) -> Option<Val> {
     let id = physical_like(prop)
@@ -386,17 +475,16 @@ priv fn parse_part(s: Src, prop: u16, mut at: u32, end: u32) -> Option<Val> {
     }
     let g = PROP_GRAMMAR[id]
     let save = at
-    let out: Vec<Val> = []
-    if !fit(s, g, mut at, end, mut out, 0) || out.is_empty() {
+    let .Some(v) = fit_one(s, g, mut at, end, 0) else {
         at = save
         return .None
     }
     // The default baseline group is omitted even inside a place-* pair.
     if id >= css.prop.ALIGN_CONTENT && id <= css.prop.JUSTIFY_SELF &&
-        out.len() == 2 && key(out[0]) == kw.FIRST && key(out[1]) == kw.BASELINE {
+        v is .Seq(xs) && xs.len() == 2 && key(xs[0]) == kw.FIRST && key(xs[1]) == kw.BASELINE {
         return .Some(Val.Kw(kw.BASELINE))
     }
-    .Some(collapse(move out))
+    .Some(move v)
 }
 
 /// The physical longhand a logical one parses like.
@@ -636,7 +724,7 @@ priv fn any_value(s: Src, mut at: u32, end: u32, d: u32) -> Option<Val> {
             if k == 0 { return .None }
             if is_math(k) { return .Some(Val.Calc(parse_math(s, mut at, end, d, false)?)) }
             let save = at
-            if parse_color(s, mut at, end, d) is .Some(c) { return .Some(c.clone()) }
+            if move parse_color(s, mut at, end, d) is .Some(c) { return .Some(move c) }
             at = save
             let close = skip_one(s, at, end)
             let stop = inner_end(s, close)
@@ -654,13 +742,26 @@ priv fn any_value(s: Src, mut at: u32, end: u32, d: u32) -> Option<Val> {
     }
 }
 
+/// Whether `text` tokenizes as a single plain CSS identifier without escapes or leading `--`.
+priv fn is_plain_ident(text: str) -> bool {
+    let b: [u8] = text
+    let n = b.len()
+    if n == 0 || (n >= 2 && b[0] == '-' && b[1] == '-') { return false }
+    if b[0] == '-' {
+        if n < 2 || !is_name_start(b[1]) || b[1] == 0 { return false }
+    } else if !is_name_start(b[0]) || b[0] == 0 { return false }
+    for i in 1..n { if !is_name(b[i]) || b[i] == 0 { return false } }
+    true
+}
+
 /// A quoted family name that would mean the same without its quotes loses them, as Chrome writes it back.
 priv fn family_name(text: str) -> Val {
-    let s = tokenize(text)
-    if end_of(s) != 1 || !(s.toks[0].kind is .Ident) || text.contains("\\") || text.starts_with("--") { return .Str(base.own(text)) }
-    let word = to_lower(text)
-    if word is "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "math" | "emoji" | "fangsong" | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded"
-        | "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default" { return .Str(base.own(text)) }
+    if !is_plain_ident(text) { return .Str(base.own(text)) }
+    let k = kw_find(text)
+    if k != 0 && ((is_generic(k) && k != kw.WEBKIT_BODY) || (is_wide(k) && k != kw.REVERT_RULE) || k == kw.DEFAULT) {
+        return .Str(base.own(text))
+    }
+    if eq_lower(text, "emoji") || eq_lower(text, "fangsong") { return .Str(base.own(text)) }
     .Ident(base.own(text))
 }
 
@@ -676,8 +777,10 @@ priv fn families(s: Src, mut at: u32, end: u32) -> Option<Val> {
             let name: str = ""
             let n: u32 = 0
             let k: u16 = 0
+            let had_esc = false
             while at < end && s.toks[at].kind is .Ident {
                 k = tok_kw(s, at)
+                if s.toks[at].esc { had_esc = true }
                 if n > 0 { name.push(" ") }
                 name.push(tok_text(s, at))
                 n += 1
@@ -686,7 +789,9 @@ priv fn families(s: Src, mut at: u32, end: u32) -> Option<Val> {
             }
             if n == 0 || (n == 1 && (is_wide(k) || k == kw.DEFAULT)) { return .None }
             // Several words, or one that would need a backslash, are written back in quotes.
-            if n == 1 && is_generic(k) { out.push(.Kw(k)) } else if n > 1 || end_of(tokenize(name)) != 1 { out.push(.Str(move name)) } else { out.push(.Ident(move name)) }
+            if n == 1 && is_generic(k) { out.push(.Kw(k)) }
+            else if n > 1 || (had_esc && end_of(tokenize(name)) != 1) { out.push(.Str(move name)) }
+            else { out.push(.Ident(move name)) }
         }
         if !eat_comma(s, mut at, end) { break }
     }
@@ -729,7 +834,7 @@ priv fn parse_pos(s: Src, mut at: u32, end: u32, most: u64, bg: bool, d: u32) ->
             i += 1
         } else {
             let save = i
-            if numeric(s, mut i, end, M_LEN | M_PCT, true, d) is .Some(v) { vals.push(v.clone()) } else {
+            if move numeric(s, mut i, end, M_LEN | M_PCT, true, d) is .Some(v) { vals.push(move v) } else {
                 i = save
                 break
             }
@@ -955,9 +1060,9 @@ priv fn tracks(s: Src, mut at: u32, end: u32, in_repeat: bool, d: u32) -> Option
             at = save
             break
         }
-        if track_size(s, mut at, end, d) is .Some(v) {
+        if move track_size(s, mut at, end, d) is .Some(v) {
             if !fixed_track(v) { all_fixed = false }
-            out.push(v.clone())
+            out.push(move v)
             sizes += 1
             last_names = false
         } else {

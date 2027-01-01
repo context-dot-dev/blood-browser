@@ -3,10 +3,13 @@ import json, os, sys, subprocess, select, time
 from pathlib import Path
 bin=str(Path(sys.argv[1]).resolve())
 p=subprocess.Popen([bin,'mcp','--tools','tabs,wait,evaluate'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0)
+def write(req):
+    left=memoryview(json.dumps(req).encode()+b'\n')
+    while left:left=left[p.stdin.write(left):]
 def send(method,id=None,**params):
     req=dict(jsonrpc='2.0',method=method,params=params)
     if id is not None:req['id']=id
-    p.stdin.write(json.dumps(req).encode()+b'\n')
+    write(req)
 def read():
     assert select.select([p.stdout],[],[],4)[0],'No response'
     return json.loads(p.stdout.readline())
@@ -42,10 +45,17 @@ try:
     assert time.monotonic()-start<2
     send('ping',6)
     assert read()=={'jsonrpc':'2.0','id':6,'result':{}}
+    # Over the limit: an error with the request's id, wherever it is written, and the tab stays.
+    huge={'name':'evaluate','arguments':{'expression':'"id":1,','pad':'x'*3_000_000}}
+    for req in (dict(jsonrpc='2.0',id=11,method='tools/call',params=huge),dict(method='tools/call',params=huge,jsonrpc='2.0',id='last')):
+        write(req)
+        r=read()
+        assert r['id']==req['id'] and r['error']['code']==-32600,r
+    assert '88' in call(12,'evaluate',expression='survives')['result']['content'][0]['text']
     p.stdin.close()
     assert p.wait(timeout=4)==0
     assert not p.stdout.read()
-    print('stdio framing, filtering, progress, cancellation and exit passed')
+    print('stdio framing, filtering, progress, cancellation, size limit and exit passed')
 finally:
     if p.poll() is None:p.kill(); p.wait()
     assert not p.stderr.read()

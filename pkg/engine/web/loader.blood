@@ -40,13 +40,8 @@ pub fn header(head: net.Head, name: str) -> view str {
     ""
 }
 
-priv fn is_xml_type(t: str) -> bool { t == "text/xml" || t == "application/xml" || t.ends_with("+xml") }
-
-priv fn is_text_type(t: str) -> bool {
-    if t.starts_with("text/") || t.ends_with("+json") { return true }
-    t == "application/json" || t == "application/javascript" || t == "application/x-javascript" || t == "application/ecmascript"
-        || t == "application/x-sh" || t == "application/manifest+json" || t == "application/yaml" || t == "application/toml"
-}
+priv fn is_xml_type(t: str) -> bool { net.is_xml_type(t) }
+priv fn is_text_type(t: str) -> bool { net.is_text_type(t) }
 
 /// How a response of this type is shown, or `None` when Chrome would download it.
 pub fn shape_of(t: str) -> Option<Shape> {
@@ -135,6 +130,8 @@ pub fn Host.request(mut h: Host, move req: net.Request, move what: Load, frame_b
     // URL, not from the document base used to resolve the target. An
     // inline document's principal is its creator unless sandboxed.
     if (h.view.parent != NO_SLOT || h.view.creator != NO_SLOT) && !(what is .Document) && req.referrer == h.doc.url {
+        // A blank popup inherits the client's origin, not its URL as the HTTP Referer.
+        if h.view.parent == NO_SLOT && h.view.blank && req.referer_source == "about:client" { req.referer_source = "" }
         req.referrer = request_client(h, h.at)
         if req.top.is_empty() { req.top = request_client(h, frame_top(h, h.at)); req.above = frames_between(h, h.at) }
     }
@@ -148,9 +145,36 @@ pub fn Host.request(mut h: Host, move req: net.Request, move what: Load, frame_b
         req.top = request_client(h, frame_top(h, h.at))
         req.above = frames_between(h, h.at)
     }
-    if what is .Script(_) | .Image(_) | .Sheet(_) | .Font(_) {
+    if req.csp_redirect.is_none() {
+        if what is .Document {
+            if req.dest == .Frame && h.view.parent != NO_SLOT && object_owner(h).is_none() {
+                let child = h.at
+                let owner = h.view.owner
+                h.enter(h.view.parent)
+                req.csp_redirect = csp_redirect_policy(h, "frame-src", owner)
+                h.enter(child)
+            }
+        } else if !h.view.csp.is_empty() {
+            let name = csp_directive_for(req.dest)
+            if !name.is_empty() {
+                let node = base.NO_NODE
+                if what is .Script(ix) {
+                    if ix.to_u64() < h.view.scripts.items.len() { node = h.view.scripts.items[ix].node }
+                } else if what is .Sheet(ix) {
+                    if ix.to_u64() < h.view.sheets.len() { node = h.view.sheets[ix].owner }
+                }
+                req.csp_redirect = csp_redirect_policy(h, name, node)
+            }
+        }
+    }
+    // A speculative request may already have followed redirects. Only reuse it
+    // under the same policy, including any nonce or integrity authorization.
+    if what is .Preload(i) {
+        h.view.spec.entries[i].csp_redirect = req.csp_redirect.clone()
+    } else if what is .Script(_) | .Image(_) | .Sheet(_) | .Font(_) {
         for i in 0..h.view.spec.entries.len() {
-            if !h.view.spec.entries[i].used && matches_request(h.view.spec.entries[i], req) {
+            let entry: view Preload = h.view.spec.entries[i]
+            if !entry.used && matches_request(entry, req) && entry.csp_redirect == req.csp_redirect {
                 return claim(mut h, req, move what, i)
             }
         }
@@ -181,25 +205,36 @@ pub fn Host.note(mut h: Host, text: str) {
     if h.notes.len() < 200 { h.notes.push(base.own(text)) }
 }
 
+/// Reserve one entry each for layout and settle warnings beyond the 200 page messages.
+/// Neither warning may evict the other or overwrite a counted promise rejection.
+priv fn note_once(mut h: Host, text: str) {
+    if !h.notes.contains(text) { h.notes.push(base.own(text)) }
+}
+
 /// Start loading `url` into the current document, which must be new.
-pub fn Host.navigate(mut h: Host, url: str, referrer: str, frame_blob: bool = false) {
+pub fn Host.navigate(mut h: Host, url: str, referrer: str, frame_blob: bool = false, referer_policy: str = "") {
     h.clock.start()
     if h.at == 0 { h.quiet_two_since = now() }
     h.view.phase = .Requested
-    h.view.referrer = base.own(referrer)
+    h.view.referrer = document_referrer_policy(referrer, if url.is_empty() { "about:blank" } else { url }, referer_policy)
     h.doc.url = base.own(url)
     if url == "about:blank" || url.is_empty() {
+        h.view.referer_policy = base.own(referer_policy)
         h.set_content("", "about:blank")
         return
     }
     if url == "about:srcdoc" && h.view.parent == NO_SLOT {
         // Only frames can show one: for a window it's an address that doesn't work, with an origin of its own.
         h.view.opaque_origin = true
+        h.view.referer_policy = base.own(referer_policy)
         h.set_content("", url)
         return
     }
     let dest: net.Dest = if h.view.parent == NO_SLOT { .Document } else { .Frame }
-    let _ = h.request(net.Request { url: base.own(url), dest, mode: .Navigate, stream: true, referrer: base.own(referrer) }, .Document, frame_blob)
+    // A blob or data frame already has its creator's policy. An element
+    // override governs the navigation, not the new document's subrequests.
+    if !h.view.blank && !url.starts_with("blob:") && !url.starts_with("data:") { h.view.referer_policy = "" }
+    let _ = h.request(net.Request { url: base.own(url), dest, mode: .Navigate, stream: true, referrer: base.own(referrer), referer_policy: base.own(referer_policy) }, .Document, frame_blob)
 }
 
 /// Make the current document from text that needs no request.
@@ -231,12 +266,12 @@ priv fn feed_doc(mut h: Host, bytes: [u8]) {
     let start = now()
     h.view.parser[0].feed(mut h.doc, bytes)
     h.clock.add("parse", (now() - start) / 1000)
-    // A newly started scanner clones the already-fed parser. Only a
-    // scanner left over from an earlier chunk needs these bytes again.
-    let scanning = !h.view.spec.scan.is_empty()
     h.view.spec.fed = h.view.spec.fed.saturating_add(bytes.len())
+    // Once caught up, let the live parser apply this chunk's policies first.
+    // A new blocker clones the already-fed parser at its insertion point.
+    if h.view.scripts.blocking == NO_SLOT { invalidate_ahead(mut h) }
+    else { ahead(mut h, bytes, false) }
     h.parse_more()
-    if scanning && !h.view.spec.scan.is_empty() { ahead(mut h,bytes,false) }
 }
 
 /// No more input: parse what is left.
@@ -267,6 +302,11 @@ pub fn Host.parse_more(mut h: Host) {
                 if !h.unsettled && !h.view.scripts.parser_edits.is_empty() { h.view.scripts.due = node; return }
                 parsed_script(mut h, node)
             }
+            .Custom => {
+                scan(mut h, false)
+                // When no script can run any more, the parser makes it itself.
+                if !h.unsettled && !h.view.sandbox_scripts && !h.tools.scripts_off { h.view.scripts.due = h.doc.root; return }
+            }
             .Done => {
                 if h.view.parser[0].is_cut() { h.note("the document is too large: the end of it was left out") }
                 h.view.parser.clear()
@@ -282,5 +322,5 @@ priv fn parsed_script(mut h: Host, node: base.NodeId) {
     queue_script(mut h, node, true)
     // Parsing may have resumed after an inline script or after the decoder flushed at EOF. There need not be
     // another network chunk to trigger speculative discovery.
-    if h.view.scripts.blocking != NO_SLOT && !h.view.spec.scanned && h.view.spec.fed <= 524288 { ahead(mut h,[],false) }
+    if h.view.scripts.blocking != NO_SLOT && !h.view.spec.scanned { ahead(mut h,[],false) }
 }

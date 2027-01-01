@@ -189,38 +189,35 @@ priv fn new_parser(move src: Vec<u8>, goal: js.ast.Goal, move options: Options) 
     // Avoid reserving huge node arenas for a single long comment or string.
     let hint = std.num.min(end, 4_194_304)
     let guess = estimate(src, end)
+    let lazy = options.lazy
+    let node_cap = if lazy { std.num.min(guess / 4 + 256, 32768) } else { guess }
+    let list_cap = if lazy { std.num.min(guess / 6 + 128, 16384) } else { guess * 2 / 3 }
+    let num_cap = if lazy { std.num.min(guess / 32 + 16, 2048) } else { guess / 16 }
+    let large = end >= 4096
+    let func_cap: u64 = if large { guess / 48 + 16 } else { 0 }
+    let scope_cap: u64 = if large { guess / 32 + 16 } else { 0 }
+    let bind_cap: u64 = if large { guess / 16 + 16 } else { 0 }
     let p = Parser {
         src: move src, end, at: 0, tok, cx, is_module, goal, options: move options, depth: 0
         cover_err: NIL, cover_proto: false, last_yield: 0, last_await: 0, last_await_name: 0, last_eval: NIL
         sloppy_evals: [], strict_bad: NIL, octal_at: NIL, dup_param: NIL, share_params: false, has_top_await: false
         err_msg: "", err_pos: 0
-        names: names_new(hint / 32), one: [0; 128], extra: [], buf: [], raw: []
-        nodes: Vec.with_capacity(guess), lists: Vec.with_capacity(guess * 2 / 3)
-        nums: Vec.with_capacity(guess / 16)
-        funcs: [], classes: [], members: [], scopes: [], bindings: [], binds: []
+        names: names_seeded(hint / 32), one: [0; 128], extra: Vec.with_capacity(SEEDS.len()), buf: [], raw: []
+        nodes: Vec.with_capacity(node_cap), lists: Vec.with_capacity(list_cap)
+        nums: Vec.with_capacity(num_cap)
+        funcs: Vec.with_capacity(func_cap), classes: [], members: []
+        scopes: Vec.with_capacity(scope_cap), bindings: Vec.with_capacity(bind_cap), binds: Vec.with_capacity(bind_cap)
         refs: Vec.with_capacity(guess / 2), requests: [], imports: [], exports: [], local_exports: []
-        tmp: [], tmp_members: [], open: [], hoisted: [], annex: [], labels: []
+        tmp: Vec.with_capacity(if large { 64 } else { 0 }), tmp_members: []
+        open: Vec.with_capacity(if large { 16 } else { 0 }), hoisted: [], annex: [], labels: []
+        spans: Vec.with_capacity(func_cap)
     }
-    if guess >= 16384 && guess <= 8388608 / std.mem.size_of<js.ast.Node>() {
+    if !lazy && guess >= 16384 && guess <= 8388608 / std.mem.size_of<js.ast.Node>() {
         p.check_nodes = p.nodes.cap().to_u32()
     }
-    seed(mut p)
+    p.extra.push_bytes(SEEDS)
     p.lists.push(0)
     p
-}
-
-/// Gives the names in SEEDS their fixed indexes. Every script starts with this, down to `1` from a client,
-/// so nothing is hashed here (lexer_seeds.blood).
-priv fn seed(mut p: Parser) {
-    p.extra.push_bytes(SEEDS)
-    for i in 0..SEED_HASH.len() {
-        let h = SEED_HASH[i]
-        let at = h & p.names.mask
-        while p.names.slots[at] != 0 { at = (at + 1) & p.names.mask }
-        p.names.slots[at] = ((h >> 32) << 32) | (i + 1)
-        p.names.strs.push(js.ast.StrRange { from: SEED_FROM[i] | IN_EXTRA, len: SEED_LEN[i] })
-        p.names.info.push(NameInfo { word: SEED_WORD[i], pending: NIL, bind: NIL })
-    }
 }
 
 priv fn finish(move p: Parser) -> js.ast.Program {
@@ -231,11 +228,16 @@ priv fn finish(move p: Parser) -> js.ast.Program {
     let lazy = p.options.lazy
     let Parser { src, names, extra, nodes, lists, nums, funcs, classes, members, scopes, bindings, refs, requests, imports, exports, spans, copies, .. } = move p
     let strs = std.mem.take(mut names.strs)
+    // A large array literal has plenty of punctuation but may have no declarations.
+    funcs = fitted(move funcs)
+    scopes = fitted(move scopes)
+    bindings = fitted(move bindings)
     if lazy {
         // Room was made for everything. What was never touched costs nothing, but what is left is small.
         nodes = fitted(move nodes)
         lists = fitted(move lists)
         nums = fitted(move nums)
+        spans = fitted(move spans)
         copies.sort_by { a, b => a.0.cmp(b.0) }
     } else {
         names = Names {}

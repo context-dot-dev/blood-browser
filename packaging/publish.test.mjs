@@ -257,3 +257,25 @@ test('a missing launcher prevents all platform uploads', async t => {
   const unexpected = () => assert.fail('contacted the registry before checking all tarballs');
   await assert.rejects(publishAll('0.1.2', unexpected, unexpected), { code: 'ENOENT' });
 });
+
+test('one-click links and Claude plugin launch the same latest MCP package', () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const json = path => JSON.parse(read(path));
+  const links = json('./mcp/links.json');
+  const config = { command: 'npx', args: ['-y', '@context-dot-dev/blood-browser@latest', 'mcp'] };
+  assert.deepEqual(links.config, config);
+  for (const url of [links.cursor, links.cursorDeepLink]) {
+    const encoded = new URL(url).searchParams.get('config');
+    assert.deepEqual(JSON.parse(Buffer.from(encoded, 'base64').toString()), config);
+  }
+  const stdio = { type: 'stdio', ...config };
+  assert.deepEqual(JSON.parse(new URL(links.vscode).searchParams.get('config')), stdio);
+  assert.deepEqual(JSON.parse(decodeURIComponent(links.vscodeDeepLink.split('?')[1])), { name: 'blood-browser', ...stdio });
+  for (const path of ['../README.md', '../apps/web/content/docs/mcp.mdx']) {
+    for (const url of [links.cursor, links.vscode]) assert.ok(read(path).includes(url), path);
+  }
+  const plugin = json('./claude-plugin/.claude-plugin/plugin.json');
+  const listing = json('../.claude-plugin/marketplace.json').plugins.find(p => p.name === plugin.name);
+  assert.equal(listing.version, plugin.version);
+  assert.deepEqual(json('./claude-plugin/.mcp.json').mcpServers[plugin.name], config);
+});

@@ -1,6 +1,9 @@
 /// Styles, layout and paint of the current document, computed when something asks for them.
 namespace web
 
+/// The note of a page with more boxes or text than a layout may have.
+pub const CUT_NOTE: str = "the page is too large to lay out: the end of it was left out"
+
 /// Add a style pass to `--timings`, by what it was about: `why CAUSE #us`, `#n` and how many elements were matched.
 pub fn note_pass(mut h: Host, us: u64) {
     let (cause,tally) = h.view.css.explain(mut h.view.styles)
@@ -23,9 +26,18 @@ priv fn detached_changes(d: dom.Document) -> bool {
     true
 }
 
+/// Count passes, not callers: discovery, animation and layout feedback
+/// can all restyle the page independently of a geometry request.
+priv fn finish_style_pass(mut h:Host, began:u64) {
+    h.view.style_pass += 1
+    h.work.styles += 1
+    h.work.style_ns += now() - began
+}
+
 /// Bring `h.view.styles` up to date.
 pub fn Host.ensure_style(mut h: Host) {
     hold_place(mut h)
+    if h.view.css.reads_forms && h.view.styles.version != h.doc.version { h.refresh_forms() }
     if h.view.styles.version != h.doc.version { sync_owners(mut h) }
     if h.o.reader { h.view.css.reader = true }
     if h.view.css.reader && !h.view.css.inline_vars && h.view.styles.version != h.doc.version && css.inline_vars(h.doc) {
@@ -54,6 +66,7 @@ pub fn Host.ensure_style(mut h: Host) {
         h.view.css.prepare_ua()
         if !h.view.styled && h.o.timings { h.clock.mark("ua sheet") }
         if h.o.trace_layout { let v = h.view.styles.version; trace_journal(mut h,v) }
+        let began = now()
         // Before the log is read and cleared below.
         note_changes(mut h)
         let before = styles_before(mut h)
@@ -61,8 +74,10 @@ pub fn Host.ensure_style(mut h: Host) {
         let at = if h.o.timings { now() } else { 0 }
         h.view.css.explaining = h.o.timings
         let started = at
+        let incremental = false
         if whole {
-            rebuild_sheets(mut h)
+            incremental = rebuild_sheets(mut h)
+            if h.view.css.reads_forms { h.refresh_forms() }
             if h.o.timings {
                 h.clock.add("sheet index",(now()-at)/1000)
                 at = now()
@@ -94,7 +109,7 @@ pub fn Host.ensure_style(mut h: Host) {
             h.cssom.anims.is_empty() && detached_changes(h.doc)
         h.doc.changes.clear()
         h.view.styled = true
-        h.view.style_pass += 1
+        finish_style_pass(mut h,began)
         let clean = !whole && !h.view.layout_dirty && h.cssom.anims.is_empty()
         let quiet = !h.view.layout_dirty && quiet_journal && h.view.layout_fonts == h.db.version && !faces_wait(h)
         let detached = !h.view.layout_dirty && detached_journal && h.view.layout_fonts == h.db.version && !faces_wait(h)
@@ -102,7 +117,7 @@ pub fn Host.ensure_style(mut h: Host) {
         // Without a script there are no frames to move the clock.
         let alone = h.view.scripts.realm == NO_SLOT
         if alone { tick(mut h, true) }
-        let retained_pool = styles_changed(mut h, before, whole)
+        let retained_pool = styles_changed(mut h, before, whole && !incremental)
         if alone && !h.cssom.anims.is_empty() { begin_pending(mut h) }
         if quiet && h.view.styles.size_parents.is_empty() && h.view.styles.epoch == before.epoch &&
             rebind(mut h, before.of_node, before.pseudos) {
@@ -144,19 +159,8 @@ priv fn request_layout(mut h:Host,reason:str,target:base.NodeId) -> bool {
     // invalidation, even if an isolated style edit happened as well.
     let clean = !h.view.layout_dirty && h.view.styled && !h.view.sheets_dirty && h.cssom.anims.is_empty()
     phone_fit(mut h)
-    let passes = h.view.style_pass
-    let t0 = now()
     h.ensure_style()
-    let t1 = now()
-    if h.view.style_pass != passes { h.work.styles += 1; h.work.style_ns += t1 - t0 }
-    let dirty = h.view.layout_dirty
-    let there = solve_requested(mut h,reason,target,clean)
-    if dirty && !h.view.layout_dirty {
-        h.work.layouts += 1
-        h.work.layout_ns += now() - t1
-        phone_zoom(mut h)
-    }
-    there
+    solve_requested(mut h,reason,target,clean)
 }
 
 priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> bool {
@@ -164,6 +168,8 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
     if !h.view.layout_dirty { return true }
     let absent = target.is_some() && h.o.layout_mode is .Demand | .Batch && no_box(h,target)
     if absent && !h.o.check_layout { return false }
+    let began_layout = now()
+    let style_before = h.work.style_ns
     h.paint_cache.forget_scene()
     if h.view.inline_reads.candidate != layout.NONE { h.view.inline_reads = InlineReads {} }
     h.fonts_ready()
@@ -177,14 +183,17 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
         for pass in 0..6 {
             if pass < 5 && !h.view.styles.size_parents.is_empty() {
                 let metrics = layout.measure_size_parents(h.view.styles,mut h.db)
+                if h.db.lacks_files() && h.load_missing_fonts() { metrics = layout.measure_size_parents(h.view.styles,mut h.db) }
                 if h.view.css.font_feedback(h.view.styles,metrics) {
+                    let began = now()
                     h.view.styles = h.view.css.style_all(mut h.doc)
-                    h.view.style_pass += 1
+                    finish_style_pass(mut h,began)
                     clean = false
                     continue
                 }
             }
             layout.resolve_font_lengths(mut h.view.styles, mut h.db)
+            if h.db.lacks_files() && h.load_missing_fonts() { layout.resolve_font_lengths(mut h.view.styles, mut h.db) }
             let opts = layout_options(h)
             let trace = h.o.trace_layout && h.clock.layouts.len() < 10000
             let boxes: Vec<layout.LBox> = []
@@ -210,14 +219,19 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
                     h.view.tree.version != h.doc.version && h.view.styles.containers.is_empty() ||
                     h.o.layout_mode is .Batch && h.view.tree.has_inputs()
                 if how.is_empty() { how = base.own(h.view.tree.refused) }
-                if again && !h.view.tree.boxes.is_empty() {
-                    h.view.tree.relayout(h.doc,h.view.styles,mut h.db,sizes,opts)
-                } else {
-                    // Neither the local reflow nor the structural cache
-                    // needs this generation during the full solve.
-                    h.view.tree = empty_tree(h.view.size)
-                    h.view.tree = layout.run(h.doc,h.view.styles,mut h.db,sizes,opts)
+                // Neither the local reflow nor the structural cache
+                // needs this generation during a full solve.
+                let held = std.mem.replace(mut h.view.tree,empty_tree(h.view.size))
+                let reuse = again && !held.boxes.is_empty()
+                if !reuse { held = empty_tree(h.view.size) }
+                // The boxes say which font files their text takes. Get those
+                // first: measured without them everything has to be done again.
+                let begun = layout.begin(h.doc,h.view.styles,sizes,opts)
+                for _ in 0..3 {
+                    if !begun.want_faces(h.doc,h.view.styles,mut h.db) || !h.load_missing_fonts() { break }
                 }
+                h.view.tree = if reuse { begun.complete_from(move held,h.doc,h.view.styles,mut h.db,sizes,opts) }
+                    else { begun.complete(h.doc,h.view.styles,mut h.db,sizes,opts) }
             }
             if trace {
                 let ns = std.perf.now_ns() - start
@@ -246,14 +260,17 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
                 let style: view css.ComputedStyle = h.view.styles.pool[id]
                 let vertical = !(h.view.styles.texts[style.text].writing_mode is .HorizontalTb)
                 let both = style.container_type == 2
+                // Shares of a width, such as `fr` columns, add up to a trace less than the
+                // whole: count in 64ths of a px, as scripts see it.
                 measured.insert(node.ix, base.Size {
-                    w: if both || !vertical { std.num.max(w, 0.0) } else { 0.0 }
-                    h: if both || vertical { std.num.max(height, 0.0) } else { 0.0 }
+                    w: if both || !vertical { snapped(std.num.max(w, 0.0)).to_f32() } else { 0.0 }
+                    h: if both || vertical { snapped(std.num.max(height, 0.0)).to_f32() } else { 0.0 }
                 })
             }
             if !h.view.css.feedback(move measured) { break }
+            let began = now()
             h.view.css.restyle_sized(mut h.doc,mut h.view.styles)
-            h.view.style_pass += 1
+            finish_style_pass(mut h,began)
         }
         // Layout uses NONE for the anonymous viewport. Paint indexes every box,
         // including that viewport, so point it at the initial style.
@@ -269,10 +286,15 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
     }
     if h.view.tree.cut && !h.view.cut_noted {
         h.view.cut_noted = true
-        h.note("the page is too large to lay out: the end of it was left out")
+        note_once(mut h, CUT_NOTE)
     }
     h.view.layout_dirty = false
+    h.view.solves += 1
     restore_scroll(mut h)
+    // The style passes within the feedback loop have their own clock.
+    h.work.layouts += 1
+    h.work.layout_ns += now() - began_layout - (h.work.style_ns - style_before)
+    phone_zoom(mut h)
     if absent { assert target.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[target.ix] == layout.NONE }
     true
 }
@@ -368,15 +390,18 @@ priv fn has_face_rules(v: View) -> bool {
     false
 }
 
+/// Load the images that styles name. What has no box, by its own `display: none` or an ancestor's, asks for
+/// none, as in Chrome: the style pass that gives it a box comes back here.
 priv fn style_images(mut h: Host) -> bool {
     h.ensure_style()
     if h.view.style_images_at == h.view.style_pass { return false }
     h.view.style_images_at = h.view.style_pass
     let urls: Vec<str> = []
-    let seen: Set<u32> = Set.new()
+    let seen: Vec<bool> = Vec.filled(h.view.styles.pool.len(), false)
     for i in 0..h.view.styles.of_node.len() {
         let s = h.view.styles.of_node[i]
-        if s != css.NO_STYLE && seen.insert(s) {
+        if s < seen.len() && !seen[s] && css.rendered_style(h.view.styles, s) {
+            seen[s] = true
             let style: view css.ComputedStyle = h.view.styles.pool[s]
             image_urls(style,mut urls)
             if s < h.view.styles.resolved.len() && h.view.styles.resolved[s].props.get_view(css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(url)) {
@@ -387,7 +412,9 @@ priv fn style_images(mut h: Host) -> bool {
             }
         }
     }
-    h.view.styles.pseudos.for_each { _, s => image_urls(h.view.styles.pool[s], mut urls) }
+    h.view.styles.pseudos.for_each { _, s =>
+        if css.rendered_style(h.view.styles, s) { image_urls(h.view.styles.pool[s], mut urls) }
+    }
     let before = h.images.len()
     h.css_pictures = true
     for i in 0..urls.len() { let _ = h.want_image(urls[i]) }
@@ -610,7 +637,8 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
         } else if h.doc.is_element(n,base.atom.INPUT) {
             let kind = input_type(h.doc,n)
             if input_default_mode(kind) || kind == "file" { continue }
-            let value = input_clean(h.doc,n,kind,h.html_api.data[ix].value)
+            let value = if kind == "number" && h.html_api.data[ix].typed != "" { h.html_api.data[ix].typed.clone() }
+                else { input_clean(h.doc,n,kind,h.html_api.data[ix].value) }
             if kind == "password" {
                 let masked = ""
                 for _ in value.chars() { masked.push("•") }
@@ -827,7 +855,7 @@ pub fn paint_selection(mut h: Host) {
 /// What a browser does between tasks when it draws: work out styles that scripts changed, so that
 /// transitions start from them, and tell frames when their size is another. Returns whether a script
 /// ran for that.
-pub fn Page.present(mut p: Page) -> bool {
+pub fn Page.present(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     let back = p.host.at
     let resized: Vec<u32> = []
     for d in 0u32..p.host.documents() {

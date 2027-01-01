@@ -8,7 +8,7 @@ priv struct InlineReads {
     candidate:u32 = layout.NONE
     owner:u32 = layout.NONE
     first:Map<u32,u32> = Map.new()
-    links:Vec<(u32,u32)> = []
+    links:Vec<u64> = []
 }
 
 priv fn index_lines(mut cache:InlineReads,t:layout.Tree,owner:u32) {
@@ -40,7 +40,7 @@ priv fn index_lines(mut cache:InlineReads,t:layout.Tree,owner:u32) {
             let b = t.frags[k].box
             let next = cache.first.lookup(b) ?? layout.NONE
             cache.first.insert(b,cache.links.len().to_u32())
-            cache.links.push((k,next))
+            cache.links.push(k.to_u64() | (next.to_u64() << 32))
         }
     }
     cache.owner = owner
@@ -67,8 +67,8 @@ priv fn fragments(h:Host,b:u32,owner:u32) -> FragmentCursor {
 priv fn next_fragment(mut it:FragmentCursor,h:Host) -> Option<u32> {
     if it.link != layout.NONE {
         let link = h.view.inline_reads.links[it.link]
-        it.link = link.1
-        return .Some(link.0)
+        it.link = (link >> 32).to_u32()
+        return .Some(link.to_u32())
     }
     while it.line < it.stop {
         let line = h.view.tree.lines[it.line]
@@ -81,4 +81,99 @@ priv fn next_fragment(mut it:FragmentCursor,h:Host) -> Option<u32> {
         if it.line < it.stop { it.k = h.view.tree.lines[it.line].from }
     }
     .None
+}
+
+/// Sentinel in `LineIndex.owners`: no non-empty fragment on the owner's last line.
+priv const NO_LAST_NONEMPTY: u64 = std.u64.MAX
+
+/// Reusable per-snapshot fragment index for O(1)-amortized `shown_lines_indexed` lookups.
+/// Lazily indexes each visited inline formatting context owner once in O(F) with no fragment cap,
+/// preserving exact forward document/line order and caching the last-line non-empty max `text_from`.
+pub struct LineIndex {
+    /// One-off names must not build a page-sized table for each control.
+    priv reusable: bool = true
+    /// `(tree_version, box_count, line_count, frag_count)`
+    priv stamp: (u64, u64, u64, u64)
+    /// `(last_owner, last_max_text_from or NO_LAST_NONEMPTY)`
+    priv last: (u32, u64)
+    priv owners: Map<u32, u64>
+    /// `(first, links)` per-box fragment chains
+    priv chains: (Vec<u32>, Vec<(u32, u32)>)
+}
+
+pub fn LineIndex.new() -> LineIndex {
+    LineIndex {
+        stamp: (0, 0, 0, 0)
+        last: (layout.NONE, NO_LAST_NONEMPTY)
+        owners: Map.new()
+        chains: ([], [])
+    }
+}
+
+priv fn is_small_owner(t: layout.Tree, owner: u32) -> bool {
+    let o: view layout.LBox = t.boxes[owner]
+    let a = o.lines_from
+    let z = o.lines_to
+    if z <= a { return true }
+    if z - a > 4 { return false }
+    let total: u32 = 0
+    for j in a..z {
+        total += t.lines[j].to - t.lines[j].from
+        if total > 16 { return false }
+    }
+    true
+}
+
+priv fn ensure_line_owner(mut idx: LineIndex, t: layout.Tree, owner: u32) -> Option<u64> {
+    if !idx.reusable { return .None }
+    if !idx.chains.0.is_empty() && (idx.stamp.0 != t.version || idx.stamp.1 != t.boxes.len() || idx.stamp.2 != t.lines.len() || idx.stamp.3 != t.frags.len()) {
+        idx.last = (layout.NONE, NO_LAST_NONEMPTY)
+        idx.owners = Map.new()
+        idx.chains.0.clear()
+        idx.chains.1.clear()
+    }
+    if idx.last.0 == owner { return .Some(idx.last.1) }
+    if idx.owners.lookup(owner) is .Some(info) {
+        idx.last = (owner, info)
+        return .Some(info)
+    }
+    if is_small_owner(t, owner) { return .None }
+    if idx.chains.0.is_empty() {
+        idx.stamp = (t.version, t.boxes.len(), t.lines.len(), t.frags.len())
+        idx.chains.0 = Vec.filled(t.boxes.len(), layout.NONE)
+    }
+    let o: view layout.LBox = t.boxes[owner]
+    let a = o.lines_from
+    let z = o.lines_to
+    let max_from = NO_LAST_NONEMPTY
+    let j = z
+    while j > a {
+        j -= 1
+        let line = t.lines[j]
+        let is_last = j == z - 1
+        let k = line.to
+        while k > line.from {
+            k -= 1
+            let f = t.frags[k]
+            if is_last && f.text_to > f.text_from {
+                let tf = f.text_from.to_u64()
+                if max_from == NO_LAST_NONEMPTY || tf > max_from { max_from = tf }
+            }
+            let fb = f.box
+            if fb < idx.chains.0.len() && t.boxes[fb].kind is .Inline | .Text | .Break {
+                let next = idx.chains.0[fb]
+                idx.chains.0[fb] = idx.chains.1.len().to_u32()
+                idx.chains.1.push((k, next))
+            }
+        }
+    }
+    idx.owners.insert(owner, max_from)
+    idx.last = (owner, max_from)
+    .Some(max_from)
+}
+
+pub fn LineIndex.single() -> LineIndex {
+    let idx = LineIndex.new()
+    idx.reusable = false
+    idx
 }

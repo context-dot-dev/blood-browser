@@ -51,6 +51,8 @@ try {
   assert.ok(pkg.files.includes('bin/blood-browser.exe'));
   assert.deepEqual(fs.readFileSync(path.join(staged, 'bin/blood-browser.exe')), pe);
   assert.deepEqual(manifest(path.dirname(launcher)).optionalDependencies, { [name]: '0.1.1' });
+  assert.ok(manifest(path.dirname(launcher)).files.includes('update.cjs'));
+  assert.ok(fs.existsSync(path.join(dir, 'blood-browser/update.cjs')));
   execFileSync(process.execPath, [path.join(here, 'launcher-systems.cjs'), launcher], { stdio: 'inherit' });
 
   if (process.platform === 'win32' && process.arch === 'x64') {

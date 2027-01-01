@@ -1,3 +1,4 @@
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 
@@ -77,14 +78,16 @@ assert.equal(clean.stdout.toString(),'/clean|');
 const shellTimed = await shell('sleep 10',{timeout:20,children,env:{PATH:process.env.PATH}});
 assert(shellTimed.timedOut); assert.equal(children.size,0);
 
-// Fixture markup keeps visible text while ignoring scripts and comments.
-assert.equal(inertMarkup('<script>const marker = "<!--";</script><main>Visible</main><!-- end -->'), ' <main>Visible</main> ');
-assert.equal(inertMarkup('<!-- <script>bad()</script> --><main>Visible</main>'), ' <main>Visible</main>');
-assert.equal(inertMarkup('<script-custom>keep</script-custom><main>Visible</main>'), '<script-custom>keep</script-custom><main>Visible</main>');
-assert.equal(inertMarkup('<SCRIPT data-note=">">const text = "😀";</SCRIPT attr="x"><main>Visible</main>'), ' <main>Visible</main>');
-assert.equal(inertMarkup('<div data-note="<!--">Visible</div><!-- hidden -->'), '<div data-note="<!--">Visible</div> ');
-assert.equal(inertMarkup('<script>ignored</script data-x=">"><main>Visible</main>'), ' <main>Visible</main>');
-// A literal less-than sign in text must not consume the following tag.
-assert.equal(inertMarkup('1 < 2<script>hidden()</script>3'), '1 < 2 3');
-assert.equal(inertMarkup('a <3<!-- hidden -->b'), 'a <3 b');
-assert.equal(inertMarkup('<<script>hidden()</script>'), '< ');
+await test('tests/lab/util.test.mjs', () => {
+  // Fixture markup keeps visible text while ignoring scripts and comments.
+  assert.equal(inertMarkup('<script>const marker = "<!--";</script><main>Visible</main><!-- end -->'), ' <main>Visible</main> ');
+  assert.equal(inertMarkup('<!-- <script>bad()</script> --><main>Visible</main>'), ' <main>Visible</main>');
+  assert.equal(inertMarkup('<script-custom>keep</script-custom><main>Visible</main>'), '<script-custom>keep</script-custom><main>Visible</main>');
+  assert.equal(inertMarkup('<SCRIPT data-note=">">const text = "😀";</SCRIPT attr="x"><main>Visible</main>'), ' <main>Visible</main>');
+  assert.equal(inertMarkup('<div data-note="<!--">Visible</div><!-- hidden -->'), '<div data-note="<!--">Visible</div> ');
+  assert.equal(inertMarkup('<script>ignored</script data-x=">"><main>Visible</main>'), ' <main>Visible</main>');
+  // A literal less-than sign in text must not consume the following tag.
+  assert.equal(inertMarkup('1 < 2<script>hidden()</script>3'), '1 < 2 3');
+  assert.equal(inertMarkup('a <3<!-- hidden -->b'), 'a <3 b');
+  assert.equal(inertMarkup('<<script>hidden()</script>'), '< ');
+});

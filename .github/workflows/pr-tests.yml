@@ -3,7 +3,8 @@ name: PR tests
 # Run every test gate for every pull-request revision, without path filters.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    # Not `edited`: bots rewrite descriptions, and that is no new code to test.
+    types: [opened, synchronize, reopened]
   merge_group:
 
 # Only cancel duplicate runs of the same tested ref and merge SHA. An old
@@ -24,6 +25,26 @@ jobs:
       actions: read
       pull-requests: read
     uses: ./.github/workflows/jog-access.yml
+
+  update-helper:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          pwsh -NoProfile -File packaging/windows/test/update-linux.ps1
+          pwsh -NoProfile -File packaging/windows/test/transaction.ps1
+      - if: runner.os == 'Windows'
+        # Windows PowerShell Add-Type can emit a standalone console fixture.
+        shell: powershell
+        run: ./packaging/windows/test/transaction.ps1
 
   integration:
     needs: jog-access
@@ -76,15 +97,32 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+          # This clean CI build never reuses the compiler store. Runners with
+          # 8+ CPUs already use the disposable store via install.sh.
+          cpus=$(nproc)
+          os=$(uname -s)
+          if [[ $os == Linux && $cpus == 4 ]]; then
+            export BLOOD_QUERY_V2_COLD=1
+          fi
           # Use the repository's glibc sysroot and linker wrapper, matching the
           # portable Linux release build (glibc 2.28 rather than runner glibc).
           BLOOD_SYSROOT="$RUNNER_TEMP/sysroot"
           export BLOOD_SYSROOT
           BLOOD_CC="$GITHUB_WORKSPACE/packaging/glibc/clang"
           export BLOOD_CC
+          # And ThinLTO, as the release has it (programs.yml): the tests below run what people get.
+          export BLOOD_LTO=thin
           ./install.sh build
           test -x "$HOME/.local/bin/blood-browser"
           "$HOME/.local/bin/blood-browser" version
+
+      - name: Test native installer and managed updates offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh packaging/test-install-path.sh
+          sh tests/buildtime/installer.sh
+          python3 packaging/test-update-notice.py "$HOME/.local/bin/blood-browser"
 
       - name: Browser smoke, native WebDriver, and Docker integration
         shell: bash
@@ -93,6 +131,12 @@ jobs:
           browser="$HOME/.local/bin/blood-browser"
           (
             node tests/smoke/smoke.mjs "$browser" --js
+            tests/jsjit/check.sh
+            node tests/jsjit/execution.mjs "$browser" --require-native
+            node tests/jsjit/affine.mjs "$browser" --require-native
+            node tests/jsjit/arrays.mjs "$browser" --require-native
+            node tests/jsjit/flow.mjs "$browser" --require-native
+            python3 -B tests/jsjit/assignments.py "$browser" --require-native
             node packaging/font-smoke.mjs "$browser"
             python3 tests/webdriver/native.py "$browser"
           ) &
@@ -118,6 +162,18 @@ jobs:
           || 'ubuntu-24.04' }}
     name: ${{ matrix.lane == 'check' && 'Workspace check' || matrix.lane == 'inventory' && 'Unit test inventory' || format('Unit tests ({0})', matrix.lane) }}
     timeout-minutes: 20
+    # Each matrix child sets only its own output. Keep these slots and
+    # the required job's expected keys in sync when resizing the matrix.
+    outputs:
+      check: ${{ matrix.lane == 'check' && steps.validation.outputs.check || '' }}
+      inventory: ${{ matrix.lane == 'inventory' && steps.validation.outputs.inventory || '' }}
+      heavy_1: ${{ matrix.lane == 'heavy-1' && steps.validation.outputs.heavy_1 || '' }}
+      heavy_2: ${{ matrix.lane == 'heavy-2' && steps.validation.outputs.heavy_2 || '' }}
+      heavy_3: ${{ matrix.lane == 'heavy-3' && steps.validation.outputs.heavy_3 || '' }}
+      heavy_4: ${{ matrix.lane == 'heavy-4' && steps.validation.outputs.heavy_4 || '' }}
+      heavy_5: ${{ matrix.lane == 'heavy-5' && steps.validation.outputs.heavy_5 || '' }}
+      light_1: ${{ matrix.lane == 'light-1' && steps.validation.outputs.light_1 || '' }}
+      light_2: ${{ matrix.lane == 'light-2' && steps.validation.outputs.light_2 || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -137,6 +193,7 @@ jobs:
           packaging/ci/install-runner-deps.sh clang lld fonts-liberation
           ./install.sh toolchain
       - name: Run validation
+        id: validation
         shell: bash
         env:
           LANE: ${{ matrix.lane }}
@@ -156,9 +213,13 @@ jobs:
               --heavy-count "$HEAVY_SHARDS" --light-count "$light_shards" "$@"
           }
           case "$LANE" in
-            check) blood check ;;
+            check)
+              blood check
+              echo "check=$MATRIX_JOBS" >> "$GITHUB_OUTPUT"
+              ;;
             inventory)
               python3 -B packaging/ci/test/blood_test_shard_test.py
+              python3 -B tools/thread_generated_test.py
               unit --inventory
               ;;
             heavy-*|light-*) unit --shard "$LANE" ;;
@@ -169,13 +230,27 @@ jobs:
     name: PR tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [integration, validate]
+    needs: [integration, validate, update-helper]
     if: always()
     steps:
       - name: Require every test gate
         env:
           INTEGRATION: ${{ needs.integration.result }}
+          UPDATE_HELPER: ${{ needs['update-helper'].result }}
           VALIDATE: ${{ needs.validate.result }}
+          PLANS: ${{ toJSON(needs.validate.outputs) }}
         run: |
           test "$INTEGRATION" = success
           test "$VALIDATE" = success
+          test "$UPDATE_HELPER" = success
+          # Never check out PR code here. job-total also catches extra
+          # duplicate lanes whose outputs would otherwise overwrite.
+          python3 -I - <<'PYTHON'
+          import json, os, re
+          plans = json.loads(os.environ["PLANS"])
+          expected = {"inventory", "heavy_1", "heavy_2", "heavy_3", "heavy_4", "heavy_5", "light_1", "light_2"}
+          if plans.pop("check", None) != str(len(expected) + 1) or set(plans) != expected:
+              raise SystemExit("Missing or unexpected unit matrix lanes")
+          if not re.fullmatch("[0-9a-f]{64}", plans["inventory"]) or len(set(plans.values())) != 1:
+              raise SystemExit("Unit shards disagree with the compiler inventory")
+          PYTHON

@@ -12,6 +12,7 @@ MISSING.md. How to use it: docs/bindings.md.
 import os, re, sys
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import effects
 from model import Model, NUM, HANDLERS, VIEWS, camel, ident, norm, scan_hand, snake
 from webidl import STRINGS, Type
 
@@ -341,7 +342,7 @@ class Gen:
             name = 'from_' + snake(self.m.type_name(t.with_(nullable=False))) + ('' if r == self.canon(t.with_(nullable=False)) else '_' + re.sub(r'\W+', '_', r[4:-1]).lower())
             if name not in self.helpers:
                 self.helpers[name] = ''
-                self.helpers[name] = ('pub fn %s(mut rt: js.Runtime, l: %s) -> js.Value {\n    let out: Vec<js.Value> = Vec.with_capacity(l.len())\n    for i in 0..l.len() {\n'
+                self.helpers[name] = ('pub fn %s(mut rt: js.Runtime, l: %s) -> js.Value' + effects.NEEDS + ' {\n    let out: Vec<js.Value> = Vec.with_capacity(l.len())\n    for i in 0..l.len() {\n'
                                       '        let v = %s\n        out.push(v)\n    }\n    %sarray(mut rt, move out%s)\n}\n') % (name, show(r), self.back(t.args[0], r[4:-1], 'l[i]'), B, ', %s' % ('true' if t.name == 'FrozenArray' else 'false'))
             return 'web.gen.%s(mut rt, %s)' % (name, e)
         if k == 'record' and r == self.canon(t.with_(nullable=False)):
@@ -419,6 +420,8 @@ class Gen:
             o += 'pub fn %s.from_js(mut rt: js.Runtime, v: js.Value) -> %s fails { js.Throw } {\n' % (name, name)
             # Methods that insert nodes take them from any document, also from another frame's.
             if name == 'NodeOrText': o += '    if web.bring_node(mut rt, v)? is .Some(n) { return .Node(n) }\n'
+            # MessageEventSource accepts another frame's WindowProxy and preserves its identity.
+            if name == 'MessageEventSource': o += '    if web.far_window_ref(rt, v) is .Some(r) { return .Window(r) }\n'
             last = None
             tests = self.union_tests([a for _, a in alts], 'v')
             for cond, a in tests:
@@ -1261,7 +1264,8 @@ class Gen:
         """Keep very large switches out of the hot dispatcher. IDs can
         have holes: split by the actual ID, not the position in arms."""
         name = 'call_' + area
-        sig = '(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {\n'
+        # Every leaf calls web.bind.missing, even when no member can throw.
+        sig = '(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool' + effects.NEEDS + ' {\n'
 
         def body(arms):
             # A DOM binding borrowed from a same-origin frame can be
@@ -1367,10 +1371,12 @@ class Gen:
             if self.members[a]:
                 o += '        %d => web.gen.MEMBERS_%s[i].clone()\n' % (k, a.upper())
         o += '        _ => web.Member { name: "", kind: 0, len: 0, flags: 0, get: 0, set: 0 }\n    }\n}\n\n'
-        o += '/// The dispatcher of a module: the high half of a native reference.\npub fn module_fn(m: u32) -> js.NativeMod {\n    match m {\n        1 => js.NativeMod { f: web.bind.call_reflect }\n        2 => js.NativeMod { f: web.bind.call_handler }\n        3 => js.NativeMod { f: web.bind.call_iter }\n'
-        for k, a in enumerate(self.areas):
-            o += '        %d => js.NativeMod { f: web.gen.call_%s }\n' % (k + FIRST_AREA, a)
-        o += '        _ => js.NativeMod { f: web.bind.call_ctor }\n    }\n}\n\npub const MODULES: u32 = %d\n\n' % (FIRST_AREA + len(self.areas))
+        o += '/// Dispatch by IDL area without erasing the ambient service row.\npub fn invoke_binding(m: u32, mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool' + effects.NEEDS + ' {\n    match m {\n'
+        targets = ['web.bind.call_reflect', 'web.bind.call_handler', 'web.bind.call_iter']
+        targets.extend('web.gen.call_' + a for a in self.areas)
+        for k, target in enumerate(targets, 1):
+            o += '        %d => %s(mut rt, id, base, argc)\n' % (k, target)
+        o += '        _ => web.bind.call_ctor(mut rt, id, base, argc)\n    }\n}\n\npub const MODULES: u32 = %d\n\n' % (FIRST_AREA + len(self.areas))
         # reflected attributes and handlers
         o += '/// Content attributes read and written by bind_reflect.blood.\npub const REFLECTED: [web.Reflected; %d] = [\n%s\n]\n\n' % (len(self.reflects), ',\n'.join(
             '    web.Reflected { attr: %s, kind: %d, a: %d, b: %d, text: %s, lo: %d, hi: %d, ce: %s }' % (q(at), k, x, y, q(t).replace('\x01', '\\x01'), lo, hi, 'true' if ce else 'false') for at, k, x, y, t, lo, hi, ce in self.reflects))
@@ -1445,7 +1451,7 @@ class Gen:
         for n in self.arenas:
             f = ident(snake(n))
             o += '/// Keep `x` as a new object of %s (or of a derived interface: `wrap` follows `cls`).\npub fn add_%s(mut rt: js.Runtime, move x: web.%s) -> web.Handle { rt.host.slots.%s.add(move x, %s) }\n\n' % (n, snake(n), n, f, self.cls_const(n))
-            o += ('/// The JavaScript object for a %s, made on first use. `null` for `NO_HANDLE`.\n@inline\npub fn wrap_%s(mut rt: js.Runtime, s: web.Handle) -> js.Value {\n    if s.is_none() { return js.NULL }\n'
+            o += ('/// The JavaScript object for a %s, made on first use. `null` for `NO_HANDLE`.\n@inline\npub fn wrap_%s(mut rt: js.Runtime, s: web.Handle) -> js.Value' + effects.NEEDS + ' {\n    if s.is_none() { return js.NULL }\n'
                   '    let o = rt.host.slots.%s.obj[s.ix]\n    if o != web.NO_OBJ { return if rt.worlds { web.seen_by_world(mut rt, o) } else { js.Value.object(o) } }\n    let cls = rt.host.slots.%s.cls[s.ix]\n    let made = web.bind.new_wrapper(mut rt, cls, s.ix)\n    rt.host.slots.%s.obj[s.ix] = made\n    js.Value.object(made)\n}\n\n') % (n, snake(n), f, f, f)
         ar = list(enumerate(self.arenas))
         o += '/// Which arena a class number belongs to is `IFACES[cls].store`.\npub fn slot_wrap(mut rt: js.Runtime, store: u8, s: web.Handle) -> js.Value {\n    match store {\n%s        _ => js.NULL\n    }\n}\n\n' % ''.join(
@@ -1517,6 +1523,7 @@ def main():
     root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..'))
     g = Gen(root)
     files = g.run()
+    effects.annotate(files)
     out = {os.path.join(g.web, n): t for n, t in files.items()}
     out[os.path.join(root, 'tools/idl/MISSING.md')] = g.missing_file()
     pat = re.compile(r'^(%s)_[a-z]' % '|'.join(sorted(g.m.ifaces, key=len, reverse=True) + sorted(g.m.mixins, key=len, reverse=True)))
