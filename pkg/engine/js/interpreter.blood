@@ -201,12 +201,15 @@ priv fn link_names(mut rt: Runtime, unit: u32) {
     for id in ids { if id != NIL { let _ = rt.unit_name(unit, id) } }
 }
 
+@overflow(wrap)
 priv fn closure(mut rt: Runtime, number: u32, env: Value) -> Value {
-    let info = rt.funcs[number]
-    let id = rt.units[info.unit].tree.funcs[info.index].name
-    let name = if id == NIL { EMPTY_STRING } else { rt.unit_name(info.unit, id) }
-    let proto = rt.proto(function_proto(rt.units[info.unit].tree.funcs[info.index]))
-    let shape = rt.root_shape(proto.ix(), CLASS_FUNCTION, 6, 0)
+    // The same name and shape each time. Shapes stay, and a unit holds on to its names.
+    let at = number.to_u64() * 2
+    let known = if at < rt.births.len() { rt.births[at] } else { 0 }
+    if known == 0 { known = birth(mut rt, number) }
+    let shape = known.to_u32()
+    let id = (known >> 32).to_u32()
+    let name = if id == 0 { EMPTY_STRING } else { Value.string(id) }
     // Six hidden slots, no property slots. Every word is written once, the unused ones too: the collector reads them.
     let o = rt.alloc(8)
     rt.heap[o] = head(CLASS_FUNCTION, shape, 8) | HF_LAZY
@@ -218,6 +221,22 @@ priv fn closure(mut rt: Runtime, number: u32, env: Value) -> Value {
     rt.heap[o + 6] = name.bits
     rt.heap[o + 7] = UNDEFINED.bits
     Value.object(o)
+}
+
+/// Shape of the closures of function `number`, and in the upper half the cell of their name, 0 for none.
+@inline(never)
+priv fn birth(mut rt: Runtime, number: u32) -> u64 {
+    let info = rt.funcs[number]
+    let id = rt.units[info.unit].tree.funcs[info.index].name
+    let name = if id == NIL { EMPTY_STRING } else { rt.unit_name(info.unit, id) }
+    let proto = rt.proto(function_proto(rt.units[info.unit].tree.funcs[info.index]))
+    let shape = rt.root_shape(proto.ix(), CLASS_FUNCTION, 6, 0)
+    let found = shape.to_u64() | (if name == EMPTY_STRING { 0 } else { name.ix().to_u64() << 32 })
+    if info.realm == rt.realm {
+        while rt.births.len() < rt.funcs.len() * 2 { rt.births.push(0) }
+        rt.births[number.to_u64() * 2] = found
+    }
+    found
 }
 
 /// The object that constructor `f` makes for `new target`, with room for the `names` that `f` sets on it.
@@ -242,8 +261,99 @@ priv fn compile_at_home(mut rt: Runtime, number: u32) needs { jsjit.RunGenerated
 /// register window; callbacks through native code start another interpreter entry.
 @inline
 priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u32) needs { jsjit.RunGenerated } fails { Throw } {
-    if target.is_undefined() && push_direct(mut rt, args, argc, dst) { return }
+    if target.is_undefined() { if push_direct(mut rt, args, argc, dst) { return } }
+    else if target == rt.stack[args] && push_new(mut rt, args, argc, dst) { return }
     push_any(mut rt, args, argc, target, dst)?
+}
+
+/// `new f(...)` with `f` at register `args` and `argc` arguments from `args` + 2: makes the object and pushes the
+/// frame that fills it, whose result goes to `dst`. No script runs in here, and nothing is collected. False, with
+/// nothing changed, when it takes more: a class with fields or a base, another realm, a function that hasn't run yet
+/// or whose `prototype` was never read, or one that isn't a constructor.
+///
+/// The prototype is read each time. From there to the shape of the object it is the same step as the last time, which
+/// `births` has: the prototype's cell and the shape. The shape holds on to the prototype.
+@inline(never)
+@overflow(wrap)
+priv fn push_new(mut rt: Runtime, args: u32, argc: u32, dst: u32) -> bool {
+    let f = rt.stack[args]
+    if !f.is_object() { return false }
+    let cell = rt.heap[f.ix()]
+    if (cell >> 32).to_u8() != CLASS_FUNCTION || cell & HF_LAZY != 0 { return false }
+    let number = rt.heap[f.ix() + 2].to_u32()
+    let info: view Func = rt.funcs[number]
+    let top = rt.top
+    let end = top + info.regs
+    if info.start == NIL || !info.ctor || info.generator || info.async_fn || info.realm != rt.realm || rt.frames.len() >= 15999 || end.to_u64() > rt.max_stack { return false }
+    let proto = UNDEFINED
+    if info.kind is .ClassConstructor {
+        let fields = Value { bits: rt.heap[f.ix() + 5] }
+        if fields.is_object() && rt.array_len(fields.ix()) != 0 { return false }
+        proto = Value { bits: rt.heap[f.ix() + 4] }
+    } else if info.kind is .Normal {
+        if cell.to_u32() != rt.maker_shape && !learn_maker(mut rt, cell.to_u32()) { return false }
+        proto = Value { bits: rt.heap[(rt.heap[f.ix() + 1] >> 32).to_u32() + rt.maker_slot] }
+    } else { return false }
+    if !proto.is_object() { return false }
+    let at = number.to_u64() * 2 + 1
+    let known = if at < rt.births.len() { rt.births[at] } else { 0 }
+    let shape = known.to_u32()
+    if (known >> 32).to_u32() != proto.ix() || known == 0 {
+        let names = rt.funcs[number].slots.to_u32()
+        shape = rt.root_shape(proto.ix(), CLASS_OBJECT, 0, std.num.max(4, names))
+        while rt.births.len() < rt.funcs.len() * 2 { rt.births.push(0) }
+        rt.births[at] = (proto.ix().to_u64() << 32) | shape.to_u64()
+    }
+    let words = rt.shapes[shape].words.to_u32()
+    let o = rt.alloc(words)
+    let object = rt.heap.items.slice_mut(o.to_u64(), o.to_u64() + words.to_u64())
+    for i in 0u32..words { object[i] = UNDEFINED.bits }
+    object[0] = head(CLASS_OBJECT, shape, words)
+    object[1] = 0
+    let info: view Func = rt.funcs[number]
+    let copied = std.num.min(info.prefix.to_u32(), argc)
+    let start = info.start + copied
+    let first_site = info.first_site
+    let reach = std.num.max(end, top + 256)
+    if reach.to_u64() > rt.stack.len() { rt.reserve_stack(reach) }
+    rt.top = end
+    rt.frames.items.push(Frame {
+        pc: start, base: top, first_site, func: number, dst, argc, args: args + 2
+        handler: rt.handlers.len().to_u32(), flags: FRAME_CONSTRUCT, realm: rt.realm, new_target: f, caller_realm: rt.realm
+    })
+    for i in 0u32..copied { rt.stack[top + 5 + i] = rt.stack[args + 2 + i] }
+    let env = Value { bits: rt.heap[f.ix() + 3] }
+    let regs = rt.stack.items.slice_mut(top.to_u64(), top.to_u64() + 5)
+    regs[0] = UNDEFINED
+    regs[1] = env
+    regs[2] = Value.object(o)
+    regs[3] = f
+    regs[4] = f
+    record_hit(mut rt, number)
+    true
+}
+
+/// Remember where functions of `shape` have their `prototype`. Shapes say where for good, except a dictionary's.
+@inline(never)
+priv fn learn_maker(mut rt: Runtime, shape: u32) -> bool {
+    let pos = rt.find_prop(shape, js.sym.PROTOTYPE)
+    let s = rt.shapes[shape]
+    if pos == NIL || s.flags & SF_DICT != 0 || s.inline_slots != 0 { return false }
+    let p = rt.prop_at(shape, pos)
+    if p.flags & ACCESSOR != 0 { return false }
+    rt.maker_shape = shape
+    rt.maker_slot = p.slot + 1
+    true
+}
+
+/// The shape of an array that has no properties yet.
+@inline
+priv fn plain_array(mut rt: Runtime) -> u32 {
+    if rt.array_realm != rt.realm + 1 {
+        rt.array_shape = rt.root_shape(rt.proto(P_ARRAY).ix(), CLASS_ARRAY, 1, 0)
+        rt.array_realm = rt.realm + 1
+    }
+    rt.array_shape
 }
 
 /// The general case: compiles the function, makes the object of a constructor, binds `this`, starts activations.
@@ -328,6 +438,8 @@ priv fn execute(mut rt: Runtime, args: u32, argc: u32, target: Value) -> Value n
     push_frame(mut rt, args, argc, target, 0)?
     let result = run_frames(mut rt, depth, handler)?
     rt.tick()?
+    // The return tick can refill the fuel that leave emptied for the caller's safepoint.
+    if rt.gc_due || (rt.full_due && rt.entry.level == 0) { rt.fuel = 0 }
     result
 }
 
@@ -378,7 +490,27 @@ priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
     if ins & 127 == RET { pc - (if ins & 128 == 0 { 1 } else { 4 }) } else { target }
 }
 
-/// Every instruction and every case of it. `dispatch` in hot.blood comes here with what its loop leaves.
+/// With permission to run generated code the driver takes turns with the loop below. Without it, there is only the
+/// loop, and nothing of the tier in it: `enabled` is a constant of the provider, and each has its own instance.
+priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if jsjit.RunGenerated.enabled() {
+        let fi = rt.frames.len() - 1
+        let pc = rt.frames[fi].pc
+        if !(heat_event(mut rt.funcs[rt.frames[fi].func], true) && tier_check(mut rt, fi, pc, true)) {
+            let v = interpret(mut rt, entry)?
+            if !v.is_empty() { return v }
+        }
+        return tier_dispatch(mut rt, entry)?
+    }
+    interpret(mut rt, entry)?
+}
+
+/// Set for a private build to count what is interpreted, and why, in profile mode: a test at every instruction.
+priv const COUNT_FETCHES: bool = false
+
+/// Runs until the activation at `entry` returns, or gives EMPTY when a call, a return or a backedge comes to a place
+/// that has generated code. Anything tested at every instruction costs all of them 1% per machine instruction, and a
+/// type parameter is no way around that: a large program gets one body for all types with the test at run time.
 ///
 /// Register and PC offsets are VM-generated, bounded by the stack and
 /// code buffers; keep indexing checked but don't separately trap on
@@ -386,21 +518,25 @@ priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
 @inline(never)
 @overflow(wrap)
 priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let cold = jsjit.RunGenerated.enabled()
     let fi = rt.frames.len() - 1
     let frame = rt.frames[fi]
     let base = frame.base
     let pc = frame.pc
+    // interpret already tried the fast loop up to this instruction, or couldn't
+    // enter it at all. Execute the handoff once before trying the fast loop again.
+    let first = true
     loop {
-        // Once a large frame has left the register window, keep it here. Re-entering for
-        // every operand outside the window would dispatch each wide instruction twice.
-        if rt.top - base <= WINDOW && !rt.host.tools.recording_coverage && rt.fuel > 1 {
+        if COUNT_FETCHES { profile_cold(mut rt, frame) }
+        else if !first && rt.top - base <= WINDOW && !rt.host.tools.recording_coverage && rt.fuel > 1 {
             // The usual cases of the frequent instructions: see hot.blood. It hands back what it can't finish.
             pc = hot_run(mut rt, pc, entry)?
-            if pc == HOT_DONE { return std.mem.replace(mut rt.ret, UNDEFINED) }
+            if pc >= HOT_CODE { return if pc == HOT_DONE { std.mem.replace(mut rt.ret, UNDEFINED) } else { EMPTY } }
             fi = rt.frames.len() - 1
             frame = rt.frames[fi]
             base = frame.base
         }
+        first = false
         let ins = rt.code[pc]
         pc += 1
         let op = ins & 127
@@ -517,6 +653,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     rt.frames[fi].pc = pc
                     if binary(mut rt, 16, left, right)? == TRUE { pc = b }
                 }
+                if cold && pc == b && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
             }
             STEP_LOCAL => {
                 let x = rt.stack[dst]
@@ -546,6 +683,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 rt.realm = frame.realm
                 base = frame.base
                 pc = frame.pc
+                if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
             }
             REJECT_ASYNC => {
                 let g = frame.new_target
@@ -582,6 +720,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             rt.refuel()
                         }
                     }
+                    if cold && b < pc && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, b, true) { return EMPTY }
                     pc = b
                 }
             }
@@ -658,6 +797,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             rt.stack[base + ((c >> 8) & 255)] = limit
                             rt.fuel -= 1
                             pc = if next < limit.as_int() { b + 5 } else { rt.code[b + 3] }
+                            if cold && next < limit.as_int() && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                         }
                     }
                     continue
@@ -687,19 +827,11 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.frames[fi].pc = pc
                         if binary(mut rt, 18, left, right)? == TRUE { pc = b }
                     }
+                    if cold && pc == b && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                     continue
                 }
                 if (ins >> 8) & 255 == SWITCH {
-                    let x = rt.stack[dst]
-                    if x.is_double() || x.is_bigint() || (x.is_string() && rt.heap[x.ix()] & HF_ATOM == 0) { pc += (c + 1) * 2; continue }
-                    // Everything else is strictly equal only to itself.
-                    let i = case_hash(x.bits) & c
-                    loop {
-                        let constant = rt.code[pc + i * 2]
-                        if constant == NIL { pc = b; break }
-                        if rt.consts[constant].bits == x.bits { pc = rt.code[pc + i * 2 + 1]; break }
-                        i = (i + 1) & c
-                    }
+                    pc = switch_target(rt, rt.stack[dst], pc, b, c)
                     continue
                 }
                 rt.frames[fi].pc = pc
@@ -1008,6 +1140,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             fi += 1
                             base = top
                             pc = frame.pc
+                            if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                             continue
                         }
                         push_frame(mut rt, args, c, target, dst)?
@@ -1016,9 +1149,10 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     frame = rt.frames[fi]
                     base = frame.base
                     pc = frame.pc
+                    if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                 } else if kind == CLASS_NATIVE {
+                    let q = if op != NEW { quick_number(rt, f) } else { 0u8 }
                     if op != NEW {
-                        let q = quick_number(rt, f)
                         if op == CALL && c == 1 && (q == Q_PROJECT || q == Q_FILTER) &&
                             pc < rt.funcs[frame.func].end && (rt.code[pc]&65535) == FLOW_LINK {
                             let next = transform_chain(mut rt, frame, base+b, a, pc, q)?
@@ -1048,29 +1182,19 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                                 continue
                             }
                         } else if q != 0 {
-                            let v = quick_call(mut rt, q, base + b, c)?
+                            let v = quick_call(mut rt,q,base+b,c)?
                             if !v.is_empty() { rt.stack[dst] = v; continue }
-                        } else if (rt.heap[f.ix() + 2] & (NATIVE_NODE_METHOD.to_u64() << 36)) != 0 &&
-                            !rt.worlds && rt.realm == rt.host.bindings.realm &&
-                            (rt.heap[f.ix() + 2] >> 40) == rt.realm.to_u64() &&
-                            rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit) &&
-                            rt.fuel > 4 && !rt.terminated && !rt.out_of_memory &&
-                            rt.live_bytes + rt.debt <= rt.heap_limit {
-                            let v = web.node_method(mut rt, rt.stack[base + b + 1], rt.heap[f.ix() + 4].to_u32(), base + b + 2, c)
-                            if !v.is_empty() {
-                                rt.fuel -= 4
-                                rt.ret = UNDEFINED
-                                rt.stack[dst] = v
-                                continue
-                            }
+                        } else if (rt.heap[f.ix() + 2] & (NATIVE_NODE_METHOD.to_u64() << 36)) != 0 {
+                            let v = node_call(mut rt, f, rt.stack[base + b + 1], base + b + 2, c)?
+                            if !v.is_empty() { rt.stack[dst] = v; continue }
                         }
                     }
-                    if op != NEW && (f == rt.proto(F_FUNCTION_APPLY) || f == rt.proto(F_FUNCTION_CALL)) &&
-                        forward_call(mut rt, f, base + b, c, dst)? {
+                    if op != NEW && (f == rt.proto(F_FUNCTION_APPLY) || f == rt.proto(F_FUNCTION_CALL)) && forward_call(mut rt, f, base + b, c, dst)? {
                         fi += 1
                         frame = rt.frames[fi]
                         base = frame.base
                         pc = frame.pc
+                        if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
                     } else {
                         let result = native_window(mut rt, f, base + b + 2, c, target)?
                         rt.stack[dst] = result
@@ -1097,6 +1221,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.realm = frame.realm
                         base = frame.base
                         pc = frame.pc
+                        if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
                         continue
                     }
                     if frame.flags == FRAME_CONSTRUCT && rt.funcs[frame.func].kind != js.ast.FuncKind.DerivedConstructor {
@@ -1109,6 +1234,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.realm = frame.realm
                         base = frame.base
                         pc = frame.pc
+                        if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
                         continue
                     }
                 }
@@ -1184,6 +1310,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 rt.realm = frame.realm
                 base = frame.base
                 pc = frame.pc
+                if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
             }
             RAISE => {
                 if b == 1 { fail rt.reference_error("Invalid left-hand side in assignment") }

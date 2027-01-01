@@ -182,9 +182,9 @@ those references and test label resolution and linking.
 ## Code memory for the assembler
 
 `pkg/jsjit/code.blood` and `process.c` provide a separate, process-owned arena.
-There is no general JavaScript compiler using it yet. Only the package tests
-publish and enter assembler output. The browser still probes the platform
-for the existing worker; nothing in the browser reserves or publishes here.
+The [experimental compiler](JS-TIERS.md) uses it only on an explicit
+`BLOOD_JS_JIT=baseline` or `profile` request. The default numeric worker
+keeps its existing mappings and probes; it never uses this arena.
 
 The first root call to `GeneratedABI.allow` claims one OS thread for the
 process lifetime. Only that thread may reserve, publish, reset or enter.
@@ -195,10 +195,13 @@ owner increments a call depth and on return decrements it. A nonzero depth
 refuses all edits, including reset. No lock is needed.
 
 Publication requires `GeneratedABI` and `Code.Live`. It is not a validator:
-never pass it bytes from a page. The current entry ABI takes no arguments
-and returns a `u64`. Generated code must return normally without calling
-out. The engine's [permission](generated-code-permission.md) can ask to enter
-a `GeneratedEntry`, not construct one from a number. Publication records
+never pass it bytes from a page. The test ABI takes no arguments and returns
+a `u64`. The compiler installs a sealed launcher of the register, heap,
+fuel, control, frame and text ABI. It is the same for every heap in the
+process. On entry the engine supplies the generation, not a function
+pointer. The owner checks that generation against both the live arena
+and the launcher before the call. Generated code must return normally
+without calling out. Publication records
 the generation and offset and caches the resolved address after sealing.
 Only a matching nonzero thread-local generation permits the call. Keep
 these handles in trusted code: their fields are sealed against construction

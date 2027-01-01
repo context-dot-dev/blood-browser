@@ -1,0 +1,101 @@
+/// Real machine-code checks: run jsbench guards with the default heat and exit settings.
+/// The limit is set *after* warming the exact call site. Only a check at the boundary
+/// can stop the following assignment, not a poll when the whole script returns.
+namespace jsbench
+
+priv fn entry_guards() -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    let bad = 0u32
+    for way in ["getter", "method", "fallback"] {
+        let host = web.Host.offline()?
+        let rt = js.Runtime.with_host(move host)
+        defer rt.close()
+        rt.set_deadline(std.perf.now_ns()+30000000000)
+        let result = try {
+            if way == "method" {
+                web.install_bindings(mut rt, false)
+                let id = rt.host.doc.create_element("div")
+                let el = web.wrap_node(mut rt, id)
+                rt.define_global("el", el)
+            }
+            let setup = match way {
+                "getter" => """
+                    function getX(){ return 12 }
+                    const proto = Object.defineProperty({}, 'x', {get:getX});
+                    const a = Object.create(proto);
+                    for(let i=0;i<200;i++) getX();
+                    function run(){a.x; resumed = true}
+                    """
+                "method" => """
+                    el.setAttribute('data-a','some text');
+                    function run(){el.getAttribute('data-a'); resumed = true}
+                    """
+                _ => """
+                    const a = new Array(512).fill(1);
+                    function run(){a.slice(); resumed = true}
+                    """
+            }
+            let run = rt.eval_script("let resumed=false; $setup; run","guard.js")?
+            let _ = rt.push(run)
+            for _ in 0..200 { let _ = rt.call_open(run,js.UNDEFINED,[])? }
+            let _ = rt.eval_script("resumed=false","prepare.js")?
+            if way == "getter" {
+                rt.recursion_guard = true
+                rt.native_limit = 1
+            } else {
+                if rt.bump < rt.bump_end { let _ = rt.new_list(rt.bump_end - rt.bump - 1) }
+                rt.set_heap_limit(rt.live_bytes+rt.debt)
+            }
+            rt.refuel()
+            let attempts = js.tier_attempts(rt)
+            let stopped = (try rt.call_open(run,js.UNDEFINED,[])).is_err()
+            let compiled = js.tier_attempts(rt) > attempts
+            let limit = if way == "getter" { !rt.terminated } else { rt.terminated }
+            rt.set_heap_limit(268435456)
+            rt.set_deadline(0)
+            rt.recursion_guard = false
+            let resumed = rt.eval_script("resumed","verify.js")? == js.TRUE
+            std.sys.Stdio.write_out("$way: compiled=$compiled stopped=$stopped limit=$limit resumed=$resumed\n")?
+            compiled && stopped && limit && !resumed
+        } catch {
+            js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); false }
+            _ => ?
+        }
+        if !result { bad += 1 }
+    }
+    // Fill one GET with both an inherited pair and a displaced own pair
+    // before compiling it. A watched slot is not necessarily a data address.
+    let host = web.Host.offline()?
+    let rt = js.Runtime.with_host(move host)
+    defer rt.close()
+    let ok = try {
+        let warm = rt.eval_script("""
+            const a = {get x(){return 17}};
+            const b = Object.create({get x(){return 31}});
+            function read(o){return o.x}
+            function warm(){read(a);return read(b)}
+            warm
+            """, "pairs.js")?
+        let _ = plain(mut rt, warm)?
+        let read = rt.eval_script("read", "pairs.js")?
+        let a = rt.eval_script("a", "pairs.js")?
+        let b = rt.eval_script("b", "pairs.js")?
+        let n = rt.heap[read.ix()+2].to_u32()
+        let site = rt.funcs[n].first_site
+        if rt.sites[site].accessors == 0 { return 2 }
+        for i in 0..100 {
+            let which = if i % 2 == 0 { a } else { b }
+            let want = if i % 2 == 0 { 17 } else { 31 }
+            if rt.call_open(read, js.UNDEFINED, [which])? != js.Value.int(want) { return 3 }
+        }
+        let before = js.tier_attempts(rt)
+        let v = rt.call_open(read, js.UNDEFINED, [a])?
+        let compiled = js.tier_attempts(rt) > before
+        std.sys.Stdio.write_out("displaced accessor: compiled=$compiled\n")?
+        compiled && v == js.Value.int(17)
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); false }
+        _ => ?
+    }
+    if !ok { bad += 1 }
+    if bad == 0 { 0 } else { 1 }
+}

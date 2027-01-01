@@ -1,12 +1,13 @@
 # The interpreter loop
 
 `hot_run` in `pkg/engine/js/hot.blood` executes the frequent instructions; `interpret_all` in `interpreter.blood`, the
-one loop there was before, knows every instruction and every case, and executes what `hot_run` hands back. `dispatch`
-starts an activation in the first and goes on in the second.
+one loop there was before, knows every instruction and every case, and executes what `hot_run` hands back. `interpret`
+starts an activation in the first and goes on in the second. The second executes the handed-back instruction
+without first retrying it in the fast loop.
 
 ## Where the instructions went
 
-The one loop spent 88 to 153 machine instructions per bytecode, depending on the kernel, not counting its helpers.
+`dispatch_mode` spent 88 to 153 machine instructions per bytecode, depending on the kernel, not counting its helpers.
 From its machine code, for a MOV of 59:
 
 - 43 before any arm began. Three operands were decoded whether the instruction had them or not, narrow and wide form in
@@ -35,6 +36,10 @@ From its machine code, for a MOV of 59:
 - The usual call is written out in its arm. As a function it was never inlined, and handing it the eleven values cost half
   of the call.
 - Most callbacks end in `hot_run` and never enter `interpret_all`.
+- With the numeric worker, a positive retry countdown only needs a decrement. Its body and back edge still run.
+  A due or invalid slot goes to `interpret_all` for the worker and ownership checks.
+- With the tier on, calls, returns and back edges ask `heat_event && tier_check` in the same places and words as
+  `interpret_all`. Instructions that go to `slow_op` are left to it then: see Stack.
 
 ## Named properties
 
@@ -77,4 +82,35 @@ Load a page that prepares the work and one that also runs it N times; the differ
 
 A native that calls back into a script holds the frames of `interpret_all` (3.3 kB) and `hot_run` (0.6 kB) if an
 instruction of that activation was handed back before. `tests/smoke/smoke.mjs --js` recurses through every kind of native
-with three quarters of the usual stack.
+with three quarters of the usual stack; run it with the tier on as well.
+
+## Memory: when the heap is collected
+
+Nothing in the heap moves, and nothing tells the collector of stores, so every collection marks all that lives. On the
+reporter's app flow that is 30 MB after boot: 20 ms. What the numbers below come from is that, 0.5 ms for a megabyte alive,
+and 0.9 ms for each megabyte that the system has to hand out because the heap grew (a page fault for every 4 KB).
+
+- **Budget** (`budget`): what may be allocated after a collection goes with the root of what lives, without metadata. 25 MB
+  at 30, 14 at 10, and half of what lives when that is more.
+- **Free memory is part of it** (`grow_at`). When only growth counted, each collection allowed a budget on top of what was
+  free, and a heap of mostly garbage grew for as long as the script ran: 13, 27, 48, 59 MB with 1.8 alive in one test,
+  14 now. Memory outside the heap (`charge`) has the whole budget for itself, or a page that streams buffers would collect
+  for every one of them as soon as the heap has room.
+- **Refills** take any free run, the lowest address first, before the heap grows.
+- **A collection under a native** keeps everything that is older than the script that runs, so it only finds what that
+  script made. When this is less than half a budget it doesn't start; `leave` asks for a full one when no native is left.
+- **Growth in place** (`ROOMY`): the allocator copies a growing block below 32 MB and moves the pages of a larger one. So
+  the heap reserves 42 MB once it has 1.3. Reserved memory that isn't used takes none.
+
+Most of boot isn't garbage at all: of 38 MB of cells 30 live at its end. Smaller budgets only collect more often there.
+
+`delete` is in shape.blood: the second object that loses the same property of the same shape shares a shape with the
+ones after it (`shape_without`). Each had a shape and table of its own, and those are never freed.
+
+## Making things
+
+`closure`, `push_new` and `plain_array` remember what came out last time: for a function the shape and name of its
+closures and the prototype and shape of its objects (`births`), for a realm the shape of an array. Shapes are never freed
+and keep their prototype alive, so a remembered pair can't come to mean something else. `push_new` is the whole of
+`new f(...)` for ordinary functions and classes without fields: it runs no script, collects nothing, and has changed
+nothing when it returns false. `push_frame` tries it first, so the driver of the tier gets it as well.

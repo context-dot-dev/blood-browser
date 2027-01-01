@@ -114,6 +114,9 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
         if at != 0 {
             rt.free_lists[class] = rt.heap[at + 1].to_u32()
             hand_out(mut rt, at, at + words)
+            // Compiled code allocates from the bump range alone. Without a new one each of its allocations
+            // would leave it and end up here, once for every hole there is of this size.
+            if !rt.tier.is_empty() && rt.bump_end - rt.bump < 64 && (rt.max_run >= 64 || rt.debt + REGION.to_u64() * 8 <= rt.gc_at) { rt.ensure_bump(64) }
             return at
         }
     }
@@ -160,7 +163,7 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
     }
     rt.bump_end = end + grow
     hand_out(mut rt, end, end + grow)
-    rt.charge(grow.to_u64() * 8)
+    grew(mut rt, grow.to_u64() * 8, words)
     let at = rt.bump
     rt.bump += words
     at
@@ -170,8 +173,10 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
 @inline(never)
 pub fn Runtime.ensure_bump(mut rt: Runtime, words: u32) {
     if rt.bump_end - rt.bump >= words { return }
-    let n = rt.runs.len()
-    for back in 0u64..std.num.min(n, 8) {
+    // All runs: memory that was used before costs less than memory that the system has to hand out first.
+    let n = if rt.max_run >= words { rt.runs.len() } else { 0 }
+    let best: u32 = 0
+    for back in 0u64..n {
         let i = n - 1 - back
         let run = rt.runs[i]
         let len = (run >> 32).to_u32()
@@ -184,7 +189,9 @@ pub fn Runtime.ensure_bump(mut rt: Runtime, words: u32) {
             rt.bump_end = at + len
             return
         }
+        if len > best { best = len }
     }
+    if n > 0 { rt.max_run = best }
     let end = rt.heap.len().to_u32()
     if rt.bump_end != end {
         rt.retire(rt.bump, rt.bump_end)
@@ -201,7 +208,16 @@ pub fn Runtime.ensure_bump(mut rt: Runtime, words: u32) {
     }
     rt.bump_end = end + grow
     hand_out(mut rt, end, end + grow)
-    rt.charge(grow.to_u64() * 8)
+    grew(mut rt, grow.to_u64() * 8, words)
+}
+
+/// The heap has `bytes` more, for a cell of `words`. That a small one found no room says that what was free is used up;
+/// a large one may just not fit.
+priv fn grew(mut rt: Runtime, bytes: u64, words: u32) {
+    rt.charge(bytes)
+    if words >= 1024 { return }
+    rt.grown += bytes
+    if rt.grown > rt.grow_at && !rt.gc_due { rt.want_gc() }
 }
 
 /// Remember that what lies in `from..to` was allocated under the present `entry`.
@@ -377,9 +393,13 @@ pub fn Runtime.mark_cell(mut rt: Runtime, cell: u32) {
     let h = rt.heap[cell]
     if h & HF_MARK == 0 {
         rt.heap[cell] = h | HF_MARK
-        rt.marks.push(cell)
+        if !is_flat(h) { rt.marks.push(cell) }
     }
 }
+
+/// A string that isn't a rope refers to nothing. A third of a page's cells are.
+@inline(always)
+priv fn is_flat(h: u64) -> bool { h & (0xFF_0000_0000 | HF_ROPE) == KIND_STRING.to_u64() << 32 }
 
 priv fn mark_words(mut rt: Runtime, from: u32, to: u32) {
     for i in from..to {
@@ -430,14 +450,71 @@ priv fn wake(mut rt: Runtime, mut w: Waiting, key: u32) {
     }
 }
 
+/// `mark_cell` in `trace_cells`.
+@inline(always)
+priv fn reach(mut heap: [u64], mut marks: Vec<u32>, cell: u32) {
+    let h = heap[cell]
+    if h & HF_MARK == 0 {
+        heap[cell] = h | HF_MARK
+        if !is_flat(h) { marks.push(cell) }
+    }
+}
+
+/// Trace what is on the stack of `marks` with no more of the runtime than that and the heap, which is most of the time
+/// a collection takes. Returns the first cell that needs more, which is off the stack then, or 0 when all is done.
+@inline(never)
+@overflow(wrap)
+priv fn trace_cells(mut heap: [u64], mut marks: Vec<u32>) -> u32 {
+    loop {
+        let n = marks.len()
+        if n == 0 { return 0 }
+        let at = marks[n - 1]
+        marks.truncate(n - 1)
+        let h = heap[at]
+        let kind = (h >> 32).to_u8()
+        let from = at + 1
+        let to = at + (h >> 48).to_u32()
+        if kind >= CLASS_OBJECT {
+            if kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL || kind == CLASS_GLOBAL || kind == CLASS_WEAK_REF || kind == CLASS_WEAK_MAP { return at }
+            // Elements and the slots beside the cell.
+            let w = heap[from]
+            if w.to_u32() != 0 { reach(mut heap, mut marks, w.to_u32()) }
+            if w >> 32 != 0 { reach(mut heap, mut marks, (w >> 32).to_u32()) }
+            from += 1
+        } else if kind == KIND_LIST { to = from + h.to_u32() }
+        else if kind == KIND_SCOPE { if h.to_u32() != 0 { reach(mut heap, mut marks, h.to_u32()) } }
+        else if kind == KIND_STRING {
+            let w = heap[from]
+            reach(mut heap, mut marks, w.to_u32())
+            reach(mut heap, mut marks, (w >> 32).to_u32())
+            continue
+        } else if kind == KIND_SYMBOL { to = from + 1 }
+        else if kind == KIND_ACCESSOR { to = from + 2 }
+        else { continue }
+        for i in from..to {
+            let v = heap[i]
+            if v >= OBJECT_BITS { reach(mut heap, mut marks, v.to_u32()) }
+        }
+    }
+    0
+}
+
 /// mark_roots has already traced every shape and property table.
 /// Only the per-instance links and slots remain here.
 priv fn drain_marks(mut rt: Runtime, mut w: Waiting) {
     let waiting = !w.entries.is_empty()
+    let plain = !waiting && rt.private_slots.is_empty()
     while rt.marks.len() > 0 {
-        let n = rt.marks.len() - 1
-        let at = rt.marks[n]
-        rt.marks.truncate(n)
+        let at: u32 = 0
+        if plain {
+            let end = rt.heap.len()
+            at = trace_cells(mut rt.heap.items.slice_mut(0, end), mut rt.marks)
+            if at == 0 { break }
+        } else {
+            let n = rt.marks.len() - 1
+            at = rt.marks[n]
+            rt.marks.truncate(n)
+        }
         if waiting { wake(mut rt, mut w, at) }
         let h = rt.heap[at]
         if !rt.private_slots.is_empty() && (h >> 32).to_u8() >= CLASS_OBJECT {
@@ -608,8 +685,26 @@ pub fn Runtime.safepoint(mut rt: Runtime) needs { jsjit.RunGenerated } {
         rt.collect()
     } else if rt.gc_due || rt.gc_stress {
         if rt.no_gc == 0 { rt.collect() }
-        else if rt.no_gc == rt.entry.level { rt.collect_young() }
+        else if rt.no_gc == rt.entry.level {
+            // Marking the whole heap for a few new cells rarely pays. Allow at most one extra
+            // budget: text and buffer storage can grow without many cells, even in one callback.
+            if rt.gc_stress || fresh_words(rt) * 16 >= rt.gc_at || rt.debt / 2 >= rt.gc_at || heap_pressure(rt) {
+                rt.collect_young()
+            } else { rt.gc_due = false }
+        }
     }
+}
+
+/// Words handed out since `entry` that no collection has been through.
+@inline
+priv fn fresh_words(rt: Runtime) -> u64 {
+    let seen = rt.sifted_to.saturating_sub(std.num.max(rt.sifted_from, rt.entry.handed))
+    (rt.handed - rt.entry.handed).saturating_sub(seen)
+}
+
+/// A partial sweep must not spend the extra allowance for a growing live heap.
+priv fn passed_over(rt: Runtime) -> bool {
+    rt.live_bytes > rt.gc_baseline.saturating_mul(2)
 }
 
 /// `safepoint` for a host between scripts. What ran out of memory gets another chance.
@@ -680,9 +775,7 @@ priv fn last_chance(mut rt: Runtime, result: Value) needs { jsjit.RunGenerated }
     if rt.entry.level == 0 || rt.no_gc != rt.entry.level { return }
     // A collection further in has been through part of it already. With natives inside natives each would
     // else begin again on the way out.
-    let seen = rt.sifted_to.saturating_sub(std.num.max(rt.sifted_from, rt.entry.handed))
-    let words = rt.handed - rt.entry.handed - seen
-    if !worth_collecting(rt, words) { return }
+    if !worth_collecting(rt, fresh_words(rt)) { return }
     let top = rt.top
     let _ = rt.push(result)
     rt.collect_young()
@@ -692,7 +785,13 @@ const LEFTOVER: u64 = 8_388_608
 
 @inline
 priv fn worth_collecting(rt: Runtime, words: u64) -> bool {
-    words * 8 >= LEFTOVER && words * 32 >= rt.live_bytes
+    if words * 8 >= LEFTOVER && words * 32 >= rt.live_bytes { return true }
+    // A native can call script again before the pending full collection. Once a budget
+    // is pinned, sweep a substantial callback before its tail becomes old too. Count a
+    // sweep in this entry, not one further in (don't repeat it at each level on return).
+    if !rt.full_due || words == 0 { return false }
+    let swept_here = rt.sifted_from == rt.entry.handed && rt.sifted_to > rt.entry.handed
+    (swept_here || words * 16 >= rt.gc_at) && passed_over(rt)
 }
 
 @inline
@@ -707,9 +806,15 @@ priv fn leave(mut rt: Runtime, before: Entry) {
             rt.sifted_from = 0
             rt.sifted_to = 0
         }
-        // A full collection marks all that lives. Let as much be allocated first as growth may take (`gc_at`): with a
-        // quarter of it, a page of 25 MB marked them for every 8 MB that event handlers and callbacks left behind.
-        if rt.handed * 8 >= std.num.max(LEFTOVER, rt.live_bytes) { rt.full_due = true }
+        // What collections under natives had to leave, or didn't look for. Only growth counts. Garbage in memory that
+        // the heap has anyway is no reason to mark all that lives.
+        if rt.debt > rt.gc_at || rt.grown > rt.grow_at || passed_over(rt) { rt.full_due = true }
+        // The callback can spend and refill the fuel on every turn, so the caller might
+        // never poll between callbacks. Give it the pending full collection on return.
+        if rt.full_due { rt.fuel = 0 }
+    } else if (rt.full_due || rt.debt > rt.gc_at || rt.grown > rt.grow_at) && fresh_words(rt) * 16 >= rt.gc_at {
+        // Still under a native, but the enclosing script can sweep earlier callbacks too.
+        rt.want_gc()
     }
 }
 
@@ -844,13 +949,26 @@ priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } 
     let size = jsjit.RunGenerated.resident_bytes() ?? 0
     rt.gc_size = enough(size)
     if !partial { budget_after_growth(mut rt, previous, debt, size) }
+    rt.grown = 0
+    // What is free already is part of the budget. Without that every collection would allow as much on top of it, and
+    // a heap of mostly garbage would grow for as long as the script runs.
+    let room = rt.gc_at
+    let free: u64 = 0
+    let large: u64 = 0
+    for r in rt.runs {
+        free += r >> 32
+        if r >> 32 >= 1024 { large += r >> 32 }
+    }
+    // A quarter more in any case, for what doesn't fit into the runs. Where there is plenty the next region is one
+    // too many.
+    rt.grow_at = if large * 4 >= room { REGION.to_u64() * 8 - 1 } else { std.num.max(room / 4, room.saturating_sub(free * 8)) }
     rt.gc_ns += std.perf.now_ns() - t0
     // A partial collection counts the older generation as live, even
     // when it is no longer reachable after the native returns. A full
     // collection can clear that provisional failure. Never resume the
     // interrupted task: only set_deadline can clear terminated.
     if !partial && rt.full_due && rt.live_bytes <= rt.heap_limit { rt.out_of_memory = false }
-    rt.full_due = partial && (rt.full_due || heap_pressure(rt) || rt.live_bytes > rt.gc_baseline.saturating_mul(2))
+    rt.full_due = partial && (rt.full_due || heap_pressure(rt) || passed_over(rt))
     if rt.live_bytes > rt.heap_limit { rt.out_of_memory = true }
 }
 
@@ -889,6 +1007,34 @@ priv fn mark_roots(mut rt: Runtime) {
     for i in 1..rt.shapes.len() { mark_shape(mut rt, i.to_u32()) }
 }
 
+/// Unmark the cells from `at` on, up to the first that isn't marked.
+@inline(never)
+@overflow(wrap)
+priv fn clear_marks(mut heap: [u64], from: u32, end: u32) -> u32 {
+    let at = from
+    while at < end {
+        let h = heap[at]
+        if h & HF_MARK == 0 { break }
+        heap[at] = h & ~HF_MARK
+        at += cell_words(h)
+    }
+    at
+}
+
+/// The first cell from `at` on that is marked, or that has something outside the heap to let go.
+@inline(never)
+@overflow(wrap)
+priv fn skip_dead(heap: [u64], from: u32, end: u32) -> u32 {
+    let at = from
+    while at < end {
+        let h = heap[at]
+        let kind = (h >> 32).to_u8()
+        if h & HF_MARK != 0 || kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL || kind == CLASS_ARRAY_BUFFER { break }
+        at += cell_words(h)
+    }
+    at
+}
+
 priv fn sweep(mut rt: Runtime, partial: bool) {
     for i in 0..rt.free_lists.len() { rt.free_lists[i] = 0 }
     rt.runs.clear()
@@ -906,24 +1052,36 @@ priv fn sweep(mut rt: Runtime, partial: bool) {
     let end = rt.heap.len().to_u32()
     let run: u32 = 0
     let live: u64 = 0
+    let records = !rt.private_slots.is_empty() || !rt.response_cells.is_empty()
     while at < end {
         let h = rt.heap[at]
         let n = cell_words(h)
         if h & HF_MARK != 0 {
+            if !compact {
+                if run != 0 { rt.retire(run, at); run = 0 }
+                let to = clear_marks(mut rt.heap.items.slice_mut(0, end.to_u64()), at, end)
+                live += (to - at).to_u64()
+                at = to
+                continue
+            }
             rt.heap[at] = h & ~HF_MARK
-            if compact && (h >> 32).to_u8() == KIND_STRING && h & HF_ROPE == 0 { record_text(mut rt, at, h) }
+            if is_flat(h) { record_text(mut rt, at, h) }
             if run != 0 {
                 rt.retire(run, at)
                 run = 0
             }
             live += n.to_u64()
         } else {
+            if run == 0 { run = at }
+            if !records {
+                let to = skip_dead(rt.heap, at, end)
+                if to != at { at = to; continue }
+            }
             let kind = (h >> 32).to_u8()
             if kind == KIND_STRING && !rt.response_cells.is_empty() { let _ = rt.response_cells.remove(at) }
             if kind >= CLASS_OBJECT && !rt.private_slots.is_empty() { let _ = rt.private_slots.remove(at) }
             if kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL { web.free_binding(mut rt, at) }
             if kind == CLASS_ARRAY_BUFFER { finalize_buffer(mut rt, at) }
-            if run == 0 { run = at }
         }
         at += n
     }
@@ -931,6 +1089,8 @@ priv fn sweep(mut rt: Runtime, partial: bool) {
         if !partial && run >= 2 { rt.heap.truncate(run.to_u64()) }
         else { rt.retire(run, end) }
     }
+    // Runs are taken from the end: the lowest first, so that the heap stays in as little memory as it can.
+    rt.runs.reverse()
     rt.heap[0] = KIND_LIST.to_u64() << 32
     if !compact && before > 1_048_576 && pressure_at(rt, live * 8 + before + rt.buffer_bytes + rt.metadata_bytes) {
         record_surviving_text(mut rt)
@@ -1050,11 +1210,18 @@ priv fn compact_text(mut rt: Runtime) {
     rt.wide.truncate(to)
 }
 
+/// Words that a heap of more than 1.3 MB reserves: 42 MB.
+priv const ROOMY: u64 = 5_242_880
+
 const NO_WORDS: [u64; 256] = [0; 256]
 
 priv fn grow_words(mut rt: Runtime, n: u64) {
     let len = rt.heap.len()
-    if len + n > rt.heap.cap() { rt.heap.reserve(std.num.max(n, len)) }
+    if len + n > rt.heap.cap() {
+        // The allocator maps a block of this size on its own, and growing one only moves its pages. A smaller one it
+        // copies: a heap on its way to 67 MB wrote 50 MB twice. What isn't used yet takes no memory.
+        rt.heap.reserve(if len >= ROOMY / 32 && len < ROOMY { std.num.max(n, ROOMY - len) } else { std.num.max(n, len) })
+    }
     let i: u64 = 0
     while i < n {
         std.buf.copy_from_slice<u64>(mut rt.heap.items, len + i, NO_WORDS, 0, std.num.min(256, n - i))

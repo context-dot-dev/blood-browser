@@ -16,6 +16,10 @@
 /// accessors put the function in the window of its frame first. What `Func` says of itself, such as `direct` and
 /// `realm`, is made anew with the function.
 ///
+/// - the compiler's function, PC and unit caches: see forget_evaluated below. Neither native calls nor
+///   returns can hide a frame: generated code cannot collect, and the driver publishes every live frame
+///   before it polls or calls out. Only bytecode PCs survive a side exit.
+///
 /// Bytecode names only places of its own function and functions of its own unit. Loop plans (`Runtime.kernels`)
 /// are found through bytecode alone; their number has a limit of its own, and they stay.
 namespace js
@@ -237,13 +241,41 @@ priv fn release_evaluated(mut rt: Runtime) {
         }
     }
     spare_lists(mut rt)
+    let first = true
     for i in 0..rt.units.len() {
-        if rt.units[i].life == LIFE_UNUSED { release_unit(mut rt, i.to_u32()) }
+        if rt.units[i].life == LIFE_UNUSED {
+            release_unit(mut rt, i.to_u32(), first)
+            first = false
+        }
     }
     for kind in 0u64..SPARE_KINDS { settle_spare(mut rt, kind) }
 }
 
-priv fn release_unit(mut rt: Runtime, unit: u32) {
+/// Drop shared assumptions once per sweep, before giving back the first number.
+/// A process generation protects addresses across arena resets, not reuse in the same
+/// generation. Discard callers too: they may have specialized on another unit. The
+/// lookup table includes names keyed by unit and can survive a checkpoint without code.
+priv fn forget_evaluated(mut rt: Runtime, first: bool, from: u32, count: u64) {
+    if first {
+        if rt.lookup != 0 {
+            for i in 0u32..LOOK_ENTRIES * 4 { rt.heap[rt.lookup + i] = 0 }
+        }
+        if !rt.tier.is_empty() {
+            forget_tier(mut rt)
+            rt.tier[ROW_CONTROL][TW_TARGET] = 0
+        }
+    }
+    // Even the interpreter remembers a closure's name and a constructor's shape.
+    for n in from.to_u64()..from.to_u64() + count {
+        if 2*n + 1 < rt.births.len() {
+            rt.births[2*n] = 0
+            rt.births[2*n+1] = 0
+        }
+        rt.funcs[n].heat = 0
+    }
+}
+
+priv fn release_unit(mut rt: Runtime, unit: u32, first: bool) {
     let spent = Unit {
         realm: 0, name: "", first: 0, names: [], keys: [], bindings: [], life: LIFE_OVER
         tree: js.ast.Program {
@@ -254,12 +286,20 @@ priv fn release_unit(mut rt: Runtime, unit: u32) {
         }
     }
     let old = std.mem.replace(mut rt.units[unit], move spent)
+    forget_evaluated(mut rt, first, old.first, old.tree.funcs.len())
     // What is left of the charges of `link_unit`, `make_key_cache`, `remember_top` and `compile`.
     let bytes = syntax_bytes(old.tree) + old.keys.len() * 8 + old.bindings.len() * 24
     let i: u64 = 0
     while i < old.parts.len() {
         let values = old.parts[i + 4]
         let count = old.parts[i + 5]
+        // A live side exit may still need its own decoded operands. Only clear
+        // this unit's ranges; the table may stop before the last compilation.
+        if !rt.tier.is_empty() {
+            let from = old.parts[i].to_u64() * 3
+            let end = std.num.min(rt.tier[ROW_DECODED].len(), from + old.parts[i + 1].to_u64() * 3)
+            if from < end { for k in from..end { rt.tier[ROW_DECODED][k] = 0 } }
+        }
         give_spare(mut rt, SPARE_CODE, old.parts[i], old.parts[i + 1])
         give_spare(mut rt, SPARE_SITES, old.parts[i + 2], old.parts[i + 3])
         give_spare(mut rt, SPARE_CONSTS, values, count)

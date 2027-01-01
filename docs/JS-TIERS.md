@@ -1,13 +1,146 @@
 # A baseline for register bytecode
 
-The compiler produces an assembler plan from a bytecode function and its
-inline caches. No browser path publishes or enters it. The tests inspect
-the plan, its instruction boundaries and its heap references without
-enabling execution. The contract below describes the target of the plan.
+Linux x86-64 experiment, **opt-in**. Run the browser with
+`BLOOD_JS_JIT=baseline` (0 for interpreter). This replaces the numeric packet worker, which
+remains automatic when the variable is unset. With the default setting
+the new compiler does not publish code or map its arena. Use Blood.getJitStats: baselineAttempts, baselineCalls and
+baselineCompileNs are cumulative; enabled refers to the old worker.
+Do not enable on untrusted pages without independent validation of the
+emitter, guards and lifetime protocol.
 
-    blood test pkg/engine/js
+    blood build jsbench.main -o /tmp/jsbench
+    /tmp/jsbench guards
+    env -u BLOOD_JS_JIT /tmp/jsbench reuse
+    BLOOD_JS_JIT=0 /tmp/jsbench reuse
+    BLOOD_JS_JIT=baseline /tmp/jsbench reuse
+    BLOOD_JS_JIT=baseline BLOOD_JS_TIER=exit=0 /tmp/jsbench reuse
+    BLOOD_JS_JIT=baseline BLOOD_JS_TIER=poison=1 /tmp/jsbench reuse
+    taskset -c 4-11 /tmp/jsbench baseline file.js 20
+    node bench/js/baseline-test.mjs /tmp/jsbench
+    (cd bench/js && python3 -c 'import run; run.fetch(True)')
+    taskset -c 4-11 python3 bench/js/all.py /tmp/jsbench 1 gc
+    taskset -c 4-11 python3 bench/js/all.py /tmp/jsbench 16
+    /tmp/jsbench codegen file.js setup.js sizes   # code size by opcode, compile time, hash of all code
     python3 bench/js/encodings.py
+    python3 bench/js/instructions.py off=BIN on=BIN:baseline keep=BIN:baseline:exit=0
     python3 bench/js/abi/templates.py
+
+The file evaluates to a repeatable zero-argument function. Setup, three
+plain warmups and three generated-mode warmups precede paired calls.
+The expected result stays rooted across the generated call. SameValue
+distinguishes signed zero and accepts NaN. Whole factories are unchanged;
+all.py adds both Node modes. GC mode forces full collection at the first
+200 exits and every 512th after them, callbacks included, never
+inside a no-GC boundary. Output after the checksum: interpreter and tier
+ns/call; total compile ns (emission/fixups only), static instructions and
+code bytes; attempts; exits for RET, unsupported/call, numeric/control,
+memory and fuel; reserved cold field (zero, no per-fetch charge); native pushes including tail
+reuse; native pops. Counts cover timed calls, compilation includes warmup.
+Shared stubs and mapping costs are not in per-function code metrics.
+
+## Execution
+
+RunGenerated is in the jsjit namespace on the engine side of the package
+boundary because its signatures need js.Value and js.Frame. The browser, jsprobe and jsbench
+privileged roots declare the typed, generation-checked bb_code_run entry and provide Generated.
+The page root checks platform and mapping policy. Off never publishes or
+executes. Natives run through an operation of the same service and keep the
+permission, so a script they call back may enter compiled code at any depth:
+it shares the cache, with a new return floor. The arena, the generation number and
+the tuning are state of the process (pkg/jsjit/process.c), reached through
+PageProcess; see generated-code-permission.md. Leaf, scalar, array and other existing
+helpers that bypass dispatch are not generated dispatches.
+
+## Lifetime
+
+Compiled code belongs to the process, not to a heap. It is packed
+into an arena of 1 MiB chunks, 32 at most, and counts generations.
+The owner installs only a published launcher for the current generation.
+The driver links each function against a reservation and publishes it
+with the same reservation; a failed check returns to the interpreter. Publishing
+makes the shared page writable, copies and makes the range executable again;
+no page is ever both. JavaScript runs on one thread per process and generated
+code never calls out, so nothing executes in the arena meanwhile. When it is
+full, or the system refuses, the runtime that noticed resets it: everything is
+unmapped and the next generation begins. A Runtime compares its generation
+before every entry and in tier_check, and on a difference forgets targets,
+descriptors, stubs and counters. It keeps heat, so what still runs compiles
+again at its next event. Three refusals in a row end compilation for that
+Runtime. A process that begins another page or job (`cdp_page`, `worker_main`) resets the
+arena too, so that no code of another browser context stays mapped. Navigation
+doesn't: other runtimes of the page may have code there. There is nothing to release when a heap dies, is traded, restored
+or parked, and `rt.tier = []` is always safe.
+
+What compiled code embeds, and why it stays true across collections:
+
+| Constant | Kept valid by |
+|---|---|
+| shape numbers, slot offsets | shapes are only appended, never renumbered; the fields used never change for a shape that is not a dictionary |
+| holder and watched slot addresses of a site | the epoch in control word 14, which any change to a watched object raises; the receiver's shape keeps the prototype chain marked |
+| a built-in that a call site compares its callee with | a tier row of them is a root until the code is forgotten |
+| numbers of cells in displacements | cells do not move, and RDX is the heap's address of this entry; a function that would name a cell from 2 GB on is not compiled (`Lower.word_at`) |
+| constants, unit names | both tables are roots and append-only; cells do not move |
+| intrinsics, lexical scope of a realm | roots, set once when the realm is made |
+| prototype and header of a constructor's instance | its root shape is never renewed and marks the prototype; the stub compares shape and prototype again |
+| function numbers, bytecode positions, site ranges | append-only; a function is compiled to bytecode once |
+| counter offsets | counters stay in front of the regions that move |
+
+Realms share the cache. A function is compiled while its own realm is current
+and runs natively only then; the call stub compares the callee's realm with
+control word 15, and the return stub the caller's.
+
+dispatch selects the ordinary loop or a cold specialization that checks
+only at entry, calls, returns and backedges. The driver starts when a
+published target exists. All variants share the same dispatch_mode arms.
+A step reads the predecoded descriptor instead of fetching code again. In step mode the second fetch instead saves the live
+PC and yields EMPTY, including after a push, return or taken jump. Actual
+throws pass through the original unwind_frames handler search. Coverage
+recording uses ordinary dispatch. Interpreter-only and cold cases include
+resumable functions, cross-realm activations and switch tables. Merely
+having other realms or a CDP session is not a veto.
+
+Policy is in jsjit.Tuning, which BLOOD_JS_TIER overrides for experiments
+("heat=64 exit=280 saves=48 window=256 trials=4 cooldown=65536"). A function compiles
+after `heat` calls and backedges in the interpreter, including OSR at a loop
+latch, when its inline caches are warm. Every side exit is charged to it in
+machine instructions: `exit` when the driver runs the operation and goes back
+in, three times that when the interpreter goes on from there. When `window`
+exits' worth have come together it is judged, and given up if they cost more
+than its native bytecodes since the last judgement saved, at `saves` each, and
+the calls it took natively, at 700 each. It
+then compiles again at once, with the sites as the interpreter has filled them, `trials` times in
+all, before a cooldown. One thing else compiles a function again, out of the same trials: a call of which
+nothing was known when it was compiled (`Baseline.blind`) leaves for a built-in that has a form in place
+(`now_known`). Heat (`Func.heat`) and the control words live in the Runtime, not
+in JS objects. Runtime.trade swaps them with their owner; checkpoints start
+empty. Publication is private RW then RX, never RWX. The compiler accepts
+VM-produced code, not arbitrary supplied bytecode. Register slots are
+verified against the function window. The index of every object, string or
+scope taken from a register is checked against the heap's length before it
+is used. Words at a fixed offset inside a cell whose shape or class was
+just compared need no check of their own, nor does a cell's own list.
+Bump allocation checks
+the whole reservation before writing and updates handed at exit. Guards
+for lazy closures, scope slots, array holes and frozen stores, shape,
+prototype epoch and constructor prototype data slots precede commit.
+
+### Reusing evaluated bytecode
+
+A process generation does not change when a heap recycles an eval unit.
+Before returning any of its numbers, the first release of a full sweep
+calls `forget_tier` for this heap. Even retained callers must warm up again.
+This discards the PC targets, call descriptors, trials, shared routines
+and built-in identities, without resetting another heap's arena. Clear the
+lookup table too: top-level names use unit numbers, not a shape epoch.
+Clear decoded instructions only in the returned ranges, and reset the
+function heat and both birth words even for a closure never compiled.
+
+No collector can run in the launcher. On leaving it, the driver restores
+the live length of the frame vector and the stack top before any collection.
+A suspended caller keeps a frame and a bytecode PC, never a native return
+address. The next entry reads its target again. The reuse check heats a
+kept method caller, drops its evaluated callee, collects and installs a
+different function at the same function number, PC and first site.
 
 ## SysV contract
 
@@ -162,3 +295,29 @@ instruction falls back to it, so a site that was empty when its function was
 compiled, or has more shapes than an inline cache holds, no longer leaves
 each time: the first exit adds the entry (`learn`, called by the single-step
 dispatch) and all sites use it from then on.
+
+### What still leaves
+
+Native functions without an inline form (all of the DOM, string methods:
+their text is outside the heap), DOM getters and setters, `delete` of a
+property that exists, typed array elements (their bytes are outside the
+heap), text that has to be compared or converted, growth of a list, class
+construction, generators and async functions.
+
+## Checks against a changed entry
+
+Compiled code may read the native stack up to the length of wide text at rsp+56 (one word further inside a routine) and
+nothing above. `poison=1` in BLOOD_JS_TIER makes the launcher copy the arguments below eight words that are no
+addresses, so code that still expects an argument there faults. Both differential harnesses set it, and fail if no
+compiled code ran.
+
+The regions of the control row end where the last compiled function needed them. A function number or bytecode position
+that does not come from code that just ran is compared with TW_FUNCS or TW_TARGETS before it is an index: `descriptor`
+and `target_word` in the driver, and both stubs.
+
+## Still needed
+
+More polymorphic sites, callbacks from pkg/engine/web natives, and native
+code for resumed activations. Before optimizing, measure dispatch
+bypasses separately and add deoptimization maps and explicit safepoints
+against this same frame/stack representation.

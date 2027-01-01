@@ -44,48 +44,198 @@ test "eight MiB allocated in one callback still collects on return" {
     }
 }
 
-test "small allocations add up across callbacks at the next safe collection" {
+test "callbacks that find room in the heap don't collect, and those that make it grow do when no native waits" {
     provide { jsjit.RunGenerated.Off } {
     let rt = Runtime.new()?
     defer rt.close()
     free_callback_run(mut rt)
     let before = rt.gc_count
-    for i in 0..8 {
+    let words = rt.heap.len()
+    let calls: u64 = 0
+    while rt.gc_count == before && calls < 64 {
         rt.no_gc += 1
         let previous = enter(mut rt)
         // One MiB per callback, mostly from the current bump range.
         for _ in 0..1024 { let _ = rt.new_list(127) }
         last_chance(mut rt, UNDEFINED)
+        let held = rt.gc_count
+        rt.safepoint()
         leave(mut rt, previous)
         rt.safepoint()
-        assert rt.gc_count == before
+        assert rt.gc_count == held
         rt.no_gc -= 1
         rt.safepoint()
-        if i < 7 { assert rt.gc_count == before }
+        calls += 1
     }
-    assert rt.gc_count == before + 1
+    // The hole of 16 MiB first, and then as much as the budget allows.
+    assert calls > 16 && calls < 64
+    assert rt.gc_count == before + 1 && rt.heap.len() <= words
     }
 }
 
-test "a young collection in a later callback keeps earlier work in the count" {
+test "what a young collection in a later callback leaves still counts" {
     provide { jsjit.RunGenerated.Off } {
     let rt = Runtime.new()?
     defer rt.close()
     free_callback_run(mut rt)
     let before = rt.gc_count
-    for i in 0..3 {
+    let grown = rt.heap.len()
+    for i in 0..24 {
         rt.no_gc += 1
         let previous = enter(mut rt)
-        // Four MiB each. Only the middle callback's cells can be swept
+        // Four MiB each, and eight once. Only the middle callback's cells can be swept
         // while its native caller waits.
         let _ = rt.new_list(524_287)
-        if i == 1 { rt.want_gc(); rt.safepoint() }
+        if i == 1 { let _ = rt.new_list(524_287); rt.want_gc(); rt.safepoint() }
         last_chance(mut rt, UNDEFINED)
         leave(mut rt, previous)
         rt.no_gc -= 1
         rt.tidy()
         if i == 1 { assert rt.gc_count == before + 1 }
+        grown = std.num.max(grown, rt.heap.len())
     }
-    assert rt.gc_count == before + 2
+    // 100 MiB in all, and the heap never had to hold more than a budget beyond what it began with.
+    assert rt.gc_count > before + 1 && rt.gc_count < before + 12
+    assert grown * 8 < 18_874_368 + 2 * rt.gc_baseline
+    }
+}
+
+test "a collection under a native waits when there is next to nothing it could find" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // What earlier callbacks of the same native left is older than the running script, so only a full one finds it.
+    let source = "let keep = Array.from({length: 30000}, (_, i) => ({ i })); function work(n) { [n].forEach(() => { for (let i = 0; i < n; i++) [i, i].length }) }"
+    let _ = rt.eval_script(source, "setup")?
+    rt.collect()
+    let before = rt.gc_count
+    assert rt.eval_script("let calls = 0; Array.from({length: 2000}, () => 100).forEach(n => { work(n); calls++ }); calls", "calls")? == Value.int(2000)
+    let under = rt.gc_count - before
+    assert under <= 2
+    rt.charge(rt.gc_at + 1)
+    rt.tidy()
+    assert rt.gc_count == before + under + 1
+    // One long callback does find its own.
+    let words = rt.heap.len()
+    let _ = rt.eval_script("[2000000].forEach(n => work(n))", "long")?
+    assert rt.gc_count > before + under + 1 && rt.heap.len() * 8 < words * 8 + 4 * rt.gc_baseline
+    }
+}
+
+test "a free heap is no reason to collect for every buffer" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    free_callback_run(mut rt)
+    assert rt.grow_at < 262_144 && rt.gc_at >= 4_194_304
+    let before = rt.gc_count
+    let _ = rt.eval_script("for (let i = 0; i < 8; i++) new Uint8Array(400000)", "buffers")?
+    assert rt.gc_count == before
+    let _ = rt.eval_script("for (let i = 0; i < 64; i++) new Uint8Array(400000)", "buffers")?
+    assert rt.gc_count > before && rt.buffer_bytes < 2 * rt.gc_at
+    }
+}
+
+// A partial collection in f can sweep this call's junk, not the tail of the
+// previous call. Leave the loop in script: a host tidy between turns would
+// mask a missed full collection. No script deadline in this runtime.
+const CALLBACK_LIMIT: u64 = 20_971_520
+
+priv fn callback_heap(call: str, start: str = "run()") -> u64 needs { jsjit.RunGenerated } fails { Throw, std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("""
+        let calls = 0;
+        function junk(n) {
+            let k = null;
+            for (let i = 0; i < n; i++) k = {a: [i, {}], k: i & 7 ? k : null};
+        }
+        function f() { junk(60000); calls++; return 1 }
+        function run() { for (let r = 0; r < 12; r++) { $call } }
+        $start
+        """, "callbacks")?
+    rt.run_jobs()?
+    let bytes = rt.heap.len() * 8
+    assert rt.eval_script("calls", "count")? == Value.int(12)
+    bytes
+}
+
+test "callback heap: Reflect.construct" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("Reflect.construct(f, [])")? < CALLBACK_LIMIT
+    }
+}
+
+// Direct array callbacks are rooted and can already collect in full. Call
+// through another native so the array method can't drop the outer guard.
+test "callback heap: map" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("Reflect.apply(Array.prototype.map, [1], [f])")? < CALLBACK_LIMIT
+    }
+}
+
+test "callback heap: forEach" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("Reflect.apply(Array.prototype.forEach, [1], [f])")? < CALLBACK_LIMIT
+    }
+}
+
+test "callback heap: sort" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("Reflect.apply(Array.prototype.sort, [2, 1], [f])")? < CALLBACK_LIMIT
+    }
+}
+
+test "callback heap: JSON.parse reviver" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("JSON.parse('1', f)")? < CALLBACK_LIMIT
+    }
+}
+
+test "callback heap: String.replace" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("'x'.replace(/x/g, f)")? < CALLBACK_LIMIT
+    }
+}
+
+test "callback heap: getter in Object.assign" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("Object.assign({}, {get x() { return f() }})")? < CALLBACK_LIMIT
+    }
+}
+
+test "callback heap: promise job" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("new Promise(f)", "Promise.resolve().then(run)")? < CALLBACK_LIMIT
+    }
+}
+
+test "callback heap: nested callbacks while a native still waits" {
+    provide { jsjit.RunGenerated.Off } {
+    assert callback_heap("Reflect.construct(f, [])", "JSON.parse('1', run)")? < CALLBACK_LIMIT
+    }
+}
+
+test "callback heap: deferred collection is bounded inside a native" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+    let before = rt.gc_count
+    rt.no_gc += 1
+    let previous = enter(mut rt)
+    // Buffers cost almost no cell words, but their storage is collectible.
+    let _ = rt.eval_script("for (let i = 0; i < 12; i++) new Uint8Array(1000000)", "buffers")?
+    assert rt.gc_count > before && rt.buffer_bytes < 2 * rt.gc_at
+    leave(mut rt, previous)
+    rt.no_gc -= 1
+    }
+}
+
+test "callback heap: successive revivers of one parse" {
+    provide { jsjit.RunGenerated.Off } {
+    // Eleven elements and the array itself. No script loop between callbacks
+    // where a full collection could reclaim the previous callback's tail.
+    assert callback_heap("", "JSON.parse('[0,1,2,3,4,5,6,7,8,9,10]', f)")? < CALLBACK_LIMIT
     }
 }
