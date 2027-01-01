@@ -2529,6 +2529,54 @@ priv fn native_quick(rt:Runtime, bits:u64) -> u8 {
     if q == Q_RX_TEST && rt.heap[v.ix()+2]>>40 != rt.realm.to_u64() { 0 } else { q }
 }
 
+/// A generated-to-native tail transfer, separate from the script call
+/// template. Only the declared native descriptor is specialized: no
+/// function, property site or heap address becomes part of the guard.
+priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, argc:u32, parameter:u32, fallback:u32) {
+    // RAX is the result of the guarded method lookup or a register
+    // load. Check the current class and every bit of the descriptor,
+    // including the realm, flags, module and id.
+    c.m.mov(true,R10,RAX)
+    c.m.shift(jsjit.SHR,true,R10,32)
+    c.m.alu_imm(jsjit.CMP,false,R10,OBJECT_HI)
+    c.m.jump(NOT_EQUAL,fallback)
+    c.m.mov(false,R11,RAX)
+    c.inside(R11,fallback)
+    c.m.cmp_byte(cell(R11,4),CLASS_NATIVE)
+    c.m.jump(NOT_EQUAL,fallback)
+    c.m.imm(R10,raw)
+    c.m.alu_load(jsjit.CMP,true,R10,cell(R11,16))
+    c.m.jump(NOT_EQUAL,fallback)
+    if c.poll == NIL { c.poll = c.m.label() }
+    c.m.alu_imm(jsjit.CMP,false,R8,1)
+    c.m.jump(NOT_ABOVE,c.poll)
+
+    // Commit the window only after the last guard. CALL already has
+    // one. INVOKE needs a receiver and at most one register argument.
+    if d.op == INVOKE {
+        c.m.slot(true,RSI,d.b)
+        if argc != 0 { c.m.slot(true,R10,parameter-1) }
+        c.m.slot(false,RAX,window)
+        c.m.slot(false,RSI,window+1)
+        if argc != 0 { c.m.slot(false,R10,window+2) }
+    } else if d.op == BARE_CALL {
+        c.constant(RSI,UNDEFINED.bits)
+        c.m.slot(false,RSI,window+1)
+    }
+    c.m.dec(false,R8)
+    // The launcher consumed word 12. Deposit the typed continuation
+    // there, and RET to the permanent owner gate, never CALL out of
+    // the arena. Only the gate can end the synchronous slice borrow.
+    let spec = window.to_u64() | (d.a.to_u64()<<8) | (argc.to_u64()<<16) |
+        (q.to_u64()<<24) | (d.next.to_u64()<<32)
+    c.m.imm(R10,spec)
+    c.m.store(true,control(TW_TARGET.to_u32()),R10)
+    c.m.imm(RAX,(c.pc.to_u64()<<32) | (PAD_REASON<<24))
+    c.m.alu(jsjit.OR,true,RAX,R8)
+    if c.profile { c.m.stamp((TW_LEFT_AT*8).to_u32()) }
+    c.m.ret()
+}
+
 /// CALL, BARE_CALL, INVOKE and NEW. False when there is nothing to emit.
 priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
     if d.a > 255 || d.next >= f.end { return false }
@@ -2626,6 +2674,17 @@ priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
         // for the depth of the stack and shows in the traces of errors.
         if d.op == INVOKE { c.transfer(0,window,d.a,0,255) } else { c.transfer(0,window+1,d.a,argc-1,0) }
         return true
+    }
+    let candidate = Value { bits:first }
+    if d.op != NEW && candidate.is_object() && candidate.ix() < rt.heap.len() && rt.kind_of(candidate.ix()) == CLASS_NATIVE {
+        let raw = rt.heap[candidate.ix()+2]
+        let quick = quick_number(rt,candidate)
+        if pad_form(raw,quick,rt.realm) {
+            let receiver = if this == NIL { fixed(UNDEFINED.bits) } else { reg_operand(this) }
+            let generic = c.defer_to(LATER_CALL,mode,Operand { known:true, reg:parameter, bits:argc.to_u64() },receiver,d.a,window,miss)
+            c.native_pad(d,raw,quick,window,argc,parameter,generic)
+            return true
+        }
     }
     if this == NIL { c.constant(RSI,UNDEFINED.bits) } else { c.m.slot(true,RSI,this) }
     c.transfer(mode,window,d.a,argc,parameter)
