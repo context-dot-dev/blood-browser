@@ -150,7 +150,8 @@ function (native work and side exit costs of this window, native calls
 in or completed inline, trials and a settled bit), then eight descriptor words per function (start/regs,
 first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
 object header, flags: 1 for having called a script function through the
-driver, 2 for a constructor that is not derived), then a native address per bytecode position.
+driver, 2 for a constructor that is not derived), call feedback growing backwards
+from word 35's origin, then a native address per bytecode position.
 The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 
 | Word | Meaning |
@@ -182,8 +183,8 @@ interpreter at the exit PC. Counters are moved to the page's statistics when
 Blood.getJitStats asks, for every document's heap.
 
 The attempts word is written **per block entered, not per bytecode**: when a call
-enters the function (at the bytecode after the copied arguments, which every
-call passes) and at each loop back-edge. Each adds about the number of
+enters the function (at the bytecode after the copied arguments, or
+by the caller on its behalf if the direct entry copies past that point) and at each loop back-edge. Each adds about the number of
 bytecodes of its block, at the cost of adding one (`BLOCK_LENGTHS` in
 baseline.blood), because judge_trial compares what bytecodes save with what
 exits cost. A backedge adds the length of the loop, up to 100 operations,
@@ -226,6 +227,49 @@ the caller PC through the trusted table. No native return address lives
 in the JS stack or frame. See bench/js/abi for annotated reference
 assembly; templates.py checks the fixed bytes against clang/objdump.
 The runtime emits and publishes code in Blood without an external tool.
+
+### Direct script transfers
+
+The interpreter samples script callees during warmup, by bytecode PC.
+Feedback is a hint, not a proof or a complete census. The low word at
+`control[control[35] - 1 - pc]` holds a Func number plus one or a veto
+(multiple targets, bound, native, other realm or construction). Arity and
+construction are fixed by the instruction/site. Native-only paths need
+not collect feedback on every call: a blind site learns at its first
+native exit, and a generic transfer compiled before any observations can
+seed its slot for a later compilation. The high word counts successful
+direct transfers, modulo 2^32, for diagnosis. Space doubles up to one
+word per compilable PC (at most 8 MiB). Like targets, it moves only
+between entries. No heap object is retained.
+
+For an observed monomorphic ordinary call, direct_calls.blood emits guards
+and the specific frame stores before the usual transfer. A changed callee
+or a sloppy receiver requiring boxing permanently marks the site generic.
+Every guard failure still has the actual callee and receiver for the
+ordinary template. A transient lack of code, stack, frames or fuel does
+not change the site's identity. The direct arm compares the live class
+and Func number, not closure identity. Realm and bytecode layout belong
+to that Func. It reads the actual environment, never a captured constant.
+It checks the entire callee range and spare frame, then installs the same
+two PCs, window, arguments, slots, handler depth and counters as an
+ordinary transfer. The generation gate is unchanged; the destination
+is read from the live target table, not a patched function address.
+
+For simple parameters, a disjoint initial undefined CLEAR and canonical
+ARGs for supplied actuals can be replayed in order at entry. Neither
+throws nor calls or polls. No original label is removed. Missing ARGs,
+defaults, TDZ initialization and parameter environments still run in the
+body. Profiling keeps its per-instruction entries. Tail calls and NEW
+remain generic. RET cannot establish how the frame was entered or that
+the caller is still published: use the same return template even after a
+direct call. There is no second frame ABI or stack of return addresses.
+
+Changing only the machine-code generation invalidates addresses but
+preserves the meaning of bytecode and Func indices. **Before reusing
+any unit, Func, site or bytecode indices, call `forget_tier` on that
+runtime**, not the internal address-only reset. This clears both the
+observations and the compiled callers that relied on them. A recycled
+number on its own is not an identity guard.
 
 Named accessors leave for `step_property`. The shape and epoch guard the
 location of a pair, not a data word or a particular function. This applies
