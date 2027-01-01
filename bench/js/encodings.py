@@ -6,6 +6,8 @@
 FORMS and RESOLVED pair calls of pkg/jsjit/x64.blood with reference
 assembly. clang assembles each one; the bytes go to pkg/jsjit/x64.tsv and to
 pkg/jsjit/x64_forms_tests.blood, which makes every call and compares.
+The last check keeps raw bytes out of the compiler: baseline.blood may
+only use the named operations.
 """
 from pathlib import Path
 import re, subprocess as sp, sys, tempfile
@@ -221,6 +223,9 @@ def check(path, lines):
 
 check(table, lines)
 check(test, blood)
+source = (root/'pkg/engine/js/baseline.blood').read_text()
+raw = [l.strip() for l in source.splitlines() if re.search(r'\bm\.(emit|word|bytes)\b', l)]
+if raw: sys.exit(f'raw bytes in the compiler: {raw}')
 # Only buffer and label management are left to the handwritten tests.
 ops = set(re.findall(r'^pub fn X64\.(\w+)', (root/'pkg/jsjit/x64.blood').read_text(), re.M))
 ops -= set('emit word label bind resolve new used reserve_plan keep link'.split())

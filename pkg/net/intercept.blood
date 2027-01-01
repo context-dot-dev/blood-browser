@@ -7,6 +7,7 @@ pub struct Paused {
     pub head: Head
     pub body: Vec<u8> = []
     pub done: bool = false
+    pub fulfilled: bool = false
     pub stream: bool
 }
 
@@ -25,10 +26,32 @@ pub struct Gate {
     priv buffered: u64 = 0
 }
 
+priv const PAUSE_LIMIT: u64 = 134_217_728
+
+/// An inspector supplied a complete answer, but another still wants to
+/// see it. Give body reads and cancellation the usual response gate.
+pub fn Handle.hold_fulfilled(mut h: Handle, id: ReqId, move head: Head, move body: Vec<u8>) -> bool {
+    h.drop_response(id)
+    let _ = h.withhold(id)
+    if body.len() > PAUSE_LIMIT - h.tap.gate.buffered { return false }
+    h.tap.gate.buffered += body.len()
+    h.tap.gate.paused.insert(id.raw, Paused { head: move head, body: move body, done: true, stream: false, fulfilled: true })
+    true
+}
+
+/// The controller applies mock redirect and visibility rules on delivery.
+pub fn Handle.take_fulfilled(mut h: Handle, id: ReqId) -> Option<Vec<u8>> {
+    let .Some(r) = h.tap.gate.paused.get_view(id.raw) else { return .None }
+    if !r.fulfilled { return .None }
+    let held = h.tap.gate.paused.remove(id.raw) ?? return .None
+    h.tap.gate.buffered -= held.body.len()
+    .Some(move held.body)
+}
+
 /// Let the original answer reach its consumer, optionally changing its head.
 pub fn Handle.resume_response(mut h: Handle, id: ReqId, change: Option<Head>) {
     let .Some(r) = h.tap.gate.paused.remove(id.raw) else { return }
-    let Paused { head, body, stream, done } = move r
+    let Paused { head, body, stream, done, .. } = move r
     h.tap.gate.buffered -= body.len()
     let answer = if change is .Some(c) { c.clone() } else { move head }
     if !answer.hop.is_empty() { h.follow_hop(id, move answer); return }
@@ -97,7 +120,7 @@ priv fn gate_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
         .Data { bytes, .. } | .Done { bytes, .. } => move bytes
         _ => return .None
     }
-    if bytes.len() > 134_217_728 - h.tap.gate.buffered {
+    if bytes.len() > PAUSE_LIMIT - h.tap.gate.buffered {
         if done { h.tap.gate.paused.with_value_mut(i, { mut r => r.done = true }) }
         h.drop_response(id)
         return .Some(.Failed { id, kind: .TooLarge, message: "too many intercepted response bytes" })
