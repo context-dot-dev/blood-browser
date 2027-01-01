@@ -14,7 +14,7 @@ priv fn operand(rt: Runtime, base: u32, c: u32) -> Value {
 }
 
 @inline(never)
-priv fn step_slow(mut rt: Runtime, v: Value, op: u32) -> Value fails { Throw } {
+priv fn step_slow(mut rt: Runtime, v: Value, op: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let x = rt.to_numeric(v)?
     let one = if x.is_bigint() { rt.new_bigint(false, [1]) } else { Value.int(1) }
     binary(mut rt, op, x, one)?
@@ -244,37 +244,74 @@ priv fn enumeration_shape(rt: Runtime, src: Value) -> u32 {
     shape
 }
 
-/// Receiver shape + watched chain guarantee the accessor's location,
-/// not its getter or setter. Re-read the pair even on hits. Native
-/// accessors get a rooted scratch window, including through reentry.
-priv fn accessor_hit(mut rt: Runtime, site: u32, o: Value, x: Value, get: bool, strict: bool) -> Value fails { Throw } {
-    let at = rt.sites[site].holder
-    let pair = rt.heap[if rt.sites[site].slot == OWN_ACCESS { own_address(rt, o.ix(), at) } else { at }].to_u32()
+/// The slot containing the pair, never the getter or setter by value. Own offsets follow
+/// the receiver's current spill list. Prototype addresses last only for the watched epoch.
+priv fn accessor_address(rt: Runtime, site: u32, o: Value) -> u32 {
+    let s: view Site = rt.sites[site]
+    if s.epoch != rt.epoch { return 0 }
+    let shape = rt.heap[o.ix()].to_u32()
+    if s.inherited == shape && s.slot >= ACCESS_SLOT && s.holder != 0 {
+        return if s.slot == OWN_ACCESS { own_address(rt, o.ix(), s.holder) } else { s.holder }
+    }
+    if s.accessors != 0 {
+        for i in 0u32..4 {
+            if s.shapes[i] == shape && s.accessors & (1u8 << i.to_u8()) != 0 {
+                return if s.accessors & (16u8 << i.to_u8()) != 0 { own_address(rt, o.ix(), s.slots[i]) } else { s.slots[i] }
+            }
+        }
+    }
+    0
+}
+
+priv fn accessor_hit(mut rt: Runtime, site: u32, at: u32, o: Value, x: Value, get: bool, strict: bool, dst: u32 = NIL) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if get && rt.sites[site].key == js.sym.LENGTH {
+        let n = typed_length_quick(rt, at, o)
+        if !n.is_empty() { return n }
+    }
+    let pair = rt.heap[at].to_u32()
     let f = Value { bits: rt.heap[pair + (if get { 1 } else { 2 })] }
     if f.is_undefined() {
         if !get && strict { let name = rt.key_text(rt.sites[site].key); fail rt.type_error("Cannot assign to read only property '$name' of object") }
         return UNDEFINED
     }
-    call_accessor(mut rt, f, o, x, get)?
+    call_accessor(mut rt, f, o, x, get, dst)?
 }
 
 /// The getter `f` of `o`, for a name that was found without looking.
-priv fn call_getter(mut rt: Runtime, f: Value, o: Value) -> Value fails { Throw } {
+priv fn call_getter(mut rt: Runtime, f: Value, o: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if f.is_undefined() { UNDEFINED } else { call_accessor(mut rt, f, o, UNDEFINED, true)? }
 }
 
-priv fn call_accessor(mut rt: Runtime, f: Value, o: Value, x: Value, get: bool) -> Value fails { Throw } {
-    if !f.is_object() || (rt.heap[f.ix()] >> 32).to_u8() != CLASS_NATIVE {
-        if get && rt.class_of(f) == CLASS_FUNCTION {
+/// With a destination from the hot loop, EMPTY means the accessor's frame is now on top.
+/// Other callers need an immediate result, even if the script has to reenter the interpreter.
+priv fn call_accessor(mut rt: Runtime, f: Value, o: Value, x: Value, get: bool, dst: u32 = NIL) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let class = if f.is_object() { (rt.heap[f.ix()] >> 32).to_u8() } else { 0u8 }
+    if class != CLASS_NATIVE {
+        if class == CLASS_FUNCTION {
             // The getters of a bundle's exports only read a variable.
             let n = rt.heap[f.ix() + 2].to_u32()
             let at = rt.top
-            if rt.funcs[n].expression.op != 0 && rt.units[rt.funcs[n].unit].realm == rt.realm && at.to_u64() + 2 <= rt.max_stack {
+            if get && rt.funcs[n].expression.op != 0 && rt.units[rt.funcs[n].unit].realm == rt.realm && at.to_u64() + 2 <= rt.max_stack {
                 rt.reserve_stack(at + 2)
                 rt.stack[at] = f
                 rt.stack[at + 1] = o
                 let v = inline_expr(mut rt, n, f, at, 0)
                 if !v.is_empty() { record_hit(mut rt, n); return v }
+            }
+            if dst != NIL && rt.fuel > 4 && !rt.terminated && !rt.out_of_memory &&
+                rt.live_bytes + rt.debt <= rt.heap_limit && rt.depth < rt.max_depth &&
+                (!rt.recursion_guard || rt.depth < rt.native_limit) {
+                let info: view Func = rt.funcs[n]
+                let kind = info.direct & 7
+                if (kind == DIRECT_STRICT || kind == DIRECT_SLOPPY) && info.realm == rt.realm &&
+                    rt.frames.len() < 15999 && at.to_u64() + info.regs.to_u64() <= rt.max_stack {
+                    // The receiver is an object. PUT lends its source as the sole argument;
+                    // discard the return in the callee's freed first register, not the source.
+                    rt.fuel -= 4
+                    direct_frame(mut rt, n, f, o, dst, if get { 0 } else { 1 }, if get { dst } else { at }, NIL)
+                    rt.frames[rt.frames.len() - 1].flags = FRAME_ACCESSOR
+                    return EMPTY
+                }
             }
         }
         if get { return rt.call(f, o, [])? }
@@ -289,14 +326,17 @@ priv fn call_accessor(mut rt: Runtime, f: Value, o: Value, x: Value, get: bool) 
     // Match the native window's resource and realm checks. Only skip
     // building that window for reads which cannot allocate or run code.
     let raw = rt.heap[f.ix() + 2]
-    if get && rt.class_of(o) == CLASS_TYPED_ARRAY && quick_number(rt, f) == Q_TYPED_LENGTH { return Value.uint(typed_length(rt, o)) }
+    if get && o.is_object() && (rt.heap[o.ix()] >> 32).to_u8() == CLASS_TYPED_ARRAY && quick_number(rt, f) == Q_TYPED_LENGTH { return Value.uint(typed_length(rt, o)) }
     if get && raw & (NATIVE_NODE_GETTER.to_u64() << 36) != 0 &&
         !rt.worlds && rt.realm == rt.host.bindings.realm && raw >> 40 == rt.realm.to_u64() &&
-        rt.depth < rt.max_depth && rt.fuel > 4 && !rt.terminated && !rt.out_of_memory &&
+        rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit) &&
+        rt.fuel > 4 && !rt.terminated && !rt.out_of_memory &&
         rt.live_bytes + rt.debt <= rt.heap_limit {
         let v = web.node_projection(mut rt, o, rt.heap[f.ix() + 4].to_u32())
         if !v.is_empty() {
+            // Projecting an attribute can allocate a string.
             rt.fuel -= 4
+            if rt.fuel <= 0 || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit { rt.poll()? }
             rt.ret = UNDEFINED
             return v
         }
@@ -310,9 +350,12 @@ priv fn call_accessor(mut rt: Runtime, f: Value, o: Value, x: Value, get: bool) 
     native_window(mut rt, f, top + 2, argc)?
 }
 
-priv fn method_lookup(mut rt: Runtime, site: u32, receiver: Value) -> Value fails { Throw } {
+priv fn method_lookup(mut rt: Runtime, site: u32, receiver: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let at = cached_slot(mut rt, site, receiver, true)
-    if at == NIL { return accessor_hit(mut rt, site, receiver, UNDEFINED, true, false)? }
+    if at == NIL {
+        let slot = accessor_address(rt, site, receiver)
+        return accessor_hit(mut rt, site, slot, receiver, UNDEFINED, true, false)?
+    }
     if at != 0 { return rt.val(at) }
     let key = rt.sites[site].key
     let value = rt.get(receiver, key)?

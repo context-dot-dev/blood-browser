@@ -104,9 +104,9 @@ priv const MAX_CODE: u64 = 4_000_000
 priv fn generate(move t: Tree, flags: Flags) -> Regex fails { Error } {
     let r: Regex = Regex {
         flags, group_count: t.groups, group_names: []
-        code: [], regs: (t.groups + 1) * 2, loops: [], text: [], refs: [], tries: []
+        code: [], frontier: [], regs: (t.groups + 1) * 2, loops: [], text: [], refs: [], tries: []
         bits: [], shuffle: [], wide: [], ranges: [], tables: [], canon_from: [], canon_to: []
-        seek: Seek.Every, seek_from: 0, seek_len: 0, seek_class: 0, seek_end: true, need: EOF, lead: 0
+        seek: Seek.Every, head: [], seek_from: 0, seek_len: 0, seek_class: 0, seek_end: true, need: EOF, lead: 0
         memo: [], spots: [], live: [], slots: 0
     }
     // Classes keep the numbers of the tree's sets.
@@ -126,36 +126,10 @@ priv fn generate(move t: Tree, flags: Flags) -> Regex fails { Error } {
         r.canon_to = move m.to
     }
     r.group_names = move t.named_groups
-    r.linear = is_linear_latin(r)
+    r.linear = fits_compact(r)
+    if r.slots != 0 { r.frontier = lower_frontier(r) }
+    plan_form(mut r)
     r
-}
-
-/// True when the compiled regex can run linearly over Latin-1 bytes with no backtracking
-/// stack or Scratch buffer: no Alternation/Split, no BackRef, no Lookaround, no case-folding
-/// or Unicode mode, and every greedy class Run is disjoint from what follows (or exact count).
-priv fn is_linear_latin(r: Regex) -> bool {
-    if r.flags.ignore_case || r.flags.multiline || r.flags.unicode || r.flags.unicode_sets || r.group_count > 9 { return false }
-    if r.code.len() == 0 || r.code.len() > 64 { return false }
-    for inst in r.code {
-        match inst.op {
-            .Bol | .Eol | .Match => {}
-            .Char => if inst.a >= 256 { return false }
-            .Text => {
-                let from = inst.a.to_u64()
-                let len = inst.b.to_u64()
-                if from + len > r.text.len() { return false }
-                for k in from..from + len { if r.text[k] >= 256 { return false } }
-            }
-            .Set => {}
-            .Run => {
-                let l = r.loops[inst.a.to_u64()]
-                if l.points || (!l.whole && l.least != l.most) { return false }
-            }
-            .Save => if inst.a >= 20 { return false }
-            _ => return false
-        }
-    }
-    true
 }
 
 @overflow(wrap)
@@ -666,6 +640,8 @@ priv fn plan(mut r: Regex, t: Tree, root: u32) {
         }
     }
     plan_seek(mut r)
+    plan_head(mut r)
+    plan_width(mut r)
     if anchored(t)[root.to_u64()] { r.seek = .Start }
     let best: u32 = 0
     if r.code.any({ i => i.op == .Run || i.op == .RunLazy || i.op == .Split || i.op == .Count }) {
@@ -707,7 +683,11 @@ priv fn plan_run(mut r: Regex, pc: u32, i: Inst) {
     for k in 0..4u64 { meets = meets || (after.bits[k] & r.bits[at + k]) != 0 }
     let next: Inst = r.code[pc.to_u64() + 1]
     let unit: u32 = if next.op == .Char { next.a } else if next.op == .Text { r.text[next.a.to_u64()].to_u32() } else { EOF }
-    r.loops[id].whole = !meets || (!l.lazy && next.op == .Match)
+    // Nothing after the longest run can fail: it ends the match or an assertion.
+    let tail: u64 = pc.to_u64() + 1
+    while r.code[tail].op == .Save { tail += 1 }
+    let done: Op = r.code[tail].op
+    r.loops[id].whole = !meets || (!l.lazy && (done == .Match || done == .LookEnd || done == .NotEnd))
     if !meets {
         // The first place a lazy loop could stop is also the last.
         r.code[pc.to_u64()].op = .Run
@@ -767,6 +747,9 @@ priv fn plan_seek(mut r: Regex) {
             for k in 0..i.b { units.push(r.text[(i.a + k).to_u64()]) }
             continue
         }
+        if i.op == .Match && r.group_count == 0 && units.len() <= 64 {
+            r.literal = units.len().to_u32()
+        }
         if units.is_empty() && (i.op == .Run || i.op == .RunLazy) && r.loops[i.a.to_u64()].most == INF && r.slots > 0 { r.lead = i.a + 1 }
         break
     }
@@ -777,6 +760,7 @@ priv fn plan_seek(mut r: Regex) {
         r.seek = .Text
         r.seek_from = from
         r.seek_len = units.len().to_u32()
+        r.led = r.code[0].op == .Text && r.code[0].b == r.seek_len
         r.seek_end = false
         return
     }
@@ -789,6 +773,20 @@ priv fn plan_seek(mut r: Regex) {
     let f: First = first_new(2000)
     first_from(mut f, r, 0)
     r.seek_end = f.end
+    // A sparse Latin-1 first set can use the library's two-byte search.
+    if !f.end && !f.other {
+        let count: u64 = 0
+        for word in f.bits { count += word.popcount() }
+        if count == 2 {
+            let first: u32 = EOF
+            for c in 0u32..256 {
+                if ((f.bits[(c >> 6).to_u64()] >> (c & 63)) & 1) != 0 {
+                    if first == EOF { first = c }
+                    else { r.byte_pair = 1 + (first << 8) + c }
+                }
+            }
+        }
+    }
     let all: bool = f.other
     let count: u64 = 0
     for k in 0..4u64 {
@@ -802,6 +800,57 @@ priv fn plan_seek(mut r: Regex) {
     r.ranges.push(END)
     r.seek_class = push_class(mut r, bits, if f.other { Wide { kind: 0, from: at, to: at } } else { Wide { kind: 1, from: at, to: at + 2 } })
     r.seek = .Class
+}
+
+/// The units every match begins with, for as long as there is one value under one mask.
+@overflow(wrap)
+priv fn plan_head(mut r: Regex) {
+    for pc in 0..r.code.len() {
+        let i: Inst = r.code[pc]
+        if r.head_len >= 64 { break }
+        match i.op {
+            .Save => {},
+            .Char => {
+                if i.a > 255 { break }
+                add_unit(mut r, i.a.to_u8(), 255)
+            },
+            .Pair => {
+                // A partner outside of Latin-1 doesn't occur.
+                let a: u32 = if i.a > 255 { i.b } else { i.a }
+                let b: u32 = if i.b > 255 { a } else { i.b }
+                if a > 255 || (a ^ b).popcount() > 1 { break }
+                add_unit(mut r, (a & b).to_u8(), (255 ^ a ^ b).to_u8())
+            },
+            .Text => {
+                let most: u32 = 64 - r.head_len.to_u32()
+                if i.b > most { break }
+                let low: bool = true
+                for k in i.a..i.a + i.b { low = low && r.text[k.to_u64()] < 256 }
+                if !low { break }
+                for k in i.a..i.a + i.b {
+                    add_unit(mut r, r.text[k.to_u64()].to_u8(), 255)
+                }
+            },
+            .Match => {
+                r.headed = r.group_count == 0 && r.head_len != 0
+                break
+            },
+            _ => break,
+        }
+    }
+    for k in 0..std.num.min(r.head_len, 8) {
+        r.head_word = r.head_word | (r.head[k * 2].to_u64() << (8 * k))
+        r.head_mask = r.head_mask | (r.head[k * 2 + 1].to_u64() << (8 * k))
+    }
+    if r.head_len == 0 { return }
+    let end: u64 = r.head.len() - 2
+    r.head_ends = r.head[0].to_u32() | (r.head[1].to_u32() << 8) | (r.head[end].to_u32() << 16) | (r.head[end + 1].to_u32() << 24)
+}
+
+priv fn add_unit(mut r: Regex, unit: u8, mask: u8) {
+    r.head.push(unit)
+    r.head.push(mask)
+    r.head_len += 1
 }
 
 /// Picks the character least likely to be in text among those every match has.
@@ -826,4 +875,134 @@ priv fn plan_need(mut r: Regex, t: Tree, id: u32, mut best: u32, depth: u32) {
         .Repeat => { if n.b > 0 { plan_need(mut r, t, n.a, mut best, depth + 1) } },
         _ => {},
     }
+}
+
+/// Stop at control flow (including assertions with subprograms). A point
+/// consumes at least one unit, but can change the offset of later literals.
+/// Even MAX_CODE repetitions of the largest count fit in u64.
+@overflow(wrap)
+priv fn plan_width(mut r: Regex) {
+    let fixed = true
+    let width: u64 = 0
+    for i in r.code {
+        match i.op {
+            .Char | .Pair | .Set => { width += 1 }
+            .Point => { width += 1; fixed = false }
+            .Text => {
+                if width != 0 && i.b > r.inner_len && r.seek != .Text {
+                    r.inner_from = i.a
+                    r.inner_len = if i.b > 64 { 64 } else { i.b }
+                    r.inner_fixed = fixed
+                    r.inner_offset = width
+                }
+                width += i.b.to_u64()
+            }
+            .Run | .RunLazy => {
+                let l = r.loops[i.a.to_u64()]
+                width += l.least.to_u64()
+                fixed = fixed && !l.points && l.least == l.most
+            }
+            .Save | .Clear | .Bol | .BolLine | .Word | .NotWord | .EolLine | .EolFinal => {}
+            .Eol => { r.exact_tail = fixed; break }
+            _ => break
+        }
+    }
+    r.minimum = width
+}
+
+/// The program of `frontier`: every instruction either takes one character or none. Repetitions with
+/// a count are written out. Leave long ones, loops whose turns may be empty, references, assertions
+/// with bodies and string sets to the other matcher.
+priv fn lower_frontier(r: Regex) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    if !lower(r, 0, r.code.len().to_u32(), mut out) { out.clear() }
+    out
+}
+
+/// Adds the instructions `from..to`, of which every jump stays inside or goes to `to`.
+@overflow(wrap)
+priv fn lower(r: Regex, from: u32, to: u32, mut out: Vec<Inst>) -> bool {
+    if (to - from).to_u64() > WIDTH { return false }
+    let points: bool = r.flags.unicode || r.flags.unicode_sets
+    let places: Vec<u32> = Vec.filled((to - from + 1).to_u64(), 0)
+    let jumps: Vec<u32> = []
+    let pc: u32 = from
+    while pc < to {
+        let i = r.code[pc.to_u64()]
+        places[(pc - from).to_u64()] = out.len().to_u32()
+        pc += 1
+        match i.op {
+            .Char | .Pair | .Set | .Point | .Bol | .Eol | .BolLine | .EolLine | .Word | .NotWord | .Match => out.push(i),
+            .Split | .Jump => {
+                jumps.push(out.len().to_u32())
+                out.push(i)
+            },
+            .Save | .Clear => {},
+            .Text => {
+                let k: u32 = i.a
+                while k < i.a + i.b {
+                    let c: u32 = r.text[k.to_u64()].to_u32()
+                    k += 1
+                    // Text is read as code points there, so a pair is one step.
+                    if points && c >= 0xD800 && c < 0xDC00 && k < i.a + i.b {
+                        c = 0x10000 + ((c - 0xD800) << 10) + (r.text[k.to_u64()].to_u32() - 0xDC00)
+                        k += 1
+                    }
+                    out.push(Inst { op: .Char, a: c })
+                    if out.len() > WIDTH { return false }
+                }
+            },
+            .Run | .RunLazy => {
+                let l = r.loops[i.a.to_u64()]
+                if !write_out(r, l, 0, 0, mut out) { return false }
+            },
+            .Zero => {},
+            .Count => {
+                let l = r.loops[i.a.to_u64()]
+                // `Enter`, the body, then the jump back.
+                let end: u32 = l.exit - 1
+                if r.code[(end - 1).to_u64()].op == .MovedCount { return false }
+                if !write_out(r, l, pc + 1, end, mut out) { return false }
+                for skipped in pc..l.exit { places[(skipped - from).to_u64()] = out.len().to_u32() }
+                pc = l.exit
+            },
+            _ => return false,
+        }
+        if out.len() > WIDTH { return false }
+    }
+    places[(to - from).to_u64()] = out.len().to_u32()
+    for j in jumps {
+        let i = out[j.to_u64()]
+        out[j.to_u64()].a = places[(i.a - from).to_u64()]
+        if i.op == .Split { out[j.to_u64()].b = places[(i.b - from).to_u64()] }
+    }
+    true
+}
+
+/// One turn of a loop: its class, or the instructions `from..to` if there are any.
+priv fn turn(r: Regex, l: Loop, from: u32, to: u32, mut out: Vec<Inst>) -> bool {
+    if from == to { out.push(Inst { op: .Set, a: l.class }) } else if !lower(r, from, to, mut out) { return false }
+    out.len() <= WIDTH
+}
+
+/// `least` turns, then as many as there may be.
+@overflow(wrap)
+priv fn write_out(r: Regex, l: Loop, from: u32, to: u32, mut out: Vec<Inst>) -> bool {
+    if l.least.to_u64() > WIDTH || (l.most != INF && l.most.to_u64() > WIDTH) { return false }
+    for _ in 0u32..l.least { if !turn(r, l, from, to, mut out) { return false } }
+    let open: bool = l.most == INF
+    let exits: Vec<u32> = []
+    for _ in 0u32..(if open { 1 } else { l.most - l.least }) {
+        let split: u32 = out.len().to_u32()
+        exits.push(split)
+        out.push(Inst { op: .Split })
+        if !turn(r, l, from, to, mut out) { return false }
+        if open { out.push(Inst { op: .Jump, a: split }) }
+    }
+    let exit: u32 = out.len().to_u32()
+    for split in exits {
+        out[split.to_u64()].a = if l.lazy { exit } else { split + 1 }
+        out[split.to_u64()].b = if l.lazy { split + 1 } else { exit }
+    }
+    true
 }

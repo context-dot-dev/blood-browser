@@ -80,6 +80,7 @@ pub struct Pool {
     retry_at: u64
     next_look: u64
     page_size: u64
+    warn_missing_rss: bool = false
     scratch: std.bytes.Bytes
 }
 
@@ -332,10 +333,10 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
         p.finish(mut poller, slot, .TimedOut)
         return
     }
-    let rss = resident(p.workers[slot].pid, p.page_size)
-    if rss > p.config.memory {
+    let rss = checked_rss(mut p, p.workers[slot].pid)
+    if rss is .Some(bytes) && bytes > p.config.memory {
         p.stats.memory += 1
-        p.finish(mut poller, slot, .Memory(rss))
+        p.finish(mut poller, slot, .Memory(bytes))
         return
     }
     let meta_end = p.workers[slot].rx.len()
@@ -356,7 +357,7 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
     p.workers[slot].idle_since = std.perf.now_ns()
     p.workers[slot].pages += 1
     // Pages leave garbage behind however careful we are: start over before it adds up.
-    if p.config.recycle(p.workers[slot].pages, rss) {
+    if p.config.recycle(p.workers[slot].pages, rss.unwrap_or(0)) {
         p.stats.recycled += 1
         p.end_worker(mut poller, slot)
     }
@@ -409,20 +410,38 @@ priv fn Pool.reap(mut p: Pool, mut poller: std.sys.Poller) needs { std.sys.Host,
     }
 }
 
-/// Resident bytes of a process, 0 when it can't be read.
-pub fn resident(pid: i32, page: u64) -> u64 needs { std.sys.Fs, Sys } {
-    if pid <= 0 { return 0 }
+/// The server may be able to read its own RSS but not a worker's.
+/// Warn at most once, even if every subsequent sample is missing.
+priv fn checked_rss(mut p: Pool, pid: i32) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio, Sys } {
+    let rss = resident(pid, p.page_size)
+    if p.warn_missing_rss && rss.is_none() {
+        p.warn_missing_rss = false
+        std.sys.Stdio.eprintln(r#"{"event":"warning","reason":"resident memory can't be read, so the --memory-mb limit is not enforced"}"#)
+    }
+    rss
+}
+
+/// Resident bytes of a process. `.None` when it can't be read, so a limit can't mistake that for zero.
+pub fn resident(pid: i32, page: u64) -> Option<u64> needs { std.sys.Fs, Sys } {
+    if pid <= 0 { return .None }
     if std.os.target() is .MacOs {
         let task = TaskInfo { virtual_bytes: 0, resident_bytes: 0, rest: [0; 10] }
         let bytes = std.mem.size_of<TaskInfo>().to_i32()
         // PROC_PIDTASKINFO
-        if Sys.proc_pidinfo(pid, 4, 0, mut task, bytes) != bytes { return 0 }
-        return task.resident_bytes
+        if Sys.proc_pidinfo(pid, 4, 0, mut task, bytes) != bytes { return .None }
+        return .Some(task.resident_bytes)
     }
     let text = std.sys.Fs.read_text("/proc/$pid/statm") ?? ""
-    let f = text.split(" ")
-    if f.len() < 2 { return 0 }
-    (std.num.parse_u64(f[1]) ?? 0) * page
+    statm_resident(text, page)
+}
+
+priv fn statm_resident(text: str, page: u64) -> Option<u64> {
+    let f = text.trim().split(" ")
+    if f.len() < 2 || page == 0 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(f[1])
+    let .Some(pages) = parsed else { return .None }
+    if pages > 18446744073709551615u64 / page { return .None }
+    .Some(pages * page)
 }
 
 /// Deadlines, memory and the dead. Call it at least as often as `Pool.pause` asks.
@@ -443,11 +462,11 @@ pub fn Pool.tick(mut p: Pool, mut poller: std.sys.Poller) needs { std.sys.Host, 
             continue
         }
         if look {
-            let rss = resident(p.workers[i].pid, p.page_size)
-            p.workers[i].rss = rss
-            if rss > p.config.memory {
+            let rss = checked_rss(mut p, p.workers[i].pid)
+            p.workers[i].rss = rss.unwrap_or(0)
+            if rss is .Some(bytes) && bytes > p.config.memory {
                 p.stats.memory += 1
-                p.finish(mut poller, i, .Memory(rss))
+                p.finish(mut poller, i, .Memory(bytes))
             }
         }
     }

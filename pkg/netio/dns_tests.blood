@@ -58,7 +58,7 @@ test "FORMERR fallback stays on its server and resumes EDNS rotation" {
     empty[3] = 0x80
     assert l.take(empty, 0) is .Waiting
     // A plain timeout must continue at the next server with EDNS.
-    assert l.expired() is .NextTry
+    assert l.expired(d) is .NextTry
     let .Some((next, edns, _)) = l.ask(d, 0) else { fail std.NotFound {} }
     assert next != first && std.bytes.load_u16_be(edns, 10) == 1
     let m = edns.clone()
@@ -75,9 +75,12 @@ test "FORMERR fallback stays on its server and resumes EDNS rotation" {
 test "FORMERR preserves a successful A on the last EDNS attempt" {
     let d = test_dns("nameserver 10.0.0.2\n", "")
     let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
-    let _ = l.ask(d, 0)
-    assert l.expired() is .NextTry
+    // Half an answer, so that the server isn't taken for one that drops EDNS.
+    let .Some((_, _a, failed)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert l.take(dns_error(failed, 2), 0) is .Waiting
+    assert l.expired(d) is .NextTry
     let .Some((_, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert std.bytes.load_u16_be(a, 10) == 1
     let m = a.clone()
     m[2] = 0x81
     m[3] = 0x80
@@ -236,7 +239,7 @@ test "an A answer first still waits only the resolution delay for AAAA" {
     let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
     let .Some((_, a, _)) = l.ask(d, 1_000) else { fail std.NotFound {} }
     assert l.take(dns_a_answer(a), 1_000) is .Waiting
-    assert l.expired() is .Done
+    assert l.expired(d) is .Done
     assert l.addrs().len() == 1 && l.addrs()[0] is .V4(_)
 }
 
@@ -258,7 +261,7 @@ test "an A answer that never comes ends at the try deadline with the IPv6 addres
     assert l.take(dns_aaaa_answer(aaaa), 1_000) is .Waiting
     assert l.waiting_for_a() && l.deadline_ns == 1_000 + DNS_TRY_NS
     assert l.retry_a(l.deadline_ns) is .None
-    assert l.expired() is .Done
+    assert l.expired(d) is .Done
     assert l.addrs().len() == 1 && l.addrs()[0] is .V6(_)
 }
 
@@ -332,7 +335,7 @@ test "one transient family error times out into bounded rotation" {
     let l = Lookup.new(d, "example.com", 0, [1, 2])
     let .Some((first, _a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
     assert l.take(dns_error(aaaa, 2), 0) is .Waiting
-    assert l.expired() is .NextTry
+    assert l.expired(d) is .NextTry
     let .Some((next, _, _)) = l.ask(d, 0) else { fail std.NotFound {} }
     assert next != first
 }
@@ -381,9 +384,9 @@ test "timeout retries are bounded, while definitive NXDOMAIN finishes" {
     // Two EDNS rounds are sent to the configured resolver. A timeout advances
     // rather than ending the lookup after the first 1.5-second window.
     let .Some((first, _, _)) = l.ask(one, 0) else { fail std.NotFound {} }
-    assert first == one.servers[0] && l.expired() is .NextTry
+    assert first == one.servers[0] && l.expired(one) is .NextTry
     let .Some((second, _, _)) = l.ask(one, DNS_TRY_NS) else { fail std.NotFound {} }
-    assert second == one.servers[0] && l.expired() is .NextTry
+    assert second == one.servers[0] && l.expired(one) is .NextTry
     assert l.ask(one, DNS_TRY_NS * 2) is .None
 
     let l = Lookup.new(one, "missing.example", 0, [3, 4])
@@ -392,4 +395,64 @@ test "timeout retries are bounded, while definitive NXDOMAIN finishes" {
     assert l.take(dns_error(a, 3), 0) is .Waiting
     assert l.take(dns_error(aaaa, 3), 0) is .Done
     assert l.addrs().is_empty()
+}
+
+test "a server that drops questions with EDNS is asked without, and the next name starts that way" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    let seen: Vec<u16> = []
+    let question: Vec<u8> = []
+    for _ in 0..3 {
+        let .Some((_, a, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+        seen.push(std.bytes.load_u16_be(a, 10))
+        question = a.clone()
+        if seen.len() < 3 { assert l.expired(d) is .NextTry }
+    }
+    assert seen == [1, 1, 0]
+    assert l.take(dns_error(question, 3), 0) is .Waiting
+    d.learn(l)
+    let next = Lookup.new(d, "example.org", 0, [3, 4])
+    let .Some((router, a, _)) = next.ask(d, 0) else { fail std.NotFound {} }
+    assert router == d.servers[0] && std.bytes.load_u16_be(a, 10) == 0
+    // The other one said nothing either way.
+    assert next.expired(d) is .NextTry
+    let .Some((_, b, _)) = next.ask(d, 0) else { fail std.NotFound {} }
+    assert std.bytes.load_u16_be(b, 10) == 1
+}
+
+test "a server that answers with EDNS keeps it after one lost question" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    let .Some((_, a, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert l.take(dns_error(a, 3), 0) is .Waiting && l.expired(d) is .Done
+    d.learn(l)
+    let next = Lookup.new(d, "example.org", 0, [3, 4])
+    let .Some((_, b, _)) = next.ask(d, 0) else { fail std.NotFound {} }
+    assert std.bytes.load_u16_be(b, 10) == 1
+}
+
+test "a working EDNS server keeps EDNS after packet loss or a timed out TCP fallback" {
+    for truncated in [false, true] {
+        let d = test_dns("nameserver 10.0.0.2\n", "")
+        let l = Lookup.new(d, "first.test", 0, [1, 2])
+        let .Some((_, a, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+        if truncated {
+            let r = dns_error(a, 0)
+            r[2] = 0x83
+            assert l.take(r, 1) is .AskStream
+            d.learn(l)
+            assert l.ask_stream(d, 2).is_some()
+            assert l.expired(d) is .NextTry
+            let .Some((_, retry, _)) = l.ask(d, DNS_TRY_NS + 2) else { fail std.NotFound {} }
+            assert std.bytes.load_u16_be(retry, 10) == 1
+        } else {
+            assert l.take(dns_a_answer(a), 1) is .Waiting
+            d.learn(l)
+        }
+        let next = Lookup.new(d, "second.test", 0, [3, 4])
+        let _ = next.ask(d, 0)
+        assert next.expired(d) is .NextTry
+        let .Some((_, q, _)) = next.ask(d, DNS_TRY_NS) else { fail std.NotFound {} }
+        assert std.bytes.load_u16_be(q, 10) == 1
+    }
 }

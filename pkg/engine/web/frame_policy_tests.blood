@@ -32,6 +32,7 @@ test "X-Frame-Options: values split at commas outside quotes" {
 }
 
 test "a frame whose page refuses is empty and foreign, and still loads" {
+    provide { jsjit.RunGenerated.Off } {
     let p = input_page("<iframe id=f></iframe>")?
     defer p.close()
     let d = p.host.view.frames.keys_view()[0]
@@ -46,4 +47,63 @@ test "a frame whose page refuses is empty and foreign, and still loads" {
     assert framing_refused(p.host, head).is_none()
     p.host.enter(0)
     assert framing_refused(p.host, head).is_none()
+    }
+}
+
+priv fn answer(status: u16, kind: str, disposition: str) -> net.Head {
+    net.Head { status, status_text: "", url: "https://a.test/x", redirected: false, protocol: "http/1.1",
+        headers: [net.Header { name: "content-type", value: base.own(kind) }, net.Header { name: "content-disposition", value: base.own(disposition) }] }
+}
+
+test "a frame saves attachments and types it can't show, unless its sandbox forbids it" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe id=f></iframe>")?
+    defer p.close()
+    let child = p.host.view.frames.lookup(p.host.view.frames.keys_view()[0]) ?? 0
+    p.host.enter(child)
+    assert saves_answer(p.host, answer(200, "text/html", "Attachment; filename=\"a;b\"")) && saves_answer(p.host, answer(200, "", "attachment"))
+    assert saves_answer(p.host, answer(200, "application/zip", "")) && saves_answer(p.host, answer(200, "application/zip", "inline"))
+    assert !saves_answer(p.host, answer(200, "text/html", "")) && !saves_answer(p.host, answer(200, "", "")) && !saves_answer(p.host, answer(200, "text/html", "attachments"))
+    assert !saves_answer(p.host, answer(200, "video/mp4", "")) && !saves_answer(p.host, answer(404, "application/zip", "attachment"))
+    assert !saves_answer(p.host, answer(204, "application/zip", "attachment")) && !saves_answer(p.host, answer(200, "zip", ""))
+    p.host.view.no_downloads = true
+    assert !saves_answer(p.host, answer(200, "application/zip", "attachment"))
+    p.host.view.no_downloads = false
+    p.host.enter(0)
+    assert !saves_answer(p.host, answer(200, "application/zip", "attachment"))
+    }
+}
+
+test "a file for a frame is let go of by the page, whatever its server says of framing" {
+    provide { jsjit.RunGenerated.Off } {
+    for disposition in ["attachment", "attachment ; filename=x.html"] {
+        let p = input_page("<iframe id=f></iframe>")?
+        defer p.close()
+        let child = p.host.view.frames.lookup(p.host.view.frames.keys_view()[0]) ?? 0
+        p.host.io.tap.mode = .Watch
+        p.host.enter(child)
+        let id = p.host.io.fresh_id()
+        p.host.loads.insert(id.raw, Pending { doc: child, what: .Document })
+        p.host.active += 1
+        p.host.enter(0)
+        let head = answer(200, "text/html", disposition)
+        head.headers.push(net.Header { name: "x-frame-options", value: "DENY" })
+        p.host.io.tap.notes.push(.Head { id, head: head.clone(), at: 0.0 })
+        p.host.on_event(.Head { id, head: head.clone() })
+        assert p.host.io.tap.notes.any({ n => n is .Head { file_doc: .Some(doc), .. } && doc == child })
+        assert !p.host.loads.contains(id.raw) && p.host.active == 0
+        p.host.enter(child)
+        assert p.host.view.refused == "" && p.host.view.error is .Some(e) && e.kind is .Unsupported
+        p.host.enter(0)
+        assert !p.host.saves_frame(id.raw, head)
+        // Read before the frame has it: the frame gets it at once, and lets go all the same.
+        let early = p.host.io.fresh_id()
+        p.host.loads.insert(early.raw, Pending { doc: child, what: .Document })
+        p.host.active += 1
+        p.host.backlog.push(.Head { id: early, head: head.clone() })
+        assert p.host.saves_frame(early.raw, head) && !p.host.saves_frame(early.raw, head)
+        assert !p.host.backlog.any({ e => e is .Head { id: whose, .. } && whose.raw == early.raw })
+        assert !p.host.loads.contains(early.raw) && p.host.active == 0
+    }
+    }
 }

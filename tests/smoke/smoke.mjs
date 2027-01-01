@@ -12,6 +12,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { decode } from '../lab/png.mjs';
 import { depth } from './depth.mjs';
 import { workerCleanup } from './worker-cleanup.mjs';
+import { registers } from './registers.mjs';
 
 const bin = path.resolve(process.argv[2] ?? 'out/blood-browser');
 const PAGE = `<!doctype html><html><head><meta charset=utf-8><title>Smoke</title><link rel=stylesheet href="s/style.css"></head>
@@ -202,6 +203,7 @@ if (process.platform === 'win32') {
 }
 await workerCleanup(bin, check);
 await depth(bin, check);
+if (process.argv.includes('--js')) await registers(bin, check);
 server.close(); fs.rmSync(dir, { recursive: true });
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

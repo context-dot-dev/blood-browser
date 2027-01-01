@@ -6,7 +6,7 @@ WORKDIR /src
 COPY install.sh workspace.blood package.lock ./
 COPY pkg/ ./pkg/
 COPY tests/ ./tests/
-COPY bench/js/ ./bench/js/
+COPY bench/ ./bench/
 RUN ./install.sh build --prefix /opt
 
 FROM ubuntu:24.04

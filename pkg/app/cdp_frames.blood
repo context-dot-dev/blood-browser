@@ -142,9 +142,10 @@ priv fn frame_json(c: Cdp, p: web.Page, f: u32) -> str {
     let name = if r.name == "" { "" } else { ",\"name\":${q(r.name)}" }
     let cut = r.url.find("#") ?? r.url.len()
     let hash = if cut < r.url.len() { ",\"urlFragment\":${q(r.url[cut..])}" } else { "" }
+    let missed = if f == 0 && c.unreached != "" && r.url == web.REFUSED_URL { ",\"unreachableUrl\":${q(c.unreached)}" } else { "" }
     let origin = origin_of(r.url)
     let secure = origin.starts_with("https:") || origin.contains("//127.0.0.1") || origin.contains("//localhost")
-    "{\"id\":\"${r.id}\"$parent,\"loaderId\":\"${r.loader}\"$name,\"url\":${q(r.url[..cut])}$hash,\"domainAndRegistry\":\"\",\"securityOrigin\":${q(origin)},\"mimeType\":${q(mime)},\"secureContextType\":\"${if secure { "Secure" } else { "InsecureScheme" }}\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
+    "{\"id\":\"${r.id}\"$parent,\"loaderId\":\"${r.loader}\"$name,\"url\":${q(r.url[..cut])}$hash$missed,\"domainAndRegistry\":\"\",\"securityOrigin\":${q(origin)},\"mimeType\":${q(mime)},\"secureContextType\":\"${if secure { "Secure" } else { "InsecureScheme" }}\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
 }
 
 priv fn frame_tree(c: Cdp, p: web.Page, f: u32) -> str {
@@ -256,6 +257,22 @@ priv fn frame_for_clients(c: Cdp, frame: u32) -> u32 {
     f
 }
 
+/// A load handler can remove the frame before the traffic tap is drained.
+/// Keep its path alive until clients can associate the download with the page.
+/// settle_until syncs frames again immediately after net_notes.
+priv fn pending_frame_download(c: Cdp, p: web.Page, frame: u32) -> bool {
+    for note in p.host.io.tap.notes {
+        if note is .Head { file_doc: .Some(doc), .. } {
+            let at = c.frame_of_doc(doc)
+            while at != 0 && at < c.frames.len() {
+                if at == frame { return true }
+                at = c.frames[at].parent
+            }
+        }
+    }
+    false
+}
+
 /// Compare the frames clients know with the documents the page has.
 priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
     // Gone first. A document stays parked when its frame leaves the tree, so ask the parent.
@@ -302,7 +319,7 @@ priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
                 }
             }
         }
-        if gone { drop_frame(mut c, mut p, i.to_u32()) }
+        if gone && !pending_frame_download(c, p, i.to_u32()) { drop_frame(mut c, mut p, i.to_u32()) }
     }
     for doc in 0..p.host.documents() {
         if c.frames.any({ f => f.live && f.doc == doc }) || p.host.window_of(doc) != c.window { continue }
@@ -414,7 +431,7 @@ priv fn put_workers_to_sleep(mut c: Cdp, mut p: web.Page) {
 }
 
 /// A command for a worker that sleeps: start it again, and let its script run first.
-priv fn wake_worker(mut c: Cdp, mut p: web.Page, session: u32) {
+priv fn wake_worker(mut c: Cdp, mut p: web.Page, session: u32) needs { jsjit.RunGenerated } {
     let k = c.asleep.find_index({ a => a.sess.any({ s => s.ix == session }) }) ?? return
     let reg = c.asleep[k].reg
     if !p.host.wake_service(reg) { return }
@@ -428,7 +445,7 @@ priv fn find_world(c: Cdp, id: u32) -> Option<u32> {
 }
 
 /// Open the heap of a context, with its globals in force.
-priv fn open_context(c: Cdp, mut p: web.Page, id: u32) -> web.Heap fails { CdpError } {
+priv fn open_context(c: Cdp, mut p: web.Page, id: u32) -> web.Heap needs { jsjit.RunGenerated } fails { CdpError } {
     for w in c.worlds {
         if !w.live || w.id != id { continue }
         return p.open_world(c.frames[w.frame].doc, world_key(w)) ?? fail cdp_fail("Scripts are disabled")

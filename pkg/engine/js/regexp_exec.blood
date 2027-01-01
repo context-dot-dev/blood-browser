@@ -40,10 +40,11 @@ pub struct Scratch {
     left: u64
     fuel: i64
     full: bool
+    simulate: bool
 }
 
 pub fn Scratch.new() -> Scratch {
-    Scratch { regs: [], stack: [], seen: [], memo: false, base: 0, span: 0, left: 0, fuel: 0, full: false }
+    Scratch { regs: [], stack: [], seen: [], memo: false, base: 0, span: 0, left: 0, fuel: 0, full: false, simulate: false }
 }
 
 /// Backtracking may use this many frames (16 bytes each).
@@ -68,9 +69,15 @@ pub fn search<T: Unit>(r: Regex, input: [T], start: u64, sticky: bool, mut caps:
     let at: u64 = start
     // A search that begins inside a pair begins with the pair.
     if points && splits_pair(input, at) { at -= 1 }
+    if r.minimum > n - at { return .NoMatch }
+    if r.exact_tail {
+        if sticky && at != n - r.minimum { return .NoMatch }
+        at = n - r.minimum
+        if points && splits_pair(input, at) { return .NoMatch }
+    }
     // A literal search has no alternative, registers or backtracking stack.
     // Unicode lone surrogates compile to Point, never Char/Text.
-    if r.code.len() == 2 && r.group_count == 0 && budget >= 6 {
+    if r.body == 2 && r.group_count == 0 && budget >= 6 {
         let i = r.code[0]
         if i.op == .Char {
             if !sticky { at = T.find(input, at, n, i.a) }
@@ -91,10 +98,11 @@ pub fn search<T: Unit>(r: Regex, input: [T], start: u64, sticky: bool, mut caps:
     }
     s.memo = false
     s.full = false
+    s.simulate = !r.frontier.is_empty()
     s.base = at
     s.span = n - at + 1
     // Remembering costs a pass over its memory, so let ordinary work finish without.
-    let easy: u64 = 2000 + 8 * s.span
+    let easy: u64 = easy_steps(s.span).to_u64()
     let now: u64 = if budget < easy { budget } else { easy }
     s.fuel = now.to_i64()
     s.left = budget - now
@@ -107,8 +115,17 @@ pub fn search<T: Unit>(r: Regex, input: [T], start: u64, sticky: bool, mut caps:
     loop {
         if !sticky {
             at = candidate(r, input, at, points)
-            if at > n { return .NoMatch }
-            if r.need != EOF && at >= need {
+            if at > n - r.minimum { return .NoMatch }
+            if r.inner_len != 0 && at >= need {
+                let hit = inner(r, input, at)
+                if hit == n { return .NoMatch }
+                if r.inner_fixed {
+                    if r.seek == .Start && hit != 0 { return .NoMatch }
+                    at = hit
+                    if points && splits_pair(input, at) { at += 1; continue }
+                }
+                need = hit + 1
+            } else if r.inner_len == 0 && r.need != EOF && at >= need {
                 need = T.find(input, at, n, r.need)
                 if need == n { return .NoMatch }
                 need += 1
@@ -120,6 +137,10 @@ pub fn search<T: Unit>(r: Regex, input: [T], start: u64, sticky: bool, mut caps:
             return .Match
         }
         if end == 2 { return .Budget }
+        if end == 3 {
+            s.simulate = false
+            return frontier(r, input, at, sticky, points, mut caps, mut s)
+        }
         if sticky || at >= n { return .NoMatch }
         if r.seek == .Start { return .NoMatch }
         if lead != 0 {
@@ -145,16 +166,6 @@ priv fn fill(r: Regex, s: Scratch, mut caps: Vec<i64>) {
     for i in 0..n {
         let v: u32 = s.regs[i]
         caps.push(if v == NONE { -1 } else { v.to_i64() })
-    }
-}
-
-/// Skip impossible sticky starts up to the caller's next poll. Only use
-/// single-unit filters: a longer prefix could straddle the boundary.
-pub fn Regex.skip_misses<T: Unit>(r: Regex, xs: [T], from: u64, to: u64) -> u64 {
-    match r.seek {
-        .Unit => T.find(xs, from, to, r.seek_from),
-        .Class => T.run(r, r.seek_class, xs, from, to),
-        _ => from,
     }
 }
 
@@ -367,6 +378,7 @@ priv fn attempt<T: Unit>(r: Regex, xs: [T], start: u32, mut s: Scratch) -> u8 {
     let fuel: i64 = s.fuel
     loop {
         if fuel <= 0 {
+            if s.simulate && s.left != 0 { return 3 }
             let more = refuel(mut s, r)
             fuel += more
             if fuel <= 0 { return 2 }
@@ -733,73 +745,121 @@ priv fn lazy_stop<T: Unit>(r: Regex, xs: [T], l: Loop, from: u32, to: u32, mut f
     if q < xs.len() && T.at(xs, q) == l.next { q.to_u32() } else { NONE }
 }
 
-/// Fast zero-allocation matcher for linear non-backtracking ASCII/Latin-1 patterns.
-/// Returns true on match and writes capture start/end offsets into `out[0..(group_count+1)*2]`.
+/// Earliest start consistent with the next occurrence. With a variable
+/// prefix the caller can only rule out starts *after* this bound once
+/// another search fails. Keep the bound so scans never overlap by more
+/// than the length of the (capped) needle.
 @overflow(wrap)
-pub fn Regex.exec_linear_latin(r: Regex, input: [u8], start: u64, sticky: bool, mut out: [i64; 20]) -> bool {
-    let n: u64 = input.len()
-    if start > n { return false }
-    let at: u64 = start
-    let nregs: u64 = (r.group_count.to_u64() + 1) * 2
+priv fn inner<T: Unit>(r: Regex, xs: [T], at: u64) -> u64 {
+    let a = r.inner_from.to_u64()
+    let want = r.text.view_of()[a..a + r.inner_len.to_u64()]
+    let hit = T.find_text(xs, at + r.inner_offset, xs.len(), want)
+    if hit == xs.len() { return hit }
+    hit - r.inner_offset
+}
+
+/// Only the simulation, for the differential check: a search gets there after many steps. `Budget` if
+/// the pattern has no program for it.
+pub fn Regex.simulated<T: Unit>(r: Regex, input: [T], start: u64, mut caps: Vec<i64>, mut s: Scratch) -> Outcome {
+    if r.frontier.is_empty() || start > input.len() { return .Budget }
+    let points: bool = T.pairs() && (r.flags.unicode || r.flags.unicode_sets)
+    if points && splits_pair(input, start) { return .Budget }
+    // Sizes the registers and the stack.
+    let _ = search(r, input, input.len(), true, mut caps, mut s, 1000)
+    s.regs = Vec.filled(r.regs.to_u64(), NONE)
+    s.stack = Vec.filled(64, Frame { kind: .Undo, pc: 0, a: 0, b: 0 })
+    s.memo = false
+    s.full = false
+    s.base = start
+    s.span = input.len() - start + 1
+    s.left = STEPS
+    frontier(r, input, start, r.flags.sticky, points, mut caps, mut s)
+}
+
+/// Instructions a program for `frontier` may have; a place in one fits a byte.
+priv const WIDTH: u64 = 255
+
+/// Ordered Thompson simulation: every way through the pattern at once, one character at a time, so
+/// the work is linear in the text whatever the pattern. A seed packs its start above the low byte
+/// with its pc. Visit each pc once per position, depth first in split order. A match cuts off lower
+/// priority seeds, but previously queued continuations may supersede it (greedy repetition).
+@cold
+@overflow(wrap)
+priv fn frontier<T: Unit>(r: Regex, xs: [T], start: u64, sticky: bool, points: bool, mut caps: Vec<i64>, mut s: Scratch) -> Outcome {
+    let queue: [u64; 512] = [0; 512]
+    let pending: [u32; 256] = [0; 256]
+    let visited: [u32; 256] = [NONE; 256]
+    let base: u64 = 0
+    let size: u64 = 0
+    let best = xs.len() + 1
+    let end: u64 = 0
+    let at = start
     loop {
-        if !sticky {
-            if r.seek == .Start {
-                if at != 0 { return false }
-            } else {
-                at = candidate(r, input, at, false)
-                if at > n { return false }
-            }
+        if best > xs.len() && (!sticky || at == start) {
+            queue[base + size] = at << 8
+            size += 1
         }
-        let pos: u64 = at
-        let ok = true
-        for k in 2..nregs { out[k] = -1 }
-        out[0] = at.to_i64()
-        let pc: u64 = 0
-        while pc < r.code.len() {
-            let inst = r.code[pc]
-            pc += 1
-            match inst.op {
-                .Match => { out[1] = pos.to_i64(); return true }
-                .Bol => if pos != 0 { ok = false; break }
-                .Eol => if pos != n { ok = false; break }
-                .Char => {
-                    if pos >= n || input[pos].to_u32() != inst.a { ok = false; break }
-                    pos += 1
-                }
-                .Text => {
-                    let tlen = inst.b.to_u64()
-                    if pos + tlen > n { ok = false; break }
-                    let off = inst.a.to_u64()
-                    let matched = true
-                    for k in 0..tlen {
-                        if input[pos + k].to_u16() != r.text[off + k] { matched = false; break }
+        let next = 256 - base
+        let count: u64 = 0
+        let c = if at == xs.len() { NONE } else if points { point_at(xs, at) } else { T.at(xs, at) }
+        for k in 0..size {
+            let seed = queue[base + k]
+            let origin = seed >> 8
+            let pc = seed & 255
+            let sp: u64 = 0
+            loop {
+                if visited[pc] != at.to_u32() {
+                    if s.left == 0 { return .Budget }
+                    s.left -= 1
+                    visited[pc] = at.to_u32()
+                    let i = r.frontier[pc]
+                    let take = match i.op {
+                        .Match => { best = origin; end = at; break },
+                        .Jump => { pc = i.a.to_u64(); continue },
+                        .Split => {
+                            pending[sp] = i.b
+                            sp += 1
+                            pc = i.a.to_u64()
+                            continue
+                        },
+                        .Char => c == i.a,
+                        .Pair => c == i.a || c == i.b,
+                        .Point | .Set => c != NONE && in_class(r, i.a, c),
+                        _ => {
+                            let ok = match i.op {
+                                .Bol => at == 0,
+                                .Eol => at == xs.len(),
+                                .BolLine => at == 0 || is_line_end(T.at(xs, at - 1)),
+                                .EolLine => at == xs.len() || is_line_end(c),
+                                .Word | .NotWord => at_word_edge(xs, at, (i.flags & F_ON) != 0) == (i.op == .Word),
+                                _ => false,
+                            }
+                            if ok { pc += 1; continue }
+                            false
+                        },
                     }
-                    if !matched { ok = false; break }
-                    pos += tlen
-                }
-                .Set => {
-                    if pos >= n || !in_bits(r, inst.a, input[pos].to_u32()) { ok = false; break }
-                    pos += 1
-                }
-                .Run => {
-                    let l = r.loops[inst.a.to_u64()]
-                    let max_end = if l.most == INF || l.most.to_u64() > n - pos { n } else { pos + l.most.to_u64() }
-                    let end = pos
-                    let row = l.class.to_u64() * 4
-                    while end < max_end {
-                        let ch = input[end]
-                        if ((r.bits[row + (ch >> 6).to_u64()] >> (ch & 63).to_u64()) & 1) == 0 { break }
-                        end += 1
+                    if take {
+                        queue[next + count] = (origin << 8) | (pc + 1)
+                        count += 1
                     }
-                    if end - pos < l.least.to_u64() { ok = false; break }
-                    pos = end
                 }
-                .Save => { out[inst.a.to_u64()] = pos.to_i64() }
-                _ => { ok = false; break }
+                if sp == 0 { break }
+                sp -= 1
+                pc = pending[sp].to_u64()
             }
+            if end == at && best <= xs.len() { break }
         }
-        if ok { out[1] = pos.to_i64(); return true }
-        if sticky || at >= n || r.seek == .Start { return false }
-        at += 1
+        if at == xs.len() || (count == 0 && (sticky || best <= xs.len())) { break }
+        size = count
+        base = next
+        at += if points { width(c) } else { 1 }
     }
+    if best > xs.len() { return .NoMatch }
+    if r.group_count == 0 { return literal_result(mut caps, best, end - best) }
+    // Replay the winning start only, with the original capture semantics.
+    for i in 0..r.regs.to_u64() { s.regs[i] = NONE }
+    s.fuel = 0
+    if attempt(r, xs, best.to_u32(), mut s) != 1 { return .Budget }
+    fill(r, s, mut caps)
+    .Match
 }

@@ -48,7 +48,7 @@ client ── WebSocket or pipe ── front process ── socket pair ── p
 
 - **The front process** (`pkg/app/cdp_front.blood`, `cdp_target.blood`) answers `Browser`, `Target` and everything about cookies, and passes other messages on as they came. It holds each context's cookies and `localStorage` and gives changes to its other pages.
 - **A page process** (`cdp_page.blood`) runs one browsing context group at a time. Commands arrive on the same channel as network events, so scripts, network and commands take turns on one thread. After each, `settle` tells clients what changed: requests, frames, contexts, console calls, then load states.
-- **Traffic** is seen through `net.Tap`: a copy of every request and answer, in order, and the chance to hold a request or its response (`Fetch`). A script or layout that waits more than half a second while requests are held gets them let go, so interception can't deadlock a page.
+- **Traffic** is seen through `net.Tap`, which records requests and answers in order and can hold a request or its response (`Fetch`). [Synchronous waits](#what-differs-from-chrome) can release or fail held requests to keep a page moving.
 - **Engine hooks** are in `pkg/engine/web/inspect.blood` (heaps, console, exceptions, bindings, dialogs) and `user_input.blood` (single steps of mouse, keys and touch).
 - A page that traps or hangs takes nothing else with it. Its sessions get `Inspector.targetCrashed`, then detach. Closing the last target detaches the process immediately. An unresponsive process is killed, not reused.
 
@@ -184,9 +184,15 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   authentication includes fetch and XHR. Basic proxy challenges are
   separate from server auth. Redirect hops and generated OPTIONS requests
   can pause too; even a mocked preflight must pass CORS before the actual
-  request is sent. A synchronous wait in the page can still force release
-  of held requests after 500 ms. Rule-based shaping delays delivery rather
-  than limiting bandwidth on the socket itself.
+  request is sent. Rule-based shaping delays delivery rather than limiting
+  bandwidth on the socket itself.
+- By default, if a synchronous wait in a script or layout goes 500 ms
+  without an event, the browser sends all requests held before dispatch.
+  Pass `--strict-request-interception` to `serve --cdp` or a CDP launcher
+  (`--remote-debugging-pipe` or `--remote-debugging-port`) to fail those
+  requests with `net::ERR_TIMED_OUT` without sending them. This includes
+  requests whose `Fetch` patterns have yet to be checked. The switch does
+  not enable interception or put a time limit on normal `Fetch` pauses.
 - Navigating with `Page.navigate` to a download gives `net::ERR_ABORTED` and
   `isDownload:true`. Use `Browser.setDownloadBehavior` to accept, choose a
   directory and enable progress events. Only the front process creates

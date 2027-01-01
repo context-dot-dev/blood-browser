@@ -226,7 +226,7 @@ priv fn take_notes(c: Cdp, mut p: web.Page) -> Vec<net.TapNote> {
     mine
 }
 
-priv fn net_notes(mut c: Cdp, mut p: web.Page) {
+priv fn net_notes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
     let notes = take_notes(c, mut p)
     for note in move notes {
         match move note {
@@ -238,7 +238,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
             .Pause(id) => response_pause(mut c, mut p, id)
             .Buffered(id) => answer_reads(mut c, p, id.raw)
             .Start { id, req, held, at } => request_started(mut c, mut p, id, req, held, at)
-            .Head { id, head, at } => {
+            .Head { id, head, at, file_doc } => {
                 if head.status >= 400 { c.damaged = true }
                 if head.cookies || web.header(head, "set-cookie") != "" { p.host.tools.cookies_dirty = true }
                 if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
@@ -248,7 +248,13 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                 response_came(mut c, id.raw, head, at)
                 if c.nav is .Some(n) && n.req == id.raw { nav_head(mut c, mut p, head) }
                 else if c.net.reqs.get_view(id.raw) is .Some(rec) && rec.req.dest is .Frame {
-                    finish_frame_request(mut c, mut p, id, .Some(head.clone()))
+                    // A frame's `src` and a form for it go through the page's own loader.
+                    if file_doc.is_some() || p.host.saves_frame(id.raw, head) {
+                        // Local replies can finish the load before we even see Start.
+                        let frame = c.request_home(id.raw)
+                        if frame == 0 && file_doc is .Some(doc) { frame = c.frame_of_doc(doc) }
+                        nav_download(mut c, mut p, id.raw, head, head.url, 0, frame)
+                    } else { finish_frame_request(mut c, mut p, id, .Some(head.clone())) }
                 }
             }
             .Data { id, bytes, .. } => if download_data(mut c, mut p, id.raw, bytes, false, false) {} else { body_came(mut c, id.raw, move bytes) }
@@ -368,8 +374,15 @@ priv fn log_failure(mut c: Cdp, raw: u64, kind: net.ErrorKind, message: str, err
     c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"network\",\"level\":\"error\",\"text\":${q("Failed to load resource: $error")},\"timestamp\":${num(at)},\"url\":${q(url)},\"networkRequestId\":\"$name\"}}")
 }
 
-priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Request, held: bool, at: f64) {
+// The batch is already out of the tap. Even showing a request can wait for
+// cookies and time out every hold, including the one we're about to publish.
+priv fn hold_expired(p: web.Page, id: net.ReqId) -> bool {
+    p.host.io.tap.strict_interception && !p.host.io.tap.held.any({ r => r.0 == id })
+}
+
+priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Request, was_held: bool, at: f64) {
     let raw = id.raw
+    let held = was_held && !hold_expired(p, id)
     if !c.net.synchronous && p.host.tools.sync_net.reported.remove(raw) is .Some(owner) {
         let home = c.frame_of_doc(owner.1)
         c.net.reqs.insert(raw, ReqRec { id: "${c.id[..6]}.$raw", frame: home, loader: c.frames[home].loader.clone(),
@@ -459,7 +472,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
     let intercept = c.wanted(.Fetch) && c.fetch.patterns.any({ x => x.response && (x.kind == "" || x.kind == kind) && glob(x.url, req.url) })
     let rec = ReqRec { started, intercept, id: name.clone(), frame, loader, url: req.url.clone(), kind: kind.clone(), req: req.clone(), body: std.bytes.Bytes.new() }
     c.net.reqs.insert(raw, move rec)
-    if !held { return }
+    if !held || hold_expired(p, id) { return }
     let blocked = false
     for b in c.net.blocked { if glob(b, req.url) { blocked = true } }
     if blocked { answer_failed(mut p, id, "net::ERR_BLOCKED_BY_CLIENT"); return }
@@ -467,10 +480,12 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
         go_on(mut c, mut p, id, .None)
         return
     }
+    let request = shown_request(c, mut p, req, held, true)
+    if hold_expired(p, id) { return }
     c.fetch.next += 1
     let job = "interception-job-${c.fetch.next}.0"
     edit(mut c.net.reqs, raw, { mut r => r.paused = job.clone(); r.job = job.clone() })
-    c.emit_in(frame, .Fetch, "Fetch.requestPaused", "{\"requestId\":\"$job\",\"request\":${shown_request(c, mut p, req, held, true)},\"frameId\":\"$fid\",\"resourceType\":\"$kind\",\"networkId\":\"$name\"}")
+    c.emit_in(frame, .Fetch, "Fetch.requestPaused", "{\"requestId\":\"$job\",\"request\":$request,\"frameId\":\"$fid\",\"resourceType\":\"$kind\",\"networkId\":\"$name\"}")
 }
 
 priv fn lower_ascii(s: str) -> str { base.own(s).ascii_lower_str() }
@@ -612,7 +627,7 @@ priv fn send_headers(c: Cdp, p: web.Page) {
     p.host.io.send(.SetHeaders(move all))
 }
 
-priv fn network_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+priv fn network_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     match method {
         "Network.enable" | "Network.disable" => {
             if j_bool(v, "enableDurableMessages", false) { c.net.durable = true }

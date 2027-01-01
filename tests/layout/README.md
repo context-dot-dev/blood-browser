@@ -28,6 +28,53 @@ generate no box. Tag and all four of x, y, width and height must agree (within
 1 CSS px each). Missing/extra elements count as mismatches. Tree.page_rect
 doesn't include paint transforms.
 
+## Two builds against each other
+
+```sh
+export PLAYWRIGHT=/directory/with/playwright  # Playwright >= 1.48 (routeWebSocket)
+node tests/layout/wpt.mjs --fetch    # prepares a sparse checkout and runs the static probe
+git -C ~/.cache/layout-wpt sparse-checkout add css/support fonts common resources
+node tests/layout/builds.mjs /path/old /path/new ~/.cache/layout-wpt css/css-grid css/CSS2
+```
+
+This separate comparison runs scripts. It selects .html, .htm, .xht and .svg
+files outside support directories, excluding paths containing "crash". It checks
+element rectangles, text ranges and sizes at load and after six seeded edits
+when the body contains elements. It compares observable geometry, not which
+layout optimizations ran. Give one binary twice for a control.
+
+Each trace uses a new offline context, so it does not test warm state across
+navigations. A page still marked `reftest-wait` after two additional seconds
+is unsupported. After load, fonts and animation frames the runner sends
+one bubbling `TestRendered` to a waiting root and waits for the class to clear,
+then waits for fonts and two more frames. For main documents that request
+`/resources/testharnessreport.js`, the lab reporter disables the on-page
+results table. The comparison waits up to five seconds for harness completion
+before sampling; harness errors and timeouts are unsupported. It does not
+implement testdriver commands or judge individual testharness assertions.
+
+Each sample walks text and elements again, including open shadow trees,
+SVG, foreignObject and accessible child documents. Inaccessible, incomplete
+or still-waiting child documents (including object/embed without an accessible
+document), failed script or stylesheet setup, uncaught script errors and
+main document reloads or navigations are outside coverage. This compares
+rendered geometry, not hypothetical sizes of content that stays hidden.
+Set LAYOUT_TRACE_COVERAGE=1 to log documents receiving the readiness
+event and traces with embedded documents.
+
+HTTP(S) requests for the local test
+origin or WPT's web-platform.test and not-web-platform.test aliases resolve
+by path under the supplied checkout. This is a static file server: missing
+files return 404 and server-side WPT scripts are not executed. The MIME
+table follows the pinned wptserve constants, with octet-stream fallback. Include any
+additional fixture directories needed in a sparse checkout. Other hosts,
+unsupported ports and WebSockets make the document unsupported, not equal.
+
+A difference is retried on fresh pages. A match on retry is unstable (timers
+can still move the page). The layout count includes only comparable, stable
+traces, once per pair. Differences, failed or unsupported traces and empty
+selections give a nonzero exit status.
+
 ## Paired document modes
 
 Run `node tests/layout/compare.mjs --only quirks --strict` and repeat with
