@@ -79,10 +79,10 @@ What compiled code embeds, and why it stays true across collections:
 | holder and watched slot addresses of a site | the epoch in control word 14, which any change to a watched object raises; the receiver's shape keeps the prototype chain marked |
 | a built-in that a call site compares its callee with | a tier row of them is a root until the code is forgotten |
 | numbers of cells in displacements | cells do not move, and RDX is the heap's address of this entry; a function that would name a cell from 2 GB on is not compiled (`Lower.word_at`) |
-| constants, unit names | both tables are roots and append-only; cells do not move |
+| constants, unit names | rooted while the unit lives; the tier is invalidated before a released range can be reused |
 | intrinsics, lexical scope of a realm | roots, set once when the realm is made |
 | prototype and header of a constructor's instance | its root shape is never renewed and marks the prototype; the stub compares shape and prototype again |
-| function numbers, bytecode positions, site ranges | append-only; a function is compiled to bytecode once |
+| function numbers, bytecode positions, site ranges | stable for the lifetime of the unit; see Reusing evaluated bytecode below |
 | counter offsets | counters stay in front of the regions that move |
 
 Realms share the cache. A function is compiled while its own realm is current

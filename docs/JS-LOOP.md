@@ -87,18 +87,19 @@ with three quarters of the usual stack; run it with the tier on as well.
 ## Memory: when the heap is collected
 
 Nothing in the heap moves, and nothing tells the collector of stores, so every collection marks all that lives. On the
-reporter's app flow that is 30 MB after boot: 20 ms. What the numbers below come from is that, 0.5 ms for a megabyte alive,
-and 0.9 ms for each megabyte that the system has to hand out because the heap grew (a page fault for every 4 KB).
+reporter's app flow that is 30 MB after boot.
 
-- **Budget** (`budget`): what may be allocated after a collection goes with the root of what lives, without metadata. 25 MB
-  at 30, 14 at 10, and half of what lives when that is more.
+- **Budget**: a full collection records the live bytes, floored at `gc_min`, in `gc_baseline`. After substantial
+  live growth, `budget_after_growth` may add half the live bytes (up to 8 MiB) to `gc_at` if both limits allow.
+  Partial sweeps leave this budget alone and request a full collection above twice the baseline, not twice the allowance.
 - **Free memory is part of it** (`grow_at`). When only growth counted, each collection allowed a budget on top of what was
   free, and a heap of mostly garbage grew for as long as the script ran: 13, 27, 48, 59 MB with 1.8 alive in one test,
   14 now. Memory outside the heap (`charge`) has the whole budget for itself, or a page that streams buffers would collect
   for every one of them as soon as the heap has room.
 - **Refills** take any free run, the lowest address first, before the heap grows.
 - **A collection under a native** keeps everything that is older than the script that runs, so it only finds what that
-  script made. When this is less than half a budget it doesn't start; `leave` asks for a full one when no native is left.
+  script made. Normally a safepoint waits for half a budget of new cells; stress, pressure or two budgets of debt can
+  force it sooner. `leave` hands pending full collections back to the caller.
 - **Growth in place** (`ROOMY`): the allocator copies a growing block below 32 MB and moves the pages of a larger one. So
   the heap reserves 42 MB once it has 1.3. Reserved memory that isn't used takes none.
 
@@ -111,6 +112,6 @@ ones after it (`shape_without`). Each had a shape and table of its own, and thos
 
 `closure`, `push_new` and `plain_array` remember what came out last time: for a function the shape and name of its
 closures and the prototype and shape of its objects (`births`), for a realm the shape of an array. Shapes are never freed
-and keep their prototype alive, so a remembered pair can't come to mean something else. `push_new` is the whole of
+and keep their prototype alive. Releasing an evaluated unit clears both birth words before the number is reused. `push_new` is the whole of
 `new f(...)` for ordinary functions and classes without fields: it runs no script, collects nothing, and has changed
 nothing when it returns false. `push_frame` tries it first, so the driver of the tier gets it as well.
