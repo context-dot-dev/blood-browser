@@ -168,7 +168,7 @@ The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 | 1, 2 and 42, 43 | inner and outer deferred handler: owner depth and PC+1, saved environment. The outer pair is used only while the inner one is |
 | 3 to 7 | relative frame depth, stack top, stack limit, handler depth, global |
 | 8, 9, 10 | call mode, native calls, native returns |
-| 11, 12, 13 | entry base, entry target (return value on a RET exit), exit PC |
+| 11, 12, 13 | entry base, entry target (return value on RET, native window on 0x81), exit PC |
 | 14, 15 | epoch, realm |
 | 16, 17, 32 | call stub, return stub, launcher generation |
 | 18, 19 | bump and its end |
@@ -204,7 +204,9 @@ no return into another activation, no code address to resolve and no GC
 between the return and the read. All other successful entries hand the actual
 packet to `tier_dispatch` **without replay**. It first publishes generated
 state and recovers pending handlers, as for any other exit. A new generation,
-a function given up or coverage recording still prevents re-entry. The frequent exits are run by tier_step from the decoded operands, by
+a function given up or coverage recording still prevents re-entry. Apart
+from the native pad below, frequent exits are run by tier_step from the
+decoded operands, by
 the functions the interpreter's arms use; the rest return to the
 interpreter at the exit PC. Counters are moved to the page's statistics when
 Blood.getJitStats asks, for every document's heap.
@@ -250,6 +252,45 @@ to four spare vector slots are exposed. Depth is explicit in control;
 on exit truncate to live depth before anything can observe roots. GC
 continues to scan frame.new_target directly, without a second root list.
 A full suffix exits rather than growing under a live pointer.
+
+### Ordinary native calls
+
+After the inline forms, a known same-realm native can use a separate
+continuation. No NEW, forwarding (call/apply), self-hosted promotion,
+projected node operation or unrepresentable window. CALL and BARE_CALL
+have a byte-sized argument count; INVOKE uses its normal scratch window
+and zero or one argument. At execution the lookup must succeed and the
+object tag, heap range, native class and full descriptor must match.
+A miss still has the original operands. With fuel <= 1, poll as usual.
+Otherwise commit the receiver and arguments, charge one tick, and RET
+through the launcher with reason 0x81 (charged as exit 1), the call PC
+and remaining fuel. Word 12 now contains four bytes (relative window,
+relative destination, argument count, quick number) and the next PC in
+its high half. It never contains a callable pointer for the pad.
+
+RET is the transfer to permanent code. Only after the poison frame, if
+present, and owner gate have unwound and the slice borrow has ended can
+the native run. The ordinary landing in tier_pad.blood skips decoding and
+tier_step. Profile and exit stress take a common receipt first. Both
+publish live depth, top, bump, handlers, fuel and the return PC before
+any safepoint. The rooted window supplies the callee to quick_call or
+native_window, as in step_call. A throw unwinds from this committed call;
+success writes the result at the stack offset, even if a callback has
+moved the stack. Do not retry the call. A collection, generation change,
+coverage, retired function, wrong realm or invalid PC prevents direct
+resumption. Otherwise read the current target and slices again and use
+the same gated launch. No machine address crosses the native call.
+
+In profile mode, baselineCallExits counts all exits at CALL, BARE_CALL,
+INVOKE or NEW. baselineNativePads counts transfers, **not** successes.
+baselineCallKinds partitions these exits in order: pad, poll, NEW,
+script, other/unresolved (includes wrappers), foreign native, forwarding,
+self-hosted, projected, remaining native. Unpadded method classification
+is best effort: inspect data properties without calling getters or traps.
+Use `node tests/jsjit/native-pad.mjs BIN --require-native --stress`
+to include arena rollover inside a callback.
+
+### Script transfers
 
 CALL, BARE_CALL and INVOKE validate kind, realm, fuel, capacity and
 published metadata. Copy the available argument prefix and initialize
