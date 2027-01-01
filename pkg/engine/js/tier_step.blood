@@ -1,0 +1,284 @@
+namespace js
+
+/// What tier_step answers when it is not the pc to go on at.
+/// Nothing was done: the interpreter goes on with the instruction.
+priv const STEP_OTHER: u32 = 0xffff_ffff
+/// Done, and another activation is on top.
+priv const STEP_FRAME: u32 = 0xffff_fffe
+
+/// Operands of the instruction generated code left at, as they were decoded
+/// when it was compiled. Registers are places in the stack.
+///
+/// `learn`: early in a window of exits, note facts that would have kept the
+/// code here. An operation without a compiled form leaves every time, and
+/// looking for a remedy each time would cost more than the exit.
+@derive(Copy)
+priv struct Step { fi:u64, pc:u32, base:u32, ins:u32, op:u32, dst:u32, b:u32, c:u32, next:u32, learn:bool, blind:bool }
+
+@inline(always)
+@overflow(wrap)
+priv fn step_at(row:[u64],pc:u32,fi:u64,base:u32,learn:bool) -> Step {
+    let at = pc.to_u64()*3
+    let words = row[at..at+3]
+    Step { fi, pc, base, ins:words[0].to_u32(), op:words[2].to_u32() & 127, dst:base+(words[0]>>32).to_u32()
+        b:words[1].to_u32(), c:(words[1]>>32).to_u32(), next:(words[2]>>32).to_u32(), learn, blind:words[2] & STEP_BLIND != 0 }
+}
+
+/// Beside the operation: nothing was known about this call when it was compiled.
+priv const STEP_BLIND:u64 = 256
+
+/// Run one instruction and say where to go on, by the functions that the
+/// interpreter's own arms call. What it leaves to the interpreter are jumps
+/// and loops that poll, returns with handlers, suspension and throws.
+@inline(always)
+priv fn tier_step(mut rt:Runtime, s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    match s.op {
+        GET | PUT => step_property(mut rt,s)?
+        CALL | BARE_CALL | INVOKE | NEW => step_call(mut rt,s)?
+        UN => step_unary(mut rt,s)?
+        INDEX | SETINDEX => step_index(mut rt,s)?
+        EXIT | TRY | FINALLY | END_TRY => step_block(mut rt,s)
+        TOP | SET_TOP => step_top(mut rt,s)?
+        _ => if (s.op >= BIN && s.op < UN) || s.op == JFCMP { step_binary(mut rt,s)? } else { step_rest(mut rt,s)? }
+    }
+}
+
+/// Operations of the interpreter's slow path, and those that allocate.
+@inline(never)
+@overflow(wrap)
+priv fn step_rest(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let Step { fi, base, dst, b, c, next, .. } = s
+    let op = s.op
+    if op == RARE {
+        op = (s.ins>>8)&255
+        if op == SWITCH { return switch_target(rt,rt.stack[dst],next,b,c) }
+        if op == NATIVE_ITER || op == NATIVE_MASK || op == NATIVE_LOOP || op == LOOP_ENV || op == LOOP_GT { return STEP_OTHER }
+    }
+    if s.learn && (op == DEL || op == FOR_KEYS || op == ENUM_NEXT || op == DEFINE) { learn(mut rt,s) }
+    match op {
+        LOOP_LT | STEP_LOCAL | AWAIT_VALUE | REJECT_ASYNC | PAUSE | PAUSE_DELEGATE | MOV | LOAD | ARG |
+        JMP | JF | JT | JNULL | JDEF | JEMPTY | SCOPED | SET_SCOPED | ENUM_NEXT | DIRECT | RET | RESUME | RAISE => { return STEP_OTHER }
+        ENV => { rt.stack[dst] = new_scope(mut rt,rt.stack[dst],b,c) }
+        LEAVE => { rt.stack[dst] = Value { bits: rt.heap[rt.stack[dst].ix()+2] } }
+        CLEAR => { for i in 0u32..b { rt.stack[dst+i] = if c == 0 { UNDEFINED } else { EMPTY } } }
+        COERCIBLE => { if rt.stack[dst].is_nullish() { return STEP_OTHER } }
+        APPEND => { let v = rt.stack[base+b]; rt.array_push(rt.stack[dst],v) }
+        ARRAY => {
+            let v = rt.new_array_sized(b)
+            let list = rt.elems(v.ix())
+            for i in 0u32..b { rt.heap[list+1+i] = rt.stack[base+c+i].bits }
+            rt.stack[dst] = v
+        }
+        CLOSURE => { let env = rt.stack[base+1]; rt.stack[dst] = closure(mut rt,b,env) }
+        RECORD => {
+            let o = rt.new_cell(b)
+            for i in 0u32..rt.shapes[b].count { rt.heap[o+2+i] = rt.stack[base+c+i].bits }
+            rt.stack[dst] = Value.object(o)
+        }
+        _ => {
+            rt.frames[fi].pc = next
+            slow_op(mut rt,rt.frames[fi],op,dst,b,c)?
+        }
+    }
+    next
+}
+
+/// The slow path for an operation whose quick one had no answer.
+@inline(never)
+priv fn step_slow_op(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    rt.frames[s.fi].pc = s.next
+    slow_op(mut rt,rt.frames[s.fi],s.op,s.dst,s.b,s.c)?
+    s.next
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn step_unary(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let v = quick_unary(rt,s.c,rt.stack[s.base+s.b])
+    if v.is_empty() { return step_slow_op(mut rt,s)? }
+    rt.stack[s.dst] = v
+    s.next
+}
+
+/// Handlers opened and closed, and jumps out of blocks that have none left.
+@inline(never)
+@overflow(wrap)
+priv fn step_block(mut rt:Runtime,s:Step) -> u32 {
+    let outer = rt.frames[s.fi].handler.to_u64()
+    let open = rt.handlers.len()
+    if s.op == EXIT {
+        if open > outer+s.c.to_u64() { return STEP_OTHER }
+        rt.stack[s.base+1] = rt.stack[s.dst]
+        return s.b
+    }
+    if s.op == END_TRY {
+        if open > outer { rt.handlers.truncate(open-1) }
+    } else {
+        rt.handlers.push(Handler { frame:s.fi.to_u32(), pc:s.b, env:rt.stack[s.base+1], dst:s.dst, cleanup:s.op == FINALLY })
+    }
+    s.next
+}
+
+/// An operator on two operands, or a comparison and its jump to `b`.
+@inline(never)
+@overflow(wrap)
+priv fn step_binary(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let Step { fi, base, op, dst, b, c, next, .. } = s
+    let branch = op == JFCMP
+    if branch && c == NIL { return STEP_OTHER }
+    // `in` and `instanceof`
+    if s.learn && op >= BIN+20 && op < UN { learn(mut rt,s) }
+    let k = if branch { s.ins>>24 } else { op-BIN }
+    let x = rt.stack[if branch { dst } else { base+b }]
+    let y = operand(rt,base,c)
+    let v = if k >= 12 && k < 16 { quick_equal(rt,k,x,y) } else { EMPTY }
+    if v.is_empty() {
+        rt.frames[fi].pc = next
+        v = binary(mut rt,k,x,y)?
+    }
+    if !branch { rt.stack[dst] = v } else if v == FALSE { return b }
+    next
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn step_property(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let Step { fi, base, op, dst, b, c, next, .. } = s
+    let read = op == GET
+    if s.learn { learn(mut rt,s) }
+    let site = rt.frames[fi].first_site+c
+    let o = rt.stack[base+b]
+    let slot = cached_slot(mut rt,site,o,read)
+    if slot != 0 && slot != NIL {
+        if read { rt.stack[dst] = Value { bits: rt.heap[slot] } } else { rt.heap[slot] = rt.stack[dst].bits }
+        return next
+    }
+    if read && o.is_string() && rt.sites[site].key == js.sym.LENGTH {
+        rt.stack[dst] = Value.uint(rt.str_len(o).to_u64())
+        return next
+    }
+    rt.frames[fi].pc = next
+    let func = rt.frames[fi].func
+    let strict = rt.funcs[func].strict
+    if slot == NIL {
+        let at = accessor_address(rt,site,o)
+        let v = accessor_hit(mut rt,site,at,o,rt.stack[dst],read,strict,dst)?
+        if v.is_empty() {
+            note_calls(mut rt.tier[ROW_CONTROL],func)
+            return STEP_FRAME
+        }
+        if read { rt.stack[dst] = v }
+    } else { property_miss(mut rt,site,o,dst,read,strict)? }
+    next
+}
+
+/// Consumes the exit only when every check before an effect has passed.
+@inline(never)
+@overflow(wrap)
+priv fn step_call(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let Step { fi, base, op, dst, b, c, next, .. } = s
+    // The turn that polls belongs to the ordinary arm.
+    if rt.fuel <= 1 { return STEP_OTHER }
+    let window = base+b
+    let argc = c
+    let value = rt.stack[window]
+    let f = value
+    let param = 0u32
+    if op == INVOKE {
+        let site = rt.frames[fi].first_site+c
+        let hit = cached_slot(mut rt,site,value,true)
+        if hit == 0 || hit == NIL { return STEP_OTHER }
+        f = rt.val(hit)
+        window = base+rt.sites[site].scratch.to_u32()
+        param = rt.sites[site].parameter.to_u32()
+        argc = if param == 0 { 0 } else { 1 }
+    }
+    let kind = rt.class_of(f)
+    if s.learn && (op == INVOKE || (op == CALL && c != 0 && kind == CLASS_NATIVE)) { learn(mut rt,s) }
+    if kind != CLASS_FUNCTION && kind != CLASS_NATIVE { return STEP_OTHER }
+    rt.frames[fi].pc = next
+    if op == INVOKE {
+        rt.stack[window] = f
+        rt.stack[window+1] = value
+        if param != 0 { rt.stack[window+2] = rt.stack[base+param-1] }
+    } else if op == BARE_CALL { rt.stack[window+1] = UNDEFINED }
+    rt.fuel -= 1
+    let target = if op == NEW { f } else { UNDEFINED }
+    if kind == CLASS_FUNCTION {
+        // Next time it may call natively: that takes spare frames.
+        let caller = rt.frames[fi].func
+        note_calls(mut rt.tier[ROW_CONTROL],caller)
+        if op != NEW && rt.funcs[caller].strict && rt.frames[fi].flags == 0 && rt.handlers.len() == rt.frames[fi].handler &&
+            tail_return(rt.code,next,dst-base) {
+            // In tail position it takes this activation's place, as the
+            // interpreter does it: never over our caller's registers.
+            let own = rt.frames[fi].window
+            let to = rt.frames[fi].dst
+            let start = if own == NIL { base } else { own }
+            for i in 0..argc+2 { rt.stack[start+i] = rt.stack[window+i] }
+            rt.frames.truncate(fi)
+            rt.top = start+argc+2
+            push_frame(mut rt,start,argc,UNDEFINED,to)?
+            rt.frames[fi].window = start
+        } else { push_frame(mut rt,window,argc,target,dst)? }
+        return STEP_FRAME
+    }
+    let result = EMPTY
+    if op != NEW {
+        let q = quick_number(rt,f)
+        if s.blind { now_known(mut rt,rt.frames[fi].func,s.pc,q) }
+        if q != 0 { result = quick_call(mut rt,q,window,argc)? }
+        else if rt.heap[f.ix()+2] & (NATIVE_NODE_METHOD.to_u64()<<36) != 0 { result = node_call(mut rt,f,rt.stack[window+1],window+2,argc)? }
+        if result.is_empty() && (f == rt.proto(F_FUNCTION_APPLY) || f == rt.proto(F_FUNCTION_CALL)) &&
+            forward_call(mut rt,f,window,argc,dst)? { return STEP_FRAME }
+    }
+    if result.is_empty() { result = native_window(mut rt,f,window+2,argc,target)? }
+    rt.stack[dst] = result
+    next
+}
+
+@inline(never)
+priv fn step_index(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let Step { base, op, dst, b, c, next, .. } = s
+    let read = op == INDEX
+    if s.learn && !rt.stack[base+c].is_int() { learn(mut rt,s) }
+    let list = rt.stack[base+b]
+    let place = rt.stack[base+c]
+    if place.is_string() && list.is_object() && rt.heap[place.ix()] & HF_ATOM == 0 {
+        // Compiled code knows interned keys only. The register keeps this one,
+        // the same text: what comes next with this key needn't leave.
+        let k = rt.key_of(place)
+        if !k.is_index() { place = Value { bits:k.bits }; rt.stack[base+c] = place }
+    }
+    if read && place.is_int() && place.as_int() >= 0 && rt.class_of(list) == CLASS_HOST && !rt.worlds && rt.realm == rt.host.bindings.realm {
+        let v = web.fast_host_index(mut rt,list.ix(),place.ix())
+        if !v.is_empty() { rt.stack[dst] = v; return next }
+    }
+    if !read {
+        if set_index_fast(mut rt,rt.stack[base+b],rt.stack[base+c],rt.stack[dst]) { return next }
+        return step_slow_op(mut rt,s)?
+    }
+    let v = index_fast(mut rt,rt.stack[base+b],rt.stack[base+c])
+    if v.is_empty() { return step_slow_op(mut rt,s)? }
+    rt.stack[dst] = v
+    next
+}
+
+@inline(never)
+priv fn step_top(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let Step { fi, base, op, dst, b, c, next, .. } = s
+    let read = op == TOP
+    if s.learn { learn(mut rt,s) }
+    let unit = rt.funcs[rt.frames[fi].func].unit
+    let slot = top_slot(rt,unit,rt.stack[base+1],b,c)
+    if slot != 0 && (if read { !rt.units[unit].bindings[b].accessor } else { rt.units[unit].bindings[b].writable }) {
+        let v = Value { bits: rt.heap[slot] }
+        if !v.is_empty() {
+            if read { rt.stack[dst] = v } else { rt.heap[slot] = rt.stack[dst].bits }
+            return next
+        }
+    }
+    rt.frames[fi].pc = next
+    top_slow(mut rt,rt.frames[fi],op,dst,b,c)?
+    next
+}

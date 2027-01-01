@@ -137,6 +137,97 @@ priv fn name_top_level(mut rt: Runtime, number: u32) {
     }
 }
 
+/// Compiled code left at this instruction. Note what would have kept it.
+/// Nothing visible to scripts happens here: no getter, trap or conversion.
+@inline(never)
+priv fn learn(mut rt: Runtime, s: Step) {
+    if rt.lookup == 0 { return }
+    let Step { op, b, c, base, .. } = s
+    let frame = rt.frames[s.fi]
+    match op {
+        GET => { let k = rt.sites[frame.first_site + c].key; let o = rt.stack[base + b]; learn_read(mut rt, o, k) }
+        INVOKE => {
+            let site = rt.sites[frame.first_site + c]
+            let o = rt.stack[base + b]
+            learn_read(mut rt, o, site.key)
+            if site.parameter == 0 || native_quick(rt, guess_property(rt, o, site.key)) != Q_HAS_OWN { return }
+            let k = Key { bits: rt.stack[base + site.parameter.to_u32() - 1].bits }
+            if look_key(rt, k) { learn_own(mut rt, o, k) }
+        }
+        PUT => { let k = rt.sites[frame.first_site + c].key; let o = rt.stack[base + b]; learn_write(mut rt, o, k) }
+        INDEX | SETINDEX | DEL => {
+            let o = rt.stack[base + b]
+            let k = Key { bits: rt.stack[base + c].bits }
+            if !look_key(rt, k) { return }
+            if op == INDEX { learn_read(mut rt, o, k) }
+            else if op == SETINDEX { learn_write(mut rt, o, k) }
+            else { learn_delete(mut rt, o, k) }
+        }
+        DEFINE => {
+            let o = rt.stack[s.dst]
+            let k = Key { bits: rt.stack[base + b].bits }
+            if look_key(rt, k) { learn_write(mut rt, o, k) }
+        }
+        TOP | SET_TOP => {
+            // Found in an earlier run of this name.
+            let unit = rt.funcs[frame.func].unit
+            if rt.units[unit].bindings.is_empty() { return }
+            let h = rt.units[unit].bindings[b]
+            if h.scope == 0 || h.module != 0 || (if op == TOP { h.accessor } else { !h.writable }) { return }
+            let holder = if h.owner != 0 { h.owner } else { h.scope }
+            look_put(mut rt, unit | (if op == TOP { LOOK_NAME } else { LOOK_SET_NAME }), b, look_offset(rt, holder, h.slot),
+                h.scope.to_u64() | (h.owner.to_u64() << 32))
+        }
+        23 => {
+            let o = rt.stack[base + b]
+            if c < 128 { let f = rt.stack[base + c]; learn_instance(mut rt, o, f) }
+        }
+        // `in`
+        22 => {
+            let k = Key { bits: rt.stack[base + b].bits }
+            let o = if c < 128 { rt.stack[base + c] } else if c >= 0x8000_0000 { rt.stack[base + (c & 0x7FFF_FFFF)] } else { UNDEFINED }
+            if look_key(rt, k) { learn_in(mut rt, o, k) }
+        }
+        CALL => {
+            let at = base + b
+            let argc = c
+            for _ in 0..2 {
+                if argc == 0 || rt.class_of(rt.stack[at]) != CLASS_NATIVE { return }
+                let q = quick_number(rt, rt.stack[at])
+                if q == Q_HAS_OWN {
+                    let k = Key { bits: rt.stack[at + 2].bits }
+                    let o = rt.stack[at + 1]
+                    if look_key(rt, k) { learn_own(mut rt, o, k) }
+                    return
+                }
+                if q != Q_CALL { return }
+                at += 1
+                argc -= 1
+            }
+        }
+        FOR_KEYS => {
+            let o = rt.stack[base + b]
+            let shape = enumeration_shape(rt, o)
+            if shape == 0 { return }
+            if rt.shapes[shape].proto != 0 { let p = rt.shapes[shape].proto; rt.heap[p] |= HF_WATCHED }
+            look_put(mut rt, shape | LOOK_KEYS, rt.realm, LOOK_FIXED | 1, 0)
+        }
+        ENUM_NEXT => {
+            let state = rt.stack[base + c]
+            let o = rt.stack[base + c + 1]
+            if state.bits >> 48 != 0 || !o.is_object() || rt.shape_of(o.ix()) != state.ix() { return }
+            let s = rt.shapes[state.ix()]
+            if s.count > 64 || rt.heap.len() > LOOK_VALUE { return }
+            for i in (state.bits >> 32).to_u32()..s.count {
+                let k = rt.tables[s.table].props[i].key
+                look_put(mut rt, state.ix() | LOOK_STEP, i, LOOK_VALUE | k.to_u32(), 0)
+            }
+            look_put(mut rt, state.ix() | LOOK_STEP, s.count, LOOK_VALUE, 0)
+        }
+        _ => {}
+    }
+}
+
 /// Interned strings and symbols that scripts can name.
 priv fn look_key(rt: Runtime, k: Key) -> bool {
     if k.bits == js.sym.CALLER.bits || k.bits == js.sym.ARGUMENTS.bits { return false }
@@ -335,4 +426,11 @@ test "facts about a constructor go when it does" {
     rt.collect()
     assert !look_known(rt, shape, f.ix())
     }
+}
+
+/// Name entries contain unit numbers, not shapes protected by an epoch.
+/// The table can survive a checkpoint without any compiled code.
+priv fn forget_lookup(mut rt: Runtime) {
+    if rt.lookup == 0 { return }
+    for i in 0u32..LOOK_ENTRIES * 4 { rt.heap[rt.lookup + i] = 0 }
 }
