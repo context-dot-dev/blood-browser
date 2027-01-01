@@ -235,7 +235,7 @@ priv fn set_network(mut job: Job, config: CdpPageConfig) {
 
 /// Return the ticket only after the page, its popups, workers and heaps
 /// have been destroyed and both input threads have dropped their handles.
-priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut direct: bool) -> u64
+priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut scripts: js.ScriptCache, mut direct: bool) -> u64
     needs { jsjit.RunGenerated, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Sys, jsjit.Native } {
     let head: [u8; 4] = [0; 4]
     if !read_full(mut head) { return 0 }
@@ -280,13 +280,13 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
             defer back.release()
             scope {
                 let task = fork { jsjit.serve(jobs, back) }
-                let answer = cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, .Some(move port))
+                let answer = cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, mut scripts, .Some(move port))
                 jobs.close()
                 let stats = std.tasks.Task.join_ok(move task)
                 if mode == "trace" { std.sys.Stdio.eprintln(stats.text()) }
                 answer
             }
-        } else { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, .None) }
+        } else { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, mut scripts, .None) }
     }
     direct = !relayed
     if !live || ticket == 0 { return 0 }
@@ -305,10 +305,11 @@ priv fn open_descriptors() -> Vec<str> needs { std.sys.Fs } {
     names
 }
 
-priv fn at_baseline(q: Crew, baseline: Vec<str>) -> bool needs { std.sys.Fs } {
+/// `kept`: bytes the process holds on purpose for its next page.
+priv fn at_baseline(q: Crew, baseline: Vec<str>, kept: u64) -> bool needs { std.sys.Fs } {
     if q.starts.len() != 0 || q.boots.len() != 0 || q.stopped.len() != 0 || q.sinks.len() != 0 || q.read.len() != 0 || q.rest.len() != 0 { return false }
-    if (std.perf.peak_rss_bytes() ?? std.u64.MAX) > MAX_PEAK_RSS { return false }
-    if (std.perf.rss_bytes() ?? std.u64.MAX) > MAX_IDLE_RSS { return false }
+    if (std.perf.peak_rss_bytes() ?? std.u64.MAX) > MAX_PEAK_RSS + kept { return false }
+    if (std.perf.rss_bytes() ?? std.u64.MAX) > MAX_IDLE_RSS + kept { return false }
     !baseline.is_empty() && open_descriptors() == baseline
 }
 
@@ -335,14 +336,16 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
     // Each page holds a sender and drops it. Without one of ours the channel would close behind the first
     // page, and the reader thread with it.
     let hold = sinks.sink()
+    // Syntax for the next page. Its size is bounded.
+    let scripts = js.ScriptCache.new()
     scope {
         let r = fork { command_thread(sinks, rest, read) }
         let w = fork { wire_writer(writes) }
         let net_task = fork { network_thread(starts, boots, stopped) }
         for i in 0..PAGE_TURNS {
             let direct = false
-            let ticket = serve_assignment(q, out, mut line, mut seed, mut direct)
-            if ticket == 0 || i + 1 == PAGE_TURNS || !at_baseline(q, baseline) { break }
+            let ticket = serve_assignment(q, out, mut line, mut seed, mut scripts, mut direct)
+            if ticket == 0 || i + 1 == PAGE_TURNS || !at_baseline(q, baseline, scripts.size()) { break }
             // Same FIFO as all replies, so READY cannot overtake the last
             // write. No producer of an old-page frame is still running.
             let marker = turn_marker(ticket, FRAME_READY)

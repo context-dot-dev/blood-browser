@@ -195,6 +195,7 @@ A package may offer more. Changing one of these signatures needs every caller fi
 
 - **Values** are 64-bit: a double, or a 16-bit tag with a 32-bit payload (int32, object, string, symbol, BigInt, special).
 - **Parsing** gives the flat tree in `js/ast.blood`, with every name already resolved to a binding. Functions are compiled to bytecode when first called.
+- **Scripts seen before** aren't parsed again: when an automation page ends or goes elsewhere, the trees of its external scripts, and of what the client evaluated, go to a cache of at most 32 MB in its process (`js/script_cache.blood`) and from there to the next page that runs the same bytes. What pages loaded goes only to the same context and the same origins of window and frame, because a script can time its own loading; what the client evaluated, to any page of the client. No value, bytecode, name or URL goes along.
 - **Bytecode** is for a register machine, 32-bit instructions with wide forms. JavaScript-to-JavaScript calls push a frame on the same value stack; they don't recurse in the interpreter. Generators and async functions copy their registers out when they pause.
 - **Objects** have a shape (hidden class) and slots. Property sites have inline caches keyed by shape. Arrays keep dense elements in one `Vec<Value>`. Rare kinds (maps, typed arrays, proxies, dates, DOM wrappers) keep their data in side tables named by an index.
 - **Strings** are Latin-1, UTF-16 or a rope, and property names are interned.

@@ -3,16 +3,60 @@ namespace js
 /// Opt-in, per worker. Only the successful parse of an external web
 /// script can cross a page boundary. Neither a URL nor a JS value lives here.
 /// Taking rather than copying the vectors also keeps the live page's memory
-/// accounting identical to a cold load.
+/// accounting identical to a cold load, and costs nothing: most of a parse is as much memory to fill.
+///
+/// A script can time its own loading, and so tell whether these bytes were parsed here before. The service
+/// keeps trees for one session only. In an automation process, where the pages of several contexts follow
+/// each other, a tree goes only to where it came from: see `script_place`. Those of a page's own scripts end with
+/// the last page of its context here, those of what the client evaluated with the client.
 pub struct ScriptCache {
     pub enabled: bool = false
+    /// For automation, where places are told apart: whose pages the trees come from, a client that isn't to know
+    /// of the others, and after a space the browser context of the page scripts in here. Else empty. All in one
+    /// field, as every page and heap holds this struct, and the compiler has a limit on their size.
+    priv owner: str = ""
     priv trees: Vec<js.ast.Program> = []
     priv bytes: u64 = 0
 }
 
+/// What besides the text and the goal decides whether a tree may be used: how it was parsed, and the origins of
+/// the window and of the document in it. None for what a client evaluates, which no page can ask for: the same
+/// text in a page is parsed there once more. One string, as every page and heap holds these.
+priv fn script_place(web_compat: bool, key: str = "") -> str { "${if web_compat { "w" } else { "s" }}$key" }
+priv fn placeless(place: str) -> bool { place.len() <= 1 }
+
+/// Who wants a script to run.
+@derive(Copy, Eq, Show)
+pub enum ScriptFrom { Inline, External, Client }
+
 pub fn ScriptCache.new() -> ScriptCache { ScriptCache {} }
 
+/// For the next page of an automation process, in a browser context of this client.
+pub fn ScriptCache.for_page(mut c: ScriptCache, client: str, context: str) {
+    let owner = "$client $context"
+    if !c.owner.starts_with("$client ") {
+        c = ScriptCache { enabled: true, owner }
+        return
+    }
+    if c.owner == owner { return }
+    c.owner = move owner
+    // What pages loaded stays in their context, or a site could tell that it was open in another one.
+    let i = c.trees.len()
+    while i > 0 {
+        i -= 1
+        if placeless(c.trees[i].place) { continue }
+        let _ = take_tree(mut c, i) catch { NotFound {} => return }
+    }
+}
+
+priv fn ScriptCache.by_place(c: ScriptCache) -> bool { !c.owner.is_empty() }
+
+pub fn ScriptCache.size(c: ScriptCache) -> u64 { c.bytes }
+
 priv const TREE_LIMIT: u64 = 32 * 1024 * 1024
+
+/// Bytes of trees worth keeping in the page that runs them.
+pub fn ScriptCache.room(c: ScriptCache) -> u64 { if c.by_place() { TREE_LIMIT } else { 0 } }
 
 priv fn tree_bytes(t: js.ast.Program) -> u64 {
     std.mem.size_of<js.ast.Program>() + t.source.cap() + t.extra.cap()
@@ -28,18 +72,65 @@ priv fn tree_bytes(t: js.ast.Program) -> u64 {
         + t.requests.cap() * std.mem.size_of<js.ast.Request>()
         + t.imports.cap() * std.mem.size_of<js.ast.ImportEntry>()
         + t.exports.cap() * std.mem.size_of<js.ast.ExportEntry>() + t.spans.cap() * std.mem.size_of<js.parse.Span>()
-        + t.copies.cap() * 8 + js.parse.names_bytes(t.names)
+        + t.copies.cap() * 8 + t.lines.cap() * 4 + js.parse.names_bytes(t.names)
 }
 
 /// Length nearly always distinguishes bundles. Always verify every source
 /// byte on a hit (without the parser's trailing padding).
-priv fn matching_tree(c: ScriptCache, source: [u8], module: bool) -> Option<u64> {
+priv fn matching_tree(c: ScriptCache, source: [u8], module: bool, place: str) -> Option<u64> {
     for i in 0..c.trees.len() {
-        if c.trees[i].is_module != module { continue }
+        if c.trees[i].is_module != module || c.trees[i].place != place { continue }
         let bytes = c.trees[i].text()
         if bytes.len() == source.len() && bytes.eq(source) { return .Some(i) }
     }
     .None
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Where two texts differ, if that is only in the digits of one whole number, written without a leading zero.
+priv fn other_number(a: [u8], b: [u8]) -> Option<(u64, u64)> {
+    if a.len() != b.len() { return .None }
+    let at = std.bytes.common_prefix_len(a, b)
+    let from = at
+    while from > 0 && is_digit(a[from - 1]) { from -= 1 }
+    let to = at
+    while to < a.len() && is_digit(a[to]) && is_digit(b[to]) { to += 1 }
+    if to == at || to == a.len() || to - from > 15 { return .None }
+    if to - from > 1 && (a[from] == '0' || b[from] == '0') { return .None }
+    // The number ends here in both: no fraction, exponent, other base or suffix.
+    if !(a[to] is ',' | ';' | ')' | ']' | '}' | ' ' | '\n') || !a[to..].eq(b[to..]) { return .None }
+    .Some((from, to))
+}
+
+/// Make `t` the tree of `source`, if that differs from its own text only in a number. Clients put one into the
+/// same script for each document, like the count of the documents so far. Where the tree has a number, both texts
+/// were read alike up to it, and are again from its end on, so nothing but its value differs.
+priv fn renumber(mut t: js.ast.Program, source: [u8]) -> bool {
+    let (from, to) = other_number(t.text(), source) ?? return false
+    let value: u64 = 0
+    for i in from..to { value = value * 10 + (source[i] - '0').to_u64() }
+    let found = false
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.op is .Num && n.pos.to_u64() == from {
+            t.nums[n.a.to_u64()] = value.to_f64()
+            found = true
+        }
+    }
+    // It may stand in a string, or in a function whose syntax isn't there.
+    if found { for i in from..to { t.source[i] = source[i] } }
+    found
+}
+
+priv fn take_like(mut c: ScriptCache, source: [u8], module: bool, place: str) -> js.ast.Program fails { NotFound } {
+    if matching_tree(c, source, module, place) is .Some(i) { return take_tree(mut c, i)? }
+    // Only what a client evaluates: a page's scripts are the same each time.
+    let client = c.by_place() && placeless(place)
+    for i in 0..c.trees.len() {
+        if client && c.trees[i].is_module == module && c.trees[i].place == place && renumber(mut c.trees[i], source) { return take_tree(mut c, i)? }
+    }
+    fail NotFound {}
 }
 
 priv fn take_tree(mut c: ScriptCache, index: u64) -> js.ast.Program fails { NotFound } {
@@ -48,16 +139,24 @@ priv fn take_tree(mut c: ScriptCache, index: u64) -> js.ast.Program fails { NotF
     move t
 }
 
-priv fn keep_tree(mut c: ScriptCache, move t: js.ast.Program) {
+priv fn keep_tree(mut c: ScriptCache, move t: js.ast.Program, move place: str) {
     let size = tree_bytes(t)
     if !t.is_whole() { return }
-    if size > TREE_LIMIT || matching_tree(c, t.text(), t.is_module).is_some() { return }
+    if size > TREE_LIMIT { return }
+    // A client's scripts run in two worlds of the same document, so one tree isn't enough.
+    let most: u64 = if c.by_place() && placeless(place) { 2 } else { 1 }
+    let same: u64 = 0
+    for i in 0..c.trees.len() {
+        if c.trees[i].is_module == t.is_module && c.trees[i].place == place && c.trees[i].text().eq(t.text()) { same += 1 }
+    }
+    if same >= most { return }
     while c.trees.len() >= 96 || c.bytes + size > TREE_LIMIT {
         let _ = take_tree(mut c, 0) catch { NotFound {} => return }
     }
     // record_module sets this linker bit for top-level await.
     if t.is_module { t.funcs[0].is_async = false }
     c.bytes += size
+    t.place = move place
     c.trees.push(move t)
 }
 
@@ -65,22 +164,29 @@ pub fn Runtime.close_reusing(move rt: Runtime, mut c: ScriptCache) {
     if !rt.terminated && c.enabled {
         let units = std.mem.take(mut rt.units)
         for u in move units {
-            if u.reusable { keep_tree(mut c, move u.tree) }
+            if u.reusable { keep_tree(mut c, move u.tree, move u.place) }
         }
     }
     rt.close()
 }
 
-priv fn eligible(h: web.Host, size: u64) -> bool {
-    h.script_cache.enabled && h.o.scripts && size >= 4096 && size <= 2 * 1024 * 1024
+/// Where a script belongs in the cache, unless it doesn't.
+priv fn place_for(h: web.Host, size: u64, from: ScriptFrom, module: bool) -> Option<str> {
+    if !h.script_cache.enabled || from is .Inline || size < 4096 || size > 4 * 1024 * 1024 { return .None }
+    let web_compat = !module && h.o.scripts
+    if from is .Client { return if h.script_cache.by_place() { .Some(script_place(web_compat)) } else { .None } }
+    if !h.o.scripts { return .None }
+    if !h.script_cache.by_place() { return .Some(script_place(web_compat)) }
+    let key = h.script_site()
+    if key.is_empty() { .None } else { .Some(script_place(web_compat, key)) }
 }
 
 /// The module loader needs the tree before a realm exists. Always resolve
 /// requests from scratch against this document's base URL and import map.
-pub fn parse_web(mut h: web.Host, source: str, external: bool, module: bool) -> js.ast.Program fails { js.ast.SyntaxError } {
+pub fn parse_web(mut h: web.Host, source: str, from: ScriptFrom, module: bool) -> js.ast.Program fails { js.ast.SyntaxError } {
     let started = if h.o.timings { std.perf.now_ns() } else { 0 }
-    if external && eligible(h, source.len()) && matching_tree(h.script_cache, source, module) is .Some(i) {
-        if move (try take_tree(mut h.script_cache, i)) is .Ok(cached) {
+    if place_for(h, source.len(), from, module) is .Some(place) {
+        if move (try take_like(mut h.script_cache, source, module, place)) is .Ok(cached) {
             if h.o.timings { h.clock.add("js reuse", (std.perf.now_ns() - started) / 1000) }
             return move cached
         }

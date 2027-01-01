@@ -42,11 +42,11 @@ test "never reuse eval, non-web, rejected or short scripts; evict the oldest tre
     assert c.bytes == 0
     for i in 0..97 {
         let src = "$i;$padding"
-        keep_tree(mut c, js.parse.parse(src, .Script, js.parse.Options { web_compat:true })?)
+        keep_tree(mut c, js.parse.parse(src, .Script, js.parse.Options { web_compat:true })?, script_place(true))
     }
     assert c.trees.len() == 96 && c.bytes < TREE_LIMIT
-    assert matching_tree(c, "0;$padding", false).is_none()
-    assert matching_tree(c, "96;$padding", false).is_some()
+    assert matching_tree(c, "0;$padding", false, script_place(true)).is_none()
+    assert matching_tree(c, "96;$padding", false, script_place(true)).is_some()
     }
 }
 
@@ -63,9 +63,9 @@ test "module goal is part of the key, even for identical source" {
         }
         rt.host.o.scripts = true
         std.mem.swap(mut rt.host.script_cache, mut c)
-        assert matching_tree(rt.host.script_cache, src, false).is_none()
-        assert matching_tree(rt.host.script_cache, src, true).is_some() == (i == 1)
-        let tree = parse_web(mut rt.host, src, true, true)?
+        assert matching_tree(rt.host.script_cache, src, false, script_place(true)).is_none()
+        assert matching_tree(rt.host.script_cache, src, true, script_place(false)).is_some() == (i == 1)
+        let tree = parse_web(mut rt.host, src, .External, true)?
         assert tree.is_module && rt.host.script_cache.bytes == 0
         let _ = rt.run_module_program(move tree, "https://example.test/$i.js", false)?
         assert rt.eval_script("result", "test.js")? == Value.int(42)
@@ -91,5 +91,221 @@ test "the final compile cannot retire syntax promised to a later worker" {
         assert rt.host.script_cache.trees.is_empty()
     }
     assert c.trees.len() == 1 && !c.trees[0].scopes.is_empty()
+    }
+}
+
+priv fn page_at(url: str, mut c: ScriptCache) -> Runtime needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    rt.host.o.scripts = true
+    rt.host.doc.url = base.own(url)
+    std.mem.swap(mut rt.host.script_cache, mut c)
+    move rt
+}
+
+priv fn page_ends(mut rt: Runtime, mut c: ScriptCache) { std.mem.swap(mut rt.host.script_cache, mut c) }
+
+test "in automation a tree goes back only to the same origin and client" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    c.for_page("one", "A")
+    let src = "let n=1;function next(){return ++n} next();${std.text.repeat(" ", 9000)}"
+    let kept: [u64; 4] = [0, 0, 1, 0]
+    let i: u64 = 0
+    // The second page is of another site, the third of the first one's, and the fourth has no origin to share.
+    for url in ["https://a.test/1", "https://b.test/", "https://a.test/2", "data:text/html,x"] {
+        let rt = page_at(url, mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        let before = rt.host.script_cache.trees.len()
+        assert rt.eval_external(src, "x.js")? == Value.int(2)
+        assert before - rt.host.script_cache.trees.len() == kept[i]
+        i += 1
+    }
+    assert c.trees.len() == 2
+    c.for_page("one", "A")
+    assert c.trees.len() == 2
+    c.for_page("two", "A")
+    assert c.trees.is_empty() && c.bytes == 0
+    }
+}
+
+test "what a client evaluates in two worlds is kept twice, apart from the same text in a page" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    c.for_page("", "A")
+    let src = "(function(){let k=0;function deep(x){let step=1;return (()=>{k+=step;return k+x})()} return deep})()//${std.text.repeat("-", 9000)}"
+    for i in 0..3 {
+        let rt = page_at("https://a.test/", mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        for _ in 0..3 {
+            let f = rt.eval_client(src, "")?
+            assert rt.call(f, UNDEFINED, [Value.int(4)])? == Value.int(5)
+            assert rt.call(f, UNDEFINED, [Value.int(4)])? == Value.int(6)
+        }
+        assert rt.host.script_cache.trees.len() == (if i == 0 { 0 } else { 1 })
+        // The page's own copy.
+        let _ = rt.eval_external(src, "x.js")?
+        assert rt.host.script_cache.trees.is_empty()
+    }
+    assert c.trees.len() == 3
+    }
+}
+
+test "a function that ran is not parsed again on the next page, others still are" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    c.for_page("", "A")
+    let body = "let a=x,b={y:[x,2.5]};class K{#p=x;get(){return this.#p}} function inner(z=a){return z+b.y[1]+new K().get()} for(let i=0;i<2;i++)a+=i;return inner()"
+    let src = "function used(x){$body} function other(x){$body} 0;${std.text.repeat(" ", 9000)}"
+    let nodes: u64 = 0
+    for i in 0..4 {
+        let rt = page_at("https://a.test/", mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        let _ = rt.eval_external(src, "x.js")?
+        assert js.parse.is_absent(rt.units[0].tree, 1) == (i == 0)
+        assert rt.eval_script("used(1)", "after")? == Value.num(5.5)
+        assert !js.parse.is_absent(rt.units[0].tree, 1)
+        if i == 1 { nodes = rt.units[0].tree.nodes.len() }
+        if i == 2 { assert rt.units[0].tree.nodes.len() == nodes }
+        if i == 3 { assert rt.eval_script("other(2)", "after")? == Value.num(7.5) }
+    }
+    assert c.trees.len() == 1
+    }
+}
+
+test "a script with another number in it needs no parse, and no other difference passes for one" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    c.for_page("", "A")
+    let pad = std.text.repeat("-", 9000)
+    // Each finds the ones before it in the cache.
+    let cases: [(str, i32, bool); 8] = [
+        ("let make=(o)=>o.n+1;make({n:10})", 11, false), ("let make=(o)=>o.n+1;make({n:27})", 28, true)
+        ("let make=(o)=>o.n+3;make({n:27})", 30, true), ("let make=(o)=>o.n+1;make({n:42})", 43, false)
+        ("let make=(o)=>o.n+1;make({n:07})", 8, false), ("let make=(o)=>o.n+1;make({n:4.})", 5, false)
+        ("let s='a 12 b';s.length+s[2]*100", 106, false), ("let s='a 32 b';s.length+s[2]*100", 306, false)
+    ]
+    for k in cases {
+        let source = "${k.0}//$pad"
+        let rt = page_at("https://a.test/", mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        let before = rt.host.script_cache.trees.len()
+        assert rt.eval_client(source, "")? == Value.int(k.1)
+        assert (before - rt.host.script_cache.trees.len() == 1) == k.2
+        assert rt.units[0].tree.text().eq(source)
+    }
+    }
+}
+
+test "a collection leaves the syntax that the next page of a client can use" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    c.for_page("", "A")
+    let src = "function f(){return 7} f();//${std.text.repeat("-", 9000)}"
+    for stress in [false, true] {
+        let rt = page_at("https://a.test/", mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        assert rt.eval_external(src, "x.js")? == Value.int(7)
+        rt.gc_stress = stress
+        rt.metadata_bytes += SYNTAX_KEPT
+        rt.collect()
+        assert rt.units[0].reusable == !stress && rt.units[0].tree.is_whole() == !stress
+    }
+    assert c.trees.is_empty()
+    }
+}
+
+test "the same script of the same origin in another context is parsed again, a client's own is not" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    let src = "let n=1;function next(){return ++n} next();${std.text.repeat(" ", 9000)}"
+    let own = "(function(){return 5})()//${std.text.repeat("-", 9000)}"
+    let i: u64 = 0
+    for context in ["A", "A", "B", "A"] {
+        c.for_page("one", context)
+        // The client's tree and, in the context it came from, the page's.
+        assert c.trees.len() == (if i == 0 { 0 } else if i == 1 { 2 } else { 1 })
+        let rt = page_at("https://a.test/", mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        let before = rt.host.script_cache.trees.len()
+        assert rt.eval_external(src, "x.js")? == Value.int(2)
+        assert before - rt.host.script_cache.trees.len() == (if i == 1 { 1 } else { 0 })
+        assert rt.eval_client(own, "")? == Value.int(5)
+        assert rt.host.script_cache.trees.is_empty()
+        i += 1
+    }
+    assert c.trees.len() == 2
+    }
+}
+
+test "a tree is as good as new after a compilation that failed, eval and new Function" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    c.for_page("", "A")
+    // The compiler gives up on nesting that the parser still takes.
+    let deep = std.text.repeat("!", 450)
+    let src = "function bad(x){let y=[x,1.5];class K{#p=y;get(){return this.#p}} return ${deep}y} function good(x){let k=x;return eval('k+(()=>k)()')+new Function('a','return a*2')(k)} function later(x){let list=[x];return list.map((v)=>{let w=v;return ()=>w+1})[0]()} 0;${std.text.repeat(" ", 9000)}"
+    for i in 0..4 {
+        let rt = page_at("https://a.test/", mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        let before = rt.host.script_cache.trees.len()
+        let _ = rt.eval_external(src, "x.js")?
+        assert before - rt.host.script_cache.trees.len() == (if i == 0 { 0 } else { 1 })
+        for _ in 0..2 {
+            assert (try rt.eval_script("bad(1)", "")).is_err()
+            assert js.parse.is_absent(rt.units[0].tree, 1)
+            assert rt.eval_script("good(3)", "")? == Value.int(12)
+        }
+        // Compiled for the first time on a page that got the tree from another.
+        if i > 1 { assert rt.eval_script("later(6)", "")? == Value.int(7) }
+        assert rt.eval_script("good.toString().length", "")? == rt.eval_script("(''+good).length", "")?
+    }
+    assert c.trees.len() == 1
+    }
+}
+
+test "a page's script with one other byte, digits included, is parsed" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    c.for_page("one", "A")
+    let src = "function f(a,b){let s='x1';return a+b*7+s.length} f(1,2);${std.text.repeat(" ", 9000)}"
+    for _ in 0..1 {
+        let rt = page_at("https://a.test/", mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        assert rt.eval_external(src, "x.js")? == Value.int(17)
+    }
+    let place = script_place(true, "https://a.test https://a.test")
+    let text: [u8] = src
+    let bytes = std.slice.to_vec(text)
+    for i in 0..bytes.len() {
+        // Every byte of the code, and some of the rest.
+        if i > 64 && i % 997 != 0 { continue }
+        let was = bytes[i]
+        for other in [was ^ 1, '9'] {
+            if other == was { continue }
+            bytes[i] = other
+            assert (try take_like(mut c, bytes, false, place)).is_err()
+        }
+        bytes[i] = was
+    }
+    assert c.trees.len() == 1
+    assert (try take_like(mut c, bytes, true, place)).is_err()
+    assert (try take_like(mut c, bytes, false, script_place(false, "https://a.test https://a.test"))).is_err()
+    assert (try take_like(mut c, bytes, false, place)).is_ok()
+    }
+}
+
+test "neither a page's script nor a client's reaches another client" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = ScriptCache.new()
+    let src = "let n=1;n;${std.text.repeat(" ", 9000)}"
+    for client in ["one", "two"] {
+        c.for_page(client, "A")
+        assert c.trees.is_empty()
+        let rt = page_at("https://a.test/", mut c)?
+        defer { page_ends(mut rt, mut c); rt.close_reusing(mut c) }
+        assert rt.eval_external(src, "x.js")? == Value.int(1)
+        assert rt.eval_client("(()=>1)()${std.text.repeat(" ", 9000)}", "")? == Value.int(1)
+    }
+    assert c.trees.len() == 2
     }
 }
