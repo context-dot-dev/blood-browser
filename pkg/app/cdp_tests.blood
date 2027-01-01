@@ -1010,3 +1010,70 @@ test "Fetch retirement settles a terminal proxy wait once in its owning window" 
         assert c.net.reqs.get_view(1) is .Some(r) && r.failed
     }
 }
+
+test "Fetch retirement consumes queued terminal notices only for the departing document" {
+    provide { jsjit.RunGenerated.Off } {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        let other = runtime_test_cdp()
+        other.window = 2
+        for raw in [1u64, 2u64, 3u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 2 { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 0, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new() })
+            p.host.io.tap.notes.push(.ProxyPrompt { id: net.ReqId { raw }, challenge: "" })
+        }
+        let _ = p.host.network.persistent.insert(3)
+        cancel_frame_pauses(mut other, mut p, 1)
+        assert p.host.backlog.is_empty() && p.host.io.tap.notes.len() == 3
+        cancel_frame_pauses(mut c, mut p, 1)
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert p.host.backlog.len() == 1 && p.host.backlog[0] is .Failed { id, kind: .Aborted, .. } && id.raw == 1
+        assert p.host.io.tap.notes.len() == 3
+        assert p.host.io.tap.notes[0] is .ProxyPrompt { id, .. } && id.raw == 2
+        assert p.host.io.tap.notes[1] is .ProxyPrompt { id, .. } && id.raw == 3
+        assert p.host.io.tap.notes[2] is .Failed { id, kind: .Aborted, .. } && id.raw == 1
+        assert commands.try_recv().is_err()
+    }
+}
+
+test "Fetch retirement on slot replacement releases the old document only" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<iframe id=f srcdoc='old'></iframe>", "https://example.test/")
+        p.wait(.Load, 2000)?
+        let c = runtime_test_cdp()
+        sync_frames(mut c, mut p)
+        assert c.frames.len() == 2
+        let old = c.frames[1].doc
+        let _ = p.evaluate("document.querySelector('iframe').srcdoc='new';1")?
+        let child = p.host.view.frames.lookup(c.frames[1].owner.ix) ?? web.NO_SLOT
+        assert child != old && child != web.NO_SLOT
+        for raw in [11u64, 12u64, 13u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 12 { child } else { old }, what: .Bound { api: 0, token: 0 } })
+            let head = net.Head { status: 407, status_text: "", url: "", headers: [], redirected: false, protocol: "proxy" }
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 1, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new(), head: .Some(move head),
+                owner: 1, paused: "job-$raw", auth_wait: true })
+        }
+        let _ = p.host.network.persistent.insert(13)
+        sync_frames(mut c, mut p)
+        assert c.frames[1].live && c.frames[1].doc == child
+        assert c.net.reqs.get_view(11) is .Some(r) && !r.auth_wait && r.owner == NONE_IX && r.paused == ""
+        assert c.net.reqs.get_view(12) is .Some(r) && r.auth_wait && r.owner == 1
+        assert c.net.reqs.get_view(13) is .Some(r) && r.auth_wait && r.owner == 1
+        assert p.host.backlog.any({ e => e is .Failed { id, kind: .Aborted, .. } && id.raw == 11 })
+
+        // The terminal note may also arrive after the frame record has moved.
+        let late = net.ReqId { raw: 14 }
+        p.host.loads.insert(late.raw, web.Pending { doc: old, what: .Bound { api: 0, token: 0 } })
+        c.net.reqs.insert(late.raw, ReqRec { id: "14", frame: 1, loader: "first", url: "", kind: "Fetch",
+            req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new() })
+        proxy_prompt(mut c, mut p, late, "")
+        assert p.host.backlog.any({ e => e is .Failed { id, message, .. } && id == late && message == "net::ERR_ABORTED" })
+    }
+}
