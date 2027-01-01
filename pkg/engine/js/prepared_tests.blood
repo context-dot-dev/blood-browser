@@ -1,0 +1,216 @@
+namespace js
+
+test "a repeated callback owns a fresh activation through reentry, replacement and throw" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        let a=[1,2,3], log=[], depth=0, after=0;
+        function visit(v,i,all) {
+          if(all!==a || arguments.length!==3) throw 'args';
+          log.push(depth+':'+i);
+          if(depth===0 && i===1){
+            visit=()=>{throw 'replaced'};
+            depth++; a.forEach(original); depth--;
+          }
+          if(depth===0 && v===3) throw 'stop';
+        }
+        let original=visit;
+        try {a.forEach(visit); after++} catch(e){log.push(e)}
+        log.join('|')+':'+after
+        ""","0:0|0:1|1:0|1:1|1:2|0:2|stop:0")?
+    verify_script("""
+        let snapshots=[], closures=[];
+        const a=[10,20,30];
+        function map(x){ snapshots.push(arguments); closures.push(()=>x); x++; return x }
+        let b=a.map(map);
+        snapshots[1][0]=42;
+        [b.join(),closures.map(f=>f()).join(),snapshots.map(v=>v[1]).join()].join('|')
+        ""","11,21,31|11,42,31|0,1,2")?
+    verify_script("""
+        function collect(x=5,...tail){return [x,tail[0],arguments.length,typeof this,this+0].join(':')}
+        let a=[1,undefined,3].map(collect,7);
+        let b=[1,2,3].map(collect.bind(9,4));
+        a.join('|')+';'+b.join('|')
+        ""","1:0:3:object:7|5:1:3:object:7|3:2:3:object:7;4:1:4:object:9|4:2:4:object:9|4:3:4:object:9")?
+    }
+}
+
+test "prepared callbacks preserve live inputs and the native's collection contract" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        const src=[1,2,3,4], seen=[];
+        src.forEach(function f(v,i){seen.push(v); if(i===1){delete src[2];Object.defineProperty(src,3,{get(){return 9}})}});
+        let a=Array.from(src,(v,i)=>v??i).join();
+        let b=new Uint8Array([5,4,3,2,1]).sort((a,b)=>a-b).map(x=>x+1).join();
+        let m=new Set([1,2,3]), values=[];
+        m.forEach(v=>{values.push(v);if(v===2)m.add(4)});
+        let c='abab'.replace(/(.)/g,(x,y,i)=>y+i);
+        [seen.join(),a,b,values.join(),c].join('|')
+        ""","1,2,9|1,2,2,9|2,3,4,5,6|1,2,3,4|a0b1a2b3")?
+    }
+}
+
+test "a prepared call keeps both ticks and restores the boundary after a throw" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("function f(x){if(x)throw 7;return 9} f(0); f","f")?
+    let _ = rt.root(f)
+    for mode in [CallbackMode.Rooted,CallbackMode.Open,CallbackMode.Held] {
+        let cb = Callback { function:f }
+        rt.depth = 1
+        rt.no_gc = if mode is .Open {0} else {1}
+        let before = rt.no_gc
+        rt.fuel = 128
+        for i in 0..3 {
+            let fuel = rt.fuel
+            assert cb.invoke(mut rt,[FALSE],mode)? == Value.int(9)
+            assert rt.fuel == fuel-8
+        }
+        assert cb.end != 0
+        let .Err(e) = try cb.invoke(mut rt,[TRUE],mode) else { assert false; return }
+        assert e.v == Value.int(7)
+        assert !rt.open && rt.top == 0 && rt.no_gc == before && rt.depth == 1
+        assert rt.frames.is_empty() && rt.handlers.is_empty() && rt.new_target.is_undefined()
+        assert cb.invoke(mut rt,[FALSE],mode)? == Value.int(9)
+        rt.depth = 0
+        rt.no_gc = 0
+    }
+    }
+}
+
+test "a prepared call checks limits again on the next element" {
+    provide { jsjit.RunGenerated.Off } {
+    for case in ["depth","native","stack","terminated","memory","deadline"] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let f = rt.eval_script("function f(x){if(x)throw 7;return 9} f(0); f","f")?
+        let _ = rt.root(f)
+        let cb = Callback { function:f }
+        rt.depth = 1
+        rt.no_gc = 1
+        rt.fuel = 128
+        assert cb.invoke(mut rt,[FALSE],.Rooted)? == Value.int(9)
+        assert cb.end != 0
+        match case {
+            "depth" => {rt.max_depth=1}
+            "native" => {rt.recursion_guard=true;rt.native_limit=1}
+            "stack" => {rt.max_stack=cb.end-1}
+            "terminated" => {rt.terminated=true}
+            "memory" => {rt.out_of_memory=true}
+            "deadline" => {rt.set_deadline(1);rt.unweighed=0}
+            _ => {}
+        }
+        let failed = try cb.invoke(mut rt,[FALSE],.Rooted)
+        assert failed.is_err()
+        assert !rt.open && rt.top == 0 && rt.no_gc == 1 && rt.depth == 1
+        assert rt.frames.is_empty() && rt.handlers.is_empty()
+        rt.depth = 0
+        rt.no_gc = 0
+    }
+    }
+}
+
+test "prepared metadata survives relocation and falls back on coverage, code and realm changes" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("""
+        function make(s){return function f(x=0,...tail){return s+':'+x+':'+tail.length}}
+        let fun=make('hello');fun();fun
+        ""","capture")?
+    let _ = rt.root(f)
+    let n = rt.hidden(f,0).ix()
+    let cb = Callback { function:f }
+    rt.no_gc = 1
+    let x = cb.invoke(mut rt,[TRUE],.Rooted)?
+    assert rt.to_utf8(x) == "hello:true:0" && cb.end != 0
+    rt.no_gc = 0
+    rt.reserve_stack(rt.stack.len().to_u32()+1000)
+    let _ = rt.eval_script("'a'.repeat(1200000);0","text")?
+    rt.collect()
+    rt.no_gc = 1
+    rt.gc_stress = true
+    let y = cb.invoke(mut rt,[FALSE],.Rooted)?
+    assert rt.to_utf8(y) == "hello:false:0"
+    rt.gc_stress = false
+    rt.host.tools.recording_coverage = true
+    rt.host.tools.coverage_epoch = 91
+    let _ = cb.invoke(mut rt,[TRUE],.Rooted)?
+    assert rt.coverage_hits[n] == 91
+    rt.host.tools.recording_coverage = false
+    let direct = rt.funcs[n].direct
+    rt.funcs[n].direct = 0
+    let _ = cb.invoke(mut rt,[FALSE],.Rooted)?
+    rt.funcs[n].direct = direct
+    let z = cb.invoke(mut rt,[Value.int(2),TRUE,FALSE],.Rooted)?
+    assert rt.to_utf8(z) == "hello:2:2"
+    rt.no_gc = 0
+    let other = rt.new_realm()?
+    rt.realm = other
+    rt.no_gc = 1
+    let w = cb.invoke(mut rt,[TRUE],.Rooted)?
+    assert rt.to_utf8(w) == "hello:true:0" && rt.realm == other
+    rt.no_gc = 0
+    rt.realm = 0
+    }
+}
+
+test "a prepared callback never jumps to stale bytecode after a new start" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("function f(){ return 1 } f(); f","one")?
+    let _ = rt.root(f)
+    let g = rt.eval_script("function g(){ return 2 } g(); g","two")?
+    let n = rt.hidden(f, 0).ix()
+    let other = rt.hidden(g, 0).ix()
+    let cb = Callback.new(f)
+    rt.no_gc = 1
+    assert cb.invoke(mut rt,[],.Rooted)? == Value.int(1)
+    assert cb.end != 0
+    // main doesn't recompile in place. Simulate replacing the code
+    // with an equivalent layout that returns another constant.
+    assert rt.funcs[n].regs == rt.funcs[other].regs
+    rt.funcs[n].start = rt.funcs[other].start
+    assert cb.invoke(mut rt,[],.Rooted)? == Value.int(2)
+    rt.no_gc = 0
+    }
+}
+
+test "the last allocation of a prepared callback still fails at the return tick" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("function f(){let x=[1,2,3,4];return 1} f();f","allocate")?
+    let _ = rt.root(f)
+    let cb = Callback.new(f)
+    rt.depth = 1
+    rt.no_gc = 1
+    assert cb.invoke(mut rt,[],.Rooted)? == Value.int(1)
+    assert cb.end != 0
+    if rt.bump < rt.bump_end { let _ = rt.new_list(rt.bump_end - rt.bump - 1) }
+    rt.set_heap_limit(rt.live_bytes + rt.debt)
+    let result = try cb.invoke(mut rt,[],.Rooted)
+    assert result.is_err() && rt.terminated
+    assert rt.no_gc == 1 && rt.depth == 1 && !rt.open
+    assert rt.frames.is_empty() && rt.handlers.is_empty() && rt.top == 0
+    rt.no_gc = 0
+    rt.depth = 0
+    }
+}
+
+test "a protected outer native cannot be opened by a prepared inner call" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("function f(){return 3}f();f","outer")?
+    let _ = rt.root(f)
+    let cb = Callback.new(f)
+    rt.no_gc = 2
+    for _ in 0..3 {
+        assert cb.invoke(mut rt,[],.Rooted)? == Value.int(3)
+        assert rt.no_gc == 2 && rt.entry.level == 0 && !rt.open
+    }
+    rt.no_gc = 0
+    }
+}

@@ -1,0 +1,145 @@
+/// A callback local to one invocation of a native. This is a template,
+/// never a live activation. Like the native's other Value locals it is
+/// NOT a root: keep the function and receiver alive just as for call,
+/// call_rooted or call_open. Never keep slices into a runtime here.
+namespace js
+
+/// Which ordinary call this replaces. Held protects bare values, Rooted
+/// can release one native boundary, Open leaves the protection unchanged.
+pub enum CallbackMode { Held, Rooted, Open }
+
+pub struct Callback {
+    priv function: Value
+    priv receiver: Value = UNDEFINED
+    priv end: u32 = 0
+    priv copied: u32 = 0
+    priv direct: u8 = 0
+    priv scratch: bool = false
+    priv env: Value = UNDEFINED
+    priv bound_this: Value = UNDEFINED
+    priv frame: Frame = Frame {
+        args:0, handler:0, pc:0, base:0, func:NIL, dst:0, argc:0, flags:0,
+        realm:0, new_target:UNDEFINED, first_site:0
+    }
+}
+
+pub fn Callback.new(f: Value, receiver: Value = UNDEFINED) -> Callback {
+    Callback { function:f, receiver }
+}
+
+/// The first call may have to compile the function. Try again on the
+/// next one. Use the same entry criteria and ARG prefix as enter_directly.
+@inline(always)
+priv fn prepare_callback(mut p: Callback, rt: Runtime, count: u64) -> bool {
+    let n = p.frame.func
+    if !enters_directly(rt, n, p.receiver) { return false }
+    let info = rt.funcs[n]
+    let base = rt.top.to_u64() + 2 + count
+    let end = base + info.regs.to_u64()
+    if end > rt.max_stack { return false }
+    let kind = info.direct & 7
+    p.copied = std.num.min(info.prefix.to_u64(), count).to_u32()
+    p.frame = Frame {
+        pc:info.start + p.copied, base:base.to_u32(), first_site:info.first_site, func:n,
+        dst:0, argc:count.to_u32(), args:rt.top + 2, handler:rt.handlers.len().to_u32(),
+        flags:0, realm:rt.realm, new_target:UNDEFINED
+    }
+    p.direct = info.direct
+    p.env = rt.hidden(p.function, 1)
+    p.bound_this = if kind == DIRECT_MODULE_ARROW { UNDEFINED }
+        else if kind == DIRECT_ARROW || kind == DIRECT_SLOPPY && p.receiver.is_nullish() { rt.global() }
+        else { p.receiver }
+    p.end = end.to_u32()
+    true
+}
+
+@inline(never)
+priv fn ordinary_callback(mut rt: Runtime, p: Callback, args: [Value], mode: CallbackMode) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    match mode {
+        .Held => rt.call(p.function, p.receiver, args)?
+        .Rooted => rt.call_rooted(p.function, p.receiver, args)?
+        .Open => rt.call_open(p.function, p.receiver, args)?
+    }
+}
+
+/// Called even for a single element. Re-publish the original arguments
+/// and a fresh frame every time, including after a nested call or GC.
+/// Normal bytecode still makes any scopes, rest and arguments objects.
+@inline(never)
+@overflow(wrap)
+pub fn Callback.invoke(mut p: Callback, mut rt: Runtime, args: [Value], mode: CallbackMode) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if p.frame.func == NIL {
+        if rt.class_of(p.function) != CLASS_FUNCTION { return ordinary_callback(mut rt, p, args, mode)? }
+        let number = rt.hidden(p.function, 0).ix()
+        if rt.funcs[number].start == NIL { return ordinary_callback(mut rt, p, args, mode)? }
+        p.frame.func = number
+        p.scratch = rt.funcs[number].leaf != 0 || rt.funcs[number].callback
+    }
+    let n = p.frame.func
+    // Keep the existing scratch and leaf paths ahead of frame creation.
+    if p.scratch && !(mode is .Open) {
+        let v = call_leaf(mut rt, n, p.function, args, if mode is .Held { EMPTY } else { p.receiver })
+        if !v.is_empty() { return v }
+    }
+
+    let top = rt.top
+    let depth = rt.frames.len()
+    let handler = rt.handlers.len()
+    if rt.open || rt.host.tools.recording_coverage || rt.depth >= rt.max_depth || depth >= 16384 ||
+        rt.recursion_guard && (rt.depth >= rt.native_limit || depth >= 16000) {
+        return ordinary_callback(mut rt, p, args, mode)?
+    }
+    // A compiled Func's bytecode and layout are immutable on main.
+    // Don't retain a machine entry point: run_frames selects it anew.
+    if p.end == 0 {
+        if !prepare_callback(mut p, rt, args.len()) { return ordinary_callback(mut rt, p, args, mode)? }
+    } else if top + 2 != p.frame.args || args.len() != p.frame.argc || handler != p.frame.handler ||
+        rt.realm != p.frame.realm || p.end > rt.max_stack || rt.funcs[n].direct != p.direct ||
+        rt.funcs[n].start != p.frame.pc - p.copied {
+        return ordinary_callback(mut rt, p, args, mode)?
+    }
+    let protect = rt.no_gc
+    let release = mode is .Rooted && protect == rt.entry.level + 1
+    if release { rt.no_gc -= 1 }
+    rt.tick() catch { e => { rt.no_gc = protect; fail e } }
+    if !release && !(mode is .Open) { rt.no_gc += 1 }
+    let saved = rt.new_target
+    rt.depth += 1
+    rt.new_target = UNDEFINED
+    rt.reserve_stack(p.end)
+    let base = p.frame.base.to_u64()
+    {
+        let w = rt.stack.items.slice_mut(top.to_u64(), base)
+        w[0] = p.function
+        w[1] = p.receiver
+        for i in 0..args.len() { w[i + 2] = args[i] }
+    }
+    {
+        let r = rt.stack.items.slice_mut(base, base + 5)
+        r[0] = UNDEFINED
+        r[1] = p.env
+        r[2] = p.bound_this
+        r[3] = p.function
+        r[4] = UNDEFINED
+    }
+    {
+        let w = rt.stack.items.slice_mut(base+5, base+5+p.copied.to_u64())
+        for i in 0..p.copied.to_u64() { w[i] = args[i] }
+    }
+    rt.top = p.end
+    if release && (rt.gc_due || rt.full_due || rt.gc_stress) { rt.safepoint() }
+    rt.frames.items.push(p.frame)
+    let result = try run_frames(mut rt, depth, handler)
+    // Poll on success before returning to the native, even on the last
+    // turn. Restore the boundary on either kind of failure.
+    if result.is_ok() { rt.tick() catch { e => { result = .Err(e) } } }
+    rt.unparsed = false
+    rt.frames.truncate(depth)
+    rt.handlers.truncate(handler)
+    rt.realm = p.frame.realm
+    rt.top = top
+    rt.new_target = saved
+    rt.depth -= 1
+    rt.no_gc = protect
+    result?
+}
