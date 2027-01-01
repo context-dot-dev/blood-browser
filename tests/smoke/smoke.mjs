@@ -210,6 +210,19 @@ if (process.argv.includes('--js')) {
   const h = (await run('text', `${base}/hung`, '--timeout-ms', '1500')).out.toString();
 check('js: a text page wraps its lines whatever policy came with it', (await run('eval', `${base}/text`, '--script', 'getComputedStyle(document.querySelector("pre")).whiteSpace+(document.documentElement.scrollWidth<=innerWidth)')).out.toString().trim() === '"pre-wraptrue"');
   check('js: the character set of a script, and one that an observer switches off', (await run('eval', `${base}/kinds`, '--script', 'r.join()')).out.toString().trim() === '"1,2,2,end"');
+  const moved = await run('eval', '--html', '<body>', '--script', `
+    function records(whole, subtree) {
+      const fragment = document.createDocumentFragment(), p = document.createElement('p');
+      fragment.append(p);
+      const observer = new MutationObserver(() => {});
+      observer.observe(fragment, {attributes: true, subtree});
+      document.body.append(whole ? fragment : p);
+      p.id = 'x';
+      return observer.takeRecords().length;
+    }
+    [records(false, true), records(true, true), records(true, false)]
+  `);
+  check('js: fragment subtree observers follow moved children', moved.out.toString().trim() === '[1,1,0]', moved.out + moved.err);
     check('js: when time is up the rest of the document is still read, without its scripts', h.includes('Content') && h.includes('end') && !h.includes('ran'), h);
   for (let i = 0; i < LATE.length; i++) {
     const r = await run('eval', `${base}/late${i}`, '--script', 'getComputedStyle(document.body).backgroundColor');
