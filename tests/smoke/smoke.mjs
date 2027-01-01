@@ -206,6 +206,26 @@ if (process.argv.includes('--js')) {
   `);
   check('js: cloned selectedcontent reflects the default, not the live choice',
     display.out.toString().trim() === '["B","B","A","A"]', display.out + display.err);
+  const labels = await run('eval', '--html',
+    '<select><button><selectedcontent></selectedcontent></button><option><x-label>A</x-label><option>B</select>', '--script', `
+    const s = document.querySelector('select'), made = [];
+    customElements.define('x-label', class extends HTMLElement {
+      constructor() { super(); made.push(this); }
+    });
+    function checkClone() {
+      made.length = 0;
+      const copy = s.cloneNode(true), display = copy.querySelector('selectedcontent').firstChild;
+      return [display.textContent, made.includes(display), made.length];
+    }
+    const current = checkClone();
+    s.value = 'B';
+    const changed = checkClone();
+    const other = document.implementation.createHTMLDocument('');
+    const label = other.importNode(s, true).querySelector('selectedcontent').firstChild;
+    [current, changed, label.ownerDocument === other, label.firstChild.ownerDocument === other]
+  `);
+  check('js: cloned displays upgrade the returned labels and respect the import document',
+    labels.out.toString().trim() === '[["A",true,2],["A",true,2],true,true]', labels.out + labels.err);
   const defaults = await run('eval', '--html', '<form><select><option>A<option>B</select></form>', '--script', `
     const s = document.querySelector('select');
     s.value = 'B';
