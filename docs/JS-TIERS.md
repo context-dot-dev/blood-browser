@@ -356,7 +356,8 @@ requiring boxing vetoes the site. On a new script identity the shared
 EXTEND_SITE routine records a linkable target and sets carry clear only
 for a new admission. It restores the stack before the actual call.
 
-On admission the caller sets bit 33 of its trials word. Continue with
+On admission, including the first script observed in a blind generic
+template, the caller sets bit 33 of its trials word. Continue with
 the generic template, without forcing a side exit. At its next eligible
 heat check the caller can be republished for all its new targets at
 once. This does not reset its cost window or erase a retirement. The
