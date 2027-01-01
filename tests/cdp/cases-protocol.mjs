@@ -596,7 +596,7 @@ t('window.stop cancels an outstanding location navigation after a redirect', asy
   } finally { site.closeAllConnections(); site.close(); }
 });
 
-t('window.stop cancels only the requesting child frame navigation', async ({ cdp, eq, ok }) => {
+for (const caller of ['f.contentWindow', 'window']) t(`${caller}.stop cancels the child navigation but a sibling cannot`, async ({ cdp, eq, ok }) => {
   let requested;
   const held = new Promise(resolve => { requested = resolve; });
   const site = http.createServer((req, res) => {
@@ -616,7 +616,7 @@ t('window.stop cancels only the requesting child frame navigation', async ({ cdp
     await evaluate('g.contentWindow.stop();1');
     await sleep(50);
     eq(response.destroyed, false);
-    await evaluate('f.contentWindow.stop();1');
+    await evaluate(`${caller}.stop();1`);
     for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
     ok(response.destroyed);
     eq(await evaluate('f.contentWindow.location.pathname'), '/first');
