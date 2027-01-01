@@ -59,52 +59,62 @@ priv fn relay_client(mut h: Host, ix: u32, doc: u32, root: u32, move body: str) 
 
 /// While the front decides, the normal paused-worker inbox preserves
 /// constructor/postMessage order. A remote proxy never loads a script.
-pub fn Host.receive_shared(mut h: Host, move note: SharedNote) {
+pub fn Page.receive_shared(mut p: Page, move note: SharedNote) needs { jsjit.RunGenerated } {
     let serial = note.serial
-    let .Some(i) = h.platform.workers.find_index({ w => !w.stopped && w.serial == serial }) else { return }
+    let .Some(i) = p.host.platform.workers.find_index({ w => !w.stopped && w.serial == serial }) else { return }
     let ix = i.to_u32()
-    let doc = h.platform.workers[ix].doc
-    if note.action == "gone" { retire_worker(mut h,ix); return }
-    if h.platform.workers[ix].sharing == SHARED_PENDING {
+    let doc = p.host.platform.workers[ix].doc
+    if note.action == "gone" { retire_worker(mut p.host,ix); return }
+    if p.host.platform.workers[ix].sharing == SHARED_PENDING {
         if note.action == "local" {
-            h.platform.workers[ix].sharing = SHARED_LOCAL
+            p.host.platform.workers[ix].sharing = SHARED_LOCAL
             return
         }
-        let ids = std.mem.take(mut h.platform.workers[ix].inbox)
-        h.platform.workers[ix].sharing = SHARED_REMOTE
+        let ids = std.mem.take(mut p.host.platform.workers[ix].inbox)
+        p.host.platform.workers[ix].sharing = SHARED_REMOTE
         for id in ids {
-            let .Some(mail) = move h.platform.mail.remove(id) else { continue }
-            h.platform.mail_bytes -= mail_size(mail)
+            let .Some(mail) = move p.host.platform.mail.remove(id) else { continue }
+            p.host.platform.mail_bytes -= mail_size(mail)
             if note.action == "reject" {
-                if mail.kind is .Connect { post_worker(mut h,mail.sender,WorkerMail { kind:.Error, worker:ix, target:mail.before.to_u32() }) }
+                if mail.kind is .Connect { post_worker(mut p.host,mail.sender,WorkerMail { kind:.Error, worker:ix, target:mail.before.to_u32() }) }
             } else if mail.kind is .Connect {
-                relay_client(mut h,ix,mail.sender,mail.remote,"")
+                relay_client(mut p.host,ix,mail.sender,mail.remote,"")
             } else if mail.kind is .Message {
-                relay_client(mut h,ix,mail.sender,mail.target,move mail.packed)
+                // Only a remote election needs IPC encoding. Use the
+                // already serialized graph, never re-read user getters.
+                let .Some(heap) = p.open_heap(mail.sender) else { continue }
+                let body = pack_pending(mut p.runtimes[heap.ix],mut mail.graph)
+                p.close_heap(heap)
+                relay_client(mut p.host,ix,mail.sender,mail.target,move body)
             }
         }
-        if note.action == "reject" { retire_worker(mut h,ix) }
+        if note.action == "reject" { retire_worker(mut p.host,ix) }
         return
     }
-    if h.platform.workers[ix].sharing == SHARED_REMOTE {
-        if !(note.action is "reply" | "failed") || note.port >= h.platform.workers[ix].clients.len() { return }
-        let endpoint = h.platform.workers[ix].clients[note.port]
+    if p.host.platform.workers[ix].sharing == SHARED_REMOTE {
+        if !(note.action is "reply" | "failed") || note.port >= p.host.platform.workers[ix].clients.len() { return }
+        let endpoint = p.host.platform.workers[ix].clients[note.port]
         let to = (endpoint >> 32).to_u32()
         let root = (endpoint & 0xffffffff).to_u32()
         let kind: MailKind = if note.action == "failed" { .PortFailed } else { .Message }
-        post_worker(mut h,to,WorkerMail { kind:move kind, worker:ix, target:root, packed:move note.body })
+        post_worker(mut p.host,to,WorkerMail { kind:move kind, worker:ix, target:root, packed:move note.body })
         return
     }
     // Local senders are document indices. The high bit reserves a
     // disjoint namespace in the worker's existing connections map.
     let sender = note.link | 0x80000000
     if note.action == "disconnect" {
-        post_worker(mut h,doc,WorkerMail { kind:.Disconnect, worker:ix, sender })
+        post_worker(mut p.host,doc,WorkerMail { kind:.Disconnect, worker:ix, sender })
     } else if note.action == "connect" {
-        post_worker(mut h,doc,WorkerMail { kind:.Connect, worker:ix, sender, remote:note.port })
+        post_worker(mut p.host,doc,WorkerMail { kind:.Connect, worker:ix, sender, remote:note.port })
     } else if note.action == "send" {
-        post_worker(mut h,doc,WorkerMail { kind:.Message, worker:ix, sender, target:note.port, packed:move note.body })
+        post_worker(mut p.host,doc,WorkerMail { kind:.Message, worker:ix, sender, target:note.port, packed:move note.body })
     }
+}
+
+priv fn pack_pending(mut rt: js.Runtime, mut graph: WireGraph) -> str needs { jsjit.RunGenerated } {
+    let data = wire_decode(mut rt,mut graph) ?? return "messageerror"
+    pack_broadcast(mut rt,data) ?? "messageerror"
 }
 
 priv fn shared_pack(mut rt: js.Runtime, value: js.Value) -> str needs { jsjit.RunGenerated } fails { js.Throw } {

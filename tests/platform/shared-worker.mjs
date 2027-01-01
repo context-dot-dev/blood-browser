@@ -86,6 +86,14 @@ try {
       worker.port.postMessage(new Error('failed'));
     })` }, third);
     assert.equal(local.result.value, 'failed');
+    const wasm = await send('Runtime.evaluate', { awaitPromise: true, expression: `new Promise(resolve => {
+      const worker = new SharedWorker('/module.js');
+      worker.port.onmessage = e => {
+        if (Array.isArray(e.data)) resolve(e.data[1] instanceof WebAssembly.Module);
+      };
+      worker.port.postMessage(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])));
+    })` }, third);
+    assert.equal(wasm.result.value, true);
     assert.deepEqual(await connect(third, '/pool.js'), expected(1));
     assert.deepEqual(await connect(second, '/pool.js'), expected(2));
     await send('Target.closeTarget', { targetId: targets.get(third) });
