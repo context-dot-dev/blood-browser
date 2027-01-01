@@ -12,11 +12,66 @@ priv fn pad_form(raw:u64,q:u8,realm:u32) -> bool {
         q < Q_SELFHOSTED && q != Q_CALL && q != Q_APPLY
 }
 
+/// No general exit decoder, instruction fetch or tier step. The arena
+/// has already returned through bb_code_run and the gate is open for
+/// a callback to publish or reset. Consume the call ticket before
+/// borrowing any of the native's arguments.
+@inline(never)
+@overflow(wrap)
+priv fn land_native(mut rt:Runtime,entry:u64,packet:u64,cost:u64,window:u64) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    let count = rt.tier[ROW_CONTROL].len()
+    let c = rt.tier[ROW_CONTROL].items.slice_mut(0,count)
+    let fi = entry+c[TW_DEPTH]-1
+    let spec = c[TW_TARGET]
+    let age = c[TW_GENERATION]
+    let bump = c[TW_BUMP]
+    let handler = c[TW_HANDLER]
+    rt.frames.truncate(fi+1)
+    rt.top = c[TW_TOP].to_u32()
+    rt.frames[fi].pc = (spec>>32).to_u32()
+    // The transfer requires fuel > 1 and has spent exactly one tick.
+    rt.fuel = (packet & 0xffffff).to_i32()
+    let n = rt.frames[fi].func
+    let at = TW_FUNCTIONS+n.to_u64()*TF_WORDS
+    c[TW_EXITS+1] += 1
+    let misses = c[at+TF_MISSES]+cost
+    c[at+TF_MISSES] = misses
+    let settled = c[at+TF_TRIALS] & TF_SETTLED != 0
+    if bump != rt.bump.to_u64() {
+        if rt.entry.level != 0 { rt.handed += bump-rt.bump.to_u64() }
+        rt.bump = bump.to_u32()
+    }
+    if handler != 0 { take_handlers(mut rt,entry) }
+    if (misses >> (if settled { 3u32 } else { 0u32 })) >= window { judge_trial(mut rt,n,false) }
+    else if misses == window>>2 && !settled { judge_trial(mut rt,n,true) }
+    let collection = rt.gc_count
+    native_pad(mut rt,fi,spec.to_u32(),age,collection)?
+}
+
+/// With instrumentation the driver already published the common
+/// fields. Expose the return PC before stress collection as well.
+@inline(never)
+priv fn land_watched(mut rt:Runtime,fi:u64,left:ExitWords,window:u64) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    let spec = rt.tier[ROW_CONTROL][TW_TARGET]
+    let age = rt.tier[ROW_CONTROL][TW_GENERATION]
+    let collection = rt.gc_count
+    rt.frames[fi].pc = (spec>>32).to_u32()
+    let n = rt.frames[fi].func
+    if (left.misses>>left.settled) >= window { judge_trial(mut rt,n,false) }
+    else if left.misses == window>>2 && left.settled == 0 { judge_trial(mut rt,n,true) }
+    if rt.no_gc == 0 && rt.tier[ROW_CONTROL][TW_STRESS] != 0 {
+        let count = rt.tier[ROW_CONTROL][TW_STRESS]
+        rt.tier[ROW_CONTROL][TW_STRESS] = count+1
+        if count <= 200 || count%512 == 0 { rt.collect() }
+    }
+    native_pad(mut rt,fi,spec.to_u32(),age,collection)?
+}
+
 /// The permanent side of Lower.native_pad. The callee and its receiver
 /// are rooted in the committed frame, not values borrowed from the
 /// launcher. Call exactly once. Throw propagates to unwind_frames.
 /// False means the interpreter owns the already advanced continuation.
-@inline(never)
+@inline(always)
 @overflow(wrap)
 priv fn native_pad(mut rt:Runtime,fi:u64,spec:u32,age:u64,collection:u64) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     let base = rt.frames[fi].base

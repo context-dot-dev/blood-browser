@@ -560,10 +560,24 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
             }
             let reason = (packet>>24)&255
             let at = (packet>>32).to_u32()
-            let pad = reason == PAD_REASON
-            let spec = if pad { c[TW_TARGET] } else { 0u64 }
-            let age = c[TW_GENERATION]
-            let collection = rt.gc_count
+            // A native request comes directly back to the permanent
+            // pad. Only the instrumented path below needs the general
+            // receipt for its site counters and stress collection.
+            if reason == PAD_REASON && !watched {
+                if !land_native(mut rt,entry,packet,cost,window)? { return EMPTY }
+                let live = rt.frames.len()-1
+                let ran = rt.frames[live].func
+                if live != fi || ran != func {
+                    spares = tier_calls(rt,ran) || (live > entry && tier_calls(rt,rt.frames[live-1].func))
+                }
+                fi = live
+                func = ran
+                base = rt.frames[fi].base
+                pc = rt.frames[fi].pc
+                hot = false
+                packet = std.u64.MAX
+                continue
+            }
             let left = read_exit(mut c,rt.frames,entry,reason,cost)
             if left.bump != bump {
                 if rt.entry.level != 0 { rt.handed += left.bump-bump }
@@ -574,9 +588,6 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
             rt.top = left.top.to_u32()
             if left.handler != 0 { take_handlers(mut rt,entry) }
             if rt.fuel > 0 { rt.fuel = (packet & 0xffffff).to_i32() }
-            // The pad arm has already committed the window and spent
-            // the call tick. Publish its continuation before any GC.
-            if pad { rt.frames[live].pc = (spec>>32).to_u32() }
             if watched {
                 if profiling {
                     // Count only completed launches. An exception can
@@ -596,7 +607,18 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                     rt.host.jit_stats[last+1] += 1
                     stamp = rt.tier[ROW_CONTROL][TW_LEFT_AT]
                 }
-                if !pad { rt.frames[live].pc = at }
+                if reason == PAD_REASON {
+                    if !land_watched(mut rt,live,left,window)? { return EMPTY }
+                    fi = live
+                    func = rt.frames[fi].func
+                    base = rt.frames[fi].base
+                    spares = tier_calls(rt,func) || (fi > entry && tier_calls(rt,rt.frames[fi-1].func))
+                    pc = rt.frames[fi].pc
+                    hot = false
+                    packet = std.u64.MAX
+                    continue
+                }
+                rt.frames[live].pc = at
                 if rt.no_gc == 0 && rt.tier[ROW_CONTROL][TW_STRESS] != 0 {
                     // The first 200 exits, then every 512th, in nested entries too.
                     let count = rt.tier[ROW_CONTROL][TW_STRESS]
@@ -639,12 +661,6 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                 // longer run so a burst of misses need not sink it.
                 if (misses >> left.settled) >= window { judge_trial(mut rt,func,false) }
                 else if misses == window >> 2 && left.settled == 0 { judge_trial(mut rt,func,true) }
-                if pad {
-                    if !native_pad(mut rt,fi,spec.to_u32(),age,collection)? { return EMPTY }
-                    pc = rt.frames[fi].pc
-                    hot = false
-                    continue
-                }
                 next = tier_step(mut rt,step_at(rt.tier[ROW_DECODED],at,fi,base,misses <= window>>2))?
             }
             if next == STEP_OTHER {
