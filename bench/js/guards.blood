@@ -97,12 +97,17 @@ priv fn entry_guards() -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails {
         _ => ?
     }
     if !ok { bad += 1 }
-    if !direct_guards()? { bad += 1 }
-    if !direct_lifetime()? { bad += 1 }
+    for arm in 0u32..3 {
+        if !direct_guards(arm)? { bad += 1 }
+        if !direct_lifetime(arm)? { bad += 1 }
+    }
+    if !change_targets()? { bad += 1 }
     if bad == 0 { 0 } else { 1 }
 }
 
-priv fn direct_guards() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+/// Enter the function under test first, second or third. Callers here
+/// have just one script call; count actual direct jumps, not attempts.
+priv fn direct_guards(arm:u32) -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
     let host = web.Host.offline()?
     let rt = js.Runtime.with_host(move host)
     defer rt.close()
@@ -119,6 +124,15 @@ priv fn direct_guards() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fail
         let caller = rt.heap[run.ix()+2].to_u32()
         let callee = rt.heap[plus.ix()+2].to_u32()
         let args = [plus,js.Value.int(7)]
+        let a = rt.eval_script("function shorter(){return 2} shorter","short.js")?
+        let b = rt.eval_script("function longer(x,y=4){return x+y} longer","long.js")?
+        for f in [a,b,plus] {
+            for _ in 0..100 { let _ = rt.call_open(f,js.UNDEFINED,[js.Value.int(7)])? }
+        }
+        for i in 0u32..arm {
+            let other = if i == 0 { a } else { b }
+            for _ in 0..12 { let _ = rt.call_open(run,js.UNDEFINED,[other,js.Value.int(3)])? }
+        }
         for _ in 0..300 { if rt.call_open(run,js.UNDEFINED,args)? != js.Value.int(11) { return false } }
         let start = js.direct_transfers(rt)
         std.sys.Stdio.write_out("guarded calls: $start\n")?
@@ -199,7 +213,7 @@ priv fn at_boundary(mut rt:js.Runtime, id:u32, base:u32, argc:u32) -> bool {
     true
 }
 
-priv fn direct_lifetime() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn direct_lifetime(arm:u32) -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
     let host = web.Host.offline()?
     let rt = js.Runtime.with_host(move host)
     defer rt.close()
@@ -221,7 +235,8 @@ priv fn direct_lifetime() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fa
                 if (x===96) throw 12;
                 return x+1
             }
-            function run(x) { return inner(x-1)+1 }
+            let target = inner;
+            function run(x) { return target(x-1)+1 }
             run
             ""","lifetime.js")?
         let callee = rt.eval_script("inner","lifetime.js")?
@@ -229,6 +244,13 @@ priv fn direct_lifetime() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fa
         let caller = rt.heap[run.ix()+2].to_u32()
         let child = rt.heap[callee.ix()+2].to_u32()
         let first = rt.heap[fresh.ix()+2].to_u32()
+        for _ in 0..100 { let _ = rt.call_open(callee,js.UNDEFINED,[js.Value.int(7)])? }
+        for i in 0u32..arm {
+            let other = rt.eval_script(if i == 0 { "target = x=>x+5" } else { "target = (x,y=3)=>x-y" },"prior.js")?
+            for _ in 0..100 { let _ = rt.call_open(other,js.UNDEFINED,[js.Value.int(4)])? }
+            for _ in 0..12 { let _ = rt.call_open(run,js.UNDEFINED,[js.Value.int(4)])? }
+        }
+        let _ = rt.eval_script("target = inner","restore.js")?
         for _ in 0..300 { if rt.call_open(run,js.UNDEFINED,[js.Value.int(4)])? != js.Value.int(5) { return false } }
         if js.direct_transfers(rt) == 0 { return false }
 
@@ -277,6 +299,57 @@ priv fn direct_lifetime() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fa
         }
         let failed = try rt.call_open(run,js.UNDEFINED,[js.Value.int(97)])
         failed.is_err() && rt.frames.is_empty() && rt.handlers.is_empty() && rt.top == 0
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); false }
+        _ => ?
+    }
+}
+
+/// Re-enter a live call site through its current target. Each new
+/// target appears under every preceding arm. Generic on the first
+/// miss, then direct at the next hot checks; fourth vetoes all three.
+priv fn change_targets() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    let host = web.Host.offline()?
+    let rt = js.Runtime.with_host(move host)
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+30000000000)
+    try {
+        let run = rt.eval_script("""
+            function run(f,x){ return f(x)+1 }
+            function a(x){return x>0?run(b,x-1)+10:1}
+            function b(x){return x>0?run(c,x-1)+20:2}
+            function c(x){return x>0?run(d,x-1)+30:3}
+            function d(x){return 4}
+            run
+            ""","chain.js")?
+        let funcs:Vec<js.Value> = []
+        for name in ["a","b","c","d"] {
+            let f = rt.eval_script(name,"lookup.js")?
+            funcs.push(f)
+            for _ in 0..100 { let _ = rt.call_open(f,js.UNDEFINED,[js.Value.int(0)])? }
+        }
+        for i in 0u32..4 {
+            let x = js.Value.int(i.to_i32())
+            let expected = [2i32,14,36,68]
+            for _ in 0..300 {
+                let v = rt.call_open(run,js.UNDEFINED,[funcs[0],x])?
+                if v != js.Value.int(expected[i]) { return false }
+            }
+            // Only run's one site can add a jump on a call with x=0.
+            for j in 0u32..(i+1) {
+                rt.refuel()
+                let before = js.direct_transfers(rt)
+                let v = rt.call_open(run,js.UNDEFINED,[funcs[j],js.Value.int(0)])?
+                let hits = js.direct_transfers(rt)-before
+                std.sys.Stdio.write_out("round $i arm $j: $hits direct\n")?
+                if v != js.Value.int(j.to_i32()+2) || hits != (if i < 3 { 1u64 } else { 0u64 }) { return false }
+            }
+        }
+        jsjit.RunGenerated.reset()
+        for _ in 0..100 { let _ = rt.call_open(run,js.UNDEFINED,[funcs[0],js.Value.int(0)])? }
+        let last = js.direct_transfers(rt)
+        for _ in 0..100 { let _ = rt.call_open(run,js.UNDEFINED,[funcs[1],js.Value.int(0)])? }
+        js.direct_transfers(rt) == last
     } catch {
         js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); false }
         _ => ?
