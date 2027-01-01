@@ -72,6 +72,7 @@ test('WPT aliases serve checkout CSS; other hosts and ports never compare equal'
             }
             return { ok: () => true };
           },
+          evaluateHandle() { return { dispose() {} }; },
           evaluate(fn) { return fn.name === 'boxes' ? '[["html"]]' : fn.constructor.name === 'AsyncFunction'; },
           async waitForFunction() {
             if (process.env.WAIT === 'stuck') throw Object.assign(Error('stuck'), { name: 'TimeoutError' });
@@ -140,6 +141,7 @@ test('reftest events, module MIME and broken setup are handled before claiming e
             if (mode === 'reload') { events.framenavigated?.(p); events.framenavigated?.(p); }
             return { ok: () => true };
           },
+          evaluateHandle() { return { dispose() {} }; },
           async evaluate(fn) {
             if (mode === 'event' && fn.constructor.name === 'AsyncFunction' && !fn.length) {
               const value = await Function('document', 'return (' + fn + ')()')({ documentElement: root, fonts: { ready: Promise.resolve() } });
@@ -198,6 +200,7 @@ test('geometry waits for asynchronous testharness completion and rejects stuck r
             complete([], { status: 0 });
             if (!Function('self', 'return (' + fn + ')()')(win)) throw Error('not ready');
           },
+          evaluateHandle() { return { dispose() {} }; },
           async evaluate(fn) {
             if (fn.name !== 'boxes') return false;
             if (output || !win.__bbResult) throw Error('sampled before completion');
@@ -215,4 +218,76 @@ test('geometry waits for asynchronous testharness completion and rejects stuck r
     assert.equal(r.status, stuck === 'no' ? 0 : 1, r.stderr);
     assert.equal(JSON.parse(r.stdout)[stuck === 'no' ? 'same' : 'unsupported'], 1);
   }
+});
+
+test('large edits remove the largest subtree, replace all children and restore their identities', async () => {
+  const { largeEdits } = await import('../../bench/sites/boxes.mjs');
+  const small = { childNodes: [] }, text = { nodeType: 3, childNodes: [] };
+  const big = { childNodes: [{ childNodes: [{ childNodes: [] }] }] };
+  const body = {
+    childNodes: [small, text, big],
+    removeChild(node) { this.childNodes.splice(this.childNodes.indexOf(node), 1); },
+    replaceChildren(node) { this.childNodes = node.fragment ?? [node]; },
+  };
+  const original = [...body.childNodes];
+  globalThis.document = {
+    body, createElementNS: () => ({}),
+    createDocumentFragment: () => ({ fragment: [], appendChild(node) { this.fragment.push(node); } }),
+  };
+  try {
+    const change = largeEdits();
+    change('remove');
+    assert.deepEqual(body.childNodes, [small, text]);
+    change('replace');
+    assert.equal(body.childNodes.length, 1);
+    assert.ok(!original.includes(body.childNodes[0]));
+    change('restore');
+    assert.equal(body.childNodes.length, original.length);
+    original.forEach((node, i) => assert.equal(body.childNodes[i], node));
+  } finally { delete globalThis.document; }
+});
+
+test('standalone SVG retains the runner style throughout all three large edits', async () => {
+  const { largeEdits } = await import('../../bench/sites/boxes.mjs');
+  const circle = { childNodes: [], contains: () => false };
+  const still = { childNodes: [{ childNodes: [] }] };
+  const svg = {
+    localName: 'svg', namespaceURI: 'http://www.w3.org/2000/svg',
+    childNodes: [circle, still],
+    removeChild(node) {
+      assert.notEqual(node, still);
+      this.childNodes.splice(this.childNodes.indexOf(node), 1);
+    },
+    insertBefore(node, anchor) {
+      assert.equal(anchor, still);
+      this.childNodes.splice(this.childNodes.indexOf(anchor), 0, node);
+    },
+    replaceChildren() { assert.fail('would disconnect the harness stylesheet'); },
+  };
+  globalThis.document = { body: null, head: null, documentElement: svg, createElementNS: () => ({}) };
+  try {
+    const change = largeEdits(still);
+    change('remove');
+    assert.deepEqual(svg.childNodes, [still]);
+    change('replace');
+    assert.equal(svg.childNodes.length, 2);
+    assert.equal(svg.childNodes[1], still);
+    change('restore');
+    assert.deepEqual(svg.childNodes, [circle, still]);
+  } finally { delete globalThis.document; }
+});
+
+test('seeded edits ignore the runner style but not a fixture style in SVG', async () => {
+  const { edit } = await import('../../bench/sites/boxes.mjs');
+  const still = { style: { cssText: '' }, contains: () => false }, authored = { style: { cssText: '' }, contains: () => false };
+  const svg = { querySelectorAll: () => [still] };
+  globalThis.document = { body: null, head: null, documentElement: svg };
+  globalThis.window = {};
+  try {
+    assert.equal(edit({ index: 2, still }), 'empty');
+    svg.querySelectorAll = () => [authored, still];
+    assert.equal(edit({ index: 2, still }), 'style');
+    assert.notEqual(authored.style.cssText, '');
+    assert.equal(still.style.cssText, '');
+  } finally { delete globalThis.document; delete globalThis.window; }
 });
