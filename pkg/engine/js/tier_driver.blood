@@ -71,7 +71,9 @@ priv const TF_SETTLED:u64 = 0x1_0000_0000
 priv const TF_EXTEND:u64 = 0x2_0000_0000
 
 priv const ROW_CONTROL:u64 = 0
-priv const ROW_DECODED:u64 = 1
+/// After the shared rows each published function owns its own decoded
+/// operands. Word zero is the first PC, so exits need no Func lookup.
+priv const ROW_DECODED:u64 = 5
 priv const ROW_TRIAL_NS:u64 = 2
 /// Shared routines by realm: what they hold, then their addresses.
 priv const ROW_COMMON:u64 = 3
@@ -127,11 +129,16 @@ priv fn tier_room(mut rt:Runtime,n:u32) {
     let end = rt.tier[ROW_CONTROL][TW_TARGETS_AT]+rt.code.len()
     while rt.tier[ROW_CONTROL].len() < end { rt.tier[ROW_CONTROL].push(0) }
     rt.tier[ROW_CONTROL][TW_TARGETS] = rt.code.len()
-    while rt.tier[ROW_DECODED].len() < rt.code.len()*3 { rt.tier[ROW_DECODED].push(0) }
+    let row = ROW_DECODED+n.to_u64()
+    while rt.tier.len() <= row { rt.tier.push([]) }
+    let start = rt.funcs[n].start
+    rt.tier[row] = Vec.filled((rt.funcs[n].end-start).to_u64()*3+1,0)
+    rt.tier[row][0] = start.to_u64()
 }
 
 /// Take back the addresses of one function.
 priv fn unpublish(mut rt:Runtime,n:u32) {
+    rt.tier[ROW_DECODED+n.to_u64()] = []
     let targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
     for pc in rt.funcs[n].start..rt.funcs[n].end { rt.tier[ROW_CONTROL][targets+pc.to_u64()] = 0 }
     let at = rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()*TD_WORDS
@@ -289,6 +296,7 @@ priv fn forget_addresses(mut rt:Runtime) {
     for i in at..rt.tier[ROW_CONTROL].len() { rt.tier[ROW_CONTROL][i] = 0 }
     for i in 0..rt.tier[ROW_TRIAL_NS].len() { rt.tier[ROW_TRIAL_NS][i] = 0 }
     rt.tier[ROW_CONTROL][TW_LAUNCHER] = 0
+    rt.tier.truncate(ROW_DECODED)
     rt.tier[ROW_BUILT].clear()
     forget_common(mut rt)
 }
@@ -354,19 +362,20 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
     rt.tier[ROW_CONTROL][TW_COMPILED] += 1
     rt.tier[ROW_CONTROL][TW_BYTES] += plan.asm64.bytes.len()
     rt.tier[ROW_CONTROL][TW_OPS] += plan.instructions.to_u64()
+    let row = ROW_DECODED+n.to_u64()
     for i in f.start..f.end {
         let off = plan.asm64.labels[i-f.start]
         if off >= plan.asm64.bytes.len() { continue }
-        let idx = i.to_u64()*3
+        let idx = (i-f.start).to_u64()*3+1
         let d = decode_base(rt,i)
         let ins = rt.code[i].to_u64()
-        rt.tier[ROW_DECODED][idx] = ins | (d.a.to_u64()<<32)
-        rt.tier[ROW_DECODED][idx+1] = d.b.to_u64() | (d.c.to_u64()<<32)
-        rt.tier[ROW_DECODED][idx+2] = (ins&127) | (d.next.to_u64()<<32)
+        rt.tier[row][idx] = ins | (d.a.to_u64()<<32)
+        rt.tier[row][idx+1] = d.b.to_u64() | (d.c.to_u64()<<32)
+        rt.tier[row][idx+2] = (ins&127) | (d.next.to_u64()<<32)
         rt.tier[ROW_CONTROL][targets+i.to_u64()] = p+off.to_u64()
     }
     for v in plan.built { if !rt.tier[ROW_BUILT].contains(v) { rt.tier[ROW_BUILT].push(v) } }
-    for pc in plan.blind { rt.tier[ROW_DECODED][pc.to_u64()*3+2] |= STEP_BLIND }
+    for pc in plan.blind { rt.tier[row][(pc-f.start).to_u64()*3+3] |= STEP_BLIND }
     let ix = rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()*TD_WORDS
     let mode = if f.kind is .Normal | .Method { if f.strict { 1u64 } else { 2u64 } }
         else if f.kind is .Arrow { if rt.units[f.unit].tree.is_module { 4u64 } else { 3u64 } }
@@ -631,7 +640,8 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                 let flags = rt.frames[fi].flags
                 if rt.handlers.len() == rt.frames[fi].handler &&
                     (flags == 0 || (flags == FRAME_CONSTRUCT && !(rt.funcs[func].kind is .DerivedConstructor))) {
-                    let dst = rt.tier[ROW_DECODED][at.to_u64()*3]>>32
+                    let row:view Vec<u64> = rt.tier[ROW_DECODED+func.to_u64()]
+                    let dst = row[(at.to_u64()-row[0])*3+1]>>32
                     let result = rt.stack[base+dst.to_u32()]
                     // A constructor gives its object unless it returns one.
                     if flags != 0 && !result.is_object() { result = rt.stack[base+2] }
@@ -646,6 +656,8 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                     break
                 }
             } else {
+                // Judging can retire this function and drop the operands.
+                let step = if reason == PAD_REASON { .None } else { .Some(step_at(rt.tier[ROW_DECODED+func.to_u64()],at,fi,base,misses <= window>>2)) }
                 // Judge new code promptly. Once it pays, average over a
                 // longer run so a burst of misses need not sink it.
                 if (misses >> left.settled) >= window { judge_trial(mut rt,func,false) }
@@ -659,7 +671,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                     hot = false
                     continue
                 }
-                next = tier_step(mut rt,step_at(rt.tier[ROW_DECODED],at,fi,base,misses <= window>>2))?
+                if step is .Some(decoded) { next = tier_step(mut rt,decoded)? }
             }
             if next == STEP_OTHER {
                 // The interpreter goes on from here to its next event.
@@ -819,7 +831,9 @@ priv fn retire_tier(mut rt:Runtime,n:u32,counter:u64,early:bool) needs { jsjit.R
 /// Most such calls stay below what judge_trial objects to: a callback whose regular expression was null at first.
 @cold
 priv fn now_known(mut rt:Runtime,n:u32,pc:u32,q:u8) needs { jsjit.RunGenerated } {
-    rt.tier[ROW_DECODED][pc.to_u64()*3+2] &= ~STEP_BLIND
+    let row = ROW_DECODED+n.to_u64()
+    if rt.tier[row].is_empty() { return }
+    rt.tier[row][(pc-rt.funcs[n].start).to_u64()*3+3] &= ~STEP_BLIND
     // First native target at a blind call. Don't charge every later
     // native exit for gathering feedback that cannot change the plan.
     let origin = rt.tier[ROW_CONTROL][TW_TARGETS_AT]

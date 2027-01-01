@@ -152,8 +152,10 @@ remaining fuel below. Debt goes in as zero and is preserved on exit.
 No slice borrow survives a poll, callback, exception or collection.
 
 Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
-control row; decoded instructions (three words each: word and a, b and
-c, opcode and next PC); compile time of the running trial, when profiling.
+control row, a reserved row, trial times (profiling only), common routines
+and built-ins. From row 5 on, only published functions have operand data:
+first PC then three words per position (instruction and a, b and c, opcode
+and next PC). Retirement drops that row; a reset drops them all.
 The control row has the control words, then from word 44 four counters per
 function (native work, avoided boundary credits, side exit costs,
 trials, a settled bit and a request to extend call sites), then eight descriptor words per function (start/regs,
