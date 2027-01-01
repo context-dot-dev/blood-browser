@@ -173,6 +173,40 @@ test "console is a writable data property with an empty intermediate prototype" 
     }
 }
 
+test "structured clone has no limit on the number of objects but the memory of the page" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "var rows=[];for(var i=0;i<100100;i++)rows.push({});var c=structuredClone(rows);c.length===100100 && c[100099]!==rows[100099] && typeof c[100099]==='object'")? == js.TRUE
+    // The first copy stays alive: a second one can't use its place again.
+    rt.collect()
+    rt.set_heap_limit(rt.live_bytes + 1_000_000)
+    let text = try { let _ = rt.eval_script("structuredClone(rows)", "large.js")?; "" } catch { js.Throw { v } => rt.format_uncaught(v) }
+    assert text.contains("JavaScript heap limit exceeded") && rt.terminated
+    }
+}
+
+test "a message has room for more nodes than a history entry" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let list = win_eval(mut rt, "new Array(65600).fill(7)")?
+    let graph = WireGraph { room: mail_limit(rt.host) }
+    // Growing step by step would take three times the memory.
+    graph.nodes.reserve(65601)
+    let _ = wire_encode(mut rt, mut graph, list, 0)?
+    assert graph.nodes.len() == 65601 && graph.nodes[0].edges.len() == 65600 && !wire_full(graph)
+    graph.room = 0
+    assert wire_full(graph)
+    graph.room = wire_size(graph) - 1
+    assert wire_full(graph)
+    let small = prepare_graph(mut rt, js.Value.int(1), [])?
+    assert small.room == mail_limit(rt.host) && small.nodes.len() == 1
+    }
+}
+
 test "structured clone preserves Map and Set cycles and handles binary base64" {
     provide { jsjit.RunGenerated.Off } {
     let rt = js.Runtime.new()?
@@ -321,5 +355,74 @@ test "permission overrides prefer exact origins and update existing status objec
     rt.host.tools.grants.clear()
     // As headless Chrome without an override.
     assert win_eval(mut rt, "grant.state==='prompt'")? == js.TRUE
+    }
+}
+
+test "wire decoding checks the receiving runtime heap and deadline" {
+    provide { jsjit.RunGenerated.Off } {
+    let source = js.Runtime.new()?
+    defer source.close()
+    install_bindings(mut source, false)
+    let rows = win_eval(mut source, "Array.from({length:5000},()=>({}))")?
+    for clock in [false, true] {
+        let graph = prepare_graph(mut source, rows, [])?
+        let rt = js.Runtime.new()?
+        defer rt.close()
+        install_bindings(mut rt, false)
+        rt.collect()
+        if clock { rt.set_deadline(1) }
+        else { rt.set_heap_limit(rt.live_bytes + 100_000) }
+        let text = try { let _ = wire_decode(mut rt, mut graph)?; "" } catch { js.Throw { v } => rt.format_uncaught(v) }
+        if clock { assert text.contains("Script execution timed out") && rt.terminated }
+        else { assert text.contains("JavaScript heap limit exceeded") && rt.terminated }
+    }
+    }
+}
+
+test "history accepts a string at the last allowed graph node" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let list = win_eval(mut rt, "new Array(65534).fill(1).concat('x')")?
+    let graph = WireGraph {}
+    graph.nodes.reserve(65536)
+    let _ = wire_encode(mut rt, mut graph, list, 0)?
+    assert graph.nodes.len() == 65536
+    assert (try wire_encode(mut rt, mut graph, js.TRUE, 0)).is_err()
+    }
+}
+
+test "wire bitmap transfer counts the payload but needs no second pixel buffer" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let bm = raster.Bitmap.new(4096, 2048)
+    bm.px[0] = 73
+    let size = bm.px.len()
+    let h = add_image_bitmap(mut rt, ImageBitmap { bm: move bm })
+    let v = wrap_image_bitmap(mut rt, h)
+    let copy = prepare_graph(mut rt, v, [])?
+    assert copy.nodes.len() == 1 && copy.bytes == size + 64
+    rt.host.slots.image_bitmap.at[h.ix].bm.px[0] = 91
+    let other = wire_decode(mut rt, mut copy)?
+    assert rt.host.slots.image_bitmap.at[unwrap(rt, other).ix].bm.px[0] == 73
+
+    // Off reports 1 MiB resident. Another 32 MiB allocation would exceed the page limit.
+    rt.host.o.memory_limit = 33_554_432
+    assert (try prepare_graph(mut rt, v, [])).is_err()
+    let short = WireGraph { room: size + 159 }
+    let _ = short.canvases.insert(v.ix())
+    assert (try wire_encode(mut rt, mut short, v, 0)).is_err()
+    assert rt.host.slots.image_bitmap.at[h.ix].bm.w == 4096
+    let graph = prepare_graph(mut rt, v, [v])?
+    assert graph.nodes.len() == 1 && graph.bytes == size + 64
+    assert rt.host.slots.image_bitmap.at[h.ix].bm.w == 4096
+    commit_graph(mut rt, 0, [v], mut graph)?
+    assert rt.host.slots.image_bitmap.at[h.ix].bm.w == 0
+    rt.host.o.memory_limit = js.PAGE_LIMIT
+    let received = wire_decode(mut rt, mut graph)?
+    assert rt.host.slots.image_bitmap.at[unwrap(rt, received).ix].bm.px[0] == 91
     }
 }

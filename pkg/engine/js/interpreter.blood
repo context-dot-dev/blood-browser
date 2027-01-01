@@ -18,8 +18,7 @@ priv fn eval_source(mut rt: Runtime, source: str, name: str, external: bool, cal
     rt.unparsed = false
     rt.poll()?
     if source.len() > rt.heap_limit {
-        rt.terminated = true
-        fail rt.range_error("JavaScript source exceeds heap limit")
+        fail rt.stop_for_memory("JavaScript source exceeds heap limit")
     }
     let tree = parse_web(mut rt.host, source, external, false) catch {
         js.ast.SyntaxError { message, pos } => { fail source_error(mut rt, message, source, name, pos) }
@@ -96,12 +95,17 @@ pub fn Runtime.eval_program(mut rt: Runtime, move tree: js.ast.Program, name: st
 }
 
 priv fn link_unit(mut rt: Runtime, move tree: js.ast.Program, name0: str) -> u32 {
+    let evaluated = name0 == "<eval>" || name0 == "<Function>"
     let first = rt.funcs.len().to_u32()
     let unit = rt.units.len().to_u32()
+    if evaluated && !evaluated_stays(rt) {
+        first = claim_spare(mut rt, SPARE_FUNCS, tree.funcs.len().to_u32(), first)
+        unit = claim_spare(mut rt, SPARE_UNITS, 1, unit)
+    }
     let given = source_url(tree.text())
     let name: str = if given == "" { name0.clone() } else { given }
     // What `eval` and `Function` make may escape and import later, after the caller is gone.
-    if (name0 == "<eval>" || name0 == "<Function>") && !rt.frames.is_empty() {
+    if evaluated && !rt.frames.is_empty() {
         let caller = rt.funcs[rt.frames[rt.frames.len() - 1].func].unit
         let referrer = rt.modules.referrers.get(caller) ?? caller
         rt.modules.referrers.insert(unit, referrer)
@@ -117,19 +121,24 @@ priv fn link_unit(mut rt: Runtime, move tree: js.ast.Program, name0: str) -> u32
     for i in 0..tree.funcs.len() {
         let f = tree.funcs[i]
         let ctor = i != 0 && !f.is_async && !f.is_generator && (f.kind is .Normal | .ClassConstructor | .DerivedConstructor)
-        rt.funcs.push(Func {
+        let func = Func {
             unit, index: i.to_u32(), start: NIL, end: 0, regs: 0, ctor, strict: f.strict
             kind: f.kind, generator: f.is_generator, async_fn: f.is_async
-        })
+        }
+        let number = first.to_u64() + i
+        if number < rt.funcs.len() { rt.funcs[number] = func } else { rt.funcs.push(func) }
     }
     charge_syntax(mut rt, syntax_bytes(tree))
     let row = rt.origin_row
     let column = rt.origin_column
     rt.origin_row = 0
     rt.origin_column = 0
-    let origin = if name0 == "<eval>" || name0 == "<Function>" { eval_origin(mut rt) } else { "" }
+    let origin = if evaluated { eval_origin(mut rt) } else { "" }
     let actual:Option<str> = if name == name0 { .None } else { .Some(base.own(name0)) }
-    rt.units.push(Unit { realm: rt.realm, tree: move tree, referrer:move actual, name: base.own(name), first, names: move names, keys: move keys, bindings: [], row, column, origin })
+    let life = if evaluated { LIFE_UNUSED } else { LIFE_KEPT }
+    let linked = Unit { realm: rt.realm, tree: move tree, referrer:move actual, name: base.own(name), first, names: move names, keys: move keys, bindings: [], row, column, origin, life }
+    if unit < rt.units.len() { rt.units[unit] = move linked } else { rt.units.push(move linked) }
+    remember_unit(mut rt, unit)
     if rt.units[unit].tree.is_module { link_names(mut rt, unit) }
     first
 }
@@ -359,6 +368,14 @@ priv fn unwind_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value needs 
         }
     }
     UNDEFINED
+}
+
+/// The jump target slot carries the original RET pc through finally blocks.
+/// RESUME already read the saved target. Only compute it for a pending
+/// completion or a validation error, not on ordinary returns.
+@inline
+priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
+    if ins & 127 == RET { pc - (if ins & 128 == 0 { 1 } else { 4 }) } else { target }
 }
 
 /// Every instruction and every case of it. `dispatch` in hot.blood comes here with what its loop leaves.
@@ -1098,7 +1115,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 let mode = if op == RESUME { rt.stack[dst + 1] } else if op == EXIT { NULL } else { TRUE }
                 if mode == FALSE { fail Throw { v } }
                 if mode.is_undefined() { rt.stack[base] = v; continue }
-                if op == RESUME && mode.is_null() {
+                if op == RESUME {
                     b = rt.stack[dst + 2].ix()
                     c = rt.stack[dst + 3].ix()
                 }
@@ -1111,7 +1128,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     if !h.cleanup { continue }
                     rt.stack[h.dst] = v
                     rt.stack[h.dst + 1] = mode
-                    rt.stack[h.dst + 2] = Value.raw(b.to_u64())
+                    rt.stack[h.dst + 2] = Value.raw(completion_target(ins, pc, b).to_u64())
                     rt.stack[h.dst + 3] = Value.raw(c.to_u64())
                     rt.stack[h.dst + 4] = rt.stack[base]
                     rt.stack[base + 1] = h.env
@@ -1131,16 +1148,21 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     let saved = rt.realm
                     rt.realm = frame.caller_realm
                     defer { rt.realm = saved }
-                    let info = rt.funcs[frame.func]
-                    if !v.is_undefined() && rt.units[info.unit].tree.funcs[info.index].kind is .DerivedConstructor {
-                        fail rt.type_error("Derived constructor returned a primitive")
+                    let primitive = !v.is_undefined() && rt.funcs[frame.func].kind is .DerivedConstructor
+                    if !primitive {
+                        v = rt.stack[base + 2]
+                        if v.is_empty() {
+                            let slot = shared_this_slot(mut rt, frame)
+                            if slot != 0 { v = rt.val(slot) }
+                        }
                     }
-                    v = rt.stack[base + 2]
-                    if v.is_empty() {
-                        let slot = shared_this_slot(mut rt, frame)
-                        if slot != 0 { v = rt.val(slot) }
+                    // Only a derived constructor starts with an empty this.
+                    if primitive || v.is_empty() {
+                        rt.frames[fi].pc = completion_target(ins, pc, b)
+                        rt.frames[fi].flags |= FRAME_VALIDATING
+                        if primitive { fail rt.type_error("Derived constructor returned a primitive") }
+                        fail rt.reference_error("super() has not been called")
                     }
-                    if v.is_empty() { fail rt.reference_error("super() has not been called") }
                 }
                 if frame.flags & FRAME_RESUMED != 0 && rt.hidden(frame.new_target, G_ASYNC).is_undefined() {
                     let g = frame.new_target

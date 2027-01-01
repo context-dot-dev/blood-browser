@@ -258,6 +258,20 @@ priv fn gentler(from: f32, to: f32, port: f32, now: f32, how: ScrollLogicalPosit
 pub fn scroll_into_view(mut h: Host, n: base.NodeId, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, nearest_only: bool) {
     scroll_to_show(mut h, n, .None, block, inline, nearest_only, false)
 }
+/// The same for a picture of `n`: only the boxes around it scroll, as the picture can be of any part of the page,
+/// and what shows already stays where it is.
+priv fn scroll_for_shot(mut h: Host, n: base.NodeId) {
+    // A scroll timeline can move the target during layout. Replan once,
+    // without chasing a feedback loop between scroll position and size.
+    for _ in 0..2 {
+        for step in scroll_plan(mut h, n, .None, .Center, .Center, false, true, true) {
+            // A mandatory snap point can put an unrelated element in the shot.
+            let _ = scroll_to(mut h, step.0, step.1)
+        }
+        if !h.cssom.motion_dirty { break }
+        h.layout_for("output")
+    }
+}
 /// `part` of it is a rectangle of the document in frame element `n`, all of `n` otherwise.
 priv fn target_rect(mut h: Host, n: base.NodeId, part: Option<base.Rect>) -> base.Rect {
     let .Some(p) = part else { return bounding_rect(mut h, n) }
@@ -290,7 +304,7 @@ priv fn scroll_frames(mut h: Host, n: base.NodeId, block: ScrollLogicalPosition,
 /// offsets or scroll events when the caller wants a smooth scroll.
 /// With `needed`, a port that shows all of it stays, one that shows a part scrolls to its nearer edge,
 /// and only one that shows nothing puts it where asked.
-priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, nearest_only: bool, needed: bool) -> Vec<(Scroller, base.Point)> {
+priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, nearest_only: bool, needed: bool, shot: bool = false) -> Vec<(Scroller, base.Point)> {
     let plan: Vec<(Scroller, base.Point)> = []
     if fresh_box(mut h, n) == layout.NONE { return plan }
     let id = style_of(h, n)
@@ -303,7 +317,8 @@ priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block:
         margin.l = css_px(h, n, css.prop.SCROLL_MARGIN_LEFT)
     }
     // Running animations make every question lay out again, with other box numbers. Below, nothing asks.
-    let r = grown(target_rect(mut h, n, part), margin)
+    let r = target_rect(mut h, n, part)
+    if !shot { r = grown(r, margin) }
     let b = h.view.tree.of_node[n.ix]
     if b == layout.NONE { return plan }
     let at = if h.view.tree.boxes[b].kind is .Inline { line_owner(h, b) } else { h.view.tree.boxes[b].origin }
@@ -311,21 +326,29 @@ priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block:
     while at != layout.NONE && at != 0 {
         let m = h.view.tree.boxes[at].node
         if m.is_some() && h.view.tree.boxes[at].pseudo is .None && scroll_container(h, m) {
-            let c = rect_of_box(h, at)
+            let matrix = box_matrix(h, at, layout.NONE)
+            // Screenshot bounds are in viewport pixels. Compare them to the
+            // scrollport in its own CSS pixels, including after an inner move.
+            let local = if shot {
+                let .Some(inv) = turned_back(matrix) else { break }
+                grown(map_bounds(inv, r), margin)
+            } else {
+                let c = rect_of_box(h, at)
+                r.offset(-c.x, -c.y)
+            }
             let x: view layout.LBox = h.view.tree.boxes[at]
             let port = base.Size { w: x.client_width(), h: x.h - x.border.t - x.border.b }
             let now = scroll_offset(h, .Box(m))
-            let left = r.x - c.x - x.scroll_edges().l + now.x
-            let top = r.y - c.y - x.border.t + now.y
+            let left = local.x - x.scroll_edges().l + now.x
+            let top = local.y - x.border.t + now.y
             let pad = scroll_padding(h, m, port)
             let to = base.Point {
-                x: aligned(left - pad.l, left + r.w - pad.l, port.w - pad.l - pad.r, now.x, if needed { gentler(left - pad.l, left + r.w - pad.l, port.w - pad.l - pad.r, now.x, across) } else { across })
-                y: aligned(top - pad.t, top + r.h - pad.t, port.h - pad.t - pad.b, now.y, if needed { gentler(top - pad.t, top + r.h - pad.t, port.h - pad.t - pad.b, now.y, down) } else { down })
+                x: aligned(left - pad.l, left + local.w - pad.l, port.w - pad.l - pad.r, now.x, if needed { gentler(left - pad.l, left + local.w - pad.l, port.w - pad.l - pad.r, now.x, across) } else { across })
+                y: aligned(top - pad.t, top + local.h - pad.t, port.h - pad.t - pad.b, now.y, if needed { gentler(top - pad.t, top + local.h - pad.t, port.h - pad.t - pad.b, now.y, down) } else { down })
             }
             let dest = within_range(h, .Box(m), to)
             plan.push((Scroller.Box(m), dest))
             if nearest_only { return plan }
-            let matrix = box_matrix(h, at, layout.NONE)
             let dx = now.x - dest.x
             let dy = now.y - dest.y
             r = r.offset(matrix.a * dx + matrix.c * dy, matrix.b * dx + matrix.d * dy)
@@ -333,7 +356,7 @@ priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block:
         if is_fixed(h, at) { fixed = true }
         at = h.view.tree.boxes[at].origin
     }
-    if fixed { return plan }
+    if fixed || shot { return plan }
     let now = h.view.scroll
     let root = root_element(h.doc)
     let pad = if root.is_some() { scroll_padding(h, root, h.view.size) } else { base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 } }

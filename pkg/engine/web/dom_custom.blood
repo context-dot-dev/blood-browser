@@ -57,6 +57,8 @@ pub struct CustomState {
     priv defining: Set<u32> = Set.new()
     priv registries: Vec<js.Value> = []
     priv constructing: Vec<u32> = []
+    /// A parser-created custom element is being constructed or receiving its attributes.
+    priv parsing_custom: bool = false
 }
 
 /// Nodes with reactions to come.
@@ -113,6 +115,8 @@ pub fn CustomElementRegistry_define(mut rt: js.Runtime, this: Ref, name: str, ct
     let ix = rt.host.dom.custom.defs.len().to_u32()
     rt.host.dom.custom.defs.push(move d)
     rt.host.dom.custom.by_name.insert(registry_key(this.ix, a), ix)
+    // The parser stops at them from now on. One that only takes what scripts write doesn't.
+    if this.ix == 0 && local == a && !rt.host.view.parser.is_empty() && !rt.host.view.scripts.opened { rt.host.view.parser[0].watch(a) }
     upgrade_tree(mut rt, dom.PAGE, this.ix)
     rt.host.dom.custom.seen = rt.host.doc.nodes.len().to_u32()
     if rt.host.dom.custom.waiting.remove(registry_key(this.ix, a)) is .Some(p) { rt.resolve(p, ctor) }
@@ -227,7 +231,8 @@ priv fn upgrade_tree(mut rt: js.Runtime, top: base.NodeId, registry: u32) {
     }
 }
 
-/// The parser has added nodes behind our back: upgrade those before more scripts run.
+/// The parser has added nodes behind our back: upgrade those before more scripts run. Where it stops for a custom
+/// element, `parsed_elements` makes it instead.
 pub fn custom_parsed(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !rt.host.dom.custom.active() { return }
     let i = rt.host.dom.custom.seen
@@ -276,6 +281,27 @@ pub fn custom_run(mut rt: js.Runtime, mark: u32) needs { jsjit.RunGenerated } {
         let n = rt.host.dom.custom.queue[i]
         i += 1
         react(mut rt, n)
+    }
+    rt.host.dom.custom.queue.truncate(mark.to_u64())
+}
+
+/// `ce_leave` for what the parser does: no script is around the callbacks, so each ends with a microtask checkpoint.
+priv fn custom_run_apart(mut rt: js.Runtime, mark: u32) needs { jsjit.RunGenerated } {
+    rt.host.bindings.ce_depth -= 1
+    let back = page_world(mut rt)
+    defer { rt.realm = back }
+    let i = mark.to_u64()
+    while i < rt.host.dom.custom.queue.len() {
+        let n = rt.host.dom.custom.queue[i]
+        i += 1
+        // Each reaction has an entry of its own in the queue.
+        let list = rt.host.dom.custom.reactions.remove(n.ix) ?? []
+        if list.is_empty() { continue }
+        let r = list.remove(0) catch { NotFound {} => continue }
+        if !list.is_empty() { rt.host.dom.custom.reactions.insert(n.ix, move list) }
+        let _ = page_world(mut rt)
+        run_reaction(mut rt, n, r)
+        if !rt.terminated { settle(mut rt) }
     }
     rt.host.dom.custom.queue.truncate(mark.to_u64())
 }

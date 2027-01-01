@@ -256,12 +256,6 @@ int32_t bb_kernel_permitted(void) {
     return ok;
 }
 
-// Whether this process may run what a compiler of ours generated. The program's
-// root sets it once, before a page exists; until then the answer is no.
-static int32_t generated_allowed;
-void bb_generated_allow(int32_t on) { generated_allowed = on != 0 && bb_kernel_permitted(); }
-int32_t bb_generated_allowed(void) { return generated_allowed; }
-
 // A flow is a longer SSA expression with one optional filter, never
 // arbitrary jump offsets. 4 folds into r8d, 5 writes to the private
 // input copy. Both use the same lane and packet ABI as ordinary loops.
@@ -1860,8 +1854,6 @@ void bb_kernel_free(void *p) { if (p) munmap(p, PAGE); }
 #else
 int32_t bb_kernel_supported(void) { return 0; }
 int32_t bb_kernel_permitted(void) { return 0; }
-void bb_generated_allow(int32_t on) { }
-int32_t bb_generated_allowed(void) { return 0; }
 void *bb_kernel_build(const uint32_t *ops, size_t count, uint32_t mode) { return NULL; }
 int32_t bb_kernel_run(void *p, uint64_t *data, size_t size, uint32_t n, uint32_t offset) { return 0; }
 void bb_kernel_free(void *p) { }

@@ -290,6 +290,18 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
     }
     h.view.layout_dirty = false
     h.view.solves += 1
+    // Reassignment inside a skipped subtree cannot bring a discarded
+    // frame box back until the subtree is laid out again.
+    if h.doc.shadows != 0 && !h.view.frames.is_empty() {
+        let missing: Set<u32> = Set.new()
+        h.view.frames.for_each { node, _ =>
+            let n = base.NodeId { ix: node }
+            if h.box_of(n).is_none() && (h.view.unslotted_frames.contains(node) || unslotted(h,n)) {
+                let _ = missing.insert(node)
+            }
+        }
+        h.view.unslotted_frames = move missing
+    }
     restore_scroll(mut h)
     // The style passes within the feedback loop have their own clock.
     h.work.layouts += 1
@@ -311,7 +323,7 @@ priv fn layout_options(h:Host) -> layout.Options {
         for s in 0..h.view.styles.pool.len().to_u32() {
             let style: view css.ComputedStyle = h.view.styles.pool[s]
             for k in 0..style.content.len().to_u32() {
-                if style.content[k] is .Url(url) && h.image_ix.lookup(url) is .Some(i) {
+                if style.content[k] is .Url(url) && h.image_ix.lookup("$url${picture_suffix(h,url,false)}") is .Some(i) {
                     let slot: view ImageSlot = h.images[i]
                     if slot.state is .Done {
                         opts.generated.insert((s,k),layout.Replaced { w:slot.w,h:slot.h,ratio:slot.ratio })
@@ -621,6 +633,7 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
     paint_frames(mut h, clip)
     h.paint_cache.scene_for(h.at, h.view.style_pass)
     h.clock.start()
+    h.pictures.prefer_upgraded = mixed_client(h).starts_with("https:")
     h.pictures.by_node.clear()
     // Like frame pictures these belong to one document. Keep authored
     // value attributes and textarea children unchanged for forms and JS.
@@ -657,7 +670,7 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
     }
     h.pictures.density = move density
     h.view.sprites.for_each { node,ix =>
-        if ix < h.images.len() && h.images[ix].sprite_ok && h.images[ix].svg && h.pictures.find(h.images[ix].name()) is .Some(at) {
+        if ix < h.images.len() && h.images[ix].sprite_ok && h.images[ix].svg && h.pictures.find_slot(h.images[ix].name()) is .Some(at) {
             shown.push((node,at))
         }
     }
@@ -667,6 +680,22 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
     h.clock.mark("image map")
 }
 
+/// Could the transformed box of `n` show in the page clip?
+priv fn shown_place(h: Host, n: base.NodeId, clip: base.Rect) -> bool {
+    let b = h.view.tree.of_node[n.ix]
+    let r = map_bounds(box_matrix(h,b,layout.NONE),base.Rect { x: 0.0, y: 0.0, w: h.view.tree.boxes[b].w, h: h.view.tree.boxes[b].h })
+    if !r.offset(h.view.scroll.x,h.view.scroll.y).intersect(clip).is_empty() { return true }
+    // Affine bounds cannot rule out a plane projected by an ancestor's
+    // perspective. Leave clipping to the painter in spatial contexts.
+    let at = b
+    while at != layout.NONE {
+        let id = h.view.tree.boxes[at].style
+        if id < h.view.styles.pool.len() && css.spatial(h.view.styles.pool[id].transform) { return true }
+        at = h.view.tree.boxes[at].parent
+    }
+    false
+}
+
 /// Paint the frames of the current document that show in `clip`, each into a picture of its own.
 priv fn paint_frames(mut h: Host, clip: base.Rect) {
     if h.view.frames.is_empty() { return }
@@ -674,7 +703,7 @@ priv fn paint_frames(mut h: Host, clip: base.Rect) {
     let todo: Vec<(u32, u32)> = []
     h.view.frames.for_each { node, d =>
         if h.content_box(base.NodeId { ix: node }) is .Some(r) {
-            if !r.intersect(clip).is_empty() { todo.push((node, d)) }
+            if !r.intersect(clip).is_empty() || shown_place(h,base.NodeId { ix: node },clip) { todo.push((node, d)) }
         }
     }
     let me = h.at

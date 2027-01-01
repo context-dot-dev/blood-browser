@@ -1,5 +1,10 @@
 namespace js
 
+// The Array iterator methods double as the mode in state slot 3.
+priv const ITER_KEYS: u64 = 1
+priv const ITER_ENTRIES: u64 = 2
+priv const ITER_VALUES: u64 = 3
+
 /// Cache next once, as required even if someone changes it during iteration.
 @derive(Copy)
 pub struct Iter { pub object: Value, pub next: Value }
@@ -7,7 +12,7 @@ pub struct Iter { pub object: Value, pub next: Value }
 pub fn Runtime.iterate(mut rt: Runtime, v: Value) -> Iter needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.get_method(v, js.sym.AT_ITERATOR)?
     if f.is_undefined() { fail rt.type_error("Value is not iterable") }
-    let object = if v.is_object() && f == rt.proto(F_ARRAY_VALUES) { array_iterator(mut rt, v, 3) } else { rt.call(f, v, [])? }
+    let object = if v.is_object() && f == rt.proto(F_ARRAY_VALUES) { array_iterator(mut rt, v, ITER_VALUES) } else { rt.call(f, v, [])? }
     if !object.is_object() { fail rt.type_error("Iterator is not an object") }
     Iter { object, next: rt.get(object, js.sym.NEXT)? }
 }
@@ -58,7 +63,7 @@ pub fn Runtime.close_iter(mut rt: Runtime, it: Iter) needs { jsjit.RunGenerated 
 
 /// Add everything `it` still has to the new array `out`. Elements of an array up to a hole are copied.
 priv fn append_rest(mut rt: Runtime, out: Value, it: Iter) needs { jsjit.RunGenerated } fails { Throw } {
-    if plain_iterator(rt, it) == STATE_ARRAY_ITERATOR && rt.hidden(it.object, 3).bits == 3 {
+    if plain_iterator(rt, it) == STATE_ARRAY_ITERATOR && rt.hidden(it.object, 3).bits == ITER_VALUES {
         let o = rt.hidden(it.object, 1)
         let index = rt.hidden(it.object, 2)
         if rt.class_of(o) == CLASS_ARRAY && index.is_int() {
@@ -189,9 +194,13 @@ priv fn iterator_next(mut rt: Runtime, this: Value, kind: u32) -> Option<Value> 
     if o.is_undefined() { return .None }
     let index = rt.hidden(this, 2)
     let i = index.as_num().to_u64()
+    let host = web.NO_REF
     let len = if kind == STATE_STRING_ITERATOR { rt.str_len(o).to_u64() } else if rt.class_of(o) == CLASS_TYPED_ARRAY {
         let .Some(span) = view_span(rt, o) else { fail rt.type_error("Invalid typed array iterator") }
         span.bytes / WIDTHS[rt.hidden(o, 3).ix()]
+    } else if (rt.class_of(o) == CLASS_HOST_EXOTIC || rt.class_of(o) == CLASS_HOST_ALL) && closed_call(rt) && rt.exotic_mod is .Web {
+        host = web.indexed_receiver(rt, o)
+        indexed_length(mut rt, o, mut host)?
     } else { rt.length_of(o)? }
     if i >= len {
         rt.set_hidden(this, 1, UNDEFINED)
@@ -205,11 +214,31 @@ priv fn iterator_next(mut rt: Runtime, this: Value, kind: u32) -> Option<Value> 
     }
     rt.set_hidden(this, 2, Value.uint(i + 1))
     let mode = rt.hidden(this, 3).bits
-    if mode == 1 { return .Some(index) }
-    let v = index_fast(mut rt, o, index)
+    if mode == ITER_KEYS { return .Some(index) }
+    // Same hook as an exotic indexed read. We just checked its bound;
+    // a missing item still needs ordinary and inherited properties.
+    let v = if host.cls != 0 { web.indexed_get(mut rt, host.cls, host.ix, i.to_u32())? }
+        else { index_fast(mut rt, o, index) }
     if v.is_empty() {
         let k = rt.key_at(i)
         v = rt.get(o, k)?
     }
-    .Some(if mode == 2 { rt.new_array([index, v]) } else { v })
+    .Some(if mode == ITER_ENTRIES { rt.new_array([index, v]) } else { v })
+}
+
+/// Re-read live state on every step. Only a genuine WebIDL length
+/// proves the index is in range for the corresponding indexed getter.
+priv fn indexed_length(mut rt: Runtime, o: Value, mut host: web.Ref) -> u64 needs { jsjit.RunGenerated } fails { Throw } {
+    if host.cls == 0 { return rt.length_of(o)? }
+    // LegacyOverrideBuiltIns: a named form control can hide length.
+    // The own lookup may update the past-names map; do it only once.
+    if web.IFACES[host.cls].flags & web.OVERRIDE != 0 && rt.get_own(o.ix(), js.sym.LENGTH)? is .Some(d) {
+        host = web.NO_REF
+        return rt.to_length(d.value)?
+    }
+    check_call_entry(mut rt, false, 0)?
+    let len = web.indexed_len(mut rt, host.cls, host.ix)?
+    // As in native_window: even a length getter can allocate (SVG lists).
+    rt.poll()?
+    len.to_u64()
 }

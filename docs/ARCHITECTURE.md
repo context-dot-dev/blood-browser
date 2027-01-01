@@ -182,7 +182,7 @@ A package may offer more. Changing one of these signatures needs every caller fi
 
 1. The page asks for the document. Bytes are fed to `html.Parser` as they come; the encoding is sniffed as the standard says.
 2. A preload scan of the fed bytes requests stylesheets, scripts and images early.
-3. `Step.Script` stops the parser. A blocking script waits for its bytes and for earlier stylesheets, runs, and may `document.write`. `defer`, `async` and modules follow the standard.
+3. `Step.Script` stops the parser. A blocking script waits for its bytes and for earlier stylesheets, runs, and may `document.write`. `defer`, `async` and modules follow the standard. `Step.Custom` stops it at the start tag of a defined custom element, so that the constructor runs before there are children; what `document.write` or a template brings is upgraded later.
 4. `DOMContentLoaded`, then images, fonts and frames, then `load`.
 5. The event loop runs tasks, microtasks, timers and animation frames until the wait condition holds: `load`, `domcontentloaded`, network idle, a selector, a function, or a delay.
 6. The output is made: styles, layout and paint only for screenshots or when hidden elements matter.
