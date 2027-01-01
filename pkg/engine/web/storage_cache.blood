@@ -111,6 +111,9 @@ pub fn CacheStorage_has(mut rt: js.Runtime, value: js.Value) -> js.Value fails {
     let name = cache_name(mut rt,value)?
     js.Value.bool(object_cache_id(rt,name) != NO_SLOT)
 }
+priv const CACHE_MAX_BYTES: u64 = 134_217_728
+priv const CACHE_MAX_ENTRIES: u64 = 4096
+
 pub fn CacheStorage_open(mut rt: js.Runtime, value: js.Value) -> js.Value fails { js.Throw } {
     let name = cache_name(mut rt,value)?
     let origin = Window_origin(rt)
@@ -119,7 +122,9 @@ pub fn CacheStorage_open(mut rt: js.Runtime, value: js.Value) -> js.Value fails 
     if id == NO_SLOT {
         id = rt.host.services.caches.len().to_u32()
         if id >= 512 { fail dom_error(mut rt,"QuotaExceededError","Too many caches") }
-        rt.host.services.cache_ops.push(CacheOp { op: "open", origin: origin.clone(), name: name.clone() })
+        if rt.host.services.share_caches {
+            rt.host.services.cache_ops.push(CacheOp { op: "open", origin: origin.clone(), name: name.clone() })
+        }
         rt.host.services.caches.push(ObjectCache { origin:move origin,name:name.clone() })
     }
     // Each open gets a new wrapper over the same backing collection.
@@ -131,7 +136,9 @@ pub fn CacheStorage_delete(mut rt: js.Runtime, value: js.Value) -> js.Value fail
     let id = object_cache_id(rt,name)
     if id == NO_SLOT { return js.FALSE }
     rt.host.services.caches[id].live = false
-    rt.host.services.cache_ops.push(CacheOp { op: "delete_cache", origin: rt.host.services.caches[id].origin.clone(), name: rt.host.services.caches[id].name.clone() })
+    if rt.host.services.share_caches {
+        rt.host.services.cache_ops.push(CacheOp { op: "delete_cache", origin: rt.host.services.caches[id].origin.clone(), name: rt.host.services.caches[id].name.clone() })
+    }
     js.TRUE
 }
 pub fn CacheStorage_keys(mut rt: js.Runtime) -> js.Value {
@@ -235,7 +242,7 @@ pub fn Cache_delete(mut rt: js.Runtime, this: Handle, request: RequestInfo, opts
     let id = rt.host.slots.cache.at[this.ix].id
     let q = cache_key(mut rt,request)?
     let removed = cache_remove(mut rt.host.services.caches[id],q,opts)
-    if removed && rt.host.services.caches[id].live {
+    if removed && rt.host.services.share_caches && rt.host.services.caches[id].live {
         rt.host.services.cache_ops.push(CacheOp {
             op: "delete_entry",
             origin: rt.host.services.caches[id].origin.clone(),
@@ -268,11 +275,11 @@ priv fn cache_commit(mut rt: js.Runtime, dest: Handle, move batch: Vec<CacheItem
         for e in cache.entries { size += e.response.bytes.len()+e.url.len()+256 }
     }
     for e in batch { size += e.response.bytes.len()+e.url.len()+256 }
-    if size > 134217728 || batch.len()+rt.host.services.caches[id].entries.len() > 4096 {
+    if size > CACHE_MAX_BYTES || batch.len()+rt.host.services.caches[id].entries.len() > CACHE_MAX_ENTRIES {
         fail dom_error(mut rt,"QuotaExceededError","Cache limit exceeded")
     }
     let put_entries: Vec<CacheEntryImage> = []
-    let track = rt.host.services.caches[id].live
+    let track = rt.host.services.share_caches && rt.host.services.caches[id].live
     for e in move batch {
         if track { put_entries.push(cache_item_to_image(e)) }
         let q = CacheKey {url:e.url.clone(),method:"GET",headers:e.request.clone()}
@@ -453,6 +460,10 @@ pub fn Host.take_cache_ops(mut h: Host) -> Vec<CacheOp> {
     std.mem.take(mut h.services.cache_ops)
 }
 
+priv fn cache_image_entry_bytes(e: CacheEntryImage) -> u64 {
+    (e.body.len() * 3) / 4 + e.url.len() + 256
+}
+
 /// Merge one CacheStorage operation into a browser context's authoritative cache list.
 pub fn apply_cache_op_to_list(mut list: Vec<CacheImage>, move op: CacheOp) -> bool {
     let found = list.find_index({ x => x.origin == op.origin && x.name == op.name })
@@ -471,6 +482,24 @@ pub fn apply_cache_op_to_list(mut list: Vec<CacheImage>, move op: CacheOp) -> bo
             false
         }
         "put" => {
+            let total: u64 = 0
+            for c in list {
+                for e in c.entries { total += cache_image_entry_bytes(e) }
+            }
+            let count: u64 = if found is .Some(i) { list[i].entries.len() } else { 0 }
+            if found is .Some(i) {
+                for existing in list[i].entries {
+                    if op.entries.any({ e => cache_entry_image_matches(existing, e.url, e.request, false, false, false) }) {
+                        total = total.saturating_sub(cache_image_entry_bytes(existing))
+                        count = count.saturating_sub(1)
+                    }
+                }
+            }
+            for e in op.entries {
+                total += cache_image_entry_bytes(e)
+                count += 1
+            }
+            if total > CACHE_MAX_BYTES || count > CACHE_MAX_ENTRIES { return false }
             let idx = if found is .Some(i) { i } else {
                 if list.len() >= 512 { return false }
                 let n = list.len()
@@ -506,14 +535,32 @@ pub fn Host.apply_cache_op(mut h: Host, move op: CacheOp) {
             if found is .Some(i) { h.services.caches[i].live = false }
         }
         "put" => {
+            let items = cache_entries_from_image(move op.entries)
+            let total: u64 = 0
+            for c in h.services.caches {
+                for e in c.entries { total += e.response.bytes.len() + e.url.len() + 256 }
+            }
+            let count: u64 = if found is .Some(i) { h.services.caches[i].entries.len() } else { 0 }
+            if found is .Some(i) {
+                for existing in h.services.caches[i].entries {
+                    if items.any({ e => cache_entry_matches(existing, CacheKey { url: e.url.clone(), method: "GET", headers: e.request.clone() }, CacheQueryOptions {}) }) {
+                        total = total.saturating_sub(existing.response.bytes.len() + existing.url.len() + 256)
+                        count = count.saturating_sub(1)
+                    }
+                }
+            }
+            for e in items {
+                total += e.response.bytes.len() + e.url.len() + 256
+                count += 1
+            }
+            if total > CACHE_MAX_BYTES || count > CACHE_MAX_ENTRIES { return }
             let idx = if found is .Some(i) { i } else {
                 if h.services.caches.len() >= 512 { return }
                 let n = h.services.caches.len()
                 h.services.caches.push(ObjectCache { origin: move op.origin, name: move op.name, live: true, entries: [] })
                 n
             }
-            for e in move op.entries {
-                let item = cache_entry_from_image(move e)
+            for item in move items {
                 let q = CacheKey { url: item.url.clone(), method: "GET", headers: item.request.clone() }
                 let _ = cache_remove(mut h.services.caches[idx], q, CacheQueryOptions {})
                 h.services.caches[idx].entries.push(move item)
