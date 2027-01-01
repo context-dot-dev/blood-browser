@@ -2,7 +2,7 @@
 namespace web
 
 /// An event of a CSS animation or transition. `at` orders those of one frame.
-pub struct MotionEvent { pub exit_target: base.NodeId = base.NO_NODE, pub doc: u32, pub at: f64, pub anim: u32, pub name: str, pub elapsed: f64 }
+pub struct MotionEvent { pub cancel_target: base.NodeId = base.NO_NODE, pub doc: u32, pub at: f64, pub anim: u32, pub name: str, pub elapsed: f64 }
 
 /// Styles as they were before a pass: who had which style, and the pool if the pass replaced it.
 pub struct StylesBefore { priv of_node: Vec<u32>, priv bases: Map<(u32, css.Pseudo), u32>, priv pseudos: Map<(u32, css.Pseudo), u32>, priv styled: bool, priv epoch: u64 = 0 }
@@ -161,9 +161,15 @@ priv fn end_event(mut h: Host, a: u32) {
     if e == NO_SLOT || h.cssom.anims[a].phase is .Idle | .After { return }
     let t = current_time(h, a) ?? 0.0
     let elapsed = std.num.max(t - h.cssom.effects[e].delay, 0.0)
-    let name = if h.cssom.anims[a].kind is .Transition { .. } { "transitioncancel" } else { "animationcancel" }
+    // After cancellation loose effects sort by creation time. Record the CSS
+    // owner for every cancellation, including siblings outside a display exit.
+    let (name, owner) = match h.cssom.anims[a].kind {
+        .Transition { node, .. } => ("transitioncancel", node)
+        .Css { node, .. } => ("animationcancel", node)
+        .Script => return
+    }
     let doc = h.at
-    h.cssom.motion_events.push(MotionEvent { doc, at: timeline_now(h), anim: a, name, elapsed: elapsed / 1000.0 })
+    h.cssom.motion_events.push(MotionEvent { doc, at: timeline_now(h), anim: a, name, cancel_target: owner, elapsed: elapsed / 1000.0 })
 }
 
 // -- Transitions ------------------------------------------------------------------------------------------
@@ -221,21 +227,6 @@ priv fn covered(h: Host, n: base.NodeId, pseudo: css.Pseudo, p: u16) -> bool {
     }
     false
 }
-// A reversal can cancel both the display transition and transitions below it.
-// Keep their pre-cancel owners for composite order, just as on a completed exit.
-priv fn cancel_transition(mut h: Host, a: u32, node: base.NodeId, exits: Set<u32>) {
-    let count = h.cssom.motion_events.len()
-    let_go(mut h, a)
-    if exits.is_empty() || h.cssom.motion_events.len() == count { return }
-    let at = node
-    while at.is_some() {
-        if exits.contains(at.ix) {
-            h.cssom.motion_events[count].exit_target = node
-            return
-        }
-        at = flat_parent(h.doc, at)
-    }
-}
 
 priv fn transitions_for(mut h: Host, n: u32, pseudo: css.Pseudo, now: u32, was: u32, old: Option<css.Styles>, mut equal:Set<(u32,u32)>, mut known:Map<(u32,u32),bool>, runs:[u32], exits:Set<u32>) {
     let node = base.NodeId { ix: n }
@@ -248,7 +239,7 @@ priv fn transitions_for(mut h: Host, n: u32, pseudo: css.Pseudo, now: u32, was: 
     // Running ones whose rule went away.
     for a in runs {
         if h.cssom.anims[a].kind is .Transition { prop,.. } && transition_rule(h.view.styles,now,prop) is .None {
-            cancel_transition(mut h, a, node, exits)
+            let_go(mut h, a)
         }
     }
     if props.is_empty() || was == css.NO_STYLE { return }
@@ -282,7 +273,7 @@ priv fn transitions_for(mut h: Host, n: u32, pseudo: css.Pseudo, now: u32, was: 
                     back = y.clone()
                 }
             }
-            cancel_transition(mut h, a, node, exits)
+            let_go(mut h, a)
         }
         if r.duration + r.delay <= 0.0 || css.same_value(from, after) { continue }
         if css.interpolate(p, from, after, 0.5) is .None && !r.discrete { continue }
@@ -492,9 +483,7 @@ priv fn notice_phases(mut h: Host) {
         let at = h.cssom.effects[ix].target
         while at.is_some() {
             if ended.contains(at.ix) && css.display_of(h.view.styles, css.style_id(h.view.styles, at, .None)) is .None {
-                let count = h.cssom.motion_events.len()
                 let_go(mut h, a)
-                if h.cssom.motion_events.len() > count { h.cssom.motion_events[count].exit_target = h.cssom.effects[ix].target }
                 break
             }
             at = flat_parent(h.doc, at)
@@ -509,15 +498,11 @@ priv fn send_motion_events(mut rt: js.Runtime, move mine: Vec<MotionEvent>) need
         // A cancel comes before the start of what took its place at that time.
         let p = x.name == "transitioncancel" || x.name == "animationcancel"
         let q = y.name == "transitioncancel" || y.name == "animationcancel"
-        if x.at < y.at { Ordering.Less } else if x.at > y.at { Ordering.Greater } else if p != q { if p { Ordering.Less } else { Ordering.Greater } } else if x.exit_target != y.exit_target {
-            // Once loose, effects sort by creation time. Cancellations due to
-            // the same display exit follow the order of the affected elements.
-            if x.exit_target.is_none() { Ordering.Less }
-            else if y.exit_target.is_none() { Ordering.Greater }
-            else if x.exit_target.ix < place.len() && y.exit_target.ix < place.len() &&
-                place[x.exit_target.ix] != NO_SLOT && place[y.exit_target.ix] != NO_SLOT {
-                place[x.exit_target.ix].cmp(place[y.exit_target.ix])
-            } else { tree_order(rt.host.doc, x.exit_target, y.exit_target) }
+        if x.at < y.at { Ordering.Less } else if x.at > y.at { Ordering.Greater } else if p != q { if p { Ordering.Less } else { Ordering.Greater } } else if x.cancel_target != y.cancel_target {
+            if x.cancel_target.ix < place.len() && y.cancel_target.ix < place.len() &&
+                place[x.cancel_target.ix] != NO_SLOT && place[y.cancel_target.ix] != NO_SLOT {
+                place[x.cancel_target.ix].cmp(place[y.cancel_target.ix])
+            } else { tree_order(rt.host.doc, x.cancel_target, y.cancel_target) }
         } else { anim_before(rt.host, x.anim, y.anim, place) }
     }
     for m in mine {
