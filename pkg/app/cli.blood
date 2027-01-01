@@ -204,6 +204,8 @@ priv fn read_urls_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio }
 }
 
 priv struct Batch {
+    proxy_set: bool = false
+    bypass_set: bool = false
     job: Job
     urls: Vec<str>
     output: str
@@ -281,7 +283,7 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.S
     if urls.len() > 1 && output != "-" && !output.contains("{n}") { fail bad("use {n} in --output for multiple URLs") }
     let width = number(m, "concurrency", 4, 1, 64)?
     let json = r.json || r.job.timings || (urls.len() > 1 && output == "-")
-    Batch { job: move r.job, urls, output, synced: has(m, "sync"), fail_http: has(m, "fail"), json, width }
+    Batch { job: move r.job, urls, output, proxy_set: has(m, "proxy"), bypass_set: has(m, "no-proxy"), synced: has(m, "sync"), fail_http: has(m, "fail"), json, width }
 }
 
 priv fn page_exit(kind: FailKind) -> u8 {
@@ -503,6 +505,33 @@ priv fn chrome_network(args: Vec<str>) -> CdpPageConfig fails { ApiError } {
     c.page.clone()
 }
 
+priv fn proxy_env(lower: str, upper: str) -> str needs { std.sys.Env } {
+    // In CGI a request header can become HTTP_PROXY. Windows folds case.
+    let cgi = upper == "HTTP_PROXY" && std.sys.Env.var("REQUEST_METHOD").is_some()
+    if cgi && std.os.target() is .Windows { return "" }
+    let value = std.sys.Env.var(lower) ?? ""
+    if cgi || !value.trim().is_empty() { return value }
+    std.sys.Env.var(upper) ?? ""
+}
+
+priv fn proxy_route(value: str, fallback: str) -> str fails { ApiError } {
+    let url = if value.trim().is_empty() { fallback } else { value }
+    if url.trim().is_empty() { return "direct://" }
+    // A literal semicolon in userinfo must not start another route.
+    check_proxy(url.replace(";", "%3B"))?
+}
+
+// Only page commands inherit the environment. Keep both routes on the job
+// so redirects, subresources and every URL in a batch use their own scheme.
+priv fn page_proxies(mut b: Batch, http: str, https: str, all: str, bypass: str) fails { ApiError } {
+    if b.proxy_set { return }
+    let plain = proxy_route(http, all)?
+    let secure = proxy_route(https, all)?
+    if plain == "direct://" && secure == "direct://" { return }
+    b.job.proxy = "http=$plain;https=$secure"
+    if !b.bypass_set { b.job.no_proxy = net.parse_no_proxy(bypass) }
+}
+
 priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
     let cmd = args.get(0) ?? "help"
     match cmd {
@@ -518,6 +547,8 @@ priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.RunGenerated, 
     }
     let what = what_of(cmd) ?? fail bad("unknown command: $cmd")
     let batch = parse_batch(what, args)?
+    page_proxies(mut batch, proxy_env("http_proxy", "HTTP_PROXY"), proxy_env("https_proxy", "HTTPS_PROXY"),
+        proxy_env("all_proxy", "ALL_PROXY"), proxy_env("no_proxy", "NO_PROXY"))?
     maybe_offer_update(args, !batch.json && batch.urls.len() == 1)
     run_batch(mut batch, entered)?
 }

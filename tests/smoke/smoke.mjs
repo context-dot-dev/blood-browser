@@ -14,6 +14,9 @@ import { depth } from './depth.mjs';
 import { workerCleanup } from './worker-cleanup.mjs';
 import { registers } from './registers.mjs';
 
+// Loopback fixtures must never go through a developer's proxy.
+for (const key of Object.keys(process.env)) if (/^(https?|all|no)_proxy$|^REQUEST_METHOD$/i.test(key)) delete process.env[key];
+
 const bin = path.resolve(process.argv[2] ?? 'out/blood-browser');
 const PAGE = `<!doctype html><html><head><meta charset=utf-8><title>Smoke</title><link rel=stylesheet href="s/style.css"></head>
 <body><h1>Hello, smoke</h1><p>One <b>bold</b> word and <a href="next?a=1">a link</a>.</p>
@@ -38,7 +41,9 @@ const KINDS = Buffer.from(`<!doctype html><meta charset=windows-1250><script src
 <script id=off>r.push('ran')</script><script>r.push('end')</script>`, 'latin1');
 const server = http.createServer((req, res) => {
   const send = (code, type, body, more = {}) => { res.writeHead(code, { 'content-type': type, ...more }); res.end(body); };
-  if (req.url === '/start') send(302, 'text/plain', '', { location: '/dir/page.html' });
+  if (req.url === `${base}/route`) send(200, 'text/html', '<p>proxy</p>');
+  else if (req.url === '/route') send(200, 'text/html', '<p>direct</p>');
+  else if (req.url === '/start') send(302, 'text/plain', '', { location: '/dir/page.html' });
   else if (req.url === '/dir/page.html') send(200, 'text/html; charset=utf-8', PAGE);
   else if (req.url === '/dir/s/style.css') send(200, 'text/css', CSS);
   else if (req.url === '/js') send(200, 'text/html', JS);
@@ -59,13 +64,29 @@ fs.mkdirSync(path.join(dir, 's'));
 fs.writeFileSync(path.join(dir, 'page.html'), PAGE);
 fs.writeFileSync(path.join(dir, 's/style.css'), CSS);
 
-const run = (...args) => new Promise((resolve) => {
-  const p = spawn(bin, args, { timeout: 20000 }), out = [], err = [];
+const run = (...args) => runWith({}, ...args);
+const runWith = (env, ...args) => new Promise((resolve) => {
+  const p = spawn(bin, args, { timeout: 20000, env: { ...process.env, ...env } }), out = [], err = [];
   p.stdout.on('data', (d) => out.push(d)); p.stderr.on('data', (d) => err.push(d));
   p.on('close', (code, signal) => resolve({ code, signal, out: Buffer.concat(out), err: Buffer.concat(err).toString() }));
 });
 let pass = 0, fail = 0;
 const check = (name, ok, detail = '') => { ok ? pass++ : fail++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok ? '' : `  ${String(detail).slice(0, 600)}`}`); };
+
+// A proxy gets an absolute request target, an origin gets just the path.
+for (const [label, env, flags, expected] of [
+  ['bare URL', { http_proxy: base }, [], 'proxy'],
+  ['uppercase', { HTTP_PROXY: base }, [], 'proxy'],
+  ['scheme isolation', { HTTPS_PROXY: base }, [], 'direct'],
+  ['fallback', { ALL_PROXY: base }, [], 'proxy'],
+  ['bypass', { http_proxy: base, NO_PROXY: '127.0.0.1' }, [], 'direct'],
+  ['flag bypass', { http_proxy: base }, ['--no-proxy', '*'], 'direct'],
+  ['explicit', { http_proxy: 'invalid://unused' }, ['--proxy', base], 'proxy'],
+  ['CGI', { REQUEST_METHOD: 'GET', HTTP_PROXY: base }, [], 'direct'],
+]) {
+  const r = await runWith(env, 'markdown', ...flags, `${base}/route`);
+  check(`CLI proxy: ${label}`, r.code === 0 && r.out.toString().trim() === expected, r.err || r.out);
+}
 
 // Exercise the real batch loop. Only result 2 points at a directory.
 fs.mkdirSync(path.join(dir, 'result-2.txt'));
