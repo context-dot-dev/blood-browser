@@ -111,8 +111,9 @@ priv fn on_extensions(mut c: Conn, msg: [u8]) fails { Error } {
 
 /// Unknown extensions of CertificateRequest and NewSessionTicket can be ignored, but
 /// still have to be well framed and unique. A bit per code bounds the work for long lists.
-priv fn check_extra_extensions(msg: [u8], exts: Reader, request: bool) fails { Error } {
+priv fn check_extra_extensions(msg: [u8], exts: Reader, request: bool, scheme: u16) -> bool fails { Error } {
     let r = exts
+    let compatible = false
     let sigs = false
     let seen: [u8; 8192] = [0; 8192]
     while left(r) > 0 {
@@ -124,21 +125,27 @@ priv fn check_extra_extensions(msg: [u8], exts: Reader, request: bool) fails { E
         seen[i] |= mask
         if request && ty == EXT_SIGNATURES {
             check_pairs(msg, b)?
+            let list = b
+            let pairs = get_vec(mut list, msg, 2)?
+            while left(pairs) > 0 {
+                if get16(mut pairs, msg)? == scheme { compatible = true }
+            }
             sigs = true
         }
         if !request && ty == 42 && left(b) != 4 { fail broken(AL_DECODE, "The session ticket has an invalid early data limit.") }
     }
     if request && !sigs { fail broken(AL_MISSING_EXT, "The server requested a certificate without signature algorithms.") }
+    compatible
 }
 
-/// The server would like a client certificate. There is none: the answer comes with our Finished.
-priv fn on_request13(mut c: Conn, msg: [u8]) fails { Error } {
+/// The server would like a client certificate. The answer comes with our Finished.
+priv fn on_request13(mut c: Conn, scheme: u16, msg: [u8]) fails { Error } {
     let r = Reader_over(msg, 4)
     let context = get_vec(mut r, msg, 1)?
     let exts = get_vec(mut r, msg, 2)?
     done(r)?
     if left(context) != 0 { fail broken(AL_ILLEGAL, "The server sent a certificate request with a context during the handshake.") }
-    check_extra_extensions(msg, exts, true)?
+    c.can_sign = check_extra_extensions(msg, exts, true, scheme)?
     c.asked_cert = true
     absorb(mut c.transcript, msg)
 }
@@ -171,7 +178,7 @@ priv fn check_signature(alg: tls.SigAlg, key: tls.PublicKey, leaf: [u8], signed:
     if !ok { fail broken(AL_DECRYPT, "The server couldn't prove it owns its certificate: its signature is wrong.") }
 }
 
-priv fn on_finished13(mut c: Conn, msg: [u8], last: bool, mut wire: std.bytes.Bytes) fails { Error } {
+priv fn on_finished13(mut c: Conn, cl: Client, msg: [u8], last: bool, mut wire: std.bytes.Bytes) fails { Error } {
     at_boundary(last)?
     let suite = SUITES[c.suite]
     let alg = suite.hash
@@ -191,7 +198,10 @@ priv fn on_finished13(mut c: Conn, msg: [u8], last: bool, mut wire: std.bytes.By
     tls.derive_secret(alg, c.secret[0..n], "c ap traffic", sum[0..n], mut ours[0..n])
     tls.derive_secret(alg, c.secret[0..n], "s ap traffic", sum[0..n], mut theirs[0..n])
     if !c.retried { push_plain(REC_CCS, 0x0303, [1], mut wire) }
-    if c.asked_cert {
+    if c.asked_cert && c.can_sign && eligible(c, cl) {
+        send_identity(mut c, cl, mut wire)?
+        let _ = digest(c.transcript, mut sum)
+    } else if c.asked_cert {
         let none: [u8; 8] = [HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0]
         push_message(mut c, none, mut wire)
         absorb(mut c.transcript, none)
@@ -225,7 +235,7 @@ priv fn on_ticket13(mut c: Conn, mut cl: Client, msg: [u8]) fails { Error } {
     let ticket = get_vec(mut r, msg, 2)?
     let exts = get_vec(mut r, msg, 2)?
     done(r)?
-    check_extra_extensions(msg, exts, false)?
+    let _ = check_extra_extensions(msg, exts, false, 0)?
     if left(ticket) == 0 { fail broken(AL_DECODE, "The server sent an empty session ticket.") }
     // A ticket so big that it bloats every hello isn't worth it.
     if !c.resume || life == 0 || left(ticket) > 8192 { return }
