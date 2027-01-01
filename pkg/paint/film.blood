@@ -5,6 +5,8 @@ namespace paint
 priv const FILM: u32 = 0x8000_0000
 /// What is kept of GIFs between two pictures of a page is no more than this. Without it one starts over.
 priv const FILM_BYTES: u64 = 67_108_864
+/// To show a frame, no more pixels of those before it are gone through than this: 4473 frames of 800x600.
+priv const FILM_WORK: u64 = 2_147_483_648
 
 priv fn gif_table(flags: u8) -> u64 { if flags & 0x80 == 0 { 0 } else { 3u64 << ((flags & 7).to_u64() + 1) } }
 
@@ -54,7 +56,6 @@ priv fn gif_film(b: [u8]) -> Film {
             at = end
         } else if b[at] == 0x2C {
             let .Some(end) = gif_skip(b, at + 11 + gif_table(b[at + 9])) else { break }
-            if end >= b.len() || !(b[end] is 0x3B | 0x21 | 0x2C) { break }
             // Like other browsers: no delay worth the name means 100 ms.
             out.delays.push(if delay <= 10 { 100 } else { delay })
             out.starts.push((start ?? at).to_u32())
@@ -149,9 +150,17 @@ priv fn gif_hides(bm: raster.Bitmap, b: [u8], f: GifFrame, shown: bool) -> bool 
 /// Draw frames `first` to `to` on what was there before them. Only those that are still seen in `to` are decoded.
 /// One with a fault in it isn't drawn.
 priv fn gif_show(mut bm: raster.Bitmap, b: [u8], film: Film, first: u32, to: u32) {
+    let from = first
     let key = to
-    while key > first && !gif_hides(bm, b, gif_frame(b, film.starts[key]), key == to) { key -= 1 }
-    for start in [key, first] {
+    let work: u64 = 0
+    while key > from {
+        let f = gif_frame(b, film.starts[key])
+        if gif_hides(bm, b, f, key == to) { break }
+        work += f.w.to_u64() * f.h.to_u64()
+        if work > FILM_WORK { from = key; break }
+        key -= 1
+    }
+    for start in [key, from] {
         let whole = true
         for i in start..to + 1 {
             let f = gif_frame(b, film.starts[i])
@@ -159,11 +168,34 @@ priv fn gif_show(mut bm: raster.Bitmap, b: [u8], film: Film, first: u32, to: u32
             if i < to && f.disposal == 2 { gif_draw(mut bm, f, .None); continue }
             let im = gif_pixels(b, f)
             // It hides nothing after all.
-            if im.is_none() && i == start && start > first { whole = false; break }
+            if im.is_none() && i == start && start > from { whole = false; break }
             if im.is_some() { gif_draw(mut bm, f, im) }
         }
         if whole { return }
     }
+}
+
+/// The first frame of a GIF that has room around it, which stays transparent. `None` in it if it can't be decoded.
+priv fn gif_first(b: [u8]) -> Option<Option<image.Image>> {
+    let film = gif_film(b)
+    if film.starts.is_empty() { return .None }
+    let f = gif_frame(b, film.starts[0])
+    let (w, h) = (gif_u16(b, 6), gif_u16(b, 8))
+    if f.x == 0 && f.y == 0 && f.w >= w && f.h >= h { return .None }
+    let im = gif_pixels(b, f)
+    if im.is_none() { return .Some(.None) }
+    let bm = raster.Bitmap { w, h, px: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+    gif_draw(mut bm, f, im)
+    .Some(.Some(image.Image { w, h, pixels: move bm.px }))
+}
+
+/// Put another picture in the place of `ix`. Nothing of the one before it is shown again.
+pub fn Images.replace(mut im: Images, mut c: Cache, ix: u32, move p: Picture) {
+    im.items[ix] = move p
+    let _ = im.began.remove(ix)
+    let _ = im.frames.remove(ix)
+    let _ = c.decoded.remove(ix)
+    let _ = c.decoded.remove(ix | FILM)
 }
 
 /// Show frame `to` of picture `ix` from now on. One that was painted goes on from there, and starts over for an earlier
