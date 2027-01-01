@@ -130,11 +130,11 @@ priv fn candidates(set:str,plain:str) -> (Vec<Candidate>,bool) {
 
 /// A completed preload is usable even before the parser discovers
 /// the first element, and while its bytes await dispatch after claim.
-priv fn image_available(h:Host,url:str) -> bool {
+priv fn image_available(h:Host,img:base.NodeId,url:str) -> bool {
     if url.starts_with("data:") { return true }
     if h.view.ready_images.is_empty() && h.view.spec.entries.is_empty() { return false }
     let .Some(u) = h.resolve(url) else { return false }
-    if h.image_ix.get_view(u) is .Some(ix) && h.view.ready_images.contains(ix) { return true }
+    if h.image_ix.get_view(picture_key(h,img,u)) is .Some(ix) && h.view.ready_images.contains(ix) { return true }
     for e in h.view.spec.entries {
         if e.available && e.url == u { return true }
     }
@@ -165,7 +165,7 @@ priv fn from_srcset(h: Host, n: base.NodeId, img: base.NodeId, src: str) -> Opti
             if d <= chosen.1 || !seen.insert(std.f32.to_bits(d)) { continue }
             // Bound additional URL resolutions for a pathological srcset.
             if seen.len() > 64 { break }
-            if foreseen && !widths && list[i].url == list[p.0].url || image_available(h,list[i].url) { chosen = (i,d) }
+            if foreseen && !widths && list[i].url == list[p.0].url || image_available(h,img,list[i].url) { chosen = (i,d) }
         }
     }
     .Some((list[chosen.0].url.clone(),chosen.1))
@@ -218,12 +218,20 @@ priv fn svg_image(mut h: Host, n: base.NodeId) {
     show_image(mut h, n, url, 1.0)
 }
 
+/// Shared across documents. Distinguish ordinary HTTP, automatic HTTPS
+/// upgrades and responsive HTTP requests made under a secure document.
+priv fn picture_suffix(h: Host, url: str, set: bool) -> str {
+    if !url.starts_with("http:") || upgrade_mixed(h,url) == url { return "" }
+    if set { " set" } else { " upgraded" }
+}
+
 /// What `image_ix` calls the picture at `url` when `n` asks for it, and how that is asked.
 priv fn picture_key(h: Host, n: base.NodeId, url: str) -> str {
-    if !h.doc.has_attr(n, base.atom.CROSSORIGIN) || url.starts_with("data:") || url.starts_with("blob:") { return base.own(url) }
+    let suffix = picture_suffix(h, url, uses_image_set(h.doc, n))
+    if !h.doc.has_attr(n, base.atom.CROSSORIGIN) || url.starts_with("data:") || url.starts_with("blob:") { return "$url$suffix" }
     let who = if std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.CROSSORIGIN), "use-credentials") { "with" } else { "without" }
     let reader = frame_origin(h, h.at)
-    "$url $who $reader"
+    "$url $who $reader$suffix"
 }
 
 /// `referrerpolicy`, "" when it says nothing that counts.
@@ -245,9 +253,10 @@ priv fn show_image(mut h: Host, n: base.NodeId, url: str, density: f32, again: b
         let priority = fetch_priority(h.doc, n, .Auto)
         let shared = !h.doc.has_attr(n, base.atom.CROSSORIGIN) || u.starts_with("data:") || u.starts_with("blob:")
         let rule = referrer_rule(h.doc, n)
-        let ix = if shared { want_picture(mut h, u, priority, .NoCors, .Include, "", "", rule) } else {
+        let set = uses_image_set(h.doc, n)
+        let ix = if shared { want_picture(mut h, u, priority, .NoCors, .Include, "", "", rule, set) } else {
             let cookies = std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.CROSSORIGIN), "use-credentials")
-            readable_picture(mut h, u, priority, if cookies { .Include } else { .SameOrigin }, rule)
+            readable_picture(mut h, u, priority, if cookies { .Include } else { .SameOrigin }, rule, set)
         }
         let old = h.view.images.lookup(n.ix)
         let same = old is .Some(o) && o.ix == ix
@@ -275,14 +284,17 @@ pub fn Host.want_image(mut h: Host, url: str) -> u32 {
 }
 
 /// An image with `crossorigin`: refused unless its server lets this page's origin read it.
-priv fn readable_picture(mut h: Host, url: str, priority: net.Priority, credentials: net.Credentials, rule: str = "") -> u32 {
+priv fn readable_picture(mut h: Host, url: str, priority: net.Priority, credentials: net.Credentials, rule: str = "", set: bool = false) -> u32 {
     let reader = frame_origin(h, h.at)
     let who = if credentials is .Include { "with" } else { "without" }
-    want_picture(mut h, url, priority, .Cors, credentials, reader, "$url $who $reader", rule)
+    want_picture(mut h, url, priority, .Cors, credentials, reader, "$url $who $reader", rule, set)
 }
 
-priv fn want_picture(mut h: Host, url: str, priority: net.Priority, mode: net.Mode = .NoCors, credentials: net.Credentials = .Include, reader: str = "", key: str = "", rule: str = "") -> u32 {
-    let name = if key.is_empty() { url } else { key }
+/// `set`: its address comes from a `srcset` or a `<picture>`.
+priv fn want_picture(mut h: Host, url: str, priority: net.Priority, mode: net.Mode = .NoCors, credentials: net.Credentials = .Include, reader: str = "", key: str = "", rule: str = "", set: bool = false) -> u32 {
+    let suffix = picture_suffix(h, url, set)
+    let raw = if key.is_empty() { url } else { key }
+    let name = if suffix.is_empty() { raw } else { "$raw$suffix" }
     if h.image_ix.get_view(name) is .Some(known) {
         let ix = known.to_owned()
         if h.images[ix].state is .Done { h.view.ready_images.insert(ix) }
@@ -295,11 +307,13 @@ priv fn want_picture(mut h: Host, url: str, priority: net.Priority, mode: net.Mo
         return ix
     }
     let ix = h.images.len().to_u32()
-    h.images.push(ImageSlot { url: base.own(url), key: base.own(key), reader: base.own(reader), state: .Loading, w: 0.0, h: 0.0, ratio: 0.0, svg: false, users: [h.at] })
+    let target = if set { base.own(url) } else { upgrade_mixed(h, url) }
+    h.images.push(ImageSlot { url: base.own(url), upgraded: if target == url { "" } else { target.clone() },
+        key: if suffix.is_empty() { base.own(key) } else { base.own(name) }, reader: base.own(reader), state: .Loading, w: 0.0, h: 0.0, ratio: 0.0, svg: false, users: [h.at] })
     h.image_ix.insert(base.own(name), ix)
     h.view.pending += 1
     let referrer = h.doc.url.clone()
-    let _ = h.request(net.Request { url: base.own(url), dest: .Image, priority, mode, credentials, referrer: move referrer, referer_policy: base.own(rule) }, .Image(ix))
+    let _ = h.request(net.Request { url: move target, dest: .Image, priority, mode, credentials, referrer: move referrer, referer_policy: base.own(rule) }, .Image(ix))
     ix
 }
 
