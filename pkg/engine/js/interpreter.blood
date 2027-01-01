@@ -361,6 +361,14 @@ priv fn unwind_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value needs 
     UNDEFINED
 }
 
+/// The jump target slot carries the original RET pc through finally blocks.
+/// RESUME already read the saved target. Only compute it for a pending
+/// completion or a validation error, not on ordinary returns.
+@inline
+priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
+    if ins & 127 == RET { pc - (if ins & 128 == 0 { 1 } else { 4 }) } else { target }
+}
+
 /// Every instruction and every case of it. `dispatch` in hot.blood comes here with what its loop leaves.
 ///
 /// Register and PC offsets are VM-generated, bounded by the stack and
@@ -1098,7 +1106,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 let mode = if op == RESUME { rt.stack[dst + 1] } else if op == EXIT { NULL } else { TRUE }
                 if mode == FALSE { fail Throw { v } }
                 if mode.is_undefined() { rt.stack[base] = v; continue }
-                if op == RESUME && mode.is_null() {
+                if op == RESUME {
                     b = rt.stack[dst + 2].ix()
                     c = rt.stack[dst + 3].ix()
                 }
@@ -1111,7 +1119,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     if !h.cleanup { continue }
                     rt.stack[h.dst] = v
                     rt.stack[h.dst + 1] = mode
-                    rt.stack[h.dst + 2] = Value.raw(b.to_u64())
+                    rt.stack[h.dst + 2] = Value.raw(completion_target(ins, pc, b).to_u64())
                     rt.stack[h.dst + 3] = Value.raw(c.to_u64())
                     rt.stack[h.dst + 4] = rt.stack[base]
                     rt.stack[base + 1] = h.env
@@ -1131,16 +1139,21 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     let saved = rt.realm
                     rt.realm = frame.caller_realm
                     defer { rt.realm = saved }
-                    let info = rt.funcs[frame.func]
-                    if !v.is_undefined() && rt.units[info.unit].tree.funcs[info.index].kind is .DerivedConstructor {
-                        fail rt.type_error("Derived constructor returned a primitive")
+                    let primitive = !v.is_undefined() && rt.funcs[frame.func].kind is .DerivedConstructor
+                    if !primitive {
+                        v = rt.stack[base + 2]
+                        if v.is_empty() {
+                            let slot = shared_this_slot(mut rt, frame)
+                            if slot != 0 { v = rt.val(slot) }
+                        }
                     }
-                    v = rt.stack[base + 2]
-                    if v.is_empty() {
-                        let slot = shared_this_slot(mut rt, frame)
-                        if slot != 0 { v = rt.val(slot) }
+                    // Only a derived constructor starts with an empty this.
+                    if primitive || v.is_empty() {
+                        rt.frames[fi].pc = completion_target(ins, pc, b)
+                        rt.frames[fi].flags |= FRAME_VALIDATING
+                        if primitive { fail rt.type_error("Derived constructor returned a primitive") }
+                        fail rt.reference_error("super() has not been called")
                     }
-                    if v.is_empty() { fail rt.reference_error("super() has not been called") }
                 }
                 if frame.flags & FRAME_RESUMED != 0 && rt.hidden(frame.new_target, G_ASYNC).is_undefined() {
                     let g = frame.new_target

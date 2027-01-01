@@ -170,3 +170,44 @@ t('a popup publishes full cookie batches after the opener closes', async ({ page
   await fresh.goto(base);
   eq(await fresh.evaluate(() => document.cookie.split('; ').length), 129);
 });
+
+t('a new cookie without SameSite goes along with a form that another site posts', async ({ page, context, eq }) => {
+  const got = [];
+  const site = createServer((req, res) => {
+    const { pathname, port } = new URL(req.url, `http://${req.headers.host}`);
+    if (pathname === '/set') res.setHeader('set-cookie', ['plain=1', 'lax=1; SameSite=Lax', 'strict=1; SameSite=Strict']);
+    if (req.method === 'POST') got.push(`${pathname} ${req.headers.cookie ?? '-'}`);
+    if (pathname === '/again') { res.writeHead(307, { location: '/who' }); res.end(); return; }
+    res.setHeader('content-type', 'text/html');
+    res.end(`<title>${pathname}</title><iframe name=inner></iframe><form method=post action="http://localhost:${port}/who"></form>`);
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  const port = site.address().port;
+  const post = async (path, target = '') => {
+    await page.goto(`http://127.0.0.1:${port}/form`);
+    const count = got.length + (path === '/again' ? 2 : 1);
+    await page.evaluate(([path, target]) => {
+      const form = document.querySelector('form');
+      form.action = form.action.replace('/who', path);
+      form.target = target;
+      form.submit();
+    }, [path, target]);
+    if (target) {
+      const until = Date.now() + 5000;
+      while (got.length < count && Date.now() < until) await page.waitForTimeout(10);
+    }
+    else await page.waitForFunction(() => document.title === '/who');
+    eq(got.length, count);
+  };
+  try {
+    await page.goto(`http://localhost:${port}/set`);
+    await post('/who');
+    await post('/again');
+    await post('/who', 'inner');
+    eq(got, ['/who plain=1', '/again plain=1', '/who plain=1', '/who -']);
+    eq((await context.cookies()).some(c => 'created' in c), false);
+  } finally {
+    site.closeAllConnections();
+    await new Promise(resolve => site.close(resolve));
+  }
+});

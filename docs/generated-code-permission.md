@@ -1,9 +1,10 @@
 # The permission to run generated code
 
 Every function in Blood Browser that can reach JavaScript carries the row
-`needs { jsjit.RunGenerated }`. It is the permission to run machine code this process generated. No
-code is generated yet: today the permission changes nothing at run time, and it is here so that a
-compiler tier can be added without touching six thousand signatures at once.
+`needs { jsjit.RunGenerated }`. It is the permission to run machine code this process generated. The
+browser does not yet publish or enter code through this permission. Only package tests exercise
+the [assembler's code memory](JS-JIT.md#code-memory-for-the-assembler); the existing arithmetic
+worker is separate.
 
 ## What you have to do
 
@@ -113,7 +114,7 @@ operations reach the interpreter would be refused (`cannot provide ...: package 
 | `pkg/engine/js/generated.blood` | the service `jsjit.RunGenerated` and its layer `Off` |
 | `pkg/app/generated.blood` | `Generated`, the layer of a page; it has no state, which would travel as a hidden argument through every call |
 | `pkg/jsjit/generated.blood` | `PageProcess`, what a page's layer may ask of its process, over the raw ABI |
-| `pkg/app/main.blood` | the only place that provides them; it calls `GeneratedABI.allow` once, and `BLOOD_JS_JIT=0` makes that a no |
+| `pkg/app/main.blood` | the browser root that provides them; it calls `GeneratedABI.allow` once, and `BLOOD_JS_JIT=0` makes that a no |
 | `pkg/engine/js/native_modules.blood` | the match from module to dispatcher |
 
 The service is declared in the engine, though its name is in `jsjit`, because its operations name

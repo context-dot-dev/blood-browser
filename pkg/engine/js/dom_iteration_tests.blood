@@ -1,0 +1,186 @@
+namespace js
+
+test "a static node list skips the native window and checks length again after each yield" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    web.install_bindings(mut rt, false)
+    let parent = rt.host.doc.create_element("div")
+    let a = rt.host.doc.create_element("i")
+    let b = rt.host.doc.create_element("b")
+    rt.host.doc.append(parent,a)
+    rt.host.doc.append(parent,b)
+    for key in ["","tools"] {
+        rt.realm = web.open_world(mut rt,key) ?? 0
+        assert key.is_empty() || rt.realm != 0
+        let box = web.wrap_node(mut rt,parent)
+        let first = web.wrap_node(mut rt,a)
+        rt.define_global("box",box)
+        let list = rt.eval_script("var list = box.querySelectorAll('*'); list","list.js")?
+        let it = rt.iterate(list)?
+        let root = rt.root(it.object)
+        // Preserve the entry and return polls without a native call window.
+        rt.reserve_stack(rt.top + 2)
+        rt.stack[rt.top] = EMPTY
+        rt.poll()?
+        rt.unweighed = 32
+        rt.fuel = 128
+        assert rt.step(it)? is .Some(value) && value == first
+        assert rt.unweighed == 30 && rt.stack[rt.top] == EMPTY
+        assert rt.fuel < 128
+        let limited = rt.iterate(list)?
+        let depth = rt.max_depth
+        rt.max_depth = 0
+        assert (try rt.step(limited)).is_err()
+        rt.max_depth = depth
+        let _ = rt.eval_script("""
+            var hits = 0;
+            Object.defineProperty(NodeList.prototype, 'length', {
+                configurable:true, get(){ hits++; return 1 }
+            })
+            ""","override.js")?
+        assert rt.step(it)?.is_none()
+        assert rt.eval_script("hits","count.js")? == Value.int(1)
+        rt.unroot(root)
+    }
+    }
+}
+
+test "node list iteration observes own lengths, inherited missing entries and live mutations" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    web.install_bindings(mut rt, false)
+    let box = web.wrap_node(mut rt,rt.host.doc.create_element("div"))
+    rt.define_global("box",box)
+    let result = rt.eval_script("""
+        const child = box.appendChild(box.cloneNode());
+        const list = box.querySelectorAll('*'), it = list.values();
+        const first = it.next().value;
+        Object.defineProperty(list, 'length', {value:2});
+        Object.defineProperty(NodeList.prototype, '1', {get(){return 42}});
+        const second = it.next().value;
+        const live = box.childNodes.values();
+        live.next();
+        const other = box.appendChild(box.cloneNode());
+        first === child && second === 42 && it.next().done && live.next().value === other
+        ""","values.js")?
+    assert result == TRUE
+    }
+}
+
+test "indexed bindings iterate without a getter window even for live collections" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    web.install_bindings(mut rt, false)
+    let parent = rt.host.doc.create_element("div")
+    let box = web.wrap_node(mut rt, parent)
+    rt.define_global("box", box)
+    let _ = rt.eval_script("box.innerHTML='<i></i><b></b>'; box.className='red blue'", "setup")?
+    for expr in ["box.childNodes","box.getElementsByTagName('*')","box.children","box.classList","box.attributes"] {
+        let list = rt.eval_script(expr, "source")?
+        let it = rt.iterate(list)?
+        rt.reserve_stack(rt.top + 2)
+        // The slow length getter writes its callee and receiver here.
+        rt.stack[rt.top] = EMPTY
+        rt.fuel = 128
+        assert rt.step(it)?.is_some()
+        assert rt.stack[rt.top] == EMPTY
+    }
+    let v = rt.eval_script("""
+        const l = box.children, i = Array.prototype.entries.call(l), k = Array.prototype.keys.call(l), t = box.classList.values();
+        const a = i.next().value;
+        k.next(); t.next();
+        box.firstChild.remove(); box.classList.remove('red');
+        a[0] === 0 && a[1].localName === 'i' && i.next().done && k.next().done && t.next().done
+        ""","live")?
+    assert v == TRUE
+    }
+}
+
+test "projected indexed length and native getter have the same limits" {
+    provide { jsjit.RunGenerated.Off } {
+    for case in ["plain","depth","native","unguarded","stack","exact","empty","low","terminated","deadline","oom","heap","read"] {
+        let answers: Vec<bool> = []
+        for direct in [false,true] {
+            let rt = Runtime.new()?
+            defer rt.close()
+            web.install_bindings(mut rt, false)
+            let node = rt.host.doc.create_element("div")
+            rt.define_global("box", web.wrap_node(mut rt, node))
+            let list = rt.eval_script("box.childNodes","list")?
+            let _ = rt.root(list)
+            let host = web.indexed_receiver(rt, list)
+            assert host.cls == web.CLS_NODE_LIST
+            let proto = rt.host.bindings.proto[host.cls]
+            let .Some(d) = rt.get_own(proto.ix(), js.sym.LENGTH)? else { assert false; continue }
+            rt.fuel = 128
+            match case {
+                "depth" => { rt.max_depth = rt.depth }
+                "native" => { rt.recursion_guard = true; rt.native_limit = rt.depth }
+                "unguarded" => { rt.recursion_guard = false; rt.native_limit = rt.depth }
+                "stack" => { rt.max_stack = rt.top + 1 }
+                "exact" => { rt.max_stack = rt.top + 2 }
+                "empty" => { rt.fuel = 0 }
+                "low" => { rt.fuel = 4 }
+                "terminated" => { rt.terminated = true }
+                "deadline" => { rt.set_deadline(1); rt.unweighed = 0 }
+                "oom" => { rt.out_of_memory = true }
+                "heap" => { rt.heap_limit = 0 }
+                "read" => { rt.asked = true; rt.read_heap = rt.heap_limit; rt.out_of_memory = true }
+                _ => {}
+            }
+            let ok = if direct { (try indexed_length(mut rt, list, mut host)).is_ok() }
+                else { (try rt.call(d.get, list, [])).is_ok() }
+            answers.push(ok)
+            if case == "empty" { assert rt.fuel > 0 }
+        }
+        assert answers[0] == answers[1]
+        assert answers[0] == (case == "plain" || case == "low" || case == "empty" || case == "exact" || case == "unguarded" || case == "read")
+    }
+    }
+}
+
+test "an overriding form name can change length and run script" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    web.install_bindings(mut rt, false)
+    let f = web.wrap_node(mut rt, rt.host.doc.create_element("form"))
+    rt.define_global("f", f)
+    let ok = rt.eval_script("""
+        f.innerHTML='<input name="length"><input>';
+        let hits = 0;
+        f.firstChild.valueOf = () => { hits++; return 1 };
+        const items = [...f];
+        items.length === 1 && items[0] === f.firstChild && hits === 2
+        ""","form")?
+    assert ok == TRUE
+    }
+}
+
+test "an inherited list length must still resolve through the original prototypes" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    web.install_bindings(mut rt, false)
+    let form = web.wrap_node(mut rt, rt.host.doc.create_element("form"))
+    rt.define_global("form", form)
+    let ok = rt.eval_script("""
+        form.innerHTML = '<input><input>';
+        const list = form.elements, it = list[Symbol.iterator](), proto = Object.getPrototypeOf(list);
+        const first = it.next().value;
+        let reads = 0;
+        Object.defineProperty(proto, 'length', {configurable:true, get(){ reads++; return 1 }});
+        const stopped = it.next().done;
+        delete proto.length;
+        const again = list[Symbol.iterator]();
+        Object.setPrototypeOf(proto, new Proxy(Object.getPrototypeOf(proto), {
+            get(t,k,r) { if (k === 'length') { reads++; return 0 } return Reflect.get(t,k,r) }
+        }));
+        first === form.firstChild && stopped && again.next().done && reads === 2
+        ""","chain")?
+    assert ok == TRUE
+    }
+}

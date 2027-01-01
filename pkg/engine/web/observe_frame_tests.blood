@@ -460,36 +460,30 @@ test "frames: throwing SyntaxError text still holds jobs until all error listene
     }
 }
 
-/// Let the page go on for `ns`.
-priv fn pass_time(mut p: Page, ns: u64) needs { jsjit.RunGenerated } {
-    let end = now() + ns
-    while now() < end { let _ = p.pump(end) }
-}
-
 test "a frame that only looks after focus takes no tick from the page's callbacks" {
     provide { jsjit.RunGenerated.Off } {
     let p = input_page("<input id=i><p id=x>text</p>")?
     defer p.close()
+    let _ = p.pause_time()
     p.execute("i.focus(); var stamps = []; requestAnimationFrame(t => stamps.push(t))")?
-    p.wait(.Function("stamps.length == 1"), 2000)?
-    pass_time(mut p, FRAME_NS * 3)
+    assert p.step_time(FRAME_NS * 3)
+    assert p.evaluate("stamps.length")? == "1"
     let doc = p.host.at
-    // The change asks for a frame of the engine's own: what has the focus could have lost the right to it.
+    let before = p.host.scheduler.ticks.lookup(doc) ?? 0
+    // Focus repair consumes the engine's tick, but not the page's.
     p.execute("x.textContent = 'other'")?
-    let asked = next_due(p.host, std.u64.MAX)
-    assert asked != std.u64.MAX
-    assert next_task(mut p, deadline_in(1000)) == 0
+    assert p.step_time(0)
     let own = p.host.scheduler.ticks.lookup(doc) ?? 0
-    assert own > (p.host.scheduler.heard_ticks.lookup(doc) ?? 0)
-    // In that tick the next of its own waits, a callback doesn't.
-    assert frame_slot(p.host, own + 1000) == own + FRAME_NS
-    assert page_slot(p.host, own + 1000) == own
+    assert own > before && frame_slot(p.host, own + 1) == own + FRAME_NS
     p.execute("requestAnimationFrame(t => stamps.push(t))")?
-    p.wait(.Function("stamps.length == 2"), 2000)?
-    assert p.evaluate("stamps[1] - stamps[0] > 16")? == "true"
-    // A callback takes the tick from both.
-    let tick = p.host.scheduler.heard_ticks.lookup(doc) ?? 0
-    assert tick >= own && page_slot(p.host, tick + 1000) == tick + FRAME_NS && frame_slot(p.host, tick + 1000) == tick + FRAME_NS
+    assert p.step_time(0)
+    assert p.evaluate("stamps.length === 2 && stamps[1] > stamps[0]")? == "true"
+    assert p.host.scheduler.ticks.lookup(doc) == .Some(own)
+    // A callback consumes that tick for both.
+    p.execute("requestAnimationFrame(t => stamps.push(t))")?
+    assert next_due(p.host, std.u64.MAX) == own + FRAME_NS
+    assert p.step_time(FRAME_NS)
+    assert p.evaluate("stamps.length")? == "3"
     }
 }
 
@@ -500,58 +494,82 @@ test "a frame that something of the page hears takes the tick from its callbacks
                    "new PerformanceObserver(() => {}).observe({ type: 'paint' })"] {
         let p = input_page("<input id=i><p id=x>text</p>")?
         defer p.close()
+        let _ = p.pause_time()
         p.execute("i.focus()")?
-        pass_time(mut p, FRAME_NS * 3)
-        p.execute("$source; x.textContent = 'other'")?
+        assert p.step_time(FRAME_NS * 3)
+        // The same change without a listener or motion leaves the tick free.
+        assert focus_tick_free(mut p)?
+        assert p.step_time(FRAME_NS)
         let doc = p.host.at
         let before = p.host.scheduler.ticks.lookup(doc) ?? 0
-        let end = deadline_in(1000)
-        while (p.host.scheduler.ticks.lookup(doc) ?? 0) == before && now() < end { let _ = p.pump(now() + 1_000_000) }
-        let tick = p.host.scheduler.ticks.lookup(doc) ?? 0
-        assert tick > before && p.host.scheduler.heard_ticks.lookup(doc) == .Some(tick)
-        assert page_slot(p.host, tick + 1000) == tick + FRAME_NS
+        p.execute("$source; x.textContent = 'other'")?
+        assert p.step_time(0)
+        assert p.host.scheduler.ticks.lookup(doc) == .Some(before + FRAME_NS)
+        p.execute("called = false; requestAnimationFrame(() => called = true)")?
+        assert p.step_time(0)
+        assert p.evaluate("called")? == "false"
+        assert p.step_time(FRAME_NS)
+        assert p.evaluate("called")? == "true"
     }
     }
 }
 
 test "after a pause the first callback comes at once, and ten in a chain take nine ticks" {
     provide { jsjit.RunGenerated.Off } {
-    let p = input_page("<style>#x { opacity: 0; transition: opacity 400ms linear } #x.on { opacity: 1 }</style><p id=x>text</p>")?
-    defer p.close()
-    for _i in 0..5 {
-        pass_time(mut p, FRAME_NS * 2 + 3_000_000)
+    // Start at different points in the tick, in both transition directions.
+    // Use a fresh page so no earlier transition can still have events to send.
+    for phase in 0u64..5 {
+        let initial = if phase % 2 == 0 { "" } else { "on" }
+        let p = input_page("<style>#x { opacity: 0; transition: opacity 400ms linear } #x.on { opacity: 1 }</style><input id=i><p id=x class='$initial'>text</p>")?
+        defer p.close()
+        let _ = p.pause_time()
+        p.execute("i.focus(); x.offsetWidth")?
+        let doc = p.host.at
+        let elapsed = p.host.page_now() - p.host.scheduler.epoch
+        assert p.step_time(FRAME_NS * 3 - elapsed % FRAME_NS + phase * FRAME_NS / 5)
+        // The engine checks focus in the tick the page is about to request.
+        let before = p.host.scheduler.ticks.lookup(doc) ?? 0
+        p.execute("x.append('more')")?
+        assert p.step_time(0)
+        let first = p.host.scheduler.ticks.lookup(doc) ?? 0
+        assert first > before
         p.execute("""
-            var at = [], stamps = [], shown = [], began = performance.now(), done = false;
+            var stamps = [], shown = [], times = [];
             x.getBoundingClientRect(); x.classList.toggle('on');
             requestAnimationFrame(function f(t) {
-                at.push(performance.now() - began); stamps.push(t); shown.push(+getComputedStyle(x).opacity);
-                if (at.length < 10) requestAnimationFrame(f); else done = true
+                stamps.push(t); times.push(performance.now()); shown.push(+getComputedStyle(x).opacity);
+                if (stamps.length < 10) requestAnimationFrame(f)
             })
             """)?
-        p.wait(.Function("done"), 3000)?
-        assert p.evaluate("at[0] < 8")? == "true"
-        // The first has the stamp of the tick it is late for, so nine ticks are between the stamps, and nearly as many in time.
-        assert p.evaluate("stamps.every((t, i) => !i || t - stamps[i - 1] > 16) && stamps.every((t, i) => t <= began + at[i] + 0.1)")? == "true"
-        assert p.evaluate("at[9] - at[0] > 8 * 16.6 && at[9] < 400")? == "true"
-        // What moves has moved by as much as the time between.
+        for j in 0u64..10 {
+            assert p.step_time(if j == 0 { 0 } else { FRAME_NS })
+            assert p.host.scheduler.ticks.lookup(doc) == .Some(first + j * FRAME_NS)
+            assert p.evaluate("stamps.length")? == "${j + 1}"
+        }
+        // Check the JS timestamp grid as well as dispatch, allowing rounding in the clock conversion.
+        assert p.evaluate("stamps.every((t,i) => t <= times[i] + 0.1 && Math.abs((t - stamps[0]) * 1e6 - i * $FRAME_NS) < 1000)")? == "true"
         assert p.evaluate("Math.abs(Math.abs(shown[9] - shown[1]) - (stamps[9] - stamps[1]) / 400) < 0.03")? == "true"
-        p.execute("x.getAnimations().forEach(a => a.finish())")?
     }
     }
 }
 
 test "a page that asks for no frame gets none" {
     provide { jsjit.RunGenerated.Off } {
-    let p = input_page("<p id=x>text</p>")?
+    let p = input_page("<input id=i><p id=x>text</p>")?
     defer p.close()
-    pass_time(mut p, FRAME_NS * 3)
+    let _ = p.pause_time()
+    assert p.step_time(FRAME_NS * 3)
     let doc = p.host.at
     let last = p.host.scheduler.ticks.lookup(doc)
     for a in p.host.scheduler.alarms { assert !(a.kind is .Animation) }
     p.execute("x.textContent = 'other'; x.style.color = 'red'")?
-    pass_time(mut p, FRAME_NS * 6)
+    assert p.step_time(FRAME_NS * 6)
     assert p.host.scheduler.ticks.lookup(doc) == last
     for a in p.host.scheduler.alarms { assert !(a.kind is .Animation) }
+    // With focus, the engine needs a frame but the page still has its tick.
+    p.execute("i.focus()")?
+    assert p.step_time(FRAME_NS * 3)
+    assert focus_tick_free(mut p)?
     }
 }
 
@@ -566,7 +584,7 @@ priv fn focus_tick_free(mut p: Page) -> bool needs { jsjit.RunGenerated } fails 
     if tick <= before || frame_slot(p.host, tick + 1000) != tick + FRAME_NS { return false }
     p.execute("var called = false; requestAnimationFrame(() => called = true)")?
     if !p.step_time(0) { return false }
-    p.evaluate("called")? == "true" && p.host.scheduler.heard_ticks.lookup(doc) == .Some(tick)
+    p.evaluate("called")? == "true" && p.host.scheduler.ticks.lookup(doc) == .Some(tick)
 }
 
 test "a finished transition leaves the focus tick free" {

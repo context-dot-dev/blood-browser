@@ -1,6 +1,9 @@
 namespace net
 
 priv const COOKIE_CHANGE_BATCH: u64 = 128
+/// How long a cookie that says nothing about SameSite still goes along with a cross-site POST navigation, as
+/// in Chrome: sign-in pages come back that way.
+priv const LAX_POST_SECONDS: i64 = 120
 
 @derive(Copy, Eq)
 pub enum CookieFrom { Http, Script }
@@ -67,16 +70,25 @@ priv fn valid_cookie(c: Cookie) -> bool {
 }
 
 pub fn Jar.put(mut jar: Jar, move c: Cookie, now: i64, local: bool = false) {
+    jar.put_value(move c, now, local, false)
+}
+
+priv fn Jar.put_value(mut jar: Jar, move c: Cookie, now: i64, local: bool, replay: bool) {
     if !valid_cookie(c) { return }
     // Report only the accepted operation. The context applies its own
     // expiry and capacity limits, since this page may have an older jar.
     if local && jar.watching { note_cookie_change(mut jar.changes,c.clone(),now) }
+    // Publish the write time before consulting the possibly stale page snapshot.
+    // On replay, compare against the live shared value, not the writer's old one.
+    let preserve = (local || replay) && !c.changed_value
+    c.changed_value = false
     jar.list.retain({ x => !stale(x, now) })
     let count: u64 = 0
     let first = jar.list.len()
     for i in 0..jar.list.len() {
         if jar.list[i].domain != c.domain || jar.list[i].partition != c.partition || jar.list[i].cross_site_ancestor != c.cross_site_ancestor { continue }
         if same_cookie(jar.list[i],c) {
+            if preserve && jar.list[i].value == c.value { c.created = jar.list[i].created }
             if stale(c, now) { let _ = try jar.list.remove(i) } else { jar.list[i] = move c }
             return
         }
@@ -99,6 +111,10 @@ priv fn note_cookie_change(mut changes: Vec<Cookie>, move c: Cookie, now: i64) {
     if !changes.is_empty() {
         let last = changes.len()-1
         if same_cookie(changes[last],c) && stale(changes[last],now) == stale(c,now) {
+            if changes[last].value == c.value {
+                c.created = changes[last].created
+                c.changed_value = changes[last].changed_value
+            } else { c.changed_value = true }
             changes[last] = move c
             return
         }
@@ -118,7 +134,7 @@ pub fn Jar.take_changes(mut jar: Jar) -> Vec<Cookie> { std.mem.take(mut jar.chan
 /// order. Use the same replacement and eviction rules as the page.
 pub fn merge_cookie_changes(move current: Vec<Cookie>, changes: Vec<Cookie>, now: i64) -> Vec<Cookie> {
     let jar = Jar { list: move current }
-    for c in changes { jar.put(c.clone(), now) }
+    for c in changes { jar.put_value(c.clone(), now, false, true) }
     jar.all(now)
 }
 
@@ -192,7 +208,7 @@ pub fn Jar.set_line(mut jar: Jar, u: std.url.Url, line: str, src: CookieFrom, re
     if parts.is_empty() { return }
     // Without "=" it is a value without a name.
     let (name, value) = if (try parts[0].find("=")) is .Ok(eq) { (net.own(parts[0][0..eq]).trim(), net.own(parts[0][eq + 1..]).trim()) } else { ("", parts[0].trim()) }
-    let c = Cookie { name: move name, value: move value, domain: u.host.clone(), host_only: true }
+    let c = Cookie { name: move name, value: move value, domain: u.host.clone(), host_only: true, created: now }
     if std.bytes.rfind_byte(u.path, '/') is .Some(last) && last > 0 { c.path = net.own(u.path[0..last]) }
     c.source_scheme = if u.scheme is "https" | "wss" { "Secure" } else { "NonSecure" }
     let root = false
@@ -241,7 +257,8 @@ pub fn Jar.set_line(mut jar: Jar, u: std.url.Url, line: str, src: CookieFrom, re
     jar.put(move c, now, true)
 }
 
-pub fn Jar.header(jar: Jar, u: std.url.Url, rel: SiteRel, nav: bool, now: i64, script: bool = false, top: str = "", ancestor: bool = false) -> str {
+/// `nav` is a page navigation by GET or HEAD, `post` one by another method.
+pub fn Jar.header(jar: Jar, u: std.url.Url, rel: SiteRel, nav: bool, now: i64, script: bool = false, top: str = "", ancestor: bool = false, post: bool = false) -> str {
     let site: Option<str> = .None
     let keys: Vec<u64> = []
     for i in 0..jar.list.len() {
@@ -251,7 +268,8 @@ pub fn Jar.header(jar: Jar, u: std.url.Url, rel: SiteRel, nav: bool, now: i64, s
             if c.cross_site_ancestor != ancestor || !(site is .Some(key) && c.partition == key) { continue }
         }
         if stale(c, now) || (script && c.http_only) || (c.secure && !is_trustworthy(u)) { continue }
-        if rel == .Cross && c.same_site != "None" && (!nav || c.same_site == "Strict") { continue }
+        let fresh = post && c.same_site == "" && c.created > 0 && c.created <= now && now - c.created <= LAX_POST_SECONDS
+        if rel == .Cross && c.same_site != "None" && (!nav || c.same_site == "Strict") && !fresh { continue }
         if u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
         if matches_path(u.path, c.path) { keys.push(i) }
     }

@@ -754,8 +754,12 @@ priv fn mark_older(mut rt: Runtime) {
 }
 
 priv fn heap_pressure(rt: Runtime) -> bool {
+    pressure_at(rt, rt.live_bytes + rt.debt)
+}
+
+priv fn pressure_at(rt: Runtime, bytes: u64) -> bool {
     let cap = std.num.min(rt.heap_limit, page_limit(rt))
-    rt.live_bytes + rt.debt >= cap - cap / 4
+    bytes >= cap - cap / 4
 }
 
 /// Syntax beyond this goes with a full collection. Whatever runs later is parsed again on its own.
@@ -773,6 +777,23 @@ priv fn shed_syntax(mut rt: Runtime) {
         release_syntax(mut rt, freed)
     }
     rt.shed_at = rt.metadata_bytes + SYNTAX_KEPT
+}
+
+/// A full collection that kept most of a substantial allocation burst
+/// is likely to repeat expensive marking for little gain. Give the next
+/// burst extra room, but only while both memory limits are far away.
+priv fn budget_after_growth(mut rt: Runtime, previous: u64, debt: u64, size: u64) {
+    let live = rt.live_bytes
+    if rt.gc_stress || debt < rt.gc_min || live < rt.gc_min || live.saturating_sub(previous) <= debt / 2 { return }
+    let limit = page_limit(rt)
+    if size == 0 || size >= limit / 2 { return }
+    let cap = std.num.min(limit, rt.heap_limit)
+    let budget = live + std.num.min(live / 2, 8_388_608)
+    if live + budget >= cap - cap / 4 { return }
+    rt.gc_at = budget
+    // RSS includes native allocations. Without room for those too, the
+    // process growth check can request the very same full collection.
+    rt.gc_size = std.num.max(rt.gc_size, std.num.min(limit / 2, size + 67_108_864))
 }
 
 priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } {
@@ -795,6 +816,8 @@ priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } 
         let c = rt.atoms[i]
         if c != 0 && rt.heap[c] & HF_MARK == 0 { rt.atoms[i] = DEAD_ATOM }
     }
+    let previous = rt.live_bytes
+    let debt = rt.debt
     sweep(mut rt, partial)
     rt.gc_count += 1
     // I_JSON_* shape caches refer to append-only rt.shapes (permanently marked in mark_roots) and are epoch-guarded.
@@ -802,16 +825,20 @@ priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } 
     rt.gc_due = false
     rt.sifted_from = if partial { rt.entry.handed } else { 0 }
     rt.sifted_to = rt.handed
-    if !partial { rt.gc_at = std.num.max(rt.gc_min, rt.live_bytes) }
+    if !partial {
+        rt.gc_baseline = std.num.max(rt.gc_min, rt.live_bytes)
+        rt.gc_at = rt.gc_baseline
+    }
     let size = jsjit.RunGenerated.resident_bytes() ?? 0
     rt.gc_size = enough(size)
+    if !partial { budget_after_growth(mut rt, previous, debt, size) }
     rt.gc_ns += std.perf.now_ns() - t0
     // A partial collection counts the older generation as live, even
     // when it is no longer reachable after the native returns. A full
     // collection can clear that provisional failure. Never resume the
     // interrupted task: only set_deadline can clear terminated.
     if !partial && rt.full_due && rt.live_bytes <= rt.heap_limit { rt.out_of_memory = false }
-    rt.full_due = partial && (rt.full_due || heap_pressure(rt) || rt.live_bytes > rt.gc_at.saturating_mul(2))
+    rt.full_due = partial && (rt.full_due || heap_pressure(rt) || rt.live_bytes > rt.gc_baseline.saturating_mul(2))
     if rt.live_bytes > rt.heap_limit { rt.out_of_memory = true }
 }
 
@@ -855,6 +882,13 @@ priv fn sweep(mut rt: Runtime, partial: bool) {
     rt.max_run = 0
     rt.live_chars.clear()
     rt.live_wide.clear()
+    // Sorting the offsets of all live strings can cost more than moving
+    // the text saves. Defer at most an eighth of the allocation budget
+    // above the 1 MiB floor; keep the old limit under pressure or stress.
+    let before = rt.latin.len() + rt.wide.len() * 2
+    let threshold = if rt.gc_stress || heap_pressure(rt) { 1_048_576u64 }
+        else { std.num.clamp(rt.gc_at / 8, 1_048_576, 4_194_304) }
+    let compact = before > threshold || before > rt.heap_limit / 4
     let at: u32 = 2
     let end = rt.heap.len().to_u32()
     let run: u32 = 0
@@ -864,17 +898,7 @@ priv fn sweep(mut rt: Runtime, partial: bool) {
         let n = cell_words(h)
         if h & HF_MARK != 0 {
             rt.heap[at] = h & ~HF_MARK
-            if (h >> 32).to_u8() == KIND_STRING && h & HF_ROPE == 0 {
-                // Strings completely within [0, entry.latin/wide) cannot move during partial GC
-                // and cannot extend compact_text's initial pinned range.
-                let off = rt.heap[at + 1].to_u32().to_u64()
-                let wide = h & HF_WIDE != 0
-                let lim = if wide { rt.entry.wide } else { rt.entry.latin }
-                if off + h.to_u32().to_u64() > lim {
-                    let e = (off << 32) | at.to_u64()
-                    if wide { rt.live_wide.push(e) } else { rt.live_chars.push(e) }
-                }
-            }
+            if compact && (h >> 32).to_u8() == KIND_STRING && h & HF_ROPE == 0 { record_text(mut rt, at, h) }
             if run != 0 {
                 rt.retire(run, at)
                 run = 0
@@ -895,9 +919,38 @@ priv fn sweep(mut rt: Runtime, partial: bool) {
         else { rt.retire(run, end) }
     }
     rt.heap[0] = KIND_LIST.to_u64() << 32
-    let before = rt.latin.len() + rt.wide.len() * 2
-    if before > 1_048_576 || before > rt.heap_limit / 4 { compact_text(mut rt) }
+    if !compact && before > 1_048_576 && pressure_at(rt, live * 8 + before + rt.buffer_bytes + rt.metadata_bytes) {
+        record_surviving_text(mut rt)
+        compact = true
+    }
+    if compact { compact_text(mut rt) }
     rt.live_bytes = live * 8 + rt.latin.len() + rt.wide.len() * 2 + rt.buffer_bytes + rt.metadata_bytes
+}
+
+/// Reusing retired runs doesn't charge debt. If the measured footprint
+/// reveals pressure we missed, recover the offsets before publishing it.
+/// Each dead run now has a single free header spanning the entire run,
+/// so cell_words skips any stale string headers inside it.
+@inline(never)
+priv fn record_surviving_text(mut rt: Runtime) {
+    let at: u32 = 2
+    let end = rt.heap.len().to_u32()
+    while at < end {
+        let h = rt.heap[at]
+        if (h >> 32).to_u8() == KIND_STRING && h & HF_ROPE == 0 { record_text(mut rt, at, h) }
+        at += cell_words(h)
+    }
+}
+
+@inline(always)
+priv fn record_text(mut rt: Runtime, at: u32, h: u64) {
+    // A range wholly inside a suspended native's pinned prefix cannot move.
+    let off = rt.heap[at + 1].to_u32().to_u64()
+    let wide = h & HF_WIDE != 0
+    let lim = if wide { rt.entry.wide } else { rt.entry.latin }
+    if off + h.to_u32().to_u64() <= lim { return }
+    let e = (off << 32) | at.to_u64()
+    if wide { rt.live_wide.push(e) } else { rt.live_chars.push(e) }
 }
 
 /// Every object there is after a full collection, by address, for tools that look at the whole heap.
