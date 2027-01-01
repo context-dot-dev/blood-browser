@@ -110,3 +110,40 @@ t('localStorage retains a peer write while another tab is blocked in script', as
     await new Promise(resolve => site.close(resolve));
   }
 });
+
+t('a queued peer cookie snapshot cannot erase a newer local cookie', async ({ page, context, eq }) => {
+  let entered, release;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const site = createServer((req, res) => {
+    if (req.url === '/gate') { release = () => res.end('go'); entered(); return; }
+    res.setHeader('content-type', 'text/html');
+    res.end('<title>cookies</title>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${site.address().port}`;
+  try {
+    const peer = await context.newPage();
+    await page.goto(origin); await peer.goto(origin);
+    const writing = page.evaluate(async () => {
+      window.deleted = [];
+      cookieStore.addEventListener('change', e => deleted.push(...e.deleted.map(c => c.name)));
+      const request = new XMLHttpRequest();
+      request.open('GET', '/gate', false); request.send();
+      document.cookie = 'mine=1';
+      await new Promise(done => setTimeout(done, 0));
+      return document.cookie.includes('mine=1');
+    });
+    await waiting;
+    await peer.evaluate(() => { document.cookie = 'peer=2'; });
+    release(); release = null;
+    eq(await writing, true);
+    for (const p of [page, peer]) {
+      await p.waitForFunction(() => document.cookie.includes('mine=1') && document.cookie.includes('peer=2'));
+    }
+    eq(await page.evaluate(() => deleted), []);
+  } finally {
+    release?.();
+    site.closeAllConnections();
+    await new Promise(resolve => site.close(resolve));
+  }
+});
