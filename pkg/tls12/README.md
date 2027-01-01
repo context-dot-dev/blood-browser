@@ -50,8 +50,9 @@ can change the share or supply a cookie once on the same connection.
 - TLS 1.2 offers extended master secret and empty renegotiation_info, checks any response
   and refuses renegotiation with no_renegotiation. A full handshake with a server missing
   either extension is allowed. Only EMS sessions can resume. TLS 1.3 resumption uses
-  single-use tickets with fresh DHE. No 0-RTT or client credentials. An optional
-  certificate request gets an empty list.
+  single-use tickets with fresh DHE. No 0-RTT. TLS 1.2 with ECDHE and TLS 1.3
+  can present a PEM chain for one verified host when the server requests
+  the key's signing scheme. Other hosts get an empty list.
 - At most 256 tickets, six per host, capped at a week and the leaf expiry. Cache keys
   are host names, not ports or browser profiles; isolate clients or disable resumption
   where stronger separation is required. `forget_sessions` clears the cache.
@@ -149,3 +150,26 @@ www.sncf-connect.com, www.ssa.gov, www.taobao.com, www.tsinghua.edu.cn, www.tum.
 www.turkiye.gov.tr, www.u-tokyo.ac.jp, www.uct.ac.za, www.un.org, www.unam.mx,
 www.unicredit.it, www.ups.com, www.uscourts.gov, www.usps.com, www.walmart.com,
 www.weather.gov, www.who.int, www.x.org, www.yahoo.co.jp.
+
+## TLS 1.2 and 1.3 client certificates
+
+```sh
+blood-browser html https://portal.example/ --client-cert-host portal.example \
+  --client-cert chain.pem --client-key key.pem
+```
+
+TLS 1.2 requires ECDHE and a compatible certificate type and signature
+scheme in CertificateRequest. The client sends an empty list for static RSA
+key exchange. TLS 1.2 sends the client chain before record encryption.
+The RSA signing scheme is RSA-PSS with SHA-256, so a server requesting
+only RSA PKCS#1 v1.5 signatures cannot use this identity.
+
+Use the exact ASCII hostname without a port. The identity applies to all ports
+on that host, including subresource requests. Use a leaf-first PEM chain and an
+unencrypted private key. The Certificate handshake message must fit in 16 KiB.
+The identity is selected at launch and requires TLS verification. The client
+uses one configured identity and does not select by issuer. Keep key files private.
+
+For the local test, build the probe as above and run
+`python3 pkg/tls12/tools/mtls.py /tmp/bb-tls12-probe` with OpenSSL 3. Add a key type and version, for example
+`rsa:2048 1.2` or `P-256 1.3`, to test a specific combination.

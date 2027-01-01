@@ -99,8 +99,8 @@ priv fn signature12(code: u16) -> Option<tls.SigAlg> {
     }
 }
 
-/// Check the request even though we have no client identity to send (RFC 5246 7.4.4).
-priv fn on_request12(mut c: Conn, msg: [u8]) fails { Error } {
+/// RFC 5246 section 7.4.4 requires both a certificate type and a signature scheme.
+priv fn on_request12(mut c: Conn, scheme: u16, msg: [u8]) fails { Error } {
     let r = Reader_over(msg, 4)
     let types = get_vec(mut r, msg, 1)?
     let sigs = get_vec(mut r, msg, 2)?
@@ -113,16 +113,25 @@ priv fn on_request12(mut c: Conn, msg: [u8]) fails { Error } {
         let name = get_vec(mut names, msg, 2)?
         if left(name) == 0 { fail broken(AL_DECODE, "The server sent an empty authority name.") }
     }
+    let wanted: u8 = if scheme == 0x0804 { 1 } else { 64 }
+    let allowed = false
+    while left(types) > 0 { if get8(mut types, msg)? == wanted { allowed = true } }
+    while left(sigs) > 0 {
+        if get16(mut sigs, msg)? == scheme && allowed && scheme != 0 { c.can_sign = true }
+    }
     c.asked_cert = true
     absorb(mut c.transcript, msg)
 }
 
 /// ServerHelloDone: our whole flight goes out.
-priv fn on_done12(mut c: Conn, msg: [u8], last: bool, mut wire: std.bytes.Bytes) fails { Error } {
+priv fn on_done12(mut c: Conn, cl: Client, msg: [u8], last: bool, mut wire: std.bytes.Bytes) fails { Error } {
     if msg.len != 4 { fail broken(AL_DECODE, "The server sent a ServerHelloDone that can't be read.") }
     at_boundary(last)?
     absorb(mut c.transcript, msg)
-    if c.asked_cert {
+    let present = c.asked_cert && c.can_sign && eligible(c, cl) && c.raw.len() > 0
+    if present {
+        send_chain(mut c, cl, mut wire)
+    } else if c.asked_cert {
         let none: [u8; 7] = [HS_CERTIFICATE, 0, 0, 3, 0, 0, 0]
         push_message(mut c, none, mut wire)
         absorb(mut c.transcript, none)
@@ -156,6 +165,12 @@ priv fn on_done12(mut c: Conn, msg: [u8], last: bool, mut wire: std.bytes.Bytes)
     c.secret = master
     wipe(mut master)
     wipe(mut c.shared)
+    if present {
+        // NOTE(e.fitsner): the extended master secret excludes CertificateVerify
+        c.raw.push_bytes(kx.view_of())
+        let input = std.mem.replace(mut c.raw, std.bytes.Bytes.new())
+        sign_identity(mut c, cl, input.view_of(), mut wire)?
+    } else { c.raw.clear() }
     send_finished12(mut c, mut wire)
     c.step = .Ccs12
     // ALPN is not authenticated until Finished. Keep the application behind that boundary:
