@@ -512,19 +512,68 @@ priv fn site_entries(rt:Runtime, site:Site, read:bool, guess:u64) -> Vec<Known> 
         }
     }
     let v = Value { bits:guess }
-    if out.is_empty() && v.is_object() && site.key != js.sym.LENGTH && site.inherited == 0 &&
-        rt.kind_of(v.ix()) >= CLASS_OBJECT && !is_exotic(rt.kind_of(v.ix())) && rt.kind_of(v.ix()) != CLASS_STATE {
+    let preferred = 0u32
+    if site.preference & 31 != 0 {
+        let i = site.preference >> 5
+        preferred = if i == 4 { site.inherited } else { site.shapes[i] }
+    }
+    if v.is_object() && v.ix() < rt.heap.len() && rt.kind_of(v.ix()) >= CLASS_OBJECT {
         let shape = rt.shape_of(v.ix())
-        let pos = rt.find_prop(shape,site.key)
-        if pos != NIL && rt.shapes[shape].flags & SF_DICT == 0 {
-            let p = rt.prop_at(shape,pos)
-            let s = rt.shapes[shape]
-            if p.flags & ACCESSOR == 0 && (read || p.flags & WRITABLE != 0) {
-                out.push(Known { shape, offset:if p.slot < s.inline_slots { 2+s.hidden.to_u32()+p.slot } else { OVERFLOW_OFFSET | (p.slot-s.inline_slots.to_u32()+1) }, address:0 })
+        if preferred == 0 { preferred = shape }
+        // An earlier access (possibly in another function) can have
+        // learned this pair after the site was compiled. Use the same
+        // key, shape and epoch rules as READ_NAMED, never its value.
+        if read && out.is_empty() && site.key != js.sym.LENGTH && rt.lookup != 0 {
+            let late = late_read(rt,shape,site.key)
+            if late.shape != 0 { out.push(late) }
+        }
+        if out.is_empty() && site.key != js.sym.LENGTH && site.inherited == 0 &&
+            !is_exotic(rt.kind_of(v.ix())) && rt.kind_of(v.ix()) != CLASS_STATE && rt.shapes[shape].flags & SF_DICT == 0 {
+            let pos = rt.find_prop(shape,site.key)
+            if pos != NIL {
+                let p = rt.prop_at(shape,pos)
+                let s = rt.shapes[shape]
+                if p.flags & ACCESSOR == 0 && (read || p.flags & WRITABLE != 0) {
+                    out.push(Known { shape, offset:if p.slot < s.inline_slots { 2+s.hidden.to_u32()+p.slot } else { OVERFLOW_OFFSET | (p.slot-s.inline_slots.to_u32()+1) }, address:0 })
+                }
+            }
+        }
+    }
+    if out.len() > 1 && preferred != 0 && out[0].shape != preferred {
+        for i in 1..out.len() {
+            if out[i].shape == preferred {
+                let tmp = out[0]
+                out[0] = out[i]
+                out[i] = tmp
+                break
             }
         }
     }
     out
+}
+
+/// Only an existing positive lookup proves that all necessary objects
+/// are watched. The table stores spill offsets with LOOK_SPILL.
+@cold
+priv fn late_read(rt:Runtime,shape:u32,k:Key) -> Known {
+    let none = Known { shape:0,offset:0,address:0 }
+    if shape == 0 || shape >= LOOK_WRITE || !look_key(rt,k) { return none }
+    let name = shape.to_u64() | (k.ix().to_u64()<<32)
+    let i = look_hash(shape,k.ix())
+    for slot in [i,i^1] {
+        let at = rt.lookup + slot*4
+        if rt.heap[at] != name { continue }
+        let bits = rt.heap[at+1]
+        let off = bits.to_u32()
+        if off & LOOK_SPILL != 0 { return Known { shape, offset:off, address:0 } }
+        if off & LOOK_FIXED != 0 {
+            let addr = off & 0x1fff_ffff
+            if (bits>>32).to_u32() != rt.epoch || addr == rt.absent || addr == 0 { return none }
+            return Known { shape,offset:0,address:addr }
+        }
+        if off != 0 && off & LOOK_VALUE == 0 { return Known { shape,offset:off,address:0 } }
+    }
+    none
 }
 
 /// Compare the shape of the object in RAX with what the site knows, and on
@@ -556,7 +605,7 @@ priv fn Lower.known(mut c:Lower, list:Vec<Known>, read:bool, done:u32, other:u32
     }
 }
 
-priv fn Lower.get(mut c:Lower, rt:Runtime, site:Site, dst:u32, recv:u32) {
+priv fn Lower.get(mut c:Lower, rt:Runtime, f:Func, site:Site, dst:u32, recv:u32) {
     let store = c.m.label()
     let x = reg_operand(recv)
     let key = site.key.ix()
@@ -590,6 +639,24 @@ priv fn Lower.get(mut c:Lower, rt:Runtime, site:Site, dst:u32, recv:u32) {
         }
     } else { c.object(recv,slow) }
     c.known(entries,true,store,slow)
+    // Only the checked fallthrough can reuse RAX. The ordinary entry
+    // of the second instruction and all miss paths keep their guards.
+    if !length && !c.profile && dst != recv && entries.len() == 1 &&
+        entries[0].address == 0 && entries[0].offset & OVERFLOW_OFFSET == 0 &&
+        c.next < f.end && rt.code[c.next]&127 == GET {
+        let next = decode_base(rt,c.next)
+        if next.b == recv && next.a < f.regs && next.next < f.end {
+            let second: view Site = rt.sites[f.first_site+next.c]
+            let shape = entries[0].shape
+            if second.inline_offset != 0 && second.shapes[0] == shape && second.key != js.sym.LENGTH &&
+                rt.shapes[shape].flags & SF_DICT == 0 {
+                c.m.slot(false,RSI,dst)
+                c.m.load(true,RSI,cell(RAX,second.inline_offset.to_u32()*8))
+                c.m.slot(false,RSI,next.a)
+                c.m.jump(ALWAYS,next.next-f.start)
+            }
+        }
+    }
     c.m.bind(store)
     c.m.slot(false,RSI,dst)
 }
@@ -3267,7 +3334,7 @@ priv fn Lower.instruction(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> u32 
             if b >= f.regs { return 1 }
             let site = rt.sites[f.first_site+c3]
             if site.key.is_index() { return 1 }
-            if op == GET { c.get(rt,site,a,b) } else { c.put(rt,site,a,b) }
+            if op == GET { c.get(rt,f,site,a,b) } else { c.put(rt,site,a,b) }
             return 3
         }
         INDEX | SETINDEX => {
