@@ -481,28 +481,99 @@ priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
     if ins & 127 == RET { pc - (if ins & 128 == 0 { 1 } else { 4 }) } else { target }
 }
 
-/// With permission to run generated code the driver takes turns with the loop below. Without it, there is only the
-/// loop, and nothing of the tier in it: `enabled` is a constant of the provider, and each has its own instance.
+/// The two loops are peers: neither keeps its machine frame on the
+/// stack while the other can call back into script. Without permission
+/// enabled() is constant false and only the interpreter remains.
+@overflow(wrap)
 priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if jsjit.RunGenerated.enabled() {
         let fi = rt.frames.len() - 1
-        let pc = rt.frames[fi].pc
-        // The two loops are peers: neither keeps its machine frame on
-        // the stack while the other can call back into script.
-        let check = rt.frames[fi].flags & FRAME_RESUMED == 0 && heat_event(mut rt.funcs[rt.frames[fi].func], true)
-        loop {
-            if check && tier_check(mut rt, fi, pc, true) {
-                let v = tier_dispatch(mut rt, entry)?
-                if !v.is_empty() { return v }
+        let n = rt.frames[fi].func
+        // Decide cold entries before the borrow. Neither function
+        // metadata nor the heat counter is needed on return.
+        if rt.funcs[n].heat != HEAT_DONE {
+            if rt.frames[fi].flags & FRAME_RESUMED == 0 && heat_event(mut rt.funcs[n], true) {
+                return dispatch_turns(mut rt, entry, std.u64.MAX, 0)?
             }
             let v = interpret(mut rt, entry)?
             if !v.is_empty() { return v }
-            fi = rt.frames.len() - 1
-            pc = rt.frames[fi].pc
-            check = true
+            return dispatch_turns(mut rt, entry, std.u64.MAX, 1)?
         }
+        let pc = rt.frames[fi].pc
+        let packet = std.u64.MAX
+        // At the return floor a single live frame needs no room for
+        // native calls until it has actually made one. The stubs guard
+        // capacity and depth before moving (including for tail calls).
+        if fi == entry && rt.frames[fi].flags == 0 &&
+            rt.frames[fi].window == NIL && rt.frames[fi].handler == rt.handlers.len() &&
+            rt.funcs[n].realm == rt.realm && rt.fuel > 0 && !rt.host.tools.recording_coverage && !rt.tier.is_empty() {
+            let count = rt.tier[ROW_CONTROL].len()
+            let c = rt.tier[ROW_CONTROL].items.slice_mut(0, count)
+            if count >= TW_FUNCTIONS && c[TW_STRESS] == 0 && c[TW_POLICY] >> 63 == 0 &&
+                pc < c[TW_TARGETS] {
+                // Use the table's own generation. The gate at the
+                // actual call compares it with both live and launcher.
+                let generation = c[TW_GENERATION]
+                let target = c[c[TW_TARGETS_AT] + pc.to_u64()]
+                if generation != 0 && generation == c[TW_LAUNCHER] && target != 0 {
+                    let base = rt.frames[fi].base
+                    let bump = rt.bump.to_u64()
+                    c[TW_DEPTH] = 1
+                    c[TW_BASE] = base.to_u64()
+                    c[TW_TARGET] = target
+                    c[TW_TOP] = rt.top.to_u64()
+                    c[TW_HANDLERS] = rt.handlers.len()
+                    c[TW_EPOCH] = rt.epoch.to_u64()
+                    c[TW_BUMP] = bump
+                    c[TW_BUMP_END] = rt.bump_end.to_u64()
+                    // No second frame: neither stub can reach the limit,
+                    // global or realm. Fail closed even at the stack limit.
+                    c[TW_LIMIT] = 0
+                    packet = jsjit.RunGenerated.enter(generation, mut rt.stack, mut rt.heap, rt.fuel.to_u64(),
+                        mut c, mut rt.frames[fi..], rt.latin, rt.wide)
+                    // No call, frame change, pending handler, allocation
+                    // or side exit. MAX (generation refused) fails too.
+                    if ((packet & 0xff00_0000) | c[TW_HANDLER] | (c[TW_BUMP] ^ bump)) == 0 {
+                        c[TW_EXITS] += 1
+                        rt.fuel = (packet & 0xffffff).to_i32()
+                        // The floor return left RSI in the consumed
+                        // target word. No callback or collection intervenes.
+                        let result = Value { bits: c[TW_TARGET] }
+                        rt.top = base
+                        rt.frames.truncate(entry)
+                        return result
+                    }
+                }
+            }
+        }
+        return dispatch_turns(mut rt, entry, packet, 0)?
     }
     interpret(mut rt, entry)?
+}
+
+/// Keep the interpreter continuation out of the launcher's live set.
+/// A supplied packet is already an exit, never a request to start over.
+@inline(never)
+priv fn dispatch_turns(mut rt: Runtime, entry: u64, first: u64, source: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let fi = rt.frames.len() - 1
+    let pc = rt.frames[fi].pc
+    let packet = first
+    let origin = source
+    loop {
+        // A side exit from the first entry must be consumed exactly
+        // once, before any more code can be published or executed.
+        if packet != std.u64.MAX || tier_check(mut rt, fi, pc, true) {
+            let v = tier_dispatch(mut rt, entry, packet, origin)?
+            if !v.is_empty() { return v }
+        }
+        let v = interpret(mut rt, entry)?
+        if !v.is_empty() { return v }
+        fi = rt.frames.len() - 1
+        pc = rt.frames[fi].pc
+        packet = std.u64.MAX
+        origin = 1
+    }
+    UNDEFINED
 }
 
 /// Set for a private build to count what is interpreted, and why, in profile mode: a test at every instruction.

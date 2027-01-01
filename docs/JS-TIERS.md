@@ -21,6 +21,8 @@ emitter, guards and lifetime protocol.
     python3 bench/js/instructions.py off=BIN on=BIN:baseline --kernels bench/js/exits-kernels.js
     python3 bench/js/exits.py /tmp/jsbench
     python3 bench/js/abi/templates.py
+    node tests/jsjit/boundary.mjs BIN --require-native
+    node bench/js/tiergap/instructions.mjs --engines engines.json --kernels bench/js/boundary-kernels.js --jobs 1
 
 The file evaluates to a repeatable zero-argument function. Setup, three
 plain warmups and three generated-mode warmups precede paired calls.
@@ -59,9 +61,11 @@ makes the shared page writable, copies and makes the range executable again;
 no page is ever both. JavaScript runs on one thread per process and generated
 code never calls out, so nothing executes in the arena meanwhile. When it is
 full, or the system refuses, the runtime that noticed resets it: everything is
-unmapped and the next generation begins. A Runtime compares its generation
-before every entry and in tier_check, and on a difference forgets targets,
-descriptors, stubs and counters. It keeps heat, so what still runs compiles
+unmapped and the next generation begins. Every entry takes the generation
+of the table that supplied its target. The owner gate in bb_code_run
+compares that with both the live generation and the installed launcher.
+A refused entry has run no code. The runtime forgets stale targets,
+descriptors, stubs and counters before publishing again. It keeps heat, so what still runs compiles
 again at its next event. Three refusals in a row end compilation for that
 Runtime. A process that begins another page or job (`cdp_page`, `worker_main`) resets the
 arena too, so that no code of another browser context stays mapped. Navigation
@@ -105,8 +109,13 @@ machine instructions: `exit` when the driver runs the operation and goes back
 in, three times that when the interpreter goes on from there. When `window`
 exits' worth have come together it is judged, and given up if they cost more
 than its native bytecodes since the last judgement saved, at `saves` each, and
-the calls it took natively, at 700 each (including built-ins completed in
-place). These are estimates, not clocks. After the first profitable
+the driver boundaries it avoided, at 700 each. Credit an inline built-in
+once. A script call linked directly to its callee avoids the trip into
+the interpreter and the trip back; credit the callee twice. Public call
+counts still count transfers, not credits. These are estimates, not clocks.
+At the quarter-window mark, if exits already cost over four times what
+the function saved, skip the immediate retries and cool down. Otherwise
+keep the evidence and judge normally. After the first profitable
 window, judge over eight times as many exits: a burst of misses may be
 only one phase of a function. After retirement, try again with the sites
 as the interpreter has filled them, `trials` times in all, before a
@@ -146,11 +155,10 @@ Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
 control row; decoded instructions (three words each: word and a, b and
 c, opcode and next PC); compile time of the running trial, when profiling.
 The control row has the control words, then from word 44 four counters per
-function (native work and side exit costs of this window, native calls
-in or completed inline, trials and a settled bit), then eight descriptor words per function (start/regs,
+function (native work, avoided boundary credits, side exit costs,
+trials and a settled bit), then eight descriptor words per function (start/regs,
 first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
-object header, flags: 1 for having called a script function through the
-driver, 2 for a constructor that is not derived), call feedback growing backwards
+object header, flags: 2 for a constructor that is not derived), call feedback growing backwards
 from word 35's origin, then a native address per bytecode position.
 The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 
@@ -161,7 +169,7 @@ The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 | 1, 2 and 42, 43 | inner and outer deferred handler: owner depth and PC+1, saved environment. The outer pair is used only while the inner one is |
 | 3 to 7 | relative frame depth, stack top, stack limit, handler depth, global |
 | 8, 9, 10 | call mode, native calls, native returns |
-| 11, 12, 13 | entry base, entry target, exit PC |
+| 11, 12, 13 | entry base, entry target (return value on a RET exit), exit PC |
 | 14, 15 | epoch, realm |
 | 16, 17, 32 | call stub, return stub, launcher generation |
 | 18, 19 | bump and its end |
@@ -174,10 +182,30 @@ The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 | 39 | the policy that every entry reads: cost of an exit, window, profiling |
 | 41 | native bytecodes of closed windows |
 
-The driver writes what an entry needs in one go and enters again after a side
-exit without validating again while the activation stays the same: a new
-generation, a function given up or coverage recording show as a missing
-target. The frequent exits are run by tier_step from the decoded operands, by
+### Crossing the driver boundary
+
+A fresh ordinary activation at the return floor can run directly from
+`dispatch`. Publication supplies the target table, generation, realm,
+and a heat state of DONE. When a step has had to call script, the state
+becomes SPARES; use the full driver from then on. Both states reset with
+the generation. No entry address lives in a frame or survives a callback.
+
+The direct path exposes exactly one frame with depth one. The call stub
+therefore fails its capacity check and the return stub takes the floor
+exit. Neither can use the native call limit, realm or global. The launcher
+still gets the current frame base, top, epoch, handlers, fuel, allocation
+range, all slices and a freshly looked-up PC target. The C permission
+and generation gate and poisoned launcher are the same as for the driver.
+Profiling, exit stress, coverage and unusual frame states take the ordinary path.
+
+On RET the stub puts RSI in the already consumed target slot. For a plain
+floor return with unchanged bump and no deferred handler, count the return,
+restore fuel, pop the frame and take that value. There is no trial miss,
+no return into another activation, no code address to resolve and no GC
+between the return and the read. All other successful entries hand the actual
+packet to `tier_dispatch` **without replay**. It first publishes generated
+state and recovers pending handlers, as for any other exit. A new generation,
+a function given up or coverage recording still prevents re-entry. The frequent exits are run by tier_step from the decoded operands, by
 the functions the interpreter's arms use; the rest return to the
 interpreter at the exit PC. Counters are moved to the page's statistics when
 Blood.getJitStats asks, for every document's heap.
@@ -189,9 +217,24 @@ bytecodes of its block, at the cost of adding one (`BLOCK_LENGTHS` in
 baseline.blood), because judge_trial compares what bytecodes save with what
 exits cost. A backedge adds the length of the loop, up to 100 operations,
 including forward branches not taken but excluding operand words and
-switch tables. Entry still uses a capped estimate from the function size.
+switch tables. Entry uses the larger of half the function's remaining
+words and its initial straight-line bytecode count, capped at 60.
 With `BLOOD_JS_JIT=profile` the word counts every bytecode as it used to,
 since the profile divides by it and subtracts exits from it.
+
+In profile mode, differences of Blood.getJitStats across a step partition
+`baselineEntries` (successful launcher trips) into:
+
+- `baselineFromHost`: a fresh root from the runtime, including native
+  callbacks and top-level script entry;
+- `baselineFromInterpreter`: handoffs from the interpreter, including OSR,
+  interpreter returns and handler restarts;
+- `baselineFromStep`: a callee entered by a stepped instruction;
+- `baselineResumes`: other re-entries in the driver after a side exit.
+
+Direct script transfers and returns within generated code do not launch:
+`baselineCalls` and `baselineDirectReturns` count them separately. A trip,
+a new function activation and a continuation are not interchangeable.
 
 Words 1/2 and 42/43, the waiting handlers: the low half of the first word
 is the TRY's position plus one (21 bits), then how many handlers of

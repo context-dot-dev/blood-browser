@@ -71,6 +71,9 @@ je flags_ok
 mov rsi,[rdi+16]
 jmp flags_ok
 fail:
+# The launcher consumed the target on entry. Return the value in
+# its place, without another register lookup on the way out.
+mov [r9+96],rsi
 mov eax,[r9+104]
 shl rax,32
 or rax,r8

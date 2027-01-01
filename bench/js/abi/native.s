@@ -83,10 +83,11 @@
 commit\special:
 	# Next Frame, trusted metadata and stack space have been checked.
 	mov DWORD PTR [rbp],-1
-	# Count successful transfers (four control words per published function).
+	# Credit the callee for both boundaries avoided (call and return).
+	# Public call counts still advance by one at the jump.
 	mov esi,[rbp+20]
 	shl rsi,5
-	inc QWORD PTR [r9+rsi+360]
+	add QWORD PTR [r9+rsi+360],2
 	mov esi,[r9+48]
 	mov [rbp+8],esi
 	mov esi,[r12+8]
@@ -271,7 +272,7 @@ tail:
 	# caller's registers are below.
 	mov esi,[rbp+20]
 	shl rsi,5
-	inc QWORD PTR [r9+rsi+360]
+	add QWORD PTR [r9+rsi+360],2
 	# r10: two registers in front of the arguments
 	mov esi,r10d
 	shr esi,24
