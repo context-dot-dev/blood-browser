@@ -27,7 +27,7 @@ From its machine code, for a MOV of 59:
 - An arm changes nothing before it knows that it can finish. Otherwise it returns the pc, and `interpret_all` starts the
   instruction from its operands.
 - A call that `interpret_all` makes without a native frame is made without one here, or left to it. A page has 640 native
-  frames and 16,000 of scripts: `f.call()` went through `native_window` once, which takes two, and a recursion over a
+  frames, more only while its stack has room, and 16,000 of scripts: `f.call()` went through `native_window` once, which takes two, and a recursion over a
   list of 1,000 links ended in a RangeError. `depth_tests.blood` has the depth that each way of calling has to reach.
 - Whatever needs the whole runtime is out of line: `hot_call` (tail calls and short answers), `hot_native`,
   `hot_property`, `hot_make` (cells, and the instructions that are only a call of `slow_op`, including `super` property

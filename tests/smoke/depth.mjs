@@ -88,6 +88,8 @@ document.title = 'deep done';
 const EXPRESSION = `document.title + '|' + out.filter(function (l) { return !/ (RangeError|ended \\d+)$/.test(l) }).join(',') + '|' + out.length`;
 // A recursion that a client's own script starts, not the page's.
 const OWN = `(function(){var n=0;function f(){n++;return JSON.parse('[1]',f)}try{f()}catch(e){return e.name+(n>200)}})()`;
+// A tree 500 levels deep can be walked with callbacks: which kinds can't? The usual stack is 8 MB.
+const LEVELS = `(function(){var n,go,bad=[],g=function(){return n-->0?go():0};var kinds={forEach:function(){[1].forEach(g)},map:function(){[1].map(g)},reduce:function(){[1,2].reduce(g)},sort:function(){[2,1].sort(g)},replace:function(){'ab'.replace(/a/,g)},'Reflect.apply':function(){Reflect.apply(g,1,[])},getter:function(){return({get a(){return g()}}).a}};for(var k in kinds){go=kinds[k];n=500;try{go()}catch(e){bad.push(k+' '+e.name+' '+n)}}return bad.join()})()`;
 
 export async function depth(bin, check, { stack = 6144 } = {}) {
   const kinds = (DEEP.match(/^run\('/gm) || []).length, want = `deep done||${kinds}`;
@@ -95,12 +97,14 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r)); const base = `http://127.0.0.1:${server.address().port}`;
   if (!Number.isSafeInteger(stack) || stack < 1024 || stack > 1048576) throw Error('invalid stack size');
   const limitStack = fileURLToPath(new URL('./limit-stack.sh', import.meta.url));
-  const start = (...args) => {
+  const sized = (kb, args) => {
     const options = { stdio: ['ignore', 'pipe', 'pipe'] };
     if (process.platform === 'win32') return spawn(bin, args, options);
-    return spawn(limitStack, [String(stack), bin, ...args], options);
+    return spawn(limitStack, [String(kb), bin, ...args], options);
   };
-  const once = (...args) => new Promise((done) => { const p = start(...args); let out = '', err = ''; p.stdout.on('data', (d) => out += d); p.stderr.on('data', (d) => err += d); p.on('close', (code, sig) => done({ code, sig, out, err })); setTimeout(() => p.kill('SIGKILL'), 60000).unref(); });
+  const start = (...args) => sized(stack, args);
+  const once = (...args) => finish(start(...args));
+  const finish = (p) => new Promise((done) => { let out = '', err = ''; p.stdout.on('data', (d) => out += d); p.stderr.on('data', (d) => err += d); p.on('close', (code, sig) => done({ code, sig, out, err })); setTimeout(() => p.kill('SIGKILL'), 60000).unref(); });
   const free = () => new Promise((ok) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); });
   const json = async (url, body, method) => { const r = await fetch(url, { method: method || (body ? 'POST' : 'GET'), headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) }); return r.json().catch(() => ({})); };
   const mode = async (name, args, work) => {
@@ -112,6 +116,7 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
     check(`depth: ${name}`, alive && got.length > 0 && !bad.length, bad.join('; ') + (alive ? '' : ` the process ended ${JSON.stringify(end)}`) + (bad.length || !alive ? ' ' + log.slice(-300) : ''));
   };
   await Promise.all([
+    (async () => { const r = await finish(sized(8192, ['eval', '--html', '<p>', '--script', LEVELS])); let got = r.out.trim(); try { got = JSON.parse(got); } catch {} check('depth: 500 levels on the usual stack', got === '', `${got.slice(0, 400)} exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); })(),
     (async () => { const r = await once('eval', `${base}/deep`, '--script', EXPRESSION); let got = r.out.trim(); try { got = JSON.parse(got); } catch {} check('depth: command line', got === want, `${got.slice(0, 400)} exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); })(),
     (async () => { const file = path.join(os.tmpdir(), `depth-${process.pid}.png`), r = await once('screenshot', `${base}/deep`, '-o', file); const size = fs.existsSync(file) ? fs.statSync(file).size : 0; fs.rmSync(file, { force: true }); check('depth: a picture', r.code === 0 && size > 0, `exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); })(),
     mode('serve', ['serve', '--host', '127.0.0.1', '--allow-private-networks'], async (at) => {

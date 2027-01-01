@@ -200,6 +200,113 @@ test "collections run inside a script, its callbacks and its jobs" {
     }
 }
 
+/// A stack with exactly as much left as the guard keeps free, and one with a byte less.
+priv layer RoomyStack: jsjit.RunGenerated {
+    fn enter(code: jsjit.GeneratedEntry) -> Option<u64> { .None }
+    fn resident_bytes() -> Option<u64> { .Some(1_048_576) }
+    fn stack_left() -> Option<u64> { .Some(STACK_RESERVE) }
+    fn native(mut rt: js.Runtime, module: u32, id: u32, base: u32, argc: u32) -> bool {
+        provide { RoomyStack } { js.invoke_native(mut rt, module, id, base, argc) }
+    }
+    fn sync_network(mut h: web.Host, raw: u64, until: u64) {}
+    fn exotic(mut rt: js.Runtime, op: u32, o: u32, key: js.Key, v: js.Value) -> bool {
+        provide { RoomyStack } { js.invoke_exotic(mut rt, op, o, key, v) }
+    }
+}
+
+priv layer UsedStack: jsjit.RunGenerated {
+    fn enter(code: jsjit.GeneratedEntry) -> Option<u64> { .None }
+    fn resident_bytes() -> Option<u64> { .Some(1_048_576) }
+    fn stack_left() -> Option<u64> { .Some(STACK_RESERVE - 1) }
+    fn native(mut rt: js.Runtime, module: u32, id: u32, base: u32, argc: u32) -> bool {
+        provide { UsedStack } { js.invoke_native(mut rt, module, id, base, argc) }
+    }
+    fn sync_network(mut h: web.Host, raw: u64, until: u64) {}
+    fn exotic(mut rt: js.Runtime, op: u32, o: u32, key: js.Key, v: js.Value) -> bool {
+        provide { UsedStack } { js.invoke_exotic(mut rt, op, o, key, v) }
+    }
+}
+
+/// Twelve levels through each kind of native, where the limit that needs no look at the stack is eight runs.
+priv const TWELVE_DEEP: str = """
+    let n, go;
+    const g = () => n-- > 0 ? go() : 0;
+    const kinds = {
+        forEach: () => [1].forEach(g), map: () => [1].map(g), reduce: () => [1,2].reduce(g), sort: () => [2,1].sort(g),
+        replace: () => 'ab'.replace(/a/, g), reflect: () => Reflect.apply(g, 1, []), getter: () => Reflect.get({get a(){return g()}}, 'a'),
+        text: () => '' + {toString: () => '' + g()}, json: () => JSON.parse('[1]', g),
+        proxy: () => new Proxy({}, {get: g}).x, bound: () => g.bind(1)(), generator: () => [...(function*(){ yield g() })()],
+        apply: () => g.apply(1, {get length(){ g(); return 0 }})
+    };
+    const out = [];
+    for (const k in kinds) { go = kinds[k]; n = 12; try { go(); out.push(k) } catch (e) { out.push(k + ' ' + e.name) } }
+    out.join()
+    """
+
+priv fn twelve_deep() -> str needs { jsjit.RunGenerated } fails { Throw, std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.recursion_guard = true
+    rt.native_limit = 8
+    rt.max_depth = 16
+    let v = rt.eval_script(TWELVE_DEEP, "deep.js")?
+    assert rt.depth == 0 && rt.top == 0 && rt.no_gc == 0 && rt.frames.is_empty() && !rt.terminated
+    rt.to_utf8(v)
+}
+
+test "callbacks of natives nest as deep as the machine's stack allows" {
+    provide { RoomyStack } {
+        assert twelve_deep()? == "forEach,map,reduce,sort,replace,reflect,getter,text,json,proxy,bound,generator,apply"
+    }
+}
+
+test "without room on the machine's stack every kind of native ends in a RangeError" {
+    let want = "forEach RangeError,map RangeError,reduce RangeError,sort RangeError,replace RangeError,reflect RangeError,getter RangeError,text RangeError,json RangeError,proxy RangeError,bound RangeError,generator RangeError,apply RangeError"
+    provide { UsedStack } { assert twelve_deep()? == want }
+    provide { jsjit.RunGenerated.Off } { assert twelve_deep()? == want }
+}
+
+/// The ways into a call that check the limits themselves, at the limit that needs no look at the stack: a numeric
+/// callback, one with a frame, a native without a window, and the length of a node list without its getter.
+priv fn entries_at_the_limit() -> str needs { jsjit.RunGenerated } fails { Throw, std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    web.install_bindings(mut rt, false)
+    let box = web.wrap_node(mut rt, rt.host.doc.create_element("div"))
+    rt.define_global("box", box)
+    let leaf = rt.eval_script("let f = x => x+1; f(1); f", "leaf.js")?
+    let _ = rt.root(leaf)
+    let framed = rt.eval_script("let g = x => { let y = [x]; return y[0]+1 }; g(1); g", "framed.js")?
+    let _ = rt.root(framed)
+    let native = rt.eval_script("Math.abs", "native.js")?
+    let list = rt.eval_script("box.innerHTML = '<i></i>'; box.childNodes", "list.js")?
+    let _ = rt.root(list)
+    let it = rt.iterate(list)?
+    let _ = rt.root(it.object)
+    rt.recursion_guard = true
+    rt.native_limit = 1
+    rt.max_depth = 1
+    rt.depth = 1
+    rt.no_gc = 1
+    rt.fuel = 128
+    let one = Value.int(1)
+    let out = ""
+    out.push(if (try rt.call_rooted(leaf, UNDEFINED, [one])).is_ok() { "leaf " } else { "- " })
+    out.push(if (try rt.call_rooted(framed, UNDEFINED, [one])).is_ok() { "framed " } else { "- " })
+    out.push(if (try rt.call(native, UNDEFINED, [one])).is_ok() { "native " } else { "- " })
+    out.push(if (try rt.step(it)).is_ok() { "length" } else { "-" })
+    assert rt.depth == 1 && rt.no_gc == 1 && rt.frames.is_empty() && !rt.open && !rt.terminated
+    rt.no_gc = 0
+    rt.depth = 0
+    out
+}
+
+test "every entry to a call goes on past the limit only while the machine's stack has room" {
+    provide { RoomyStack } { assert entries_at_the_limit()? == "leaf framed native length" }
+    provide { UsedStack } { assert entries_at_the_limit()? == "- - - -" }
+    provide { jsjit.RunGenerated.Off } { assert entries_at_the_limit()? == "- - - -" }
+}
+
 test "a script can catch running out of stack and go on" {
     provide { jsjit.RunGenerated.Off } {
     let rt = Runtime.new()?

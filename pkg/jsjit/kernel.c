@@ -1858,3 +1858,46 @@ void *bb_kernel_build(const uint32_t *ops, size_t count, uint32_t mode) { return
 int32_t bb_kernel_run(void *p, uint64_t *data, size_t size, uint32_t n, uint32_t offset) { return 0; }
 void bb_kernel_free(void *p) { }
 #endif
+
+// How much of its stack the calling thread has left, or 0 when the system doesn't say.
+#if defined(_WIN32)
+__declspec(dllimport) void __stdcall GetCurrentThreadStackLimits(unsigned long long *low, unsigned long long *high);
+static uintptr_t stack_low(void) {
+    unsigned long long low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    return (uintptr_t)low;
+}
+#elif defined(__APPLE__)
+#include <pthread.h>
+static uintptr_t stack_low(void) {
+    pthread_t self = pthread_self();
+    return (uintptr_t)pthread_get_stackaddr_np(self) - pthread_get_stacksize_np(self);
+}
+#elif defined(__linux__)
+#include <pthread.h>
+extern int pthread_getattr_np(pthread_t, pthread_attr_t *); // The header wants _GNU_SOURCE for it.
+// The first thread's stack grows on demand up to `ulimit -s`. The kernel keeps at least 128 MB of addresses free for
+// that, so of a larger or unlimited stack only 64 MB count. glibc reads /proc/self/maps for it, hence once a thread.
+enum { MOST_STACK = 64 << 20 };
+static _Thread_local uintptr_t known_low;
+static uintptr_t stack_low(void) {
+    if (known_low) return known_low;
+    pthread_attr_t attr;
+    void *low = NULL;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    if (pthread_attr_getstack(&attr, &low, &size) != 0) { low = NULL; size = 0; }
+    pthread_attr_destroy(&attr);
+    if (!low) return 0;
+    known_low = (uintptr_t)low;
+    if (size > MOST_STACK) known_low += size - MOST_STACK;
+    return known_low;
+}
+#else
+static uintptr_t stack_low(void) { return 0; }
+#endif
+
+uint64_t bb_stack_left(void) {
+    uintptr_t low = stack_low(), here = (uintptr_t)__builtin_frame_address(0);
+    return low && here > low ? here - low : 0;
+}

@@ -353,6 +353,22 @@ priv fn weigh(mut rt: Runtime) needs { jsjit.RunGenerated } fails { Throw } {
     fail rt.stop_for_memory("Page memory limit exceeded")
 }
 
+/// Kept free below the deepest call: twice the 1.5 MB that the worst of what it may call took, a regular expression
+/// of 50,000 groups or layout of 400 nested inline blocks (tests/robust/README.md).
+priv const STACK_RESERVE: u64 = 3_145_728
+
+/// Past the limit that is safe without looking, the machine's own stack decides. Where nobody can tell how much of
+/// it is left, as in tests, that limit is the end.
+@inline(never)
+pub fn Runtime.out_of_stack(rt: Runtime) -> bool needs { jsjit.RunGenerated } {
+    !rt.recursion_guard || (jsjit.RunGenerated.stack_left() ?? 0) < STACK_RESERVE
+}
+
+/// Whether one more run of a native, or of a script inside one, could be too much for the machine's stack.
+pub fn Runtime.too_deep(rt: Runtime) -> bool needs { jsjit.RunGenerated } {
+    (rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit)) && rt.out_of_stack()
+}
+
 /// Whether a plain call of script function `f` needs nothing but a window and a frame: it is compiled, of the
 /// running realm, runs to its end at once, and its receiver is what it will see.
 @inline
@@ -374,8 +390,7 @@ priv fn enter_directly(mut rt: Runtime, f: Value, this: Value, args: [Value], ro
     let base = top + 2 + count
     let end = base.to_u64() + rt.funcs[n].regs.to_u64()
     let depth = rt.frames.len()
-    if rt.depth >= rt.max_depth || end > rt.max_stack.to_u64() || depth >= 16384 ||
-        (rt.recursion_guard && (rt.depth >= rt.native_limit || depth >= 16000)) {
+    if rt.too_deep() || end > rt.max_stack.to_u64() || depth >= 16384 || (rt.recursion_guard && depth >= 16000) {
         fail rt.range_error("Maximum call stack size exceeded")
     }
     if !open { rt.no_gc += 1 }
@@ -437,10 +452,7 @@ priv fn closed_call(rt: Runtime) -> bool { !rt.open }
 priv fn check_call_entry(mut rt: Runtime, script: bool, argc: u64) needs { jsjit.RunGenerated } fails { Throw } {
     // Scripts count their own steps. What a native costs can't be known, so ask the clock before one.
     if script { rt.tick()? } else { rt.poll()?; if rt.fuel <= 0 { rt.refuel() } }
-    if rt.depth >= rt.max_depth || rt.top.to_u64() + argc + 2 > rt.max_stack {
-        fail rt.range_error("Maximum call stack size exceeded")
-    }
-    if rt.recursion_guard && rt.depth >= rt.native_limit {
+    if rt.too_deep() || rt.top.to_u64() + argc + 2 > rt.max_stack {
         fail rt.range_error("Maximum call stack size exceeded")
     }
 }
@@ -510,7 +522,7 @@ priv fn native_window(mut rt: Runtime, f: Value, base: u32, argc: u32, target: V
     let saved = rt.new_target
     if window {
         if rt.terminated || rt.out_of_memory { rt.poll()? }
-        if rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) {
+        if rt.too_deep() {
             fail rt.range_error("Maximum call stack size exceeded")
         }
         if target.is_object() {
