@@ -124,11 +124,55 @@ priv fn codec_finish(codec: u32, b: [u8], limit: u64) -> Option<Vec<u8>> {
         4 => .Some(std.compress.deflate.deflate_zlib(b))
         5 => .Some(std.compress.deflate.deflate(b))
         6 => .Some(brotli_store(b))
-        7 => (try std.compress.gzip.decompress(b,limit)).ok()
+        7 => gzip_member(b,limit)
         8 => (try std.compress.deflate.inflate_zlib(b,opts)).ok()
-        9 => (try std.compress.deflate.inflate(b,opts)).ok()
+        9 => deflate_alone(b,limit)
         _ => (try brotli.decompress(b,limit)).ok()
     }
+}
+
+/// One raw deflate stream with nothing after it.
+priv fn deflate_alone(b: [u8], limit: u64) -> Option<Vec<u8>> {
+    let opts = std.compress.deflate.Options { max_out:limit }
+    let out: Vec<u8> = []
+    let .Some(read) = (try std.compress.deflate.inflate_consumed_into(b,opts,32768,mut out)).ok() else { return .None }
+    if read.consumed != b.len() { return .None }
+    .Some(out)
+}
+
+/// Where the zero-terminated header field at `at` ends.
+priv fn after_zero(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && b[i] != 0 { i += 1 }
+    i + 1
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// One gzip member with nothing after it, as the Compression Standard asks.
+/// `std.compress.gzip.decompress` also takes further members and zero padding.
+priv fn gzip_member(b: [u8], limit: u64) -> Option<Vec<u8>> {
+    if b.len() < 18 || b[0] != 0x1f || b[1] != 0x8b || b[2] != 8 || b[3] & 0xe0 != 0 { return .None }
+    let flags = b[3]
+    let at: u64 = 10
+    if flags & 4 != 0 { at += 2 + (b[10].to_u32() | (b[11].to_u32() << 8)).to_u64() }
+    if flags & 8 != 0 { at = after_zero(b,at) }
+    if flags & 16 != 0 { at = after_zero(b,at) }
+    if flags & 2 != 0 {
+        if at + 2 > b.len() { return .None }
+        if std.hash.crc32(b[..at]) & 0xffff != (b[at].to_u32() | (b[at + 1].to_u32() << 8)) { return .None }
+        at += 2
+    }
+    if at >= b.len() { return .None }
+    let opts = std.compress.deflate.Options { max_out:limit }
+    let out: Vec<u8> = []
+    let .Some(read) = (try std.compress.deflate.inflate_consumed_into(b[at..],opts,32768,mut out)).ok() else { return .None }
+    let end = at + read.consumed
+    // The trailer is the CRC-32 and the length of the output.
+    if end + 8 != b.len() || le32(b,end) != std.hash.crc32(out) || le32(b,end + 4) != out.len().to_u32() { return .None }
+    .Some(out)
 }
 
 /// A high surrogate at the end of one write belongs to the next write.
