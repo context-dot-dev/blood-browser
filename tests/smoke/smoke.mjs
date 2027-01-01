@@ -50,6 +50,18 @@ const server = http.createServer((req, res) => {
   else if (req.url === '/text') send(200, 'text/markdown', 'word '.repeat(600), { 'content-security-policy': "default-src 'none'" });
   else if (req.url === '/kinds') send(200, 'text/html', KINDS);
   else if (req.url.startsWith('/u.js')) send(200, 'text/javascript', 'window.r=(window.r||[]).concat("\u0161".length)');
+  else if (req.url.startsWith('/hints/')) {
+    const [, , rel, count, missing] = req.url.split('/');
+    const links = Array.from({ length: Number(count) }, (_, i) =>
+      `<link id="l${i}" rel="${rel}" as="script" fetchpriority="${i % 2 ? 'high' : 'low'}" href="/hint/${missing && i === 48 ? 'missing' : i}.js">`).join('');
+    send(200, 'text/html', `<!doctype html><script>
+      window.events = [];
+      for (const type of ['load', 'error']) document.addEventListener(type, e => {
+        if (e.target.rel) events.push(e.target.id + ':' + type);
+      }, true);
+    </script>${links}`);
+  }
+  else if (req.url.startsWith('/hint/')) send(req.url === '/hint/missing.js' ? 404 : 200, 'text/javascript', 'export {}');
   else if (req.url.startsWith('/late')) send(200, 'text/html', LATE[req.url.slice(5)]);
   else if (req.url === '/hung') send(200, 'text/html', `<!doctype html><script src=/never.js></script><h1>Content</h1><script>document.body.append('ran')</script><p>end</p>`);
   else if (req.url === '/never.js') setTimeout(() => send(200, 'text/javascript', ''), 15000).unref();
@@ -194,6 +206,22 @@ if (process.argv.includes('--js')) {
   const t = (await run('markdown', `${base}/js`)).out.toString();
   check('js: innerHTML from a promise', /^## Scripted$/m.test(t) && t.includes('item 2') && !t.includes('loading'), t);
   check('js: timer before networkidle', (await run('markdown', `${base}/js`, '--wait-until', 'networkidle')).out.toString().includes('from a timer'));
+  // Check each link, not just the total: a failed request beyond the old cap must fire error.
+  for (const rel of ['modulepreload', 'preload']) {
+    for (const [count, missing] of [[48, false], [49, false], [60, false], [60, true]]) {
+      const url = `${base}/hints/${rel}/${count}${missing ? '/missing' : ''}`;
+      const expected = Array.from({ length: count }, (_, i) => `l${i}:${missing && i === 48 ? 'error' : 'load'}`).sort().join();
+      const r = await run('eval', url, '--script', `new Promise(resolve => {
+        let tries = 0;
+        function read() {
+          if (events.length >= ${count} || ++tries >= 100) resolve(events.sort().join());
+          else setTimeout(read, 20);
+        }
+        read();
+      })`);
+      check(`js: ${count} ${rel} events${missing ? ' including 404' : ''}`, r.out.toString().trim() === JSON.stringify(expected), r.out + r.err);
+    }
+  }
   const v = await run('eval', `${base}/js`, '--script', 'document.title + document.querySelectorAll("li").length');
   check('js: eval', v.out.toString().trim() === '"After3"', v.out + v.err);
   const leaf = await run('eval', `${base}/js`, '--script', `let add=(a,b)=>a+b, sub=(a,b)=>a-b; [add(2,3),sub(2,3),add(2147483647,1),sub(-2147483648,1),add(1.5,2),add('x',2),[1,2147483647,1.5,'x'].map(x=>x+1).join(','),[-2147483648,1].map(x=>x-1).join(',')].join('|')`);
