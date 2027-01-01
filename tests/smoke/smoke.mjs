@@ -196,6 +196,16 @@ if (process.argv.includes('--js')) {
   check('js: timer before networkidle', (await run('markdown', `${base}/js`, '--wait-until', 'networkidle')).out.toString().includes('from a timer'));
   const v = await run('eval', `${base}/js`, '--script', 'document.title + document.querySelectorAll("li").length');
   check('js: eval', v.out.toString().trim() === '"After3"', v.out + v.err);
+  const display = await run('eval', '--html',
+    '<select><button><selectedcontent></selectedcontent></button><option>A<option>B</select>', '--script', `
+    const s = document.querySelector('select');
+    s.value = 'B';
+    const copy = s.cloneNode(true);
+    [s.value, s.querySelector('selectedcontent').textContent,
+     copy.value, copy.querySelector('selectedcontent').textContent]
+  `);
+  check('js: cloned selectedcontent reflects the default, not the live choice',
+    display.out.toString().trim() === '["B","B","A","A"]', display.out + display.err);
   const defaults = await run('eval', '--html', '<form><select><option>A<option>B</select></form>', '--script', `
     const s = document.querySelector('select');
     s.value = 'B';
