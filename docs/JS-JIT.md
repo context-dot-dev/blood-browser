@@ -167,6 +167,82 @@ build within the existing toolchain and the input language narrow. The
 trade-offs are a single backend, little control flow, a worker and snapshot
 cost, and little benefit to cold or highly dynamic code.
 
+## Standalone x86-64 assembler
+
+`pkg/jsjit/x64.blood` encodes instructions into a byte buffer and resolves
+labels. It does not allocate executable memory or run the bytes. Nothing in
+the browser uses it yet; the tier above still uses `kernel.c`.
+
+On Linux x86-64, `python3 bench/js/encodings.py` assembles the reference
+forms with clang and checks both `pkg/jsjit/x64.tsv` and the generated
+`x64_forms_tests.blood`. Use `--refresh` to regenerate both after changing
+the forms. Run `blood test pkg/jsjit` to compare the assembler's bytes with
+those references and test label resolution and linking.
+
+## Code memory for the assembler
+
+`pkg/jsjit/code.blood` and `process.c` provide a separate, process-owned arena.
+There is no general JavaScript compiler using it yet. Only the package tests
+publish and enter assembler output. The browser still probes the platform
+for the existing worker; nothing in the browser reserves or publishes here.
+
+The first root call to `GeneratedABI.allow` claims one OS thread for the
+process lifetime. Only that thread may reserve, publish, reset or enter.
+The root must be on the thread that will run JavaScript. No other thread
+can take over, even if the owner exits. A thread-local generation is zero
+on every other thread, while disabled and during an edit. On entry the
+owner increments a call depth and on return decrements it. A nonzero depth
+refuses all edits, including reset. No lock is needed.
+
+Publication requires `GeneratedABI` and `Code.Live`. It is not a validator:
+never pass it bytes from a page. The current entry ABI takes no arguments
+and returns a `u64`. Generated code must return normally without calling
+out. The engine's [permission](generated-code-permission.md) can ask to enter
+a `GeneratedEntry`, not construct one from a number. Publication records
+the generation and offset and caches the resolved address after sealing.
+Only a matching nonzero thread-local generation permits the call. Keep
+these handles in trusted code: their fields are sealed against construction
+and writes by other packages, not secret.
+
+For direct branches, `reserve(size)` proposes the next slot. It may map an
+inaccessible chunk but neither advances the cursor nor grants entry.
+Use the reservation's `jump` or `call` with targets from the same generation,
+resolve local labels, then `link` for the proposed address. Discard the
+bytes if any step fails. Pass the same reservation to `publish`: it checks
+the generation, offset, address and exact length before copying. A reset
+or intervening publication invalidates the reservation. Dropping it needs
+no cleanup. Unlinked functions can still use `publish(bytes)`.
+
+On supported Linux x86-64 hosts the arena packs 16-byte-aligned functions in
+up to 32 private 1 MiB chunks. A function can span pages but not chunks.
+Pages start inaccessible. During the copy all affected pages are writable
+and **not executable**; before publication they become readable and executable
+and **not writable**. This includes a page shared with an earlier function.
+
+Wrong-thread calls, insufficient room and OS refusals return control to the caller
+to interpret instead. A failed protection change retires the whole generation,
+as does reset. If unmapping fails, the arena keeps the failed mappings for
+retry and refuses both publication and entry until reset succeeds. A policy
+that kills the process instead of returning an error still requires disabling
+the tier before launch.
+
+### Cost of entry
+
+On Linux x86-64 (AMD EPYC, Blood 0.0.21, clang 18), a loop of ten million
+calls to a published `ret` measured as follows. Medians of 11 pinned runs,
+1,000 warmups each. The clock covers the loop only. Counts are `perf stat
+-e instructions:u` less a zero-iteration run, including loop control and
+checking that `PageProcess.enter` returned a value.
+
+| Path | Instructions/call | ns/call |
+| --- | ---: | ---: |
+| Bare indirect call | 4 | 2.10 |
+| PageProcess at df0dda2f | 351 | 33.53 |
+| Owner and generation check | 19 | 2.94 |
+
+That is 15 instructions over the bare call, without copying arena state,
+allocating or performing an atomic read-modify-write on entry.
+
 ## Check a release build
 
 ```sh

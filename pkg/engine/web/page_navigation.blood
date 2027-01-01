@@ -34,7 +34,7 @@ priv fn take_frame_form(mut v: View) -> Option<net.Request> {
     .Some(move req)
 }
 
-priv fn pending_navigation(mut p: Page) -> bool {
+priv fn pending_navigation(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     // Only a connected DevTools client can take over navigation via
     // Page.take_navigation. Preload scripts and passive exception collection
     // alone must not strand the page on an intermediate document.
@@ -76,12 +76,15 @@ priv fn pending_navigation(mut p: Page) -> bool {
     }
     // Nobody is there to ask, so an objection changes nothing.
     let here = p.host.at
+    let popup = !frame && p.host.window_of(here) != 0 && p.host.view.creator != NO_SLOT && p.host.view.blank && !nav.0.starts_with("about:") && !nav.0.is_empty()
     if !(p.host.view.arrival is .Traverse) { journal_scroll(mut p.host) }
     let _ = p.may_leave(here)
+    let before = p.host.doc.url.clone()
+    let referrer = if popup { p.host.view.referrer.clone() } else { "" }
     if frame {
         replace_frame(mut p, if sent { 0 } else { hops + 1 }, nav.0)
     } else if p.host.window_of(p.host.at) != 0 {
-        p.fresh_document(nav.0)
+        if popup { p.host.view.refresh = .None } else { p.fresh_document(nav.0) }
         p.host.view.redirects = hops + 1
     } else {
         p.hops += 1
@@ -94,11 +97,41 @@ priv fn pending_navigation(mut p: Page) -> bool {
         req.dest = if frame { .Frame } else { .Document }
         let _ = p.host.request(move req, .Document)
     } else { p.host.navigate(nav.0, nav.1.url, false, nav.1.policy) }
+    if popup {
+        // The blank document remains observable until the response commits.
+        p.host.view.popup_url = std.mem.replace(mut p.host.doc.url, before)
+        p.host.view.popup_referrer = std.mem.replace(mut p.host.view.referrer, referrer)
+    }
     true
 }
 
+/// Commit a popup's first local navigation between tasks, before the parser sees the response.
+priv fn page_event(mut p: Page, move ev: net.Event) needs { jsjit.RunGenerated } {
+    if ev is .Head { id, head } && p.host.loads.get_view(id.raw) is .Some(load) && load.what is .Document &&
+        !frame_view(p.host, load.doc).popup_url.is_empty() {
+        let back = p.host.at
+        p.host.enter(load.doc)
+        let url = with_fragment(head.url, p.host.view.popup_url)
+        p.host.view.popup_url = ""
+        let hops = p.host.view.redirects
+        let from = std.mem.take(mut p.host.view.popup_referrer)
+        // Neither reopening nor retiring the blank document may cancel the new load.
+        if p.host.loads.remove(id.raw) is .Some(request) {
+            if !p.keep_window(url, head.headers) { p.fresh_document(url) }
+            p.host.view.redirects = hops
+            p.host.view.referrer = from
+            p.host.view.phase = .Requested
+            p.host.doc.url = url
+            request.doc = p.host.at
+            p.host.loads.insert(id.raw, move request)
+        }
+        p.host.enter(back)
+    }
+    p.host.on_event(move ev)
+}
+
 /// Put a new empty document in the frame of the current one, and enter it.
-priv fn replace_frame(mut p: Page, redirects: u32, url: str) {
+priv fn replace_frame(mut p: Page, redirects: u32, url: str) needs { jsjit.RunGenerated } {
     // Keep the old realm's node ids separate from the replacement. Transfer
     // its pending parent load rather than finishing the parent twice.
     let old = p.host.at

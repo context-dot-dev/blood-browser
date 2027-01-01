@@ -1,6 +1,7 @@
 namespace js
 
 test "V8 stack text with constructor cutoff and script coordinates" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = Runtime.new()?
     defer rt.close()
     let v = rt.eval_script("function hide(){var o={};Error.captureStackTrace(o,hide);return o.stack}\nfunction run(){return hide()}\nrun()", "site.js")?
@@ -10,13 +11,173 @@ test "V8 stack text with constructor cutoff and script coordinates" {
     assert s.contains("\n    at site.js:3:")
     assert rt.eval_script("Error.isError(new TypeError())", "brand.js")? == TRUE
     assert rt.eval_script("new Error('x',{cause:5}).cause", "cause.js")? == Value.int(5)
+    }
 }
 
 test "Error stack getter brands, assignment shadows, deletion reveals saved trace" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = Runtime.new()?
     defer rt.close()
     let x = rt.eval_script("var e = new Error('test'); var old = e.stack; e.stack = 'custom'; e.stack === 'custom' && delete e.stack && e.stack === old && !Object.hasOwn(e,'stack')", "access.js")?
     assert x == TRUE
     assert rt.eval_script("new Proxy(e,{}).stack", "proxy.js")? == UNDEFINED
     assert (try rt.eval_script("e.stack = 42", "bad.js")).is_err()
+    }
+}
+
+priv fn return_stack(source: str) -> str needs { jsjit.RunGenerated } fails { std.sys.IoError, Throw } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let v = rt.eval_script(source, "ret.js")?
+    rt.to_utf8(v)
+}
+
+test "return site: a derived constructor returns a primitive on a later line" {
+    provide { jsjit.RunGenerated.Off } {
+    let stack = return_stack("""
+        class Later extends Object {
+          constructor() {
+            super();
+            return Symbol.iterator;
+          }
+        }
+        try { new Later() } catch (e) { e.stack }
+        """)?
+    assert stack.starts_with("TypeError: Derived constructor returned a primitive\n    at new Later (ret.js:4:5)")
+    }
+}
+
+test "return site: falling through without super names the constructor closing brace" {
+    provide { jsjit.RunGenerated.Off } {
+    let stack = return_stack("""
+        function done() {}
+        class Missing extends Object {
+          constructor() {
+            done();
+          }
+        }
+        try { new Missing() } catch (e) { e.stack }
+        """)?
+    assert stack.starts_with("ReferenceError: super() has not been called\n    at new Missing (ret.js:5:3)")
+    }
+}
+
+test "return site: a return survives two finally blocks that make calls" {
+    provide { jsjit.RunGenerated.Off } {
+    let stack = return_stack("""
+        function done() { return 1 }
+        class Cleanup extends Object {
+          constructor() {
+            try {
+              try {
+                return done();
+              } finally { done() }
+            } finally { done() }
+          }
+        }
+        try { new Cleanup() } catch (e) { e.stack }
+        """)?
+    assert stack.starts_with("TypeError: Derived constructor returned a primitive\n    at new Cleanup (ret.js:6:9)")
+    }
+}
+
+test "return site: falling through a finally without super still names the closing brace" {
+    provide { jsjit.RunGenerated.Off } {
+    let stack = return_stack("""
+        function finish() {}
+        class FallsThrough extends Object {
+          constructor() {
+            try { finish() } finally { finish() }
+          }
+        }
+        try { new FallsThrough() } catch (e) { e.stack }
+        """)?
+    assert stack.starts_with("ReferenceError: super() has not been called\n    at new FallsThrough (ret.js:5:3)")
+    }
+}
+
+test "return site: an explicit empty return through finally is not fallthrough" {
+    provide { jsjit.RunGenerated.Off } {
+    let stack = return_stack("""
+        function finish() {}
+        class Early extends Object {
+          constructor() {
+            try {
+              return;
+            } finally { finish() }
+          }
+        }
+        try { new Early() } catch (e) { e.stack }
+        """)?
+    assert stack.starts_with("ReferenceError: super() has not been called\n    at new Early (ret.js:5:7)")
+    }
+}
+
+test "return site: a return in finally replaces the earlier completion" {
+    provide { jsjit.RunGenerated.Off } {
+    let stack = return_stack("""
+        function get() { return 1 }
+        class Override extends Object {
+          constructor() {
+            try { return {} } finally {
+              return get();
+            }
+          }
+        }
+        try { new Override() } catch (e) { e.stack }
+        """)?
+    assert stack.starts_with("TypeError: Derived constructor returned a primitive\n    at new Override (ret.js:5:7)")
+    }
+}
+
+test "return site: a wide return in a nested constructor keeps both callers" {
+    provide { jsjit.RunGenerated.Off } {
+    // Force the source offset past the one-byte operand range.
+    let source = " ".repeat(256)
+    source.push("""
+        class Inner extends Object {
+          constructor() {
+            super();
+            return 17;
+          }
+        }
+        function make() { return new Inner() }
+        class Outer extends Object {
+          constructor() {
+            super();
+            make();
+          }
+        }
+        try { new Outer() } catch (e) { e.stack }
+        """)
+    let stack = return_stack(source)?
+    assert stack.starts_with("TypeError: Derived constructor returned a primitive\n    at new Inner (ret.js:4:5)\n    at make (ret.js:7:26)\n    at new Outer (ret.js:11:5)")
+    }
+}
+
+test "return site: a throw in a return expression still names the call" {
+    provide { jsjit.RunGenerated.Off } {
+    let stack = return_stack("""
+        function fail() { throw new Error('test') }
+        class Base {
+          constructor() {
+            return fail();
+          }
+        }
+        function plain() {
+          return fail();
+        }
+        class Derived extends Base {
+          constructor() {
+            return fail();
+          }
+        }
+        let sites = [];
+        for (const f of [() => new Base(), plain, () => new Derived()]) {
+          try { f() } catch (e) { sites.push(e.stack.split(String.fromCharCode(10))[2]) }
+        }
+        sites.join('|')
+        """)?
+    assert stack == "    at new Base (ret.js:4:12)|    at plain (ret.js:8:10)|    at new Derived (ret.js:12:12)"
+    }
 }

@@ -7,7 +7,7 @@ priv const W_FILL_AUTO:u32 = 33554432
 /// Balance at line and block boundaries, or fill sequentially into a definite height.
 pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
     // It may have been laid out before, and what it did then still shows.
-    if c.resuming { c.unsure = true }
+    if c.resuming { forget_inside(mut c,b) }
     let gap = c.gap(c.st(b).column_gap,w,c.tx(b).size)
     let width = c.dim(c.st(b).column_width,w)
     let n = fmin(1024.0,c.st(b).column_count.to_f32())
@@ -103,7 +103,7 @@ pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
             let limit = fmax(minimum,(last - cursor) / n)
             // Whole blocks often cannot pack into the average height. Find
             // the first feasible height without laying out any contents again.
-            if n > 1.0 && first != at && c.t.boxes[first].next != at {
+            if n > 1.0 && first != at && (c.t.boxes[first].next != at || divides_by_line(c,first)) {
                 // Search integral layout units so a feasible exact boundary
                 // is used both for the fragments and their bounding box.
                 limit = (limit * 64.0).ceil() / 64.0
@@ -197,18 +197,29 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
             if old > start + EPS && old + height > start + limit + 0.001 {
                 let split = break_inside(c,x,start + limit - old)
                 if split != NONE {
+                    // A long paragraph can go on over more than one more column.
+                    let splits:Vec<u32> = [split]
                     let before = c.t.lines[split].y
+                    while height - before > limit + 0.001 {
+                        let more = break_inside(c,x,before + limit,splits[splits.len()-1])
+                        if more == NONE || c.t.lines[more].y <= before + EPS { break }
+                        splits.push(more)
+                        before = c.t.lines[more].y
+                    }
+                    let parts = splits.len().to_f32()
                     let part = old - start
-                    let shift = if step < 0.0 { -step } else { 0.0 }
+                    let shift = if step < 0.0 { -step * parts } else { 0.0 }
                     c.t.boxes[x].x += dx - shift
                     c.t.boxes[x].y = y
-                    c.t.boxes[x].w += step.abs()
+                    c.t.boxes[x].w += step.abs() * parts
                     // Even when widows move the last line to the next
                     // column, the first fragment reaches the fragmentainer edge.
-                    c.t.boxes[x].h = fmax(limit,fmax(part + before,height - before))
+                    c.t.boxes[x].h = fmax(limit,fmax(part + c.t.lines[split].y,height - before))
+                    let passed:u64 = 0
+                    let down = part
                     for i in c.t.boxes[x].lines_from..c.t.boxes[x].lines_to {
-                        let across = shift + (if i >= split { step } else { 0.0 })
-                        let down = if i >= split { -before } else { part }
+                        if passed < splits.len() && i == splits[passed] { passed += 1; down = -c.t.lines[i].y }
+                        let across = shift + step * passed.to_f32()
                         c.t.lines[i].x += across
                         c.t.lines[i].y += down
                         for j in c.t.lines[i].from..c.t.lines[i].to {
@@ -224,7 +235,7 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
                     }
                     used = fmax(used,c.t.boxes[x].h)
                     start = old + before
-                    dx += step
+                    dx += step * parts
                     x = c.t.boxes[x].next
                     continue
                 }
@@ -234,11 +245,6 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
             c.t.boxes[x].x += dx
             c.t.boxes[x].y = y + old - start
             if height > limit + EPS && limit > EPS && c.has(x,W_INLINE) {
-                // A fixed-height leaf can fragment even after its final line.
-                let extra = fmin((height / limit).ceil() - 1.0,1023.0)
-                c.t.boxes[x].h = limit
-                c.t.boxes[x].w += extra * step.abs()
-                if step < 0.0 { c.t.boxes[x].x += extra * step }
                 // What follows stands below the lines of the last part.
                 let part:f32 = 0.0
                 let breaks:f32 = 0.0
@@ -246,6 +252,14 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
                     let l = c.t.lines[i]
                     if l.y > part + EPS && l.y + l.h > part + limit + EPS { part = l.y; breaks += 1.0 }
                 }
+                // A fixed-height leaf can fragment even after its final line. Lines that leave room at the
+                // end of their columns can need more of them than the height says.
+                let extra = (height / limit).ceil() - 1.0
+                if divides_by_line(c,x) { extra = fmax(extra,breaks) }
+                extra = fmin(extra,1023.0)
+                c.t.boxes[x].h = limit
+                c.t.boxes[x].w += extra * step.abs()
+                if step < 0.0 { c.t.boxes[x].x += extra * step }
                 split_columns(mut c,x,limit,extra,step)
                 // The public box now represents a union of fragments and
                 // cannot serve as a cached, unfragmented measurement.
@@ -438,30 +452,53 @@ priv fn fits_columns(c:Ctx,first:u32,end:u32,origin:f32,height:f32,n:f32) -> boo
         let item = c.t.boxes[at]
         if !c.has(at,W_OOF) && item.y > top + EPS && item.y + item.h > top + height + 0.001 {
             // A long paragraph can need more than one more column.
+            let previous = NONE
             loop {
                 count += 1.0
                 if count > n { return false }
-                let split = break_inside(c,at,top + height - item.y)
+                let split = break_inside(c,at,top + height - item.y,previous)
+                previous = split
                 let next = if split == NONE { item.y } else { item.y + c.t.lines[split].y }
                 let stuck = next <= top + EPS
                 top = next
                 if stuck || split == NONE || item.y + item.h <= top + height + 0.001 { break }
             }
         }
+        // At the top of a column one that is too tall goes on line by line, as `column_set` divides it.
+        if (item.y - top).abs() <= EPS && item.h > height + EPS && divides_by_line(c,at) {
+            let extra = (item.h / height).ceil() - 1.0
+            let part:f32 = 0.0
+            let breaks:f32 = 0.0
+            for i in item.lines_from..item.lines_to {
+                let l = c.t.lines[i]
+                if l.y > part + EPS && l.y + l.h > part + height + EPS { part = l.y; breaks += 1.0 }
+            }
+            extra = fmax(extra,breaks)
+            count += extra
+            if count > n { return false }
+            top += if breaks == extra { part } else { height * extra }
+        }
         at = item.next
     }
     true
 }
 
+/// Whether `x` is a paragraph whose lines columns share out, and not columns itself.
+priv fn divides_by_line(c:Ctx,x:u32) -> bool {
+    c.has(x,W_INLINE) && !c.has(x,W_OOF) && c.t.boxes[x].lines_to > c.t.boxes[x].lines_from && c.st(x).column_count <= 1 && c.st(x).column_width is .Auto
+}
+
 /// Prefer the last legal in-paragraph break to moving the entire block.
 /// Prefer two lines on each side. In a three-line block relax widows first.
-priv fn break_inside(c:Ctx,b:u32,remaining:f32) -> u32 {
+priv fn break_inside(c:Ctx,b:u32,remaining:f32,previous:u32 = NONE) -> u32 {
     if !c.has(b,W_INLINE) || c.has(b,W_ROOT) || remaining <= 0.0 { return NONE }
     if !(c.st(b).height is .Auto) || c.bp_y(b) != 0.0 { return NONE }
     let from = c.t.boxes[b].lines_from
     let to = c.t.boxes[b].lines_to
     if to - from < 3 || c.ifcs[c.w[b].ifc].has_boxes { return NONE }
-    let line = from + 2
+    // Successive limits in this paragraph only advance. Resume at the
+    // last break rather than scanning the same prefix for every column.
+    let line = if previous == NONE { from + 2 } else { previous }
     if c.t.lines[line].y > remaining + 0.001 { return NONE }
     while line < to - 2 && c.t.lines[line + 1].y <= remaining + 0.001 { line += 1 }
     line
