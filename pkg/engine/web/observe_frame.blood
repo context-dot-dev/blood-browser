@@ -101,6 +101,8 @@ priv fn resize_frames(mut h: Host) {
 }
 /// At the end of every task of a document with scripts.
 pub fn after_task(mut rt: js.Runtime) {
+    // Inspector node handles may escape between calls without a JS wrapper.
+    if rt.host.tools.on { rt.host.view.markup_target = base.NO_NODE }
     // Deactivate IndexedDB transactions after the microtask checkpoint.
     rt.host.platform.realm.idb_turn = rt.host.platform.realm.idb_turn.wrapping_add(1)
     // Nobody read styles for a long time: a whole pass will be cheaper than this list.
@@ -128,14 +130,28 @@ priv fn frame_handles(mut h: Host, doc: u32, at: u64, first: u32) -> Vec<u32> {
     out
 }
 
-priv fn settle(mut rt: js.Runtime) {
+priv fn settle(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     timed_jobs(mut rt) catch { js.Throw { v } => report_event_error(mut rt, v) }
     event_rejections(mut rt)
 }
 
-pub fn run_frame(mut rt: js.Runtime, handles: [u32], stamp: f64) {
+/// Whether a frame now would only be the engine's own business: nothing to call, to tell or to move, and nobody who watches.
+/// Dirty styles may start motion, but need not. Count what the frame
+/// actually starts or delivers below. Inner documents get their own
+/// frames for a resize and for their animations.
+priv fn unheard(rt: js.Runtime) -> bool {
+    let h: view Host = rt.host
+    for s in h.cssom.scrolled { if s.0 == h.at { return false } }
+    if motion_active(h) || watched(h) || !h.slots.performance_observer.at.is_empty() || smooth_due(h) || fonts_due(rt) { return false }
+    let .Some(f) = h.cssom.frames.get_view(h.at) else { return true }
+    f.size == h.view.size && f.media == h.view.css.media
+}
+
+pub fn run_frame(mut rt: js.Runtime, handles: [u32], stamp: f64) needs { jsjit.RunGenerated } {
     let began = now()
     frame_state(mut rt.host)
+    let quiet = handles.len() == 0 && unheard(rt)
+    let focus = input_focused(rt.host)
     if !rt.host.platform.realm.timing.painted {
         if rt.host.platform.realm.timing.paint_at == 0.0 && has_content(rt.host.doc, rt.host.doc.root) { rt.host.platform.realm.timing.paint_at = elapsed_ms(rt.host) }
         if !rt.host.slots.performance_observer.at.is_empty() { paint_entries(mut rt) }
@@ -146,7 +162,7 @@ pub fn run_frame(mut rt: js.Runtime, handles: [u32], stamp: f64) {
     smooth_step(mut rt, stamp)
     scroll_events(mut rt)
     media_events(mut rt)
-    motion_step(mut rt, stamp)
+    let told = motion_step(mut rt, stamp)
     let called = now()
     // Frame mechanics use the scheduler timestamp; callbacks receive the
     // document performance timestamp exactly once at the JS boundary.
@@ -158,6 +174,7 @@ pub fn run_frame(mut rt: js.Runtime, handles: [u32], stamp: f64) {
     let calls = now() - called
     if motion_waits(rt) {
         rt.host.ensure_style()
+        if motion_queued(rt.host) { told = true }
         flush_notes(mut rt)
         settle(mut rt)
     }
@@ -183,15 +200,17 @@ pub fn run_frame(mut rt: js.Runtime, handles: [u32], stamp: f64) {
     // What this frame plays or pauses counts from it. Were it to begin with the next one, it would be seen twice where
     // it starts, like something that stands still.
     begin_pending(mut rt.host, false)
+    if motion_queued(rt.host) { told = true }
     flush_notes(mut rt)
     if watched(rt.host) { intersection_step(mut rt, stamp) }
     settle(mut rt)
     focus_fixup(mut rt)
+    rt.host.scheduler.observable = !quiet || told || input_focused(rt.host) != focus || motion_queued(rt.host) || motion_active(rt.host)
     let end = now()
     rt.host.scheduler.frames.insert(rt.host.at,(end,(end - began).saturating_sub(calls)))
 }
 
-priv fn resize_events(mut rt: js.Runtime) {
+priv fn resize_events(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     let doc = rt.host.at
     let size = rt.host.view.size
     let old = rt.host.cssom.frames.get_view(doc)
@@ -203,7 +222,7 @@ priv fn resize_events(mut rt: js.Runtime) {
     settle(mut rt)
 }
 /// The document gets a bubbling event for the viewport, an element one that doesn't bubble.
-priv fn scroll_events(mut rt: js.Runtime) {
+priv fn scroll_events(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     let doc = rt.host.at
     let mine: Vec<base.NodeId> = []
     for s in rt.host.cssom.scrolled { if s.0 == doc { mine.push(s.1) } }
@@ -220,7 +239,7 @@ priv fn scroll_events(mut rt: js.Runtime) {
 }
 
 /// Keep an observer with targets alive and in the list, or let it go.
-pub fn watch(mut rt: js.Runtime, kind: WatchKind, handle: Handle, on: bool) {
+pub fn watch(mut rt: js.Runtime, kind: WatchKind, handle: Handle, on: bool) needs { jsjit.RunGenerated } {
     let doc = rt.host.at
     let at: Option<u64> = .None
     for i in 0..rt.host.cssom.watchers.len() {

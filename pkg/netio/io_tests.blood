@@ -1,15 +1,54 @@
 namespace net
 
-test "a file sample reads both ends of the listed file" {
+/// A collection of two faces with a cmap each, a shared head and a glyf far behind them.
+priv fn two_faces() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [0x74746366u32, 0x00010000, 2, 20, 80] { b.push_u32_be(v) }
+    for cmap in [200u32, 204] {
+        for v in [0x00010000u32, 0x00030000, 0] { b.push_u32_be(v) }
+        for v in [0x636D6170u32, 0, cmap, 4, 0x68656164, 0, 208, 4, 0x676C7966, 0, 100000, 6] { b.push_u32_be(v) }
+    }
+    while b.len() < 100006 { b.push_byte(0) }
+    let out = std.bytes.Bytes.into_vec(move b)
+    for (at, text) in [(200u64, "one."), (204u64, "two."), (208u64, "head"), (100000u64, "glyphs")] {
+        let from = std.bytes.of_str(text)
+        for i in 0..from.len() { out[at + i] = from[i] }
+    }
+    move out
+}
+
+priv fn table(d: [u8], face: u64, i: u64) -> str {
+    let r = face + 12 + i * 16
+    let at = std.bytes.load_u32_be(d, r + 8).to_u64()
+    if at >= d.len() { return "" }
+    std.text.from_utf8_lossy(d[at..at + std.bytes.load_u32_be(d, r + 12).to_u64()])
+}
+
+test "a font file is read without the tables and faces that aren't needed" {
     provide { std.sys.Host } {
-        let file = std.fs_ops.TempFile.create("sample")?
+        let file = std.fs_ops.TempFile.create("font")?
         defer file.remove()
-        file.write_all(b"abcdef")?
-        let s = FileSample { size: 6, head: 2, tail: 2 }
-        let bytes = read_local_file(file.path(), .Some(s))?
-        assert bytes.view_of() == b"abef"
-        file.write_all(b"g")?
-        assert (try read_local_file(file.path(), .Some(s))) is .Err(_)
+        file.write_all(two_faces())?
+        let index = read_font(file.path(), .Index)?
+        let d = index.view_of()
+        assert d.len() == 140 + 12
+        assert table(d, 20, 0) == "one." && table(d, 80, 0) == "two." && table(d, 80, 1) == "head" && table(d, 20, 2) == ""
+        let second = read_font(file.path(), .Faces([80]))?
+        d = second.view_of()
+        assert d.len() == 140 + 14 && std.bytes.load_u16_be(d, 24) == 0
+        assert table(d, 80, 0) == "two." && table(d, 80, 1) == "head" && table(d, 80, 2) == "glyphs"
+    }
+}
+
+test "a font file that isn't plain is read whole" {
+    provide { std.sys.Host } {
+        let file = std.fs_ops.TempFile.create("font")?
+        defer file.remove()
+        let bytes = two_faces()
+        // The second directory lies beyond the part that is looked at first.
+        bytes[17] = 1
+        file.write_all(bytes)?
+        assert read_font(file.path(), .Index)?.view_of() == bytes.view_of()
     }
 }
 
@@ -282,5 +321,37 @@ test "a SOCKS target can fall back to late IPv4 on address failure but never on 
                 std.sys.Net.close_quiet(move next)
             }
         }
+    }
+}
+
+test "a plain NXDOMAIN teaches the resolver before the last name is cleared" {
+    if std.os.target() is .Windows { return }
+    provide { DnsTestHost } {
+        std.sim.Env.seed(1)
+        let io = dns_test_io()?
+        defer io.close()
+        let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+        defer std.sys.Net.close_quiet(move dns)
+        let _ = io.conn_open(NONE, "missing.test", 80, false, NONE)
+        for _ in 0..2 {
+            let q = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(dns, mut q, 512)?
+            assert std.bytes.load_u16_be(q, 10) == 1
+        }
+        std.sim.Env.advance_ns(DNS_TRY_NS)
+        io.now = std.sys.Clock.now()
+        dns_tick(mut io, 0)
+        for _ in 0..2 {
+            let q = std.bytes.Bytes.new()
+            let client = std.sys.Net.recv_from(dns, mut q, 512)?.addr
+            assert std.bytes.load_u16_be(q, 10) == 0
+            let _ = std.sys.Net.send_to(dns, client, dns_error(q.into_vec(), 3))?
+        }
+        dns_event(mut io, 0, 0)
+        assert !io.lookups[0].live
+        let _ = io.conn_open(NONE, "another.test", 80, false, NONE)
+        let q = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(dns, mut q, 512)?
+        assert std.bytes.load_u16_be(q, 10) == 0
     }
 }

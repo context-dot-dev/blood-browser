@@ -31,6 +31,9 @@ priv struct Face {
     /// `font-variation-settings`-like coordinates, in the axes' own units.
     coords: Vec<f32>
     parsed: bool
+    /// A collection is read for the faces in use only. Each is asked for once.
+    used: bool = false
+    asked: bool = false
     font: Font
     plans: Vec<Plan>
     /// Local aliases can apply different metrics to the same installed face.
@@ -105,22 +108,15 @@ pub fn FontDb.add_file(mut db: FontDb, path: str, move bytes: Vec<u8>) {
     db.files[ix.to_u64()].data = move bytes
 }
 
-/// Learn what a file holds without keeping its bytes. For a sample of both
-/// ends, head is the number of bytes before the gap. Retry with the full
-/// file if has_file is false.
-pub fn FontDb.index_file(mut db: FontDb, path: str, size: u64, mtime: i64, bytes: [u8], head: u64 = 0) {
-    if db.by_path.contains_str(path) { return }
-    if head > bytes.len() { return }
-    let gap = if head > 0 && bytes.len() < size {
-        IndexGap { head, skipped: size - bytes.len() }
-    } else { IndexGap {} }
-    if bytes.len() < size && !index_prefix(bytes, gap) { return }
-    let ix = db.index_bytes(path, bytes, gap).to_u64()
+/// Learn what a file holds without keeping its bytes. The tables with names, metrics and coverage are enough.
+pub fn FontDb.index_file(mut db: FontDb, path: str, size: u64, mtime: i64, bytes: [u8]) {
+    if db.by_path.contains_str(path) || (bytes.is_empty() && size > 0) { return }
+    let ix = db.index_bytes(path, bytes).to_u64()
     db.files[ix].size = size
     db.files[ix].mtime = mtime
 }
 
-priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8], gap: IndexGap = IndexGap {}) -> u32 {
+priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8]) -> u32 {
     let file = db.files.len().to_u32()
     db.files.push(FontFile { path: base.own(path), size: bytes.len() })
     db.by_path.insert(base.own(path), file)
@@ -128,7 +124,7 @@ priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8], gap: IndexGap
     let offsets = font_offsets(bytes)
     if offsets.is_empty() && fold_name(path).ends_with(".dfont") { offsets = dfont_offsets(bytes) }
     for at in offsets {
-        let info = read_info(bytes, at, gap)
+        let info = read_info(bytes, at)
         if move info is .Some(i) {
             db_add_entry(mut db, move i, file, at)
             any = true
@@ -253,6 +249,15 @@ pub fn FontDb.has_pending_fonts(db: FontDb) -> bool {
     false
 }
 
+/// Whether `missing` would name a file.
+pub fn FontDb.lacks_files(db: FontDb) -> bool {
+    for f in db.files { if f.wanted && !f.web { return true } }
+    false
+}
+
+/// Ask for the face's file if its bytes aren't here, as measuring with it would.
+pub fn FontDb.want_file(mut db: FontDb, f: FaceId) { let _ = db_ready(mut db, f) }
+
 /// Paths of files whose bytes a chosen face needs. Asking clears the list.
 pub fn FontDb.missing(mut db: FontDb) -> Vec<str> {
     let out: Vec<str> = []
@@ -265,14 +270,31 @@ pub fn FontDb.missing(mut db: FontDb) -> Vec<str> {
     out
 }
 
+/// Offsets of the faces to read of a file named by `missing()`: all in use, as the answer replaces what is here.
+pub fn FontDb.ask_faces(mut db: FontDb, path: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if db.by_path.lookup_str(path) is .Some(ix) {
+        for f in mut db.faces {
+            if f.file != ix || !f.used { continue }
+            f.asked = true
+            if !out.contains(f.base) { out.push(f.base) }
+        }
+    }
+    out
+}
+
+/// A file read for other faces has an empty directory here.
+priv fn holds_face(d: [u8], base: u64) -> bool { off16(d, base + 4) != 0 }
+
 /// Make sure the face is parsed. False when its bytes aren't here (they're then wanted) or are bad.
 priv fn db_ready(mut db: FontDb, f: FaceId) -> bool {
     let i = f.ix.to_u64()
     if i >= db.faces.len() { return false }
     if db.faces[i].parsed { return db.faces[i].font.ok }
     let file = db.faces[i].file.to_u64()
-    if db.files[file].data.is_empty() {
-        if !db.files[file].bad { db.files[file].wanted = true }
+    db.faces[i].used = true
+    if !holds_face(db.files[file].data, db.faces[i].base) {
+        if !db.files[file].bad && !db.faces[i].asked { db.files[file].wanted = true }
         return false
     }
     let font = open_font(db.files[file].data, db.faces[i].base)

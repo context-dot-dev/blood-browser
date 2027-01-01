@@ -6,8 +6,10 @@ driver builds just the pure regexp files and base under out/regexp.
 
 - `blood test --release --engine native pkg/engine -k regexp`: parser, matcher,
   allocation budget on warmed scratch, GC, runtime and interpreter tests.
-- `tests/regexp/run.sh matrix`: **44,129/44,129** against Node. Includes 139
-  hand-picked cases, quantifier/capture combinations, every byte in long
+- `tests/regexp/run.sh matrix`: **57,779/57,779** against Node. Includes 139
+  hand-picked cases, literals in either case around every step of their search,
+  repeats of a class with every kind of bound,
+  quantifier/capture combinations, every byte in long
   scans, and all aliases from the Unicode tables. Both this and random
   mode compare syntax acceptance, match/no-match, and both offsets of
   every capture (including absent captures). Both input widths run on
@@ -25,6 +27,17 @@ driver builds just the pure regexp files and base under out/regexp.
 - `tests/regexp/run.sh fuzz 42 100000`: **200,041** cases without a trap
   or width disagreement. Includes unpaired surrogates, very deep syntax,
   huge bounds and explosive searches. 123,456 compile refusals, 5 Budget.
+  Every case of these modes also runs through the compact matcher, the ordered
+  simulation and the search of the pattern's form where they take the pattern.
+  The last runs with three surroundings of the text in memory, once for each match,
+  for three at a time and for all at once. All have to agree.
+- `node tests/regexp/methods.mjs JSBENCH [seed] [count] [OTHER]`: generated
+  calls of exec, test, match, matchAll, search, replace, replaceAll and split
+  (`blood build jsbench.main -o JSBENCH`) with what they leave in lastIndex and
+  the legacy statics, then the same calls after each way to change
+  RegExp.prototype, and searches that run out of steps in the loops that run
+  without their calls. Against Node, or against another build. This is the check
+  that the shortcuts of regexp_direct can't be told from the standard's steps.
 - `blood build jsprobe.main -o out/jsprobe && node tests/regexp/builtins.mjs`:
   **2,720/2,720** complete scripts against Node. Compares exec, lastIndex,
   flags/source, indices, named groups, legacy statics, test, escape,
@@ -78,12 +91,33 @@ JS result arrays; Blood reuses captures. Short timings vary between runs.
 Use js.regexp.compile on UTF-16. For HTML pattern use v and wrap the
 pattern in ^(?:...)$ for a whole-value match. For JS literals use
 Runtime.new_regexp; the original source and flags live on the object.
-The runtime shares up to eight compiled patterns (no GC references);
+The runtime shares up to 512 compiled patterns (no GC references);
 a cache miss recompiles, never shares lastIndex. Natives implement the
-symbol protocol via ordinary property accesses and calls.
+symbol protocol via ordinary property accesses and calls
+(regexp_methods), unless nobody could tell: while RegExp.prototype is as it
+was made and the expression has only lastIndex, regexp_direct works on
+positions and makes the result in its final shape. The proof is one
+comparison of shapes and slots with what the realm noted the first time.
 
-Execution is an iterative bytecode loop. After a small linear allowance,
-the matcher memoizes branch and repetition states, including live loop
+Most patterns never need a matcher. What kind a pattern is gets settled when it
+is compiled (regexp_forms): nothing but literal units, in either case (`HEAD`);
+one class, once or repeated (`RUNS`); or a walk in which the next unit settles
+every choice (`LINE`: anchored shapes, captures between separators, alternatives
+that begin differently). Each has a search of its own over Latin-1 text. It reads
+the string where it stands among others, so a text of up to 32 units takes one
+vector look; what is around it never decides anything. `Hits` holds all matches
+of a global operation that fit at once, so match, replace, replaceAll and split
+set a search up once for up to 64 matches instead of for each.
+
+The rest have three matchers for one program. Nearly every search ends in the
+compact one (regexp_compact): no allocation, fixed room for 64 choices. When
+that room or a small linear allowance of steps runs out, or for string sets,
+named and folded back references, more than nine groups and code points in
+UTF-16 text, the machine with a growing stack (regexp_exec) goes on from the
+start that was reached. When its own allowance runs out, patterns whose loops
+can't turn without consuming run as an ordered simulation of all ways at once,
+linear in the text, with counted groups written out up to 255 instructions.
+For the rest the machine memoizes branch and repetition states, including live loop
 counts and empty checks, when no backreference depends on capture history.
 Assertion bodies are not memoized. The linear path is conditional on
 the state table fitting; very large counted products, backreferences

@@ -41,6 +41,7 @@ Pass the following object as a JSON string to `extract.select(doc, spec)` or
   "products": {
     "selector": "main .product",
     "all": true,
+    "limit": 10,
     "fields": {
       "id": {"attr": "data-id"},
       "name": "h2",
@@ -55,10 +56,14 @@ Pass the following object as a JSON string to `extract.select(doc, spec)` or
 ```
 
 A field name maps to a CSS selector string (first match, visible text), or to
-an object. Selectors use `css.parse_selector` and `css.query`. Omit selector
+an object. Selectors use `css.parse_selector` and `css.query_up_to`. Omit selector
 in an object or use `:scope` to read the current node. `fields` makes an object
 relative to that match. `all: true` (alias `list`) returns an array in DOM order,
-empty if unmatched. Missing scalar matches or attributes, invalid selectors,
+empty if unmatched. An optional nonnegative integer `limit` stops the selector
+after that many matches per parent, before conversion. Zero returns an empty
+array. An invalid limit yields null. Scalar fields ignore `limit`.
+
+Missing scalar matches or attributes, invalid selectors,
 invalid conversions and failed capture matches yield null. A malformed top
 level yields null. Limit: 24 nested field levels and 100,000 field/match visits.
 

@@ -1,0 +1,244 @@
+namespace js
+
+test "a small caller can enter a function wider than the remaining stack" {
+    provide { jsjit.RunGenerated.Off } {
+    // Compile the callee and warm the call site while the register limit
+    // prevents the stack from growing. On retry only the hot window fits.
+    for call in ["wide()", "o[key]()", "o.wide()", "o.x", "o.y", "[0].map(wide)[0]", "[0].map(invoke)[0]"] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let run = rt.eval_script("""
+            const vars = Array.from({length:3000}, (_,i) => 'v'+i+'='+i).join(',');
+            const wide = Function('let '+vars+';return v2999');
+            const invoke = () => wide();
+            const o = {wide,get y(){return wide()}}, key = 'wide';
+            Object.defineProperty(o, 'x', {get:wide});
+            (function small(){ return $call + 1 })
+            """, "wide.js")?
+        let limit = rt.max_stack
+        rt.max_stack = 512
+        let first = try rt.call_open(run, UNDEFINED, [])
+        assert first.is_err()
+        assert rt.stack.len() < 3000 && rt.top == 0
+        rt.max_stack = limit
+        assert rt.call_open(run, UNDEFINED, [])? == Value.int(3000)
+        assert rt.top == 0 && rt.frames.is_empty()
+    }
+    }
+}
+
+test "a non-callable at the very end of the heap reports a TypeError" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let run = rt.eval_script("function run(x){try{x()}catch(e){return e instanceof TypeError}} run(0); run", "call.js")?
+    let _ = rt.root(run)
+    let o = rt.new_object_with(rt.proto(P_OBJECT), CLASS_PLAIN_ARGUMENTS, 0)
+    let _ = rt.root(o)
+    rt.collect()
+    assert rt.heap.len() == o.ix().to_u64() + 2
+    assert rt.call_open(run, UNDEFINED, [o])? == TRUE
+    }
+}
+
+// Use the built-in's own callback boundary. Going through native_window
+// would poll again on the way out and hide a missed return check.
+test "the last allocation of a warm callback is checked before its caller continues" {
+    provide { jsjit.RunGenerated.Off } {
+    let bad = ""
+    for way in ["forEach", "sort", "replace", "getter"] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let f = rt.eval_script("""
+            function f(){ let a = [1,2,3,4]; return 1 }
+            const obj = Object.defineProperty({}, 'x', {get:f});
+            f(); f
+            """, "callback.js")?
+        let obj = rt.eval_script("obj", "object.js")?
+        let key = rt.key("x")
+        let s = rt.str("a")
+        let array = rt.new_array([TRUE])
+        let base = rt.push(f)
+        let order = sort_callback(rt, f)
+        // Consume the remainder of the current region. Only the literal in
+        // f needs another one; the number returned afterwards costs nothing.
+        if rt.bump < rt.bump_end { let _ = rt.new_list(rt.bump_end - rt.bump - 1) }
+        rt.set_heap_limit(rt.live_bytes + rt.debt)
+        rt.no_gc += 1
+        let result = try {
+            if way == "forEach" { let _ = array_callback(mut rt, array, 1, 24, Args { base, argc: 1 })? }
+            else if way == "sort" { let _ = sort_order(mut rt, order, TRUE, FALSE)? }
+            else if way == "replace" { let _ = rx_plain_replace(mut rt, s, s, f, false)? }
+            else { let _ = rt.get(obj, key)? }
+        }
+        rt.no_gc -= 1
+        if !result.is_err() || !rt.terminated { bad = "$bad $way" }
+    }
+    assert bad == ""
+    }
+}
+
+test "a compiled callback clears a preceding parse failure" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("function f(){ try { eval(')') } catch(e) {} } f(); f", "nested.js")?
+    assert (try rt.eval_script(")", "invalid.js")).is_err() && rt.unparsed
+    let _ = rt.call(f, UNDEFINED, [])?
+    assert !rt.unparsed
+    }
+}
+
+test "a cached script accessor checks the limit before resuming the interrupted expression" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let run = rt.eval_script("""
+        let resumed = false;
+        const obj = {get x(){let a=[1,2,3,4];return 1}};
+        function read(){obj.x; resumed = true}
+        read(); read(); resumed = false; read
+        """, "read.js")?
+    if rt.bump < rt.bump_end { let _ = rt.new_list(rt.bump_end - rt.bump - 1) }
+    rt.set_heap_limit(rt.live_bytes + rt.debt)
+    let result = try rt.call_open(run, UNDEFINED, [])
+    assert result.is_err() && rt.terminated
+    rt.set_heap_limit(268435456)
+    rt.set_deadline(0)
+    assert rt.eval_script("resumed", "after.js")? == FALSE
+    }
+}
+
+test "a cached script accessor respects the caller's depth limit" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let run = rt.eval_script("""
+        const obj = {get x(){let a=[1,2,3,4];return a.length}};
+        function read(){return obj.x}
+        read(); read(); read
+        """, "read.js")?
+    rt.max_depth = 1
+    assert (try rt.call_open(run, UNDEFINED, [])).is_err()
+    }
+}
+
+test "a projected element getter checks the allocation of its string" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    web.install_bindings(mut rt, false)
+    let id = rt.host.doc.create_element("div")
+    let o = web.wrap_node(mut rt, id)
+    rt.define_global("el", o)
+    let run = rt.eval_script("""
+        let resumed = false;
+        el.id = "identifier";
+        function read(){const id = el.id; resumed = id}
+        read(); read(); resumed = false; read
+        """, "id.js")?
+    if rt.bump < rt.bump_end { let _ = rt.new_list(rt.bump_end - rt.bump - 1) }
+    rt.set_heap_limit(rt.live_bytes + rt.debt)
+    let result = try rt.call_open(run, UNDEFINED, [])
+    assert result.is_err() && rt.terminated
+    rt.set_heap_limit(268435456)
+    rt.set_deadline(0)
+    assert rt.eval_script("resumed", "after.js")? == FALSE
+    }
+}
+
+
+test "dense spread checks the limit after growing the output" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let run = rt.eval_script("""
+        let resumed = false;
+        const a = [1,2,3,4,5,6,7,8];
+        function spread(){const b = [...a]; resumed = b.length}
+        spread(); resumed = false; spread
+        """, "spread.js")?
+    // Leave room for the empty array but not for its elements.
+    assert rt.bump_end - rt.bump > 4
+    let _ = rt.new_list(rt.bump_end - rt.bump - 5)
+    rt.set_heap_limit(rt.live_bytes + rt.debt)
+    let result = try rt.call_open(run, UNDEFINED, [])
+    assert result.is_err() && rt.terminated
+    rt.set_heap_limit(268435456)
+    rt.set_deadline(0)
+    assert rt.eval_script("resumed", "after.js")? == FALSE
+    }
+}
+
+test "array copies respect holes, species, proxies and changed iteration" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        const a = [1,,3], seen = [];
+        const proto = Object.create(Array.prototype, {1:{get(){seen.push('get');return 2}}});
+        const holes = a.slice().hasOwnProperty(1) || a.concat().hasOwnProperty(1);
+        Object.setPrototypeOf(a,proto);
+        const s = a.slice().join(''), c = a.concat().join(''), t = [...a].join('');
+        const p = new Proxy([4],{get(x,k){if(k===Symbol.isConcatSpreadable)seen.push('trap');return x[k]}});
+        const b = [5]; b[Symbol.isConcatSpreadable] = false;
+        const d = [].concat(p,b);
+        const typed = new Uint8Array([6]); typed[Symbol.isConcatSpreadable] = true;
+        const z = [].concat(typed)[0];
+        const high = []; high.length = 4294967295; high[4294967294] = 7;
+        const last = high.slice(-1)[0];
+        const old = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function*(){yield 8};
+        const changed = [...[0]][0]; Array.prototype[Symbol.iterator] = old;
+        Object.defineProperty(Array, Symbol.species, {get(){seen.push('species');return Array}});
+        [1].slice(); [2].concat();
+        [holes,s,c,t,d[0],d[1]===b,z,last,changed,seen.join('-')].join('|')
+        """, "false|123|123|123|4|true|6|7|8|get-get-get-trap-species-species")?
+    }
+}
+
+test "rooted numeric callbacks honor the same native depth limit as framed callbacks" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let leaf = rt.eval_script("let f = x => x+1; f(1); f", "leaf")?
+    assert rt.funcs[rt.hidden(leaf,0).ix()].leaf != 0
+    rt.recursion_guard = true
+    rt.native_limit = 1
+    rt.depth = 1
+    rt.no_gc = 1
+    rt.fuel = 128
+    let blocked = try rt.call_rooted(leaf, UNDEFINED, [Value.int(2)])
+    assert blocked.is_err()
+    assert rt.no_gc == 1 && rt.depth == 1 && !rt.open
+    rt.native_limit = 2
+    assert rt.call_rooted(leaf, UNDEFINED, [Value.int(2)])? == Value.int(3)
+    rt.no_gc = 0
+    rt.depth = 0
+    }
+}
+
+test "a direct rooted callback restores the native boundary after a nested throw" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("""
+        function run(x) {
+            let count = 0;
+            try { [x].forEach(y=>{ count++; if(y) throw 7 }) }
+            finally { if(count !== 1) throw 8 }
+            return 9
+        }
+        run(0);run
+        ""","nested")?
+    let _ = rt.root(f)
+    rt.no_gc = 1
+    rt.depth = 1
+    rt.gc_stress = true
+    let .Err(e) = try rt.call_rooted(f, UNDEFINED, [TRUE]) else { assert false; return }
+    assert e.v == Value.int(7)
+    assert rt.no_gc == 1 && rt.depth == 1 && !rt.open && rt.top == 0
+    assert rt.frames.is_empty() && rt.handlers.is_empty()
+    assert rt.call_rooted(f, UNDEFINED, [FALSE])? == Value.int(9)
+    rt.no_gc = 0
+    rt.depth = 0
+    }
+}

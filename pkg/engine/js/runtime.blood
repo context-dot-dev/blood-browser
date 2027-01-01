@@ -12,7 +12,7 @@
 ///     ]
 ///
 ///     priv fn install_point(mut rt: Runtime) {
-///         let m = rt.add_mod(NativeMod { f: point_mod })
+///         let m = rt.add_mod(.Custom(point_mod))
 ///         let proto = rt.new_object()
 ///         rt.install(proto, m, POINT)
 ///         rt.set_tag(proto, "Point")
@@ -98,11 +98,6 @@
 /// (`rt.new_list`, `heap.blood`), or in `rt.buffers`.
 namespace js
 
-/// A module's dispatcher: runs native `id` with its arguments at `stack[base..base + argc]`. It puts
-/// the result in `rt.ret` and answers true, or a thrown value in `rt.exc` and answers false.
-@derive(Copy)
-pub struct NativeMod { pub f: fn(mut Runtime, u32, u32, u32) -> bool }
-
 @derive(Copy, Eq)
 pub enum DefKind { Method, Getter, Setter }
 
@@ -122,7 +117,7 @@ pub struct Def {
 
 /// Something to do when the script that is running has finished.
 @derive(Copy)
-pub struct Job { pub cause: web.Cause = web.Cause {}, pub kind: u8, pub a: Value, pub b: Value, pub c: Value, pub d: Value, pub realm: u32 }
+pub struct Job { pub client: bool = false, pub cause: web.Cause = web.Cause {}, pub kind: u8, pub a: Value, pub b: Value, pub c: Value, pub d: Value, pub realm: u32 }
 
 @derive(Copy)
 pub struct Frame {
@@ -143,6 +138,9 @@ pub struct Frame {
     pub first_site: u32
 }
 
+/// A cached getter or setter entered without a native frame. Pay the return tick
+/// before resuming the interrupted property instruction's caller.
+pub const FRAME_ACCESSOR: u32 = 8
 pub const FRAME_ENTRY: u32 = 1
 pub const FRAME_CONSTRUCT: u32 = 2
 /// Nesting that `JSON` and `structuredClone` follow.
@@ -187,7 +185,7 @@ pub linear struct Runtime {
     /// Last precise coverage epoch by function number. Empty until recorded.
     pub coverage_hits: Vec<u64> = []
     pub units: Vec<Unit>
-    pub sync_hook: Option<web.SyncHook> = .None
+    pub sync_hook: bool = false
     pub module_loader: Option<ModuleLoader> = .None
     priv modules: ModuleMap = ModuleMap {}
     pub scope_infos: Vec<ScopeInfo>
@@ -457,6 +455,7 @@ pub const F_STRING_VALUES: u32 = 72
 pub const F_STRING_ITERATOR_NEXT: u32 = 73
 pub const F_MAP_ITERATOR_NEXT: u32 = 74
 pub const F_SET_ITERATOR_NEXT: u32 = 75
+pub const F_REGEXP_ITERATOR_NEXT: u32 = 76
 pub const F_REGEXP: u32 = 120
 pub const REGEXP_STATICS: u32 = 121
 /// Free for `web`: prototypes of platform objects.
@@ -574,13 +573,13 @@ pub const STATE_INTL: u32 = 100
 
 /// `v[key]`. `v` may be a primitive; undefined and null throw.
 @inline
-pub fn Runtime.get(mut rt: Runtime, v: Value, key: Key) -> Value fails { Throw } {
+pub fn Runtime.get(mut rt: Runtime, v: Value, key: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if v.is_object() { return rt.get_prop(v.ix(), key, v)? }
     get_of_primitive(mut rt, v, key)?
 }
 
 @inline(never)
-priv fn get_of_primitive(mut rt: Runtime, v: Value, key: Key) -> Value fails { Throw } {
+priv fn get_of_primitive(mut rt: Runtime, v: Value, key: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if v.is_string() {
         if key.bits == js.sym.LENGTH.bits { return Value.uint(rt.str_len(v).to_u64()) }
         if key.is_index() && key.ix() < rt.str_len(v) {
@@ -607,7 +606,7 @@ pub fn Runtime.proto_of_primitive(rt: Runtime, v: Value) -> Value {
 }
 
 /// `v[key] = x` in strict code: throws a TypeError when it doesn't work.
-pub fn Runtime.set(mut rt: Runtime, v: Value, key: Key, x: Value) fails { Throw } {
+pub fn Runtime.set(mut rt: Runtime, v: Value, key: Key, x: Value) needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.try_set(v, key, x)? {
         let name = rt.key_text(key)
         fail rt.type_error("Cannot assign to read only property '$name' of object")
@@ -615,7 +614,7 @@ pub fn Runtime.set(mut rt: Runtime, v: Value, key: Key, x: Value) fails { Throw 
 }
 
 /// `v[key] = x`; false when it doesn't work.
-pub fn Runtime.try_set(mut rt: Runtime, v: Value, key: Key, x: Value) -> bool fails { Throw } {
+pub fn Runtime.try_set(mut rt: Runtime, v: Value, key: Key, x: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if v.is_object() { return rt.set_prop(v.ix(), key, x, v)? }
     let p = rt.proto_of_primitive(v)
     if p.is_undefined() {
@@ -627,24 +626,24 @@ pub fn Runtime.try_set(mut rt: Runtime, v: Value, key: Key, x: Value) -> bool fa
 }
 
 /// `v.name`, for names that aren't hot enough for `js.sym`.
-pub fn Runtime.get_str(mut rt: Runtime, v: Value, name: str) -> Value fails { Throw } {
+pub fn Runtime.get_str(mut rt: Runtime, v: Value, name: str) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let k = rt.key(name)
     rt.get(v, k)?
 }
 
-pub fn Runtime.set_str(mut rt: Runtime, v: Value, name: str, x: Value) fails { Throw } {
+pub fn Runtime.set_str(mut rt: Runtime, v: Value, name: str, x: Value) needs { jsjit.RunGenerated } fails { Throw } {
     let k = rt.key(name)
     rt.set(v, k, x)?
 }
 
 /// `key in o`.
-pub fn Runtime.has(mut rt: Runtime, o: Value, key: Key) -> bool fails { Throw } { rt.has_prop(o.ix(), key)? }
+pub fn Runtime.has(mut rt: Runtime, o: Value, key: Key) -> bool needs { jsjit.RunGenerated } fails { Throw } { rt.has_prop(o.ix(), key)? }
 
-pub fn Runtime.delete(mut rt: Runtime, o: Value, key: Key) -> bool fails { Throw } { rt.delete_own(o.ix(), key)? }
+pub fn Runtime.delete(mut rt: Runtime, o: Value, key: Key) -> bool needs { jsjit.RunGenerated } fails { Throw } { rt.delete_own(o.ix(), key)? }
 
 /// `v[key]` as a function: undefined if it is undefined or null, a TypeError if it is something else
 /// that can't be called.
-pub fn Runtime.get_method(mut rt: Runtime, v: Value, key: Key) -> Value fails { Throw } {
+pub fn Runtime.get_method(mut rt: Runtime, v: Value, key: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.get(v, key)?
     if f.is_nullish() { return UNDEFINED }
     if !rt.is_callable(f) {
@@ -655,7 +654,7 @@ pub fn Runtime.get_method(mut rt: Runtime, v: Value, key: Key) -> Value fails { 
 }
 
 /// Call method `key` of `v`.
-pub fn Runtime.invoke(mut rt: Runtime, v: Value, key: Key, args: [Value]) -> Value fails { Throw } {
+pub fn Runtime.invoke(mut rt: Runtime, v: Value, key: Key, args: [Value]) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.get(v, key)?
     if !rt.is_callable(f) {
         let t = rt.key_text(key)
@@ -675,7 +674,7 @@ pub fn Runtime.define_flags(mut rt: Runtime, o: Value, key: Key, x: Value, flags
 }
 
 /// CreateDataPropertyOrThrow.
-pub fn Runtime.create(mut rt: Runtime, o: Value, key: Key, x: Value) fails { Throw } {
+pub fn Runtime.create(mut rt: Runtime, o: Value, key: Key, x: Value) needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.define_own(o.ix(), key, Desc.data(x, PLAIN))? {
         let t = rt.key_text(key)
         fail rt.type_error("Cannot define property $t, object is not extensible")
@@ -816,7 +815,7 @@ pub fn Runtime.unlazy(mut rt: Runtime, o: u32) {
 // -- Errors ---------------------------------------------------------------------------------------
 
 /// An error object of the kind whose prototype is intrinsic `which`, with `message` and `stack`.
-pub fn Runtime.new_error(mut rt: Runtime, which: u32, message: str) -> Value {
+pub fn Runtime.new_error(mut rt: Runtime, which: u32, message: str) -> Value needs { jsjit.RunGenerated } {
     let e = rt.new_object_with(rt.proto(which), CLASS_ERROR, 1)
     let m = rt.str(message)
     rt.define_flags(e, js.sym.MESSAGE, m, HIDDEN)
@@ -826,10 +825,10 @@ pub fn Runtime.new_error(mut rt: Runtime, which: u32, message: str) -> Value {
     e
 }
 
-pub fn Runtime.type_error(mut rt: Runtime, message: str) -> Throw { Throw { v: rt.new_error(P_TYPE_ERROR, message) } }
-pub fn Runtime.range_error(mut rt: Runtime, message: str) -> Throw { Throw { v: rt.new_error(P_RANGE_ERROR, message) } }
-pub fn Runtime.syntax_error(mut rt: Runtime, message: str) -> Throw { Throw { v: rt.new_error(P_SYNTAX_ERROR, message) } }
-pub fn Runtime.reference_error(mut rt: Runtime, message: str) -> Throw { Throw { v: rt.new_error(P_REFERENCE_ERROR, message) } }
+pub fn Runtime.type_error(mut rt: Runtime, message: str) -> Throw needs { jsjit.RunGenerated } { Throw { v: rt.new_error(P_TYPE_ERROR, message) } }
+pub fn Runtime.range_error(mut rt: Runtime, message: str) -> Throw needs { jsjit.RunGenerated } { Throw { v: rt.new_error(P_RANGE_ERROR, message) } }
+pub fn Runtime.syntax_error(mut rt: Runtime, message: str) -> Throw needs { jsjit.RunGenerated } { Throw { v: rt.new_error(P_SYNTAX_ERROR, message) } }
+pub fn Runtime.reference_error(mut rt: Runtime, message: str) -> Throw needs { jsjit.RunGenerated } { Throw { v: rt.new_error(P_REFERENCE_ERROR, message) } }
 
 /// A key as text for messages.
 pub fn Runtime.key_text(mut rt: Runtime, key: Key) -> str {
@@ -868,7 +867,7 @@ pub fn Runtime.new_private_name(mut rt: Runtime, description: Value) -> Key {
 ///   EXOTIC_KEYS    push the names to `rt.keys`
 /// To throw, set `rt.exc`; it is EMPTY otherwise.
 @derive(Copy)
-pub struct ExoticMod { pub f: fn(mut Runtime, u32, u32, Key, Value) -> bool }
+pub enum ExoticMod { None, Web }
 
 pub const EXOTIC_GET: u32 = 0
 pub const EXOTIC_DEFINE: u32 = 1
@@ -877,13 +876,10 @@ pub const EXOTIC_KEYS: u32 = 3
 /// A legacy named setter can handle an own assignment before prototype lookup.
 pub const EXOTIC_SET: u32 = 4
 
-priv fn no_exotic(mut _rt: Runtime, _op: u32, _o: u32, _key: Key, _v: Value) -> bool { false }
-
-pub fn Runtime.exotic(mut rt: Runtime, op: u32, o: u32, key: Key, v: Value) -> bool fails { Throw } {
+pub fn Runtime.exotic(mut rt: Runtime, op: u32, o: u32, key: Key, v: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     rt.exc = EMPTY
     rt.ret = TRUE
-    let f = rt.exotic_mod.f
-    let done = f(mut rt, op, o, key, v)
+    let done = jsjit.RunGenerated.exotic(mut rt, op, o, key, v)
     if !rt.exc.is_empty() { fail Throw { v: rt.exc } }
     done
 }

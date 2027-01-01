@@ -8,7 +8,13 @@ const pages = {
     <script>log='';for(const t of ['dragstart','dragenter','dragover','drop'])document.addEventListener(t,e=>{if(t=='dragstart'?1:e.target.id=='b'){log+=t.slice(4)+' ';if(t!='dragstart')e.preventDefault()}});a.addEventListener('dragstart',e=>e.dataTransfer.setData('x','y'))</script>`,
 };
 let far;
-const server = createServer((q, r) => { if (q.url === '/never') return; r.setHeader('content-type', 'text/html'); r.end((pages[q.url] ?? '').replace('FAR', far)); }).listen(0, '127.0.0.1');
+const server = createServer((q, r) => {
+  if (q.url === '/attachment') {
+    r.writeHead(200, { 'Content-Disposition': 'attachment; filename="frame.txt"', 'Content-Length': 6 });
+    r.write('abc'); // Keep the transfer pending until the client cancels it.
+    return;
+  }
+  if (q.url === '/never') return; r.setHeader('content-type', 'text/html'); r.end((pages[q.url] ?? '').replace('FAR', far)); }).listen(0, '127.0.0.1');
 await new Promise((ok) => server.once('listening', ok));
 const port = server.address().port, near = `http://localhost:${port}`; far = `http://127.0.0.1:${port}`;
 const child = spawn(resolve(process.argv[2]), ['--headless', '--site-per-process', '--remote-debugging-port=0', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -62,6 +68,26 @@ try {
   // Over DevTools it's the same browser as well.
   const cdp = await open(lines[1]); const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   assert.ok((await two.send('browsingContext.getTree')).contexts.some((c) => c.context === targetId));
+
+  // The download belongs to the child even if it goes away before cancellation.
+  const downloads = ['browsingContext.downloadWillBegin', 'browsingContext.downloadEnd'];
+  await one.send('session.subscribe', { events: downloads, contexts: [targetId] });
+  await two.call(context, `()=>{document.querySelector('iframe').src='${far}/attachment'}`);
+  const transfers = c => c.events.filter(e => downloads.includes(e.method));
+  const waitFor = async (count) => {
+    for (let i = 0; i < 200 && transfers(two).length < count; ++i) await new Promise(r => setTimeout(r, 10));
+    assert.equal(transfers(two).length, count);
+  };
+  await waitFor(1);
+  const begin = transfers(two)[0].params;
+  assert.equal(begin.context, inner);
+  await two.call(context, `()=>document.querySelector('iframe').remove()`);
+  await cdp.send('Browser.cancelDownload', { guid: begin.download });
+  await waitFor(2);
+  const end = transfers(two)[1].params;
+  assert.deepEqual(transfers(two).map(e => e.method), downloads);
+  assert.deepEqual([end.context, end.download, end.navigation, end.status], [inner, begin.download, begin.navigation, 'canceled']);
+  assert.deepEqual(transfers(one), []);
 
   // An intercept goes with the client that wanted it.
   await one.send('network.addIntercept', { phases: ['beforeRequestSent'] });

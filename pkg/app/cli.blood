@@ -132,7 +132,7 @@ priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
     option(mut s, "spec", "", "Extraction specification as JSON, or @FILE (@- for stdin)")
     option(mut s, "actions", "", "Ordered actions as a JSON array, or @FILE (@- for stdin)")
     option(mut s, "outputs", "", "render: comma-separated screenshot,markdown,html,text,data (data is what --script gives)")
-    option(mut s, "cookie-jar", "", "Read and update a JSON cookie jar (one URL)")
+    option(mut s, "cookie-jar", "", "Read and update a JSON cookie jar (sequential with -j 1, one URL otherwise)")
     option(mut s, "clock-ms", "", "The date pages see, in Unix milliseconds, for repeatable runs")
     option(mut s, "seed", "", "Text that fixes Math.random, for repeatable runs")
     option(mut s, "timezone", "", "Time zone for Date and Intl: UTC or numeric offsets always work; named IANA zones need host zoneinfo")
@@ -408,7 +408,17 @@ priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs, std
     let b = batch(what, m)?
     let jar = value(m, "cookie-jar", "")
     if has(m, "cookie-jar") {
-        if jar == "" || jar == "-" || jar == b.output.replace("{n}", "1") || b.urls.len() != 1 { fail bad("use a separate cookie jar path with one URL") }
+        if b.urls.len() > 1 && b.width != 1 { fail bad("multiple URLs with --cookie-jar require -j 1") }
+        if jar == "" || jar == "-" { fail bad("use a separate cookie jar path") }
+        if b.output != "-" {
+            let target = std.sys.Fs.resolve(jar)?
+            for i in 1..=b.urls.len() {
+                let output = std.sys.Fs.resolve(b.output.replace("{n}", "$i"))?
+                if target == output || (std.os.target() is .Windows && lower_ascii(target) == lower_ascii(output)) {
+                    fail bad("use a separate cookie jar path")
+                }
+            }
+        }
         b.job.session_jar = .Some([])
         if std.sys.Fs.exists(jar)? {
             let bytes = std.sys.Fs.read(jar)?
@@ -493,7 +503,7 @@ priv fn chrome_network(args: Vec<str>) -> CdpPageConfig fails { ApiError } {
     c.page.clone()
 }
 
-priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
+priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
     let cmd = args.get(0) ?? "help"
     match cmd {
         "version" | "--version" | "-V" => { std.sys.Stdio.write_out("blood-browser $VERSION\n")?; return 0 }
@@ -509,22 +519,14 @@ priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.Native, std.sy
     let what = what_of(cmd) ?? fail bad("unknown command: $cmd")
     let batch = parse_batch(what, args)?
     maybe_offer_update(args, !batch.json && batch.urls.len() == 1)
-    run_batch(batch, entered)?
+    run_batch(mut batch, entered)?
 }
 
-priv fn run_batch(b: Batch, entered: u64) -> u8 needs { jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, std.sys.IoError } {
-    let jar: view str = b.jar
+priv fn run_batch(mut b: Batch, entered: u64) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, std.sys.IoError } {
     if b.urls.len() == 1 {
         let setup_us = (std.perf.now_ns() - entered) / 1000
         let out = render_cli(b.job)
-        if out.ok() && !refused_page(b, out) && !jar.is_empty() {
-            let .Some(cookies) = out.session_jar else { fail bad("could not save cookie jar") }
-            let f = std.sys.AtomicFile.create(jar, 384)?
-            f.write_all(std.json.encode<Vec<net.Cookie>>(cookies)) catch {
-                err => { f.abort(); fail err }
-            }
-            f.commit()?
-        }
+        save_page_jar(mut b, out)?
         if b.job.timings { out.timings.push(Timing { stage: "cli setup", us: setup_us }) }
         let code = emit(b, 1, move out)?
         // Opt-in CLI-only monotonic timestamps. Keep absolute clocks out
@@ -534,6 +536,7 @@ priv fn run_batch(b: Batch, entered: u64) -> u8 needs { jsjit.Native, std.sys.Ho
         }
         return code
     }
+    let setup_us = (std.perf.now_ns() - entered) / 1000
     if std.os.target() is .Windows {
         let code:u8 = 0
         for i in 0..b.urls.len() {
@@ -544,9 +547,31 @@ priv fn run_batch(b: Batch, entered: u64) -> u8 needs { jsjit.Native, std.sys.Ho
             let deadline = std.perf.now_ns() + job.timeout_ms * 1_000_000
             let out = render(job)
             if std.perf.now_ns() >= deadline { out.refuse(.Timeout, "page deadline exceeded") }
-            code = std.num.max(code, emit_batch(b, i + 1, move out)?)
+            code = std.num.max(code, finish_page(mut b, i + 1, move out, setup_us)?)
         }
         return code
     }
-    many(b)?
+    many(mut b, setup_us)?
+}
+
+/// A jar batch has one slot. Publish only successful pages before dispatching the next.
+priv fn save_page_jar(mut b: Batch, out: Output) needs { std.sys.Fs } fails { ApiError, std.sys.IoError } {
+    if b.jar.is_empty() || !out.ok() || refused_page(b, out) { return }
+    let .Some(cookies) = out.session_jar else { fail bad("could not save cookie jar") }
+    let f = std.sys.AtomicFile.create(b.jar, 384)?
+    f.write_all(std.json.encode<Vec<net.Cookie>>(cookies)) catch {
+        err => { f.abort(); fail err }
+    }
+    f.commit()?
+    if b.urls.len() > 1 { b.job.session_jar = .Some(cookies.clone()) }
+}
+
+priv fn finish_page(mut b: Batch, n: u64, move out: Output, setup_us: u64) -> u8 needs { std.sys.Host, std.os.Libc } fails { ApiError, std.sys.IoError } {
+    if !b.jar.is_empty() {
+        save_page_jar(mut b, out)?
+        // Seed the first URL only, even when it fails. Never replay a seed on a different host.
+        b.job.cookies.clear()
+        if b.job.timings { out.timings.push(Timing { stage: "cli setup", us: setup_us }) }
+    }
+    emit_batch(b, n, move out)?
 }

@@ -191,7 +191,7 @@ priv fn field_set(mut h: Host, n: base.NodeId, move v: str, changed: bool) {
     h.html_api.data[i].value = move v
 }
 
-pub fn HTMLInputElement_set_value(mut rt: js.Runtime, this: base.NodeId, value: str) fails { js.Throw } {
+pub fn HTMLInputElement_set_value(mut rt: js.Runtime, this: base.NodeId, value: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     let t = input_type(rt.host.doc, this)
     if input_default_mode(t) {
         html_attr(mut rt, this, "value", .Some(base.own(value)))
@@ -205,27 +205,40 @@ pub fn HTMLInputElement_set_value(mut rt: js.Runtime, this: base.NodeId, value: 
 }
 
 pub fn HTMLInputElement_set_type(mut rt: js.Runtime, this: base.NodeId, value: str) {
-    let before = input_type(rt.host.doc, this)
-    let old = HTMLInputElement_value(rt, this)
     html_attr(mut rt, this, "type", .Some(base.own(value)))
-    let t = input_type(rt.host.doc, this)
-    if t == before { return }
-    if before == "file" { clear_files(mut rt, this) }
-    let i = field_ix(mut rt.host, this)
-    if input_default_mode(t) || input_default_mode(before) || t == "file" {
+}
+
+/// A changed constraint can make the displayed value differ from the last
+/// write. Capture it while the old type still supplies its sanitization.
+priv fn input_before_type_write(mut rt: js.Runtime, n: base.NodeId) {
+    if !rt.host.doc.is_element(n, base.atom.INPUT) { return }
+    let .Some(i) = rt.host.html_api.fields.lookup(html_key(rt.host, n)) else { return }
+    if !rt.host.html_api.data[i].dirty || input_type(rt.host.doc, n) == "file" { return }
+    let current = HTMLInputElement_value(rt, n)
+    rt.host.html_api.data[i].value = move current
+}
+
+/// The `type` of `n` was written, by any way there is. An edited text goes on as the value of the new type. One that
+/// has only the attribute gets it there, so that a field which a page hides still sends what was typed.
+priv fn input_type_written(mut rt: js.Runtime, n: base.NodeId) {
+    if !rt.host.doc.is_element(n, base.atom.INPUT) { return }
+    let .Some(i) = rt.host.html_api.fields.lookup(html_key(rt.host, n)) else { return }
+    let t = input_type(rt.host.doc, n)
+    if t != "file" { clear_files(mut rt, n) }
+    if !rt.host.html_api.data[i].dirty { return }
+    let old = rt.host.html_api.data[i].value.clone()
+    if input_default_mode(t) || t == "file" {
         rt.host.html_api.data[i].dirty = false
-        if input_default_mode(t) && !input_default_mode(before) && old != "" {
-            html_attr(mut rt, this, "value", .Some(old))
-        }
-    } else if rt.host.html_api.data[i].dirty {
-        let v = input_clean(rt.host.doc, this, t, old)
-        rt.host.html_api.data[i].value = move v
+        if t != "file" && old != "" { html_attr(mut rt, n, "value", .Some(move old)) }
+        return
     }
+    let v = input_clean(rt.host.doc, n, t, old)
+    rt.host.html_api.data[i].value = move v
 }
 
 pub fn HTMLTextAreaElement_type() -> str { "textarea" }
 pub fn HTMLTextAreaElement_default_value(d: dom.Document, this: base.NodeId) -> str { child_text(d, this) }
-pub fn HTMLTextAreaElement_set_default_value(mut rt: js.Runtime, this: base.NodeId, value: str) { set_text_content(mut rt, this, value) }
+pub fn HTMLTextAreaElement_set_default_value(mut rt: js.Runtime, this: base.NodeId, value: str) needs { jsjit.RunGenerated } { set_text_content(mut rt, this, value) }
 priv fn html_lf(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
 pub fn HTMLTextAreaElement_value(rt: js.Runtime, this: base.NodeId) -> str { textarea_value(rt.host, this) }
 priv fn textarea_value(h: Host, n: base.NodeId) -> str {
@@ -257,26 +270,32 @@ priv fn radio_group(d: dom.Document, n: base.NodeId) -> Vec<base.NodeId> {
     }
     nodes
 }
-priv fn input_marked(d: dom.Document, n: base.NodeId) -> bool {
-    let f = d.at(n).flags
-    if f & dom.F_CHECKED_DIRTY != 0 { f & dom.F_CHECKED != 0 } else { has_html(d, n, "checked") }
-}
 pub fn HTMLInputElement_checked(d: dom.Document, this: base.NodeId) -> bool {
-    if !input_marked(d, this) { return false }
+    if !d.input_checked(this) { return false }
     if input_type(d, this) != "radio" { return true }
     let last = base.NO_NODE
-    for n in radio_group(d, this) { if input_marked(d, n) { last = n } }
+    for n in radio_group(d, this) { if d.input_checked(n) { last = n } }
     last == this
+}
+/// Displacing a checked radio changes its live state, not its default.
+/// As in Chrome, rewriting its default cannot steal the choice back before reset.
+priv fn uncheck_others(mut d: dom.Document, this: base.NodeId) {
+    let group = radio_group(d, this)
+    for n in group {
+        if n != this && d.input_checked(n) {
+            html_flag(mut d, n, dom.F_CHECKED_DIRTY, true)
+            html_flag(mut d, n, dom.F_CHECKED, false)
+        }
+    }
+}
+/// The `checked` attribute of `n` was written or removed: a clean input follows it.
+priv fn checked_attribute(mut d: dom.Document, n: base.NodeId) {
+    if !d.is_element(n, base.atom.INPUT) || d.at(n).flags & dom.F_CHECKED_DIRTY != 0 { return }
+    if d.has_attr(n, base.atom.CHECKED) && input_type(d, n) == "radio" { uncheck_others(mut d, n) }
 }
 pub fn HTMLInputElement_set_checked(mut d: dom.Document, this: base.NodeId, value: bool) {
     if value && input_type(d, this) == "radio" {
-        let group = radio_group(d, this)
-        for n in group {
-            if n != this && input_marked(d, n) {
-                html_flag(mut d, n, dom.F_CHECKED_DIRTY, true)
-                html_flag(mut d, n, dom.F_CHECKED, false)
-            }
-        }
+        uncheck_others(mut d, this)
     }
     html_flag(mut d, this, dom.F_CHECKED_DIRTY, true)
     html_flag(mut d, this, dom.F_CHECKED, value)
@@ -305,7 +324,7 @@ priv fn clear_files(mut rt: js.Runtime, n: base.NodeId) {
         rt.host.html_api.data[i].has_files = false
     }
 }
-pub fn HTMLInputElement_files(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+pub fn HTMLInputElement_files(mut rt: js.Runtime, this: base.NodeId) -> Handle needs { jsjit.RunGenerated } {
     if input_type(rt.host.doc, this) != "file" { return NO_HANDLE }
     let h = input_files(rt, this)
     if h.is_some() { return h }
@@ -313,7 +332,7 @@ pub fn HTMLInputElement_files(mut rt: js.Runtime, this: base.NodeId) -> Handle {
     HTMLInputElement_set_files(mut rt, this, list)
     list
 }
-pub fn HTMLInputElement_set_files(mut rt: js.Runtime, this: base.NodeId, value: Handle) {
+pub fn HTMLInputElement_set_files(mut rt: js.Runtime, this: base.NodeId, value: Handle) needs { jsjit.RunGenerated } {
     if value.is_none() || input_type(rt.host.doc, this) != "file" { return }
     let i = field_ix(mut rt.host, this)
     clear_files(mut rt, this)
@@ -367,7 +386,7 @@ priv fn autocomplete_value(d: dom.Document, this: base.NodeId) -> str {
 pub fn HTMLInputElement_autocomplete(d: dom.Document, this: base.NodeId) -> str { autocomplete_value(d, this) }
 pub fn HTMLSelectElement_autocomplete(d: dom.Document, this: base.NodeId) -> str { autocomplete_value(d, this) }
 pub fn HTMLTextAreaElement_autocomplete(d: dom.Document, this: base.NodeId) -> str { autocomplete_value(d, this) }
-priv fn picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+priv fn picker(mut rt: js.Runtime, this: base.NodeId) needs { jsjit.RunGenerated } fails { js.Throw } {
     if control_disabled(rt.host.doc, this) || has_html(rt.host.doc, this, "readonly") { fail html_error(mut rt, "InvalidStateError") }
     if !take_activation(mut rt.host) { fail html_error(mut rt, "NotAllowedError") }
     // Only a file chooser is something we have.
@@ -377,8 +396,8 @@ priv fn picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
         rt.host.tools.events.push(.Chooser { doc, node: this, many })
     }
 }
-pub fn HTMLInputElement_show_picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { picker(mut rt, this)? }
-pub fn HTMLSelectElement_show_picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { picker(mut rt, this)? }
+pub fn HTMLInputElement_show_picker(mut rt: js.Runtime, this: base.NodeId) needs { jsjit.RunGenerated } fails { js.Throw } { picker(mut rt, this)? }
+pub fn HTMLSelectElement_show_picker(mut rt: js.Runtime, this: base.NodeId) needs { jsjit.RunGenerated } fails { js.Throw } { picker(mut rt, this)? }
 
 /// Checked, selected and indeterminate states are copied by Document.clone_one. Only copy the
 /// HTML dirty value, never event state, pending callbacks or selection ranges.
