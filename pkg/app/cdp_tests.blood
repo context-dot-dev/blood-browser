@@ -762,3 +762,34 @@ test "CDP: the page settling budget comes from the launch command" {
     assert (try cdp_config(["serve", "--cdp", "--settle-ms=no"], "")).is_err()
     assert (try cdp_config(["serve", "--cdp", "--webdriver", "--settle-ms=9000"], "")).is_err()
 }
+
+test "Fetch retirement settles a terminal proxy wait once in its owning window" {
+    provide { jsjit.RunGenerated.Off } {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        let other = runtime_test_cdp()
+        other.window = 2
+        for raw in [1u64, 2u64, 3u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 2 { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+            let head = net.Head { status: 407, status_text: "", url: "", headers: [], redirected: false, protocol: "proxy" }
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 0, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new(), head: .Some(move head),
+                owner: 1, paused: "job-$raw", auth_wait: true })
+        }
+        let _ = p.host.network.persistent.insert(3)
+        cancel_frame_pauses(mut other, mut p, 1)
+        assert p.host.backlog.is_empty()
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert c.net.reqs.get_view(1) is .Some(r) && !r.auth_wait && r.owner == NONE_IX && r.paused == ""
+        assert c.net.reqs.get_view(2) is .Some(r) && r.auth_wait
+        assert c.net.reqs.get_view(3) is .Some(r) && r.auth_wait
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert p.host.backlog.len() == 1 && p.host.backlog.any({ e => e is .Failed { id, kind: .Aborted, .. } && id.raw == 1 })
+        assert commands.try_recv().is_err()
+        net_notes(mut c, mut p)
+        assert c.net.reqs.get_view(1) is .Some(r) && r.failed
+    }
+}
