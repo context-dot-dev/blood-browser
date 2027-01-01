@@ -220,9 +220,16 @@ check('js: a text page wraps its lines whatever policy came with it', (await run
       p.id = 'x';
       return observer.takeRecords().length;
     }
-    [records(false, true), records(true, true), records(true, false)]
+    const a = document.createElement('a'), b = document.createElement('b');
+    const f = document.createDocumentFragment(), obs = new MutationObserver(() => {});
+    f.append(a, b);
+    obs.observe(f, {attributes: true, subtree: true});
+    document.body.append(f);
+    a.id = 'a';
+    b.id = 'b';
+    [records(false, true), records(true, true), records(true, false), obs.takeRecords().length]
   `);
-  check('js: fragment subtree observers follow moved children', moved.out.toString().trim() === '[1,1,0]', moved.out + moved.err);
+  check('js: fragment subtree observers follow moved children', moved.out.toString().trim() === '[1,1,0,2]', moved.out + moved.err);
     check('js: when time is up the rest of the document is still read, without its scripts', h.includes('Content') && h.includes('end') && !h.includes('ran'), h);
   for (let i = 0; i < LATE.length; i++) {
     const r = await run('eval', `${base}/late${i}`, '--script', 'getComputedStyle(document.body).backgroundColor');
