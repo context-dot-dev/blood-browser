@@ -44,7 +44,7 @@ priv struct WorkerInfo {
     loaded: bool = false
     source: Option<str> = .None
 }
-priv enum MailKind { Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
+priv enum MailKind { Disconnect, Relay, PortFailed, Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
 priv struct WorkerMail {
     kind: MailKind
     worker: u32
@@ -234,6 +234,10 @@ pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Valu
         win_event(mut rt, obj, "error", event)
         return obj
     }
+    if rt.host.platform.workers[ix].sharing == SHARED_REMOTE && rt.host.platform.shared_out.len() >= 4096 {
+        rt.unroot(root)
+        fail win_error(mut rt,"QuotaExceededError","SharedWorker queue full")
+    }
     let endpoint = root.ix
     if !(rt.host.platform.workers[ix].sharing == SHARED_PENDING) && (rt.host.platform.workers[ix].owner != rt.host.at || rt.host.platform.workers[ix].endpoint != root.ix) { rt.unroot(root) }
     let shared = h
@@ -388,6 +392,24 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
     }
     let ix = mail.worker
     if ix >= rt.host.platform.workers.len() { return }
+    if mail.kind is .Disconnect {
+        let keys = rt.host.platform.realm.connections.keys()
+        for code in keys {
+            if (code >> 32) == mail.sender.to_u64() && rt.host.platform.realm.connections.remove(code) is .Some(root) {
+                let port = unwrap(rt,rt.rooted(root))
+                if port.cls == CLS_MESSAGE_PORT { MessagePort_close(mut rt,Handle { ix:port.ix }) }
+                rt.unroot(root)
+            }
+        }
+        return
+    }
+    if mail.kind is .Relay {
+        if rt.host.platform.workers[ix].stopped { return }
+        let data = wire_decode(mut rt,mut mail.graph)?
+        let body = pack_broadcast(mut rt,data) ?? "messageerror"
+        relay_client(mut rt.host,ix,mail.sender,mail.target,move body)
+        return
+    }
     if mail.kind is .Error {
         if mail.target < rt.roots.len() {
             let v = rt.rooted(js.Root { ix: mail.target })
@@ -450,6 +472,14 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
             if mail.target >= rt.roots.len() { return }
             target = rt.rooted(js.Root { ix: mail.target })
         }
+    }
+    if mail.kind is .PortFailed || mail.packed == "messageerror" {
+        if mail.kind is .PortFailed {
+            let port = unwrap(rt,target)
+            if port.cls == CLS_MESSAGE_PORT { MessagePort_close(mut rt,Handle { ix:port.ix }) }
+        }
+        let _ = idb_fire(mut rt,target,"messageerror")
+        return
     }
     if !mail.packed.is_empty() {
         let data = unpack_broadcast(mut rt,mail.packed) ?? return

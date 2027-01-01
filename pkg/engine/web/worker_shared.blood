@@ -49,7 +49,9 @@ priv fn relay_client(mut h: Host, ix: u32, doc: u32, root: u32, move body: str) 
     if body.is_empty() {
         let port = h.platform.workers[ix].clients.len().to_u32()
         h.platform.workers[ix].clients.push(doc.to_u64() << 32 | root.to_u64())
-        shared_send(mut h, SharedNote { action:"connect", serial, port })
+        // Setup must not be dropped behind bulk data. A pending batch
+        // is bounded by the mail limit; later constructors check capacity.
+        h.platform.shared_out.push(std.json.encode<SharedNote>(SharedNote { action:"connect", serial, port }))
     } else if h.platform.workers[ix].clients.find_index({ p => p == (doc.to_u64() << 32 | root.to_u64()) }) is .Some(i) {
         shared_send(mut h, SharedNote { action:"send", serial, port:i.to_u32(), body:move body })
     }
@@ -74,25 +76,31 @@ pub fn Host.receive_shared(mut h: Host, move note: SharedNote) {
                 if mail.kind is .Connect { post_worker(mut h,mail.sender,WorkerMail { kind:.Error, worker:ix, target:mail.before.to_u32() }) }
             } else if mail.kind is .Connect {
                 relay_client(mut h,ix,mail.sender,mail.remote,"")
-            } else if mail.kind is .Message && !mail.packed.is_empty() {
-                relay_client(mut h,ix,mail.sender,mail.target,move mail.packed)
+            } else if mail.kind is .Message {
+                // Only a remote election needs the narrower IPC codec.
+                mail.kind = .Relay
+                let sender = mail.sender
+                post_worker(mut h,sender,move mail)
             }
         }
         if note.action == "reject" { retire_worker(mut h,ix) }
         return
     }
     if h.platform.workers[ix].sharing == SHARED_REMOTE {
-        if note.action != "reply" || note.port >= h.platform.workers[ix].clients.len() { return }
+        if !(note.action is "reply" | "failed") || note.port >= h.platform.workers[ix].clients.len() { return }
         let endpoint = h.platform.workers[ix].clients[note.port]
         let to = (endpoint >> 32).to_u32()
         let root = (endpoint & 0xffffffff).to_u32()
-        post_worker(mut h,to,WorkerMail { kind:.Message, worker:ix, target:root, packed:move note.body })
+        let kind: MailKind = if note.action == "failed" { .PortFailed } else { .Message }
+        post_worker(mut h,to,WorkerMail { kind:move kind, worker:ix, target:root, packed:move note.body })
         return
     }
     // Local senders are document indices. The high bit reserves a
     // disjoint namespace in the worker's existing connections map.
     let sender = note.link | 0x80000000
-    if note.action == "connect" {
+    if note.action == "disconnect" {
+        post_worker(mut h,doc,WorkerMail { kind:.Disconnect, worker:ix, sender })
+    } else if note.action == "connect" {
         post_worker(mut h,doc,WorkerMail { kind:.Connect, worker:ix, sender, remote:note.port })
     } else if note.action == "send" {
         post_worker(mut h,doc,WorkerMail { kind:.Message, worker:ix, sender, target:note.port, packed:move note.body })
