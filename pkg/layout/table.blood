@@ -2,6 +2,8 @@
 /// or layout; rowspan=0 ends at the end of the current row group.
 namespace layout
 
+priv const COLUMN_LIMIT:u32 = 1024
+
 priv struct Table {
     rows:Vec<u32> = []
     captions:Vec<u32> = []
@@ -15,7 +17,7 @@ priv struct Table {
     independent:bool = true
 }
 
-priv fn table_parts(c:Ctx,b:u32) -> Table {
+priv fn table_parts(mut c:Ctx,b:u32) -> Table {
     let tx = c.tx(b)
     let t = Table { gap:if tx.collapse_borders { 0.0 } else { tx.spacing.w }, vertical:if tx.collapse_borders { 0.0 } else { tx.spacing.h } }
     for phase in 0..3 {
@@ -27,20 +29,31 @@ priv fn table_parts(c:Ctx,b:u32) -> Table {
                 match c.t.boxes[at].kind {
                     .TableRow => t.rows.push(at)
                     .TableGroup => {
+                        let start = t.rows.len()
                         let j = c.t.boxes[at].first
                         while j != NONE {
                             if c.t.boxes[j].kind is .TableRow { t.rows.push(j) }
                             j = c.t.boxes[j].next
+                        }
+                        // A retained group with no rows will not be positioned by
+                        // the row loop. Drop its old rectangle and relative offset.
+                        if t.rows.len() == start {
+                            c.t.boxes[at].x = 0.0
+                            c.t.boxes[at].y = 0.0
+                            c.t.boxes[at].w = 0.0
+                            c.t.boxes[at].h = 0.0
+                            c.w[at].rx = 0.0
+                            c.w[at].ry = 0.0
                         }
                     }
                     .TableCaption => t.captions.push(at)
                     .TableColumn => {
                         let j = c.t.boxes[at].first
                         if j == NONE { j = at }
-                        while j != NONE && t.columns.len() < TRACK_LIMIT {
+                        while j != NONE && t.columns.len() < COLUMN_LIMIT {
                             if c.t.boxes[j].kind is .TableColumn {
                                 for k in 0..c.t.boxes[j].col_span {
-                                    if t.columns.len() >= TRACK_LIMIT { break }
+                                    if t.columns.len() >= COLUMN_LIMIT { break }
                                     t.columns.push(j)
                                 }
                             }
@@ -67,9 +80,12 @@ priv fn table_parts(c:Ctx,b:u32) -> Table {
         while x != NONE {
             if c.t.boxes[x].kind is .TableCell {
                 while col < busy.len() && busy[col] > i { col += 1 }
-                col = std.num.min(col,TRACK_LIMIT - 1)
-                let cols = std.num.min(c.t.boxes[x].col_span,TRACK_LIMIT - col)
-                let rows = std.num.min(c.t.boxes[x].row_span,end - i)
+                col = std.num.min(col,COLUMN_LIMIT - 1)
+                let span = (c.t.boxes[x].row_span,c.t.boxes[x].col_span)
+                if !c.clipped_spans.is_empty() { span = c.clipped_spans.lookup(x) ?? span }
+                let cols = std.num.min(span.1,COLUMN_LIMIT - col)
+                let rows = std.num.min(span.0,end - i)
+                if (c.keep || c.resuming) && (rows != span.0 || cols != span.1) { c.clipped_spans.insert(x,span) }
                 t.cells.push(Cell { b:x,col,row:i,cols,rows })
                 while busy.len() < col + cols { busy.push(0) }
                 for j in col..col + cols { busy[j] = i + rows }
@@ -116,7 +132,7 @@ priv fn table_sum(v:Vec<Track>,gap:f32) -> f32 {
 }
 
 pub fn Ctx.table_intrinsic(mut c:Ctx,b:u32) -> (f32,f32) {
-    let t = table_parts(c,b)
+    let t = table_parts(mut c,b)
     if !(c.tx(b).mode is .HorizontalTb) {
         let v = vertical_rows(mut c,t)
         let size = table_sum(v,t.gap)
@@ -125,7 +141,7 @@ pub fn Ctx.table_intrinsic(mut c:Ctx,b:u32) -> (f32,f32) {
     let fixed = c.st(b).table_fixed && !(c.st(b).width is .Auto | .MaxContent | .FitContent)
     collect_columns(mut c,mut t,fixed)
     let limits = column_limits(t)
-    let lo = if fixed { 0.0 } else { limits.0 }
+    let lo = if fixed { fixed_minimum(t) } else { limits.0 }
     let hi = limits.1
     if t.cols.any({ v => v.percent > 0.0 }) && table_enclosed(c,b) {
         c.wide_tables.insert(b,hi)
@@ -302,7 +318,7 @@ priv fn group_rank(g:RowGroup) -> u32 { (if g.body { 0 } else { 2 }) + (if g.fix
 pub fn Ctx.layout_table(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,floor:f32) -> f32 {
     let prior = c.measured_tables.remove(b)
     let measured = prior.is_some()
-    let t = if move prior is .Some(grid) { move grid } else { table_parts(c,b) }
+    let t = if move prior is .Some(grid) { move grid } else { table_parts(mut c,b) }
     if !(c.tx(b).mode is .HorizontalTb) { return vertical_table(mut c,b,t,w,h) }
     let fixed = c.st(b).table_fixed && !(c.st(b).width is .Auto | .MaxContent | .FitContent)
     // Percentage tracks refer to the assignable width, excluding all gutters.
@@ -521,7 +537,7 @@ priv fn candidate(c:Ctx,s:css.Styles,b:u32,side:u64) -> f32 {
 }
 
 priv fn collapse_edges(mut c:Ctx,s:css.Styles,b:u32) {
-    let t = table_parts(c,b)
+    let t = table_parts(mut c,b)
     let cols = t.max.len().to_u32()
     let rows = t.rows.len().to_u32()
     let above:Vec<u32> = Vec.filled(t.max.len(),NONE)

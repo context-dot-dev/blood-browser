@@ -1,0 +1,140 @@
+/// Sandbox restrictions from an `<iframe sandbox>` attribute or a CSP `sandbox` directive.
+/// A descendant can only add restrictions, never relax what an enclosing document imposed.
+namespace web
+
+/// Apply the sandbox tokens of a frame owner to a new document view.
+pub fn sandbox_frame(mut v: View, parent: View, boxed: bool, flags: str) {
+    v.sandbox_scripts = parent.sandbox_scripts || (boxed && !has_word(flags, "allow-scripts"))
+    v.boxed = parent.boxed || boxed
+    v.no_top = parent.no_top || (boxed && !has_word(flags, "allow-top-navigation"))
+    v.no_top_active = parent.no_top_active || (boxed && !has_word(flags, "allow-top-navigation") && !has_word(flags, "allow-top-navigation-by-user-activation"))
+    v.opaque_origin = parent.opaque_origin || (boxed && !has_word(flags, "allow-same-origin"))
+    v.no_popups = parent.no_popups || (boxed && !has_word(flags, "allow-popups"))
+    v.free_popups = if boxed { (!parent.boxed || parent.free_popups) && has_word(flags, "allow-popups-to-escape-sandbox") } else { parent.free_popups }
+    v.no_forms = parent.no_forms || (boxed && !has_word(flags, "allow-forms"))
+    v.no_modals = parent.no_modals || (boxed && !has_word(flags, "allow-modals"))
+}
+
+/// Apply one CSP `sandbox` directive to an already existing document. Multiple directives
+/// add their restrictions together, and an attribute's restrictions already on the view stay.
+pub fn sandbox_csp(mut v: View, flags: str) {
+    let was_boxed = v.boxed
+    v.boxed = true
+    v.sandbox_scripts = v.sandbox_scripts || !has_word(flags, "allow-scripts")
+    v.no_top = v.no_top || !has_word(flags, "allow-top-navigation")
+    v.no_top_active = v.no_top_active || (!has_word(flags, "allow-top-navigation") && !has_word(flags, "allow-top-navigation-by-user-activation"))
+    v.opaque_origin = v.opaque_origin || !has_word(flags, "allow-same-origin")
+    v.no_popups = v.no_popups || !has_word(flags, "allow-popups")
+    // Escape is an allowance: every sandbox policy (including inherited ones)
+    // must grant it. A CSP policy may only tighten an existing allowance.
+    if !was_boxed { v.free_popups = has_word(flags, "allow-popups-to-escape-sandbox") }
+    else { v.free_popups = v.free_popups && has_word(flags, "allow-popups-to-escape-sandbox") }
+    v.no_forms = v.no_forms || !has_word(flags, "allow-forms")
+    v.no_modals = v.no_modals || !has_word(flags, "allow-modals")
+}
+
+/// The document whose script initiated the operation now running, if a peer call entered
+/// another frame's heap; otherwise the current document.
+pub fn Host.nav_source(h: Host) -> u32 {
+    if h.nav_from != NO_SLOT && h.nav_from < h.documents() && !frame_view(h, h.nav_from).retired { h.nav_from } else { h.at }
+}
+
+priv fn nested_within(h: Host, doc: u32, ancestor: u32) -> bool {
+    let d = doc
+    for _i in 0..MAX_FRAME_DEPTH {
+        let p = frame_view(h, d).parent
+        if p == NO_SLOT || p == d { return false }
+        if p == ancestor { return true }
+        d = p
+    }
+    false
+}
+
+/// The source can be a different document after a cross-window call.
+priv fn source_user_active(h: Host, doc: u32) -> bool {
+    let activated = frame_view(h, doc).activated
+    activated != 0 && now() - activated < 5_000_000_000
+}
+
+@derive(Copy)
+pub struct PopupSandbox {
+    boxed: bool = false
+    scripts: bool = false
+    no_top: bool = false
+    no_top_active: bool = false
+    opaque: bool = false
+    no_popups: bool = false
+    no_forms: bool = false
+    no_modals: bool = false
+}
+
+priv fn PopupSandbox.bits(f: PopupSandbox) -> u32 {
+    let bits = 0u32
+    if f.boxed { bits |= 1 }
+    if f.scripts { bits |= 2 }
+    if f.no_top { bits |= 4 }
+    if f.no_top_active { bits |= 8 }
+    if f.opaque { bits |= 16 }
+    if f.no_popups { bits |= 32 }
+    if f.no_forms { bits |= 64 }
+    if f.no_modals { bits |= 128 }
+    bits
+}
+
+priv fn inherited_popup(bits: u32) -> PopupSandbox {
+    PopupSandbox {
+        boxed: bits & 1 != 0
+        scripts: bits & 2 != 0
+        no_top: bits & 4 != 0
+        no_top_active: bits & 8 != 0
+        opaque: bits & 16 != 0
+        no_popups: bits & 32 != 0
+        no_forms: bits & 64 != 0
+        no_modals: bits & 128 != 0
+    }
+}
+
+/// The opening document provides these flags, not a later response's CSP.
+priv fn popup_sandbox(mut v: View, flags: PopupSandbox) {
+    if !flags.boxed { return }
+    v.popup_sandbox = flags.bits()
+    v.boxed = true
+    v.sandbox_scripts = flags.scripts
+    v.no_top = flags.no_top
+    v.no_top_active = flags.no_top_active
+    v.opaque_origin = flags.opaque
+    v.no_popups = flags.no_popups
+    v.no_forms = flags.no_forms
+    v.no_modals = flags.no_modals
+    v.free_popups = false
+}
+
+/// Whether `source` is allowed by its active sandbox to navigate the browsing context of `target`.
+/// A sandboxed document may always navigate itself and its descendants. Other navigation needs
+/// `allow-top-navigation` (and a target that is top-level); a frame with only
+/// `allow-top-navigation-by-user-activation` needs a transient user activation first.
+pub fn may_navigate_target(mut h: Host, source: u32, target: u32) -> bool {
+    if source >= h.documents() || target >= h.documents() { return true }
+    if source == target { return true }
+    let v: view View = frame_view(h, source)
+    if !v.boxed { return true }
+    if nested_within(h, target, source) { return true }
+    if frame_view(h, target).parent == NO_SLOT {
+        // A sandboxed opener retains the narrow right to reuse precisely its
+        // own live auxiliary top-level context after document replacement.
+        if h.may_navigate_auxiliary(source, target) { return true }
+        if v.no_top_active {
+            h.note("Blocked top-level navigation from a sandboxed frame: allow-top-navigation is not set")
+            return false
+        }
+        // Activation belongs to the source document, not whichever heap happens
+        // to be current after a cross-window call.
+        if v.no_top && !source_user_active(h, source) {
+            h.note("Blocked top-level navigation from a sandboxed frame without user activation")
+            return false
+        }
+        return true
+    }
+    h.note("Blocked navigation from a sandboxed frame to another browsing context")
+    false
+}

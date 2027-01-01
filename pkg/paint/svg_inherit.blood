@@ -68,16 +68,52 @@ priv fn svg_order(g:Svg,n:base.NodeId) -> [u8;3] {
     order
 }
 
-priv fn svg_stroke(mut p:Painter,g:Svg,n:base.NodeId,a:Pen,q:raster.Path,bounds:base.Rect) {
+priv fn svg_stroke(mut p:Painter,mut db:fonts.FontDb,g:Svg,n:base.NodeId,a:Pen,q:raster.Path,bounds:base.Rect,depth:u32,mut budget:u32) {
     if (a.stroke.a == 0 && a.paint_stroke.is_none()) || !(a.width > 0.0) { return }
     let diag = std.f32.sqrt((a.size.w*a.size.w+a.size.h*a.size.h)/2.0)
+    let fixed = a.host.is_some() && fixed_stroke(g,n)
     let st = raster.Stroke { width:a.width, cap:a.cap, join:a.join,
         miter:length(svg_property(g,n,css.prop.STROKE_MITERLIMIT,"stroke-miterlimit"),1.0,4.0),
         dash:svg_dashes(svg_property(g,n,css.prop.STROKE_DASHARRAY,"stroke-dasharray"),a.size,a.em),
         dash_offset:length(svg_property(g,n,css.prop.STROKE_DASHOFFSET,"stroke-dashoffset"),diag,0.0) }
+    let declared = number_attr(g.d,n,"pathLength",0.0)
+    if declared > 0.0 && !st.dash.is_empty() {
+        // Dashes are in the units that the author measures the path in. Those of a fixed stroke are on the screen.
+        let way = if fixed && a.host is .Some(host) && invert(host) is .Some(back) { back.mul(p.m) } else { base.IDENTITY }
+        // Measured as closely as the stroke is drawn, or a small path enlarged by its viewBox comes out too short.
+        let route = baseline(q.transformed(way),base.IDENTITY,0.01/std.f32.max(stretch(if fixed { a.host ?? p.m } else { p.m }),1.0e-6))
+        if !route.is_empty() {
+            let k = route[route.len()-1].end/declared
+            for v in mut st.dash { v = sane(v*k) }
+            st.dash_offset = sane(st.dash_offset*k)
+        }
+    }
+    if a.paint_stroke.is_some() && g.d.atoms.text(g.d.at(a.paint_stroke).name) == "pattern" {
+        let outlined = if fixed {
+            let .Some(host) = a.host else { return }
+            let .Some(back) = invert(host) else { return }
+            let .Some(un_pm) = invert(p.m) else { return }
+            raster.outline(q.transformed(back.mul(p.m)),st,raster.stretch(host)).transformed(un_pm.mul(host))
+        } else {
+            raster.outline(q,st,raster.stretch(p.m))
+        }
+        if outlined.pts.is_empty() { return }
+        let stroke_pen = Pen { rule:.NonZero, fill_alpha:a.stroke_alpha, ..a }
+        svg_pattern(mut p,mut db,g,a.paint_stroke,stroke_pen,bounds,outlined,depth+1,mut budget)
+        return
+    }
     let ink = svg_source(g,a.paint_stroke,a,bounds,a.stroke,a.stroke_alpha)
-    if a.host is .Some(host) && fixed_stroke(g,n) { p.c.stroke_fixed(q,st,ink,.SrcOver,host,p.m) } else { p.c.stroke(q,st,ink,.SrcOver) }
+    if fixed && a.host is .Some(host) { p.c.stroke_fixed(q,st,ink,.SrcOver,host,p.m) } else { p.c.stroke(q,st,ink,.SrcOver) }
 }
+
+/// Whether the edges of a shape stay hard, as in a QR code. A list for print leaves that to its reader.
+priv fn svg_crisp(g:Svg,n:base.NodeId) -> bool {
+    let v = svg_property(g,n,css.prop.SHAPE_RENDERING,"shape-rendering")
+    std.text.eq_ignore_ascii_case(v,"crispedges") || std.text.eq_ignore_ascii_case(v,"optimizespeed")
+}
+
+/// The most that a transform makes anything longer.
+priv fn stretch(m:base.Affine) -> f32 { std.f32.sqrt(std.f32.max(m.a*m.a+m.b*m.b,m.c*m.c+m.d*m.d)) }
 
 priv fn fixed_stroke(g:Svg,n:base.NodeId) -> bool { svg_property(g,n,css.prop.VECTOR_EFFECT,"vector-effect") == "non-scaling-stroke" }
 
@@ -97,6 +133,6 @@ priv fn svg_text_ink(mut p:Painter,mut db:fonts.FontDb,g:Svg,n:base.NodeId,a:Pen
                 svg_pattern(mut p,mut db,g,a.paint_fill,a,bounds,q,depth+1,mut budget)
             } else { p.c.fill(q,a.rule,svg_source(g,a.paint_fill,a,bounds,a.fill,a.fill_alpha),.SrcOver) }
         }
-        if step == 1 { svg_stroke(mut p,g,n,a,q,bounds) }
+        if step == 1 { svg_stroke(mut p,mut db,g,n,a,q,bounds,depth,mut budget) }
     }
 }

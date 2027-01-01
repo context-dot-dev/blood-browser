@@ -10,12 +10,15 @@ priv struct ToolPage {
     name: str = ""
     message: std.json.Value = .Null
     acted: bool = false
+    selection: Option<(NodeAt,str)> = .None
     refs: Vec<(u32,str)> = []
     numbers: Map<str,u64> = Map.new()
     before: u64 = 0
     url: str = ""
     navigation_error: str = ""
     file: bool = false
+    /// The status of an answer that ended a download.
+    refused: u16 = 0
     masks: Vec<str> = []
     waiting: Option<(u32,js.Root)> = .None
 }
@@ -33,6 +36,7 @@ priv fn tool_enter(mut c:Cdp,mut p:web.Page,v:std.json.Value) {
     tool_release(mut c,mut p)
     c.tools.seq = seq
     c.tools.file = false
+    c.tools.refused = 0
     c.tools.navigation_error = ""
     let hidden = j_str(v,"credential")
     if hidden != "" && !c.tools.masks.contains(hidden) { c.tools.masks.push(hidden) }
@@ -42,17 +46,18 @@ priv fn tool_enter(mut c:Cdp,mut p:web.Page,v:std.json.Value) {
     c.tools.url = c.frames[0].url.clone()
     c.tools.before = p.host.doc.version
     c.tools.acted = false
+    c.tools.selection = .None
     c.tools.ready = 0
     c.tools.replay = ""
 }
 
 priv fn tool_send(mut c:Cdp,result:ToolResult) {
-    c.tell_front("{\"op\":\"tool\",\"replay\":${q(c.tools.replay)},\"seq\":${c.tools.seq},\"failed\":${result.failed},\"text\":${q(result.text)},\"png\":${q(result.png)}}")
+    c.tell_front("{\"op\":\"tool\",\"replay\":${q(c.tools.replay)},\"seq\":${c.tools.seq},\"failed\":${result.failed},\"text\":${q(result.text)},\"png\":${q(result.png)},\"nextOffset\":${result.next_offset}}")
     c.tools.seq = 0
     c.tools.message = .Null
 }
 
-priv fn tool_turn(mut c:Cdp,mut p:web.Page) needs { std.tasks.Tasks } {
+priv fn tool_turn(mut c:Cdp,mut p:web.Page) needs { jsjit.RunGenerated, std.tasks.Tasks } {
     let now = std.perf.now_ns()
     if now >= c.tools.deadline { tool_release(mut c,mut p); tool_send(mut c,tool_bad("Timed out. Check tree, frame and selector, or increase timeoutMs.")); return }
     if now < c.tools.ready { return }
@@ -67,6 +72,13 @@ priv fn tool_turn(mut c:Cdp,mut p:web.Page) needs { std.tasks.Tasks } {
         p.host.enter(p.top)
         settle(mut c,mut p)
         result = try tool_step(mut c,mut p)
+    }
+    // A caller can close this tab as soon as its result arrives. Publish
+    // completed effects first, while deferring navigation and close wishes.
+    if c.tools.name == "evaluate" && !(result is .Ok(.None)) {
+        settle_until(mut c,mut p,false)
+        // Claim links now, before tool_send clears the originating sequence.
+        link_downloads(mut c, mut p)
     }
     p.host.deadline = old
     p.host.enter(p.top)
@@ -100,14 +112,29 @@ priv fn tool_short(text:str,n:u64) -> str {
     "${text[..text.floor_char_boundary(n)]}…"
 }
 
-priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.tasks.Tasks } fails { DriverError } {
+priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { jsjit.RunGenerated, std.tasks.Tasks } fails { DriverError } {
     let name = c.tools.name.clone()
     if c.tools.navigation_error != "" {
         return .Some(tool_bad("Navigation failed: ${c.tools.navigation_error}. Check the URL, server and network policy."))
     }
     if c.tools.acted {
-        if c.nav.is_some() || c.frames[0].loading || !c.downloads.is_empty() { return .None }
+        let seq = c.tools.seq
+        // A frame navigation can turn into a download when its headers arrive.
+        if c.frames.any({ f => f.live && f.pending_request != 0 && f.pending_tool == seq }) { return .None }
+        if c.nav.is_some() || c.frames[0].loading || c.downloads.any({ d => d.tool_seq == seq }) { return .None }
+        if c.tools.refused != 0 { return .Some(tool_bad("Download failed: the server answered HTTP ${c.tools.refused}. No file was saved.")) }
         if c.tools.file { return .Some(ToolResult { text:"Download requested. Check the configured download folder." }) }
+        // A change handler can undo the selection or navigate away. Only
+        // check the original control after the page has settled.
+        if c.tools.selection is .Some((a,loader)) && a.doc < p.host.documents() &&
+            c.frames.any({ f => f.live && f.doc == a.doc && f.loader == loader }) {
+            p.host.enter(a.doc)
+            let d: view dom.Document = p.host.doc
+            let there = !p.host.view.gone && !p.host.view.retired && in_document(d,a.node) && d.is_element(a.node,base.atom.SELECT)
+            let refused = there && !web.select_has_value(d,a.node,j_str(j_at(c.tools.message,"args"),"value"))
+            p.host.enter(p.top)
+            if refused { return .Some(tool_bad("The requested option is not selected. The page may have changed the selection.")) }
+        }
         return .Some(ToolResult { text:tool_summary(c,p) })
     }
     let args = j_at(c.tools.message,"args")
@@ -140,11 +167,11 @@ priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.ta
     if name is "markdown" | "links" | "html" | "structured_data" | "extract" {
         p.host.enter(c.frames[f].doc)
         let text = tool_read(mut p,name,args)?
-        return .Some(ToolResult { text:tool_slice(tool_mask(text,c.tools.masks),args) })
+        return .Some(tool_sliced(tool_mask(text,c.tools.masks),args))
     }
     if name is "tree" | "find" | "elements" | "forms" {
         let text = tool_tree(mut c,mut p,name,args)?
-        return .Some(ToolResult { text:tool_slice(tool_mask(text,c.tools.masks),args) })
+        return .Some(tool_sliced(tool_mask(text,c.tools.masks),args))
     }
     let target = tool_has_locator(args)
     if name == "wait" {
@@ -166,6 +193,10 @@ priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.ta
         let nodes = tool_nodes(c,mut p,args,true)?
         if nodes.len() == 0 { fail invalid_arg("No match. Request tree again, check the frame, or use wait.") }
         if nodes.len() > 1 { fail invalid_arg("More than one match. Use a unique ref from find.") }
+        if name == "select" {
+            let frame = c.frame_of_doc(nodes[0].doc)
+            c.tools.selection = .Some((nodes[0],c.frames[frame].loader.clone()))
+        }
         tool_action(mut c,mut p,name,args,nodes[0])?
     }
     c.tools.acted = true
@@ -177,7 +208,7 @@ priv fn tool_read(mut p:web.Page,name:str,args:std.json.Value) -> str fails { Dr
     let root = p.host.doc.root
     if sel != "" {
         let list = css.parse_selector(sel) ?? fail bad_selector()
-        let found = css.query(p.host.doc,root,list,true)
+        let found = p.host.query(root,list,true)
         if found.is_empty() { fail invalid_arg("No matching subtree. Request tree or find first.") }
         root = found[0]
     }
@@ -190,6 +221,7 @@ priv fn tool_read(mut p:web.Page,name:str,args:std.json.Value) -> str fails { Dr
         return std.json.encode<Vec<extract.Link>>(links)
     }
     if name == "extract" {
+        p.host.refresh_forms()
         return extract.select_styled_at(p.host.doc,.Some(p.host.view.styles),j_at(args,"schema").encode(),root)
     }
     extract.markdown_at(p.host.doc,.Some(p.host.view.styles),opts,root)
@@ -202,7 +234,7 @@ priv fn tool_release(mut c:Cdp,mut p:web.Page) {
     if pending is .Some(w) && find_world(c,w.0) is .Some(f) { p.unroot(c.frames[f].doc,w.1) }
 }
 
-priv fn tool_eval(mut c:Cdp,mut p:web.Page,f:u32,args:std.json.Value) -> Option<ToolResult> fails { DriverError } {
+priv fn tool_eval(mut c:Cdp,mut p:web.Page,f:u32,args:std.json.Value) -> Option<ToolResult> needs { jsjit.RunGenerated } fails { DriverError } {
     let ctx = main_world(c,f)
     if c.tools.waiting is .Some(w) && w.0 != ctx { fail script_error("Document changed. Evaluate again in the new frame.") }
     let h = open_context(c,mut p,ctx) ?? fail no_frame()
@@ -210,13 +242,13 @@ priv fn tool_eval(mut c:Cdp,mut p:web.Page,f:u32,args:std.json.Value) -> Option<
     let r = try tool_js(mut p.runtimes[h.ix],mut c.tools.waiting,ctx,args)
     p.close_heap(h)
     match r {
-        .Ok(.Some(text)) => .Some(ToolResult { text:tool_slice(text,args) })
+        .Ok(.Some(text)) => .Some(tool_sliced(text,args))
         .Ok(.None) => .None
         .Err(e) => fail script_error(e.message)
     }
 }
 
-priv fn tool_js(mut rt:js.Runtime,mut pending:Option<(u32,js.Root)>,ctx:u32,args:std.json.Value) -> Option<str> fails { DriverError } {
+priv fn tool_js(mut rt:js.Runtime,mut pending:Option<(u32,js.Root)>,ctx:u32,args:std.json.Value) -> Option<str> needs { jsjit.RunGenerated } fails { DriverError } {
     let value = js.UNDEFINED
     if pending is .Some(w) {
         let v = rt.rooted(w.1)

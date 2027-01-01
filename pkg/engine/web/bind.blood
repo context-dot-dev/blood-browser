@@ -1,7 +1,7 @@
 namespace web
 
 /// Install once per realm, after the JS intrinsics. No prototype except the global's chain is eager.
-pub fn install_bindings(mut rt: js.Runtime, worker: bool) {
+pub fn install_bindings(mut rt: js.Runtime, worker: bool) needs { jsjit.RunGenerated } {
     if !rt.host.bindings.proto.is_empty() { return }
     rt.web_error_stacks()
     rt.host.bindings.iterators = Vec.filled(PAIR_ITERS.len(), js.UNDEFINED)
@@ -10,11 +10,11 @@ pub fn install_bindings(mut rt: js.Runtime, worker: bool) {
     rt.host.bindings.ctor = Vec.filled(IFACES.len(), js.UNDEFINED)
     if rt.host.bindings.modules.is_empty() {
         for i in 0u32..MODULES {
-            let m = rt.add_mod(module_fn(i))
+            let m = rt.add_mod(.Bindings(i))
             rt.host.bindings.modules.push(m)
         }
     }
-    rt.exotic_mod = js.ExoticMod { f: web.bind.exotic }
+    rt.exotic_mod = .Web
     let mask = if worker { IN_WORKER } else { IN_WINDOW }
     let g = rt.global()
     let m = rt.host.bindings.modules[0]
@@ -52,15 +52,22 @@ pub fn install_bindings(mut rt: js.Runtime, worker: bool) {
 
 /// A script looks at the descriptor of a global that hasn't been made yet: it is made now, and seen as the plain
 /// property it is. Libraries that wrap a class look for its `value`.
-pub fn lazy_global(mut rt: js.Runtime, o: u32, key: js.Key, d: js.Desc) -> Option<js.Desc> fails { js.Throw } {
+pub fn lazy_global(mut rt: js.Runtime, o: u32, key: js.Key, d: js.Desc) -> Option<js.Desc> needs { jsjit.RunGenerated } fails { js.Throw } {
     if o != rt.global().ix() || rt.host.bindings.modules.is_empty() || rt.class_of(d.get) != js.CLASS_NATIVE { return .None }
     let raw = rt.hidden(d.get, 0).bits
-    if raw & 4095 != rt.host.bindings.modules[0].to_u64() || (raw >> 12) & 65535 < 0x4000 { return .None }
+    let id = (raw >> 12) & 65535
+    let gl = rt.host.bindings.singletons.lookup(64999) ?? js.UNDEFINED
+    let named = if raw & 4095 == rt.host.bindings.modules[0].to_u64() { id >= 0x4000 } else { gl.is_int() && raw & 4095 == gl.ix().to_u64() && id / 100 == 11 }
+    // A replacement setter must still run even if the lazy getter remains.
+    if !named || rt.class_of(d.set) != js.CLASS_NATIVE { return .None }
+    let setter = rt.hidden(d.set, 0).bits
+    let expected = if id >= 0xc000 { id + 0x2000 } else if id >= 0x4000 { id + 0x4000 } else { id + 100 }
+    if setter & 4095 != raw & 4095 || (setter >> 12) & 65535 != expected { return .None }
     let _ = rt.call(d.get, js.UNDEFINED, [])?
     rt.get_own(o, key)?
 }
 
-pub fn prototype(mut rt: js.Runtime, cls: u16) -> js.Value {
+pub fn prototype(mut rt: js.Runtime, cls: u16) -> js.Value needs { jsjit.RunGenerated } {
     sync_world(mut rt)
     let old = rt.host.bindings.proto[cls]
     if old.is_object() { return old }
@@ -97,7 +104,7 @@ priv fn wrapper_class(mut h: Host, n: base.NodeId) -> u16 {
 }
 
 @inline
-pub fn wrap_node(mut rt: js.Runtime, n: base.NodeId) -> js.Value {
+pub fn wrap_node(mut rt: js.Runtime, n: base.NodeId) -> js.Value needs { jsjit.RunGenerated } {
     sync_world(mut rt)
     if n.ix < rt.host.bindings.nodes.len() {
         let o = rt.host.bindings.nodes[n.ix]
@@ -116,10 +123,14 @@ pub fn wrap_node(mut rt: js.Runtime, n: base.NodeId) -> js.Value {
     js.Value.object(made)
 }
 
-pub fn wrap(mut rt: js.Runtime, r: Ref) -> js.Value {
+pub fn wrap(mut rt: js.Runtime, r: Ref) -> js.Value needs { jsjit.RunGenerated } {
     if r.cls == 0 || r.cls >= IFACES.len() { return js.NULL }
     if IFACES[r.cls].flags & NODE != 0 { return wrap_node(mut rt, r.as_node()) }
-    if r.cls == CLS_WINDOW || r.cls == CLS_SERVICE_WORKER_GLOBAL_SCOPE || r.cls == CLS_DEDICATED_WORKER_GLOBAL_SCOPE || r.cls == CLS_SHARED_WORKER_GLOBAL_SCOPE { return rt.global() }
+    if r.cls == CLS_WINDOW {
+        if r.ix > 0 { return peer_window(mut rt, r.ix - 1) catch { js.Throw { .. } => js.NULL } }
+        return rt.global()
+    }
+    if r.cls == CLS_SERVICE_WORKER_GLOBAL_SCOPE || r.cls == CLS_DEDICATED_WORKER_GLOBAL_SCOPE || r.cls == CLS_SHARED_WORKER_GLOBAL_SCOPE { return rt.global() }
     if IFACES[r.cls].store == 0 {
         sync_world(mut rt)
         return rt.host.bindings.singletons.lookup(r.cls) ?? js.NULL
@@ -165,7 +176,7 @@ pub fn made_since(rt: js.Runtime, o: u32, clock: u64) -> bool {
 /// Invoke a callback, including single-operation callback interfaces such as EventListener.
 /// Callable objects take precedence over a property of the same name.
 pub fn invoke_callback(mut rt: js.Runtime, callback: js.Value, receiver: js.Value,
-                       operation: str, args: [js.Value]) -> js.Value fails { js.Throw } {
+                       operation: str, args: [js.Value]) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     if rt.is_callable(callback) { return rt.call(callback, receiver, args)? }
     if !callback.is_object() || operation.is_empty() { fail rt.type_error("Not callable") }
     let method = rt.get_str(callback, operation)?
@@ -195,7 +206,7 @@ priv fn accessor_native(mut rt: js.Runtime, id: u32, name: str, len: u32, fixed:
     f
 }
 
-pub fn members(mut rt: js.Runtime, cls: u16, p: js.Value, c: js.Value, own: bool) {
+pub fn members(mut rt: js.Runtime, cls: u16, p: js.Value, c: js.Value, own: bool) needs { jsjit.RunGenerated } {
     let global = web.IFACES[cls].flags & web.GLOBAL != 0
     // Indexed getters imply @@iterator even without an explicit iterable<>
     // declaration (e.g. HTMLCollection). Do not add named Array methods.
@@ -249,16 +260,20 @@ pub fn members(mut rt: js.Runtime, cls: u16, p: js.Value, c: js.Value, own: bool
         }
         let flags = if fixed { js.ENUMERABLE } else { js.ENUMERABLE | js.CONFIGURABLE }
         if d.kind == 1 {
-            let projection = if cls == web.CLS_NODE && !stat && !fixed && d.get != 0xffffffff {
+            let projection = if (cls == web.CLS_NODE || (cls == web.CLS_ELEMENT && (d.name == "id" || d.name == "className"))) && !stat && !fixed && d.get != 0xffffffff {
                 getter_projection(d.name)
-            } else if cls == web.CLS_WINDOW && (d.name == "window" || d.name == "self" || d.name == "frames") { 9 } else { 0 }
+            } else if cls == web.CLS_HTML_INPUT_ELEMENT && !stat && !fixed && d.get != 0xffffffff && d.name == "labels" { 11 }
+            else if cls == web.CLS_WINDOW && (d.name == "window" || d.name == "self" || d.name == "frames") { 9 } else { 0 }
             let get = if projection != 0 {
                 rt.node_getter(rt.host.bindings.modules[d.get >> 16], d.get & 65535, "get ${d.name}", projection)
             } else { accessor_native(mut rt, d.get, d.name, 0, fixed) }
             let set = accessor_native(mut rt, d.set, d.name, 1, fixed)
             let _ = rt.ordinary_define(dest.ix(), key, js.Desc.accessor(get, set, flags))
         } else {
-            let f = native(mut rt, d.get, d.name, d.len)
+            let m_op = if !stat && !fixed && d.get != 0xffffffff { method_projection(cls, d.name) } else { 0 }
+            let f = if m_op != 0 {
+                rt.node_method(rt.host.bindings.modules[d.get >> 16], d.get & 65535, d.name, d.len, m_op)
+            } else { native(mut rt, d.get, d.name, d.len) }
             if d.get >> 16 == 3 && d.name == "values" && d.flags & 4 != 0 {
                 let keys = rt.key("keys")
                 rt.define(dest, keys, f)
@@ -276,7 +291,7 @@ pub fn members(mut rt: js.Runtime, cls: u16, p: js.Value, c: js.Value, own: bool
     if unscopables.is_object() { rt.define_flags(p, js.sym.AT_UNSCOPABLES, unscopables, js.CONFIGURABLE) }
 }
 
-pub fn call_ctor(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+pub fn call_ctor(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     if id >= 0xc000 {
         web.sync_world(mut rt)
         let f = web.FACTORIES[id & 0x1fff]
@@ -318,12 +333,12 @@ pub fn call_ctor(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
     rt.threw(e.v)
 }
 
-pub fn illegal_constructor(mut rt: js.Runtime, cls: u16) -> js.Throw {
+pub fn illegal_constructor(mut rt: js.Runtime, cls: u16) -> js.Throw needs { jsjit.RunGenerated } {
     rt.type_error("Failed to construct '${web.IFACES[cls].name}': Illegal constructor")
 }
-pub fn missing(mut rt: js.Runtime) fails { js.Throw } { fail rt.type_error("Unknown native") }
+pub fn missing(mut rt: js.Runtime) needs { jsjit.RunGenerated } fails { js.Throw } { fail rt.type_error("Unknown native") }
 
-pub fn new_wrapper(mut rt: js.Runtime, cls: u16, ix: u32) -> u32 {
+pub fn new_wrapper(mut rt: js.Runtime, cls: u16, ix: u32) -> u32 needs { jsjit.RunGenerated } {
     web.sync_world(mut rt)
     let cached = rt.host.bindings.wrapper_shapes[cls]
     let ref = js.Value.raw((rt.host.bindings.world.to_u64() << web.WORLD_SHIFT) | (cls.to_u64() << 32) | ix.to_u64())
@@ -350,26 +365,26 @@ pub fn new_wrapper(mut rt: js.Runtime, cls: u16, ix: u32) -> u32 {
     o.ix()
 }
 
-pub fn need_new(mut rt: js.Runtime, a: js.Args, name: str) fails { js.Throw } {
+pub fn need_new(mut rt: js.Runtime, a: js.Args, name: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     if !rt.new_target.is_object() { fail rt.type_error("Failed to construct '$name': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
 }
-pub fn construct_value(mut rt: js.Runtime, target: js.Value, cls: u16, o: js.Value) -> js.Value fails { js.Throw } {
+pub fn construct_value(mut rt: js.Runtime, target: js.Value, cls: u16, o: js.Value) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     if !o.is_object() { fail illegal_constructor(mut rt, cls) }
     let proto = rt.get(target, js.sym.PROTOTYPE)?
     if proto.is_object() && !rt.set_proto_of(o.ix(), proto)? { fail rt.type_error("Invalid prototype") }
     o
 }
-pub fn construct_slot(mut rt: js.Runtime, target: js.Value, cls: u16, h: web.Handle) -> js.Value fails { js.Throw } {
+pub fn construct_slot(mut rt: js.Runtime, target: js.Value, cls: u16, h: web.Handle) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     if h.is_none() { fail illegal_constructor(mut rt, cls) }
     // A constructor may have needed its object already.
     let o = web.slot_object(mut rt, web.IFACES[cls].store, h.ix, cls)
     construct_value(mut rt, target, cls, o)?
 }
-pub fn construct_node(mut rt: js.Runtime, target: js.Value, cls: u16, n: base.NodeId) -> js.Value fails { js.Throw } {
+pub fn construct_node(mut rt: js.Runtime, target: js.Value, cls: u16, n: base.NodeId) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let o = web.wrap_node(mut rt, n)
     construct_value(mut rt, target, cls, o)?
 }
-pub fn construct_ref(mut rt: js.Runtime, target: js.Value, cls: u16, r: web.Ref) -> js.Value fails { js.Throw } {
+pub fn construct_ref(mut rt: js.Runtime, target: js.Value, cls: u16, r: web.Ref) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let o = web.wrap(mut rt, r)
     construct_value(mut rt, target, cls, o)?
 }

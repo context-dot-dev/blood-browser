@@ -2,25 +2,69 @@
 /// Harvest them when returning to the pump, and keep the original deadline.
 namespace web
 
-priv fn pending_navigation(mut p: Page) -> bool {
+/// These travel together, even when the target is another document or a
+/// navigate listener runs before the request. Never read the target's URL
+/// as the source of a policy supplied by another window.
+pub struct NavigationSource {
+    doc: u32 = NO_SLOT
+    pub url: str = ""
+    pub policy: str = ""
+    // Travel with this target's script task and then its refresh. Replacing
+    // either drops the form metadata together with the URL it belongs to.
+    form: Option<SentForm> = .None
+}
+
+priv fn navigation_source(h: Host) -> NavigationSource {
+    NavigationSource { doc: h.at, url: h.doc.url.clone(), policy: h.view.referer_policy.clone() }
+}
+
+/// Consume a named GET once, before a plain refresh can lose its policy.
+priv fn take_frame_form(mut v: View) -> Option<net.Request> {
+    if v.retired || v.departed { return .None }
+    let .Some(r) = v.refresh else { return .None }
+    let .Some(sent) = r.2.form else { return .None }
+    let req = net.Request {
+        url: r.1.clone(), dest: .Document, mode: .Navigate, stream: true,
+        referrer: r.2.url.clone(), referer_policy: r.2.policy.clone(),
+        chain: net.Chain { form_submission: true, secure_context: sent.secure },
+        form_origin: sent.origin.clone(), form_action: sent.policies.clone()
+    }
+    v.initiator = r.2.doc
+    v.refresh = .None
+    .Some(move req)
+}
+
+priv fn pending_navigation(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     // Only a connected DevTools client can take over navigation via
     // Page.take_navigation. Preload scripts and passive exception collection
     // alone must not strand the page on an intermediate document.
     if p.host.tools.out is .Some(_) { return false }
-    let target: Option<(str, Option<str>)> = .None
+    let target: Option<(str, NavigationSource)> = .None
     let ix = p.host.view.scripts.realm
     if ix < p.runtimes.len_linear() { target = std.mem.take(mut p.runtimes[ix].host.events.navigation) }
     let form = if p.host.html_api.nav_doc == p.host.at { std.mem.take(mut p.host.html_api.navigation) } else { Option<net.Request>.None }
-    if form is .Some(req) { target = .Some((req.url.clone(), .None)) }
+    let source = p.host.at
+    if form.is_none() {
+        form = take_frame_form(mut p.host.view)
+        source = p.host.view.initiator
+    }
+    if form is .Some(req) { target = .Some((req.url.clone(), NavigationSource { doc: source, url: req.referrer.clone(), policy: req.referer_policy.clone() })) }
+    if p.host.view.blank && target.is_none() {
+        let doc = p.host.at
+        if take_opening(mut p.host, doc) is .Some(req) {
+            target = .Some((req.url.clone(), NavigationSource { doc: p.host.view.initiator, url: req.referrer.clone(), policy: req.referer_policy.clone() }))
+        }
+    }
     if target.is_none() && p.host.view.phase is .Complete {
         // reload(), history.go(0) and assigning the current URL ask for a
         // new document. Only skip a periodic self-refresh, not an immediate
         // one. A script that keeps reloading still hits MAX_REFRESHES.
         if p.host.view.refresh is .Some(r) && r.0 <= REFRESH_SECONDS && (r.0 == 0.0 || r.1 != p.host.doc.url) {
-            target = .Some((r.1.clone(), .None))
+            target = .Some((r.1.clone(), r.2.clone()))
         }
     }
     let .Some(nav) = target else { return false }
+    p.host.view.initiator = nav.1.doc
     let frame = p.host.view.parent != NO_SLOT
     // The limit is for a frame that keeps leaving by itself. Where another document sends it doesn't count.
     let sent = frame && p.host.view.initiator != NO_SLOT && p.host.view.initiator != p.host.at
@@ -34,7 +78,6 @@ priv fn pending_navigation(mut p: Page) -> bool {
     let here = p.host.at
     if !(p.host.view.arrival is .Traverse) { journal_scroll(mut p.host) }
     let _ = p.may_leave(here)
-    let from = p.host.doc.url.clone()
     if frame {
         replace_frame(mut p, if sent { 0 } else { hops + 1 }, nav.0)
     } else if p.host.window_of(p.host.at) != 0 {
@@ -47,22 +90,15 @@ priv fn pending_navigation(mut p: Page) -> bool {
     if move form is .Some(req) {
         p.host.view.phase = .Requested
         p.host.doc.url = req.url.clone()
-        p.host.view.referrer = from.clone()
+        p.host.view.referrer = document_referrer_policy(req.referrer, req.url, req.referer_policy)
         req.dest = if frame { .Frame } else { .Document }
         let _ = p.host.request(move req, .Document)
-    } else if nav.1 is .Some(body) {
-        p.host.view.phase = .Requested
-        p.host.doc.url = nav.0.clone()
-        p.host.view.referrer = from.clone()
-        let header = net.Header { name: "Content-Type", value: "application/x-www-form-urlencoded" }
-        let _ = p.host.request(net.Request { url: nav.0.clone(), dest: if frame { .Frame } else { .Document }, mode: .Navigate, method: "POST",
-            headers: [header], body: std.bytes.of_str(body), stream: true, referrer: from }, .Document)
-    } else { p.host.navigate(nav.0, from) }
+    } else { p.host.navigate(nav.0, nav.1.url, false, nav.1.policy) }
     true
 }
 
 /// Put a new empty document in the frame of the current one, and enter it.
-priv fn replace_frame(mut p: Page, redirects: u32, url: str) {
+priv fn replace_frame(mut p: Page, redirects: u32, url: str) needs { jsjit.RunGenerated } {
     // Keep the old realm's node ids separate from the replacement. Transfer
     // its pending parent load rather than finishing the parent twice.
     let old = p.host.at

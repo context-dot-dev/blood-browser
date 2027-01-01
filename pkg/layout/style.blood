@@ -53,6 +53,8 @@ pub struct LStyle {
     pub align_self: css.Align = .Auto
     pub justify_items: css.Align = .Normal
     pub justify_self: css.Align = .Auto
+    /// `css.ComputedStyle.safe`.
+    pub safe: u8 = 0
     pub row_gap: css.Dim = .Auto
     pub column_gap: css.Dim = .Auto
     pub column: (css.GridLine, css.GridLine) = auto_lines()
@@ -223,6 +225,40 @@ pub struct Work {
     priv by_pseudo: css.Pseudo = .None
 }
 
+/// What a continued solve wants to know of a box. Only pages that keep the solver's state have these.
+@derive(Copy)
+priv struct Note {
+    /// Whether what follows holds, and on what grid: see keep.blood. Where a block began in its formatting context,
+    /// with which open margins, and how it left the context.
+    flow: u8 = 0
+    /// It was laid out or restyled since its extent was last measured.
+    touched: bool = true
+    /// No float came before it in the context, not even further up: lines are measured in another way then.
+    alone: bool = false
+    /// Through-collapsing children share the unresolved top only when no float is outstanding.
+    outstanding: bool = false
+    x: f32 = 0.0
+    /// Width and height that percentages are of.
+    cw: f32 = 0.0
+    ph: f32 = 0.0
+    top: f32 = 0.0
+    y: f32 = 0.0
+    pos: f32 = 0.0
+    neg: f32 = 0.0
+    /// The highest place that anything in it looked at.
+    least: f32 = 0.0
+    /// Bound on absolute vertical coordinates throughout this flow, including nested blocks.
+    peak: f32 = 0.0
+    end: f32 = 0.0
+    end_pos: f32 = 0.0
+    end_neg: f32 = 0.0
+    /// How far the contents reach before the padding edge, to the left and the top.
+    before: base.Point = base.Point { x: 0.0, y: 0.0 }
+    /// Where the box was when its extent was last measured, and in what.
+    seen: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    seen_in: u32 = NONE
+}
+
 priv const YIELDS: u8 = 4
 priv const SOLID: u8 = 5
 
@@ -289,10 +325,16 @@ pub struct Ctx {
     pub scale:f32 = 1.0
     pub t: Tree
     pub w: Vec<Work>
+    /// By box, or empty.
+    priv notes:Vec<Note> = []
+    /// See Note.before.
+    priv before:Vec<base.Point> = []
     pub measures:Vec<Cached> = []
     pub history:Vec<Remembered> = []
     /// Boxes laid out so far, again counted again. See `Ctx.spent`.
     pub work:u64 = 0
+    /// Grid tracks beyond the first 1,024 of an axis or an item. See `TRACK_EXTRA`.
+    pub long_tracks:u64 = 0
     /// The place of each box in `t.grids`.
     pub tracked:Map<u32,u32> = Map.new()
     pub ls: Vec<LStyle>
@@ -319,6 +361,9 @@ pub struct Ctx {
     priv line_styles: Map<(u32,u32,u32),u32> = Map.new()
     /// The first-line style and its block's text style while such a line is prepared or placed.
     priv leading: Leading = Leading {}
+    /// Requested (rows, columns) only for cells whose published spans were
+    /// clipped to their row group or the track limit in an earlier solve.
+    priv clipped_spans: Map<u32,(u32,u32)> = Map.new()
     priv measured_tables: Map<u32,Table> = Map.new()
     /// The widest content of tables that ask less of their container: see `table_widest`.
     priv wide_tables: Map<u32,f32> = Map.new()
@@ -436,12 +481,12 @@ pub fn Ctx.style_of(mut c: Ctx, s: css.Styles, i: u32) -> u32 {
         flex_direction: p.flex_direction, flex_wrap: p.flex_wrap, grow: fmax(sane(p.flex_grow), 0.0), shrink: fmax(sane(p.flex_shrink), 0.0)
         basis: p.flex_basis, order: p.order
         justify_content: p.justify_content, align_content: p.align_content, align_items: p.align_items
-        align_self: p.align_self, justify_items: p.justify_items, justify_self: p.justify_self
+        align_self: p.align_self, justify_items: p.justify_items, justify_self: p.justify_self, safe: p.safe
         row_gap: p.row_gap, column_gap: p.column_gap, column: p.grid_column, row: p.grid_row
         column_count: p.column_count, column_width: p.column_width, column_rule: side_width(p.column_rule,c.scale), span_all: p.column_span_all
         // A size container is measured without its contents, or queries about its size would chase each other.
         contain: p.contain | (if p.container_type == 2 { 17 } else if p.container_type == 1 { 16 } else { 0 }), clone: p.decoration_clone
-        sleeps: p.content_visibility_auto, room: if p.contain & 1 != 0 || p.container_type == 2 || p.content_visibility_auto { css.contained_size(s,i) } else { base.Size { w: 0.0, h: 0.0 } }
+        sleeps: p.content_visibility_auto, room: if p.contain & 17 != 0 || p.container_type != 0 || p.content_visibility_auto { css.contained_size(s,i) } else { base.Size { w: 0.0, h: 0.0 } }
     }
     // A box floats or is positioned, not both.
     if l.position is .Absolute | .Fixed { l.float = .None }
@@ -528,6 +573,7 @@ pub fn Ctx.edges(mut c: Ctx, b: u32, cb_w: f32) {
 /// a box that a resumed solve needn't lay out again has to get its real
 /// margins and padding back.
 priv fn probe_edges(mut c:Ctx,b:u32,cb_w:f32) {
+    unsettle(mut c,b)
     if c.resuming && c.st(b).pct_edges {
         let x = c.t.boxes[b]
         let old = c.probed.lookup(b) ?? (x.margin,x.padding)

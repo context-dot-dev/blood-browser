@@ -64,21 +64,6 @@ priv fn priority_for(d: net.Dest) -> str {
     }
 }
 
-/// `Referer` under `strict-origin-when-cross-origin`, the default policy. "" for none.
-pub fn referer_for(page: std.url.Url, url: std.url.Url) -> str {
-    if page.scheme != "http" && page.scheme != "https" { return "" }
-    if page.scheme == "https" && url.scheme != "https" && url.scheme != "wss" { return "" }
-    if site_rel(page, url) == .Same || (page.host == url.host && page.port == url.port && (url.scheme == "wss" || url.scheme == "ws")) {
-        let s = "${page.scheme}://${page.host}"
-        if page.port is .Some(p) { s.push(":$p") }
-        s.push(page.path)
-        if page.query is .Some(q) { s.push("?"); s.push(q) }
-        // Past this length only the origin is sent.
-        if s.len() <= 4096 { return s }
-    }
-    "${origin_of(page)}/"
-}
-
 priv fn has_header(h: Vec<net.Header>, name: str) -> bool {
     for i in 0..h.len() { if std.text.eq_ignore_ascii_case(h[i].name, name) { return true } }
     false
@@ -115,7 +100,7 @@ pub fn request_headers(i: HeaderInput) -> Vec<net.Header> {
     let mine: Vec<net.Header> = []
     let body = i.req.body.len()
     if !i.req.non_replayable && (body > 0 || i.method == "POST" || i.method == "PUT" || i.method == "PATCH") { mine.push(net.Header { name: "content-length", value: "$body" }) }
-    for k in 0..i.extra.len() { mine.push(i.extra[k].clone()) }
+    for k in 0..i.extra.len() { mine.push(net.Header { name: net.lower(i.extra[k].name), value: i.extra[k].value.clone() }) }
     if body > 0 && !i.h2 {
         for h in i.req.headers {
             if std.text.eq_ignore_ascii_case(h.name, "expect") && std.text.eq_ignore_ascii_case(h.value, "100-continue") {
@@ -153,24 +138,38 @@ pub fn request_headers(i: HeaderInput) -> Vec<net.Header> {
         let p = priority_for(i.req.dest)
         if !p.is_empty() { mine.push(net.Header { name: "priority", value: p }) }
     }
+    let handled: Set<str> = Set.new()
     for m in move mine {
-        let over: Option<net.Header> = .None
-        for k in 0..i.config.headers.len() {
-            if std.text.eq_ignore_ascii_case(i.config.headers[k].name, m.name) && !client_reserved(m.name, i.h2) { over = .Some(i.config.headers[k].clone()) }
-        }
+        let from_req: Vec<net.Header> = []
         for k in 0..i.req.headers.len() {
-            if std.text.eq_ignore_ascii_case(i.req.headers[k].name, m.name) && !header_reserved(m.name) { over = .Some(i.req.headers[k].clone()) }
+            if std.text.eq_ignore_ascii_case(i.req.headers[k].name, m.name) && !header_reserved(m.name) { from_req.push(i.req.headers[k].clone()) }
         }
-        match over {
-            .Some(h) => {
+        let from_cfg: Vec<net.Header> = []
+        if from_req.is_empty() {
+            for k in 0..i.config.headers.len() {
+                if std.text.eq_ignore_ascii_case(i.config.headers[k].name, m.name) && !client_reserved(m.name, i.h2) { from_cfg.push(i.config.headers[k].clone()) }
+            }
+        }
+        let over = if !from_req.is_empty() { move from_req } else { move from_cfg }
+        if !over.is_empty() {
+            // Several cached validators can generate the same name. Emit its overrides once.
+            if handled.contains(m.name) { continue }
+            for h in move over {
                 if header_ok(h) && !h.value.is_empty() { out.push(net.Header { name: m.name.clone(), value: h.value.clone() }) }
             }
-            _ => { if header_ok(m) { out.push(m.clone()) } }
+        } else if header_ok(m) {
+            out.push(m.clone())
         }
+        let _ = handled.insert(m.name.clone())
     }
-    for k in 0..i.req.headers.len() { add_header(mut out, i.req.headers[k]) }
+    let from_req: Set<str> = Set.new()
+    for k in 0..i.req.headers.len() {
+        let name = net.lower(i.req.headers[k].name)
+        if !handled.contains(name) && add_header(mut out, i.req.headers[k]) { let _ = from_req.insert(move name) }
+    }
     for h in i.config.headers {
-        if !client_reserved(net.lower(h.name), i.h2) { add_header(mut out, h, true) }
+        let name = net.lower(h.name)
+        if !client_reserved(name, i.h2) && !handled.contains(name) && !from_req.contains(name) { let _ = add_header(mut out, h, true) }
     }
     out
 }
@@ -178,11 +177,12 @@ pub fn request_headers(i: HeaderInput) -> Vec<net.Header> {
 /// Like Chrome, the program that drives the browser may also set these two. HTTP/2 has no `Connection`.
 priv fn client_reserved(name: str, h2: bool) -> bool { header_reserved(name) && name != "origin" && (name != "connection" || h2) }
 
-priv fn add_header(mut out: Vec<net.Header>, h: net.Header, client: bool = false) {
+priv fn add_header(mut out: Vec<net.Header>, h: net.Header, client: bool = false) -> bool {
     let name = net.lower(h.name)
-    if !header_ok(h) || header_reserved(name) && !client || has_header(out, name) { return }
-    if h.value.is_empty() && (name == "referer" || name == "origin" || name == "accept" || name == "user-agent") { return }
+    if !header_ok(h) || header_reserved(name) && !client { return false }
+    if h.value.is_empty() && (name == "referer" || name == "origin" || name == "accept" || name == "user-agent") { return false }
     out.push(net.Header { name: move name, value: net.own(h.value) })
+    true
 }
 
 /// `content-type` as `Content-Type`, for HTTP/1.1.
@@ -211,21 +211,6 @@ priv fn request_referer(req: Request, client: std.url.Url, target: std.url.Url) 
         return policy_referer(req.referer_policy,source,target)
     }
     policy_referer(req.referer_policy,client,target)
-}
-
-priv fn policy_referer(policy: str, page: std.url.Url, target: std.url.Url) -> str {
-    if page.scheme != "http" && page.scheme != "https" { return "" }
-    let downgrade = page.scheme == "https" && target.scheme != "https"
-    match policy {
-        "no-referrer" => ""
-        "origin" => "${origin_of(page)}/"
-        "strict-origin" => if downgrade { "" } else { "${origin_of(page)}/" }
-        "same-origin" => if site_rel(page,target) == .Same { referer_for(page,page) } else { "" }
-        "origin-when-cross-origin" => if site_rel(page,target) == .Same { referer_for(page,page) } else { "${origin_of(page)}/" }
-        "no-referrer-when-downgrade" => if downgrade { "" } else { referer_for(page,page) }
-        "unsafe-url" => referer_for(page,page)
-        _ => referer_for(page,target)
-    }
 }
 
 /// Only the HTTP/1 serializer needs original casing. Values supplied by

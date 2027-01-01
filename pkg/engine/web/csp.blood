@@ -49,16 +49,10 @@ priv fn csp_document(mut h: Host, head: net.Head) {
         for r in p.rules {
             if r.name != "sandbox" { continue }
             let flags = std.text.join(r.sources, " ").ascii_lower_str()
-            // Every enclosing sandbox and every enforced policy must allow escape.
-            h.view.free_popups = (!h.view.boxed || h.view.free_popups) && has_word(flags, "allow-popups-to-escape-sandbox")
-            h.view.boxed = true
+            sandbox_csp(mut h.view, flags)
             if !has_word(flags, "allow-scripts") {
-                h.view.sandbox_scripts = true
                 csp_say(mut h, "error", "Blocked script execution in '${head.url}' because the document's frame is sandboxed and the 'allow-scripts' permission is not set.", head.url)
             }
-            if !has_word(flags, "allow-same-origin") { h.view.opaque_origin = true }
-            if !has_word(flags, "allow-popups") { h.view.no_popups = true }
-            if !has_word(flags, "allow-modals") { h.view.no_modals = true }
         }
     }
     h.view.csp = move out
@@ -109,27 +103,6 @@ priv fn csp_rule(p: CspPolicy, name: str) -> Option<u64> {
 
 priv fn csp_text(r: CspRule) -> str { if r.sources.is_empty() { "${r.name} " } else { "${r.name} ${std.text.join(r.sources, " ")}" } }
 
-/// Whether a source expression covers an address, path and all.
-priv fn csp_covers(expression: str, url: std.url.Url, own: net.CspOrigin, redirected: bool = false) -> bool {
-    let e = expression.ascii_lower_str()
-    if e.starts_with("'") && e != "'self'" { return false }
-    if e.ends_with(":") && !e.contains("/") { return net.csp_scheme_fits(e[..e.len() - 1], url.scheme) }
-    if e == "*" { return url.scheme is "http" | "https" | "ws" | "wss" || url.scheme == own.scheme }
-    let .Some(a) = net.csp_origin(url.origin()) else { return false }
-    // Sockets go where requests may.
-    if a.scheme == "ws" && own.scheme == "http" && e == "'self'" { a.scheme = "http" }
-    if a.scheme == "wss" && own.scheme is "http" | "https" && e == "'self'" { a.scheme = "https" }
-    let whole = shorn(expression, '/')
-    let from: u64 = if (try whole.find("://")) is .Ok(i) { i + 3 } else { 0 }
-    let slash = whole.find_from("/", from) ?? whole.len()
-    if !net.csp_source_covers(whole[..slash], a, own) { return false }
-    if redirected { return true }
-    let given = expression.find_from("/", from) ?? expression.len()
-    let path = expression[given..]
-    if path == "" || path == "/" { return true }
-    if path.ends_with("/") { url.path.starts_with(path) } else { url.path == path }
-}
-
 /// Without what it ends in over and over.
 priv fn shorn(text: str, last: u8) -> str {
     let end = text.len()
@@ -161,7 +134,7 @@ priv fn csp_url_from(mut h: Host, name: str, url: str, own: net.CspOrigin, node:
         let r: view CspRule = h.view.csp[i].rules[k]
         if nonce != "" && r.sources.contains("'nonce-$nonce'") { continue }
         if !sums.is_empty() && sums.all({ s => r.sources.contains(s) }) { continue }
-        let good = if csp_strict(r, name) { !parser } else { r.sources.any({ s => csp_covers(s, u, own, redirected) }) }
+        let good = if csp_strict(r, name) { !parser } else { r.sources.any({ s => net.csp_covers(s, u, own, redirected) }) }
         if good { continue }
         let report = h.view.csp[i].report
         if !report { ok = false }
@@ -196,8 +169,44 @@ priv fn csp_url_from(mut h: Host, name: str, url: str, own: net.CspOrigin, node:
 /// Whether every enforced policy lets the current document use `url` for `name`.
 priv fn csp_url(mut h: Host, name: str, url: str, node: base.NodeId, parser: bool, quiet: bool, redirected: bool = false) -> bool {
     if h.view.csp.is_empty() { return true }
-    let origin = if h.view.opaque_origin { fetch_origin(h.doc.url) } else { frame_origin(h, h.at) }
+    let origin = csp_document_origin(h)
     csp_url_from(mut h, name, url, net.csp_origin(origin) ?? net.CspOrigin {}, node, parser, quiet, redirected)
+}
+
+/// The directive that governs a request of this destination, or "" when none does.
+pub fn csp_directive_for(dest: net.Dest) -> str {
+    match dest {
+        .Image => "img-src", .Font => "font-src", .Media => "media-src"
+        .Fetch | .Xhr | .WebSocket => "connect-src", .Worker => "worker-src"
+        .Script => "script-src-elem", .Style => "style-src-elem", .Frame => "frame-src"
+        _ => ""
+    }
+}
+
+/// The enforced policies' sources for `name`, for judging redirect targets without paths.
+/// Nonces, integrity hashes and `'strict-dynamic'` already authorize the request whatever its URL.
+pub fn csp_redirect_policy(h: Host, name: str, node: base.NodeId) -> Option<net.CspRedirectPolicy> {
+    if h.view.csp.is_empty() { return .None }
+    let origin = if h.view.opaque_origin { fetch_origin(h.doc.url) } else { frame_origin(h, h.at) }
+    let policy = net.CspRedirectPolicy { own: net.csp_origin(origin) ?? net.CspOrigin {} }
+    let nonce = if name is "script-src-elem" | "style-src-elem" { csp_nonce(h, node) } else { "" }
+    let sums = if name == "script-src-elem" { integrity_sums(h, node) } else { [] }
+    for p in h.view.csp {
+        if p.report { continue }
+        let k = csp_rule(p, name) ?? continue
+        let rule: view CspRule = p.rules[k]
+        if nonce != "" && rule.sources.contains("'nonce-$nonce'") { continue }
+        if !sums.is_empty() && sums.all({ s => rule.sources.contains(s) }) { continue }
+        if csp_strict(rule, name) { continue }
+        let sources: Vec<str> = []
+        for s in rule.sources {
+            let from = if (try s.find("://")) is .Ok(i) { i + 3 } else { 0 }
+            let end = s.find_from("/", from) ?? s.len()
+            sources.push(base.own(s[..end]))
+        }
+        policy.sources.push(move sources)
+    }
+    if policy.sources.is_empty() { .None } else { .Some(move policy) }
 }
 
 /// Whether text in the document may be used: a script, a handler, a sheet or a `style` attribute.
@@ -260,6 +269,22 @@ pub fn csp_worker_source(mut h: Host, url: str) -> bool {
     ok
 }
 
+/// The enforced and report-only `form-action` source lists of the current document, one per policy that has one.
+/// Empty when no policy restricts form destinations. The net thread checks the same lists after
+/// every redirect, with the same matching rules.
+pub fn csp_form_actions(h: Host) -> Vec<net.FormActionPolicy> {
+    let out: Vec<net.FormActionPolicy> = []
+    for p in h.view.csp {
+        let k = csp_rule(p, "form-action") ?? continue
+        out.push(net.FormActionPolicy { sources: p.rules[k].sources.clone(), report: p.report, doc: h.at, page: h.view.form_page })
+    }
+    out
+}
+
+priv fn csp_document_origin(h: Host) -> str {
+    if h.view.opaque_origin { fetch_origin(h.doc.url) } else { frame_origin(h, h.at) }
+}
+
 /// `'sha256-…'` and the like, for the text itself.
 priv fn csp_hash(source: str, text: str) -> bool {
     if !source.starts_with("'") || !source.ends_with("'") || source.len() < 10 { return false }
@@ -294,6 +319,25 @@ pub fn csp_eval(mut rt: js.Runtime) -> Option<str> {
     out
 }
 
+/// Why a script may not compile or instantiate a WebAssembly module now, `None` when it may.
+pub fn csp_wasm(mut rt: js.Runtime) -> Option<str> {
+    if rt.host.view.csp.is_empty() || rt.host.tools.asked { return .None }
+    let out: Option<str> = .None
+    for i in 0..rt.host.view.csp.len() {
+        let k = csp_rule(rt.host.view.csp[i], "script-src") ?? continue
+        let r: view CspRule = rt.host.view.csp[i].rules[k]
+        if r.sources.any({ s => base.own(s).ascii_lower_str() == "'wasm-unsafe-eval'" }) || r.sources.any({ s => base.own(s).ascii_lower_str() == "'unsafe-eval'" }) { continue }
+        let report = rt.host.view.csp[i].report
+        let all = csp_text(r)
+        let start = "Compiling or instantiating WebAssembly module violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: "
+        let url = rt.host.doc.url.clone()
+        csp_say(mut rt.host, if report { "info" } else { "error" }, "$start\"$all\".\n${if report { "The policy is report-only, so the violation has been logged but no further action has been taken." } else { " The action has been blocked." }}", url)
+        csp_breach(mut rt.host, "script-src", all, "wasm-eval", report, base.NO_NODE)
+        if !report && out.is_none() { out = .Some("$start\"$all\".\n") }
+    }
+    out
+}
+
 priv const CSP_BREACHES: u64 = 256
 
 priv fn csp_breach(mut h: Host, name: str, policy: str, blocked: str, report: bool, node: base.NodeId) {
@@ -304,7 +348,7 @@ priv fn csp_breach(mut h: Host, name: str, policy: str, blocked: str, report: bo
 }
 
 /// Tell the page of one.
-priv fn csp_event(mut rt: js.Runtime, i: u32) {
+priv fn csp_event(mut rt: js.Runtime, i: u32) needs { jsjit.RunGenerated } {
     if i >= rt.host.view.csp_told.len() { return }
     let b = rt.host.view.csp_told[i].clone()
     let at = if b.node.is_some() && connected(rt.host.doc, b.node) { b.node } else { rt.host.doc.root }
@@ -323,19 +367,19 @@ pub fn SecurityPolicyViolationEvent_new(mut rt: js.Runtime, name: str, init: Sec
     init.fill(mut rt, o)
     h
 }
-priv fn breach_text(mut rt: js.Runtime, this: Handle, key: str) -> js.Value { field_or(mut rt, this, key, js.EMPTY_STRING) }
-pub fn SecurityPolicyViolationEvent_document_uri(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "documentURI") }
-pub fn SecurityPolicyViolationEvent_referrer(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "referrer") }
-pub fn SecurityPolicyViolationEvent_blocked_uri(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "blockedURI") }
-pub fn SecurityPolicyViolationEvent_violated_directive(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "violatedDirective") }
-pub fn SecurityPolicyViolationEvent_effective_directive(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "effectiveDirective") }
-pub fn SecurityPolicyViolationEvent_original_policy(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "originalPolicy") }
-pub fn SecurityPolicyViolationEvent_source_file(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "sourceFile") }
-pub fn SecurityPolicyViolationEvent_sample(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "sample") }
-pub fn SecurityPolicyViolationEvent_disposition(mut rt: js.Runtime, this: Handle) -> js.Value { let v = rt.str("enforce"); field_or(mut rt, this, "disposition", v) }
-pub fn SecurityPolicyViolationEvent_status_code(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "statusCode", js.Value.int(0)) }
-pub fn SecurityPolicyViolationEvent_line_number(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "lineNumber", js.Value.int(0)) }
-pub fn SecurityPolicyViolationEvent_column_number(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "columnNumber", js.Value.int(0)) }
+priv fn breach_text(mut rt: js.Runtime, this: Handle, key: str) -> js.Value needs { jsjit.RunGenerated } { field_or(mut rt, this, key, js.EMPTY_STRING) }
+pub fn SecurityPolicyViolationEvent_document_uri(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { breach_text(mut rt, this, "documentURI") }
+pub fn SecurityPolicyViolationEvent_referrer(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { breach_text(mut rt, this, "referrer") }
+pub fn SecurityPolicyViolationEvent_blocked_uri(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { breach_text(mut rt, this, "blockedURI") }
+pub fn SecurityPolicyViolationEvent_violated_directive(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { breach_text(mut rt, this, "violatedDirective") }
+pub fn SecurityPolicyViolationEvent_effective_directive(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { breach_text(mut rt, this, "effectiveDirective") }
+pub fn SecurityPolicyViolationEvent_original_policy(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { breach_text(mut rt, this, "originalPolicy") }
+pub fn SecurityPolicyViolationEvent_source_file(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { breach_text(mut rt, this, "sourceFile") }
+pub fn SecurityPolicyViolationEvent_sample(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { breach_text(mut rt, this, "sample") }
+pub fn SecurityPolicyViolationEvent_disposition(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { let v = rt.str("enforce"); field_or(mut rt, this, "disposition", v) }
+pub fn SecurityPolicyViolationEvent_status_code(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { field_or(mut rt, this, "statusCode", js.Value.int(0)) }
+pub fn SecurityPolicyViolationEvent_line_number(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { field_or(mut rt, this, "lineNumber", js.Value.int(0)) }
+pub fn SecurityPolicyViolationEvent_column_number(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { field_or(mut rt, this, "columnNumber", js.Value.int(0)) }
 
 /// The directive for what a request is for. Scripts, sheets and documents are looked at where they're
 /// asked for, by the element that asks.

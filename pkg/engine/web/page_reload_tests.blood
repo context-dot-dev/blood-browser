@@ -1,6 +1,7 @@
 namespace web
 
 test "an immediate reload at the same address replaces the document" {
+    provide { jsjit.RunGenerated.Off } {
     for call in ["location.reload()", "history.go(0)", "location.href = location.href"] {
         let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
         defer p.close()
@@ -10,9 +11,11 @@ test "an immediate reload at the same address replaces the document" {
         assert p.hops == 1 && p.host.doc.url == "about:blank"
         assert !p.html().contains("before")
     }
+    }
 }
 
 test "same-address reloads obey the navigation limit, unlike fragment changes" {
+    provide { jsjit.RunGenerated.Off } {
     let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
     defer p.close()
     let _ = p.set_content("<title>before</title>", "https://example.test/a")
@@ -23,9 +26,11 @@ test "same-address reloads obey the navigation limit, unlike fragment changes" {
     p.execute("location.reload()")?
     assert p.host.notes.contains("navigation limit reached")
     assert p.html().contains("before") && p.host.view.refresh.is_none()
+    }
 }
 
 test "the limit is for a frame that keeps leaving by itself, not for the forms sent to it" {
+    provide { jsjit.RunGenerated.Off } {
     for call in ["document.forms[0].submit()", "f.go()"] {
         let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
         defer p.close()
@@ -40,21 +45,23 @@ test "the limit is for a frame that keeps leaving by itself, not for the forms s
         assert p.host.notes.contains("navigation limit reached") == limited
         assert (p.host.view.frames.get(owner.ix)? == id) == limited
     }
+    }
 }
 
 /// An offline handle has no I/O thread. Supply the actual pending navigation
 /// with the same document events the network thread would send.
-priv fn answer_reload(mut p: Page, html: str) {
+priv fn answer_reload(mut p: Page, html: str, url: str = "https://events.test/reload") needs { jsjit.RunGenerated } {
     let _ = pending_navigation(mut p)
     assert p.host.view.phase is .Requested
     let id = net.ReqId { raw: p.host.io.next_id }
-    p.host.on_event(.Head { id, head: net.Head { url: "https://events.test/reload", status: 200, status_text: "OK", protocol: "h2", redirected: false,
+    p.host.on_event(.Head { id, head: net.Head { url: url.clone(), status: 200, status_text: "OK", protocol: "h2", redirected: false,
         headers: [net.Header { name: "content-type", value: "text/html" }] } })
     p.host.on_event(.Data { id, bytes: std.bytes.of_str(html) })
     p.host.on_event(.Done { id, bytes: [] })
 }
 
 test "a page that is loaded again goes back to where it was scrolled before it hears load" {
+    provide { jsjit.RunGenerated.Off } {
     // What the page does, and where Chrome has it afterwards.
     for v in [("location.reload()","1500"),("history.go(0)","1500"),("location.href = location.href","0"),
               ("history.scrollRestoration = 'manual'; location.reload()","0")] {
@@ -69,9 +76,105 @@ test "a page that is loaded again goes back to where it was scrolled before it h
         p.wait(.Function("!window.old && document.readyState === 'complete' && document.title !== ''"), 2000)?
         assert p.evaluate("scrollY + ' ' + document.title")? == "\"${v.1} ${v.1}\""
     }
+    }
+}
+
+priv fn take_steps(mut p: Page, delta: i64) needs { jsjit.RunGenerated } {
+    p.host.travel(0, delta)
+    p.make_journeys()
+}
+
+test "entries of one document stay in it after a reload and after coming back from another page" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let html = "<p>app"
+    let _ = p.set_content(html, "https://events.test/reload")
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("history.pushState({n:1},'','?1'); history.pushState({n:2},'','/reload#2'); location.reload(); 1")?
+    answer_reload(mut p, html)
+    p.wait(.Load, 2000)?
+    let listen = "window.draft='kept'; window.seen=[]; onpopstate=e=>seen.push(e.state && e.state.n); 1"
+    let _ = p.evaluate(listen)?
+    take_steps(mut p, -1)
+    assert p.host.view.refresh.is_none()
+    assert p.evaluate("[seen, draft, location.href].join()")? == "\"1,kept,https://events.test/reload?1\""
+    take_steps(mut p, 1)
+    take_steps(mut p, -2)
+    take_steps(mut p, 2)
+    assert p.host.view.refresh.is_none()
+    assert p.evaluate("[seen, draft, location.href].join()")? == "\"1,2,,2,kept,https://events.test/reload#2\""
+
+    // Another page has a document of its own, so this loads. The steps after it don't.
+    let _ = p.evaluate("location.href = '/reload?other'; 1")?
+    answer_reload(mut p, "<p>other")
+    p.wait(.Load, 2000)?
+    take_steps(mut p, -1)
+    assert p.host.view.refresh.is_some()
+    answer_reload(mut p, html)
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate(listen)?
+    take_steps(mut p, -1)
+    assert p.host.view.refresh.is_none()
+    assert p.evaluate("[seen, draft, location.href].join()")? == "\"1,kept,https://events.test/reload?1\""
+    }
+}
+
+test "a refused reload cannot take over earlier history entries" {
+    provide { jsjit.RunGenerated.Off } {
+    for disposition in [true, false] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<p>app", "https://events.test/reload")
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("history.pushState(1,'','?1'); history.pushState(2,'','?2'); location.reload(); 1")?
+        let _ = pending_navigation(mut p)
+        let id = net.ReqId { raw: p.host.io.next_id }
+        let field = if disposition { net.Header { name: "content-disposition", value: "attachment" } }
+            else { net.Header { name: "content-type", value: "application/octet-stream" } }
+        p.host.on_event(.Head { id, head: net.Head { url: "https://events.test/reload?2", status: 200, status_text: "OK", protocol: "h2", redirected: false, headers: [move field] } })
+        assert p.host.view.phase is .Failed
+        take_steps(mut p, -1)
+        assert p.host.view.refresh.is_some()
+    }
+    }
+}
+
+test "a reload that is redirected no longer shares its document with other entries" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>app", "https://events.test/reload")
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("history.pushState(1,'','?1'); history.pushState(2,'','?2'); location.reload(); 1")?
+    // The answer comes from /reload, not from /reload?2.
+    answer_reload(mut p, "<p>app")
+    p.wait(.Load, 2000)?
+    take_steps(mut p, -1)
+    assert p.host.view.refresh.is_some()
+    }
+}
+
+test "a page restored from the page cache shows its other entries without loading them" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>app", "https://events.test/reload")
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("history.pushState(1,'','?1'); history.pushState(2,'','?2'); window.seen=[]; onpopstate=e=>seen.push(e.state); 1")?
+    assert p.park_history("one", "https://events.test/other")
+    let _ = p.host.set_content("<p>other", "https://events.test/other")
+    take_steps(mut p, -1)
+    assert p.host.cached_loader() == "one"
+    assert p.restore_history("two", false)
+    take_steps(mut p, -1)
+    assert p.host.view.refresh.is_none()
+    assert p.evaluate("[seen, location.search].join()")? == "\"1,?1\""
+    }
 }
 
 test "a reload follows the restored snap area through a later layout" {
+    provide { jsjit.RunGenerated.Off } {
     let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
     defer p.close()
     let html = "<!doctype html><style>html{scroll-snap-type:y mandatory}body{margin:0}div{height:600px;scroll-snap-align:start}</style><div id=a></div><div></div><div></div><div></div>"
@@ -83,9 +186,11 @@ test "a reload follows the restored snap area through a later layout" {
     p.wait(.Load, 2000)?
     assert p.evaluate("scrollY")? == "1200"
     assert p.evaluate("a.style.height='1000px'; scrollY")? == "1600"
+    }
 }
 
 test "a reload waits for late content unless the page takes over scrolling" {
+    provide { jsjit.RunGenerated.Off } {
     for (action, want) in [("", "1500"), ("scrollTo(0,0)", "0"), ("scrollTo({top:0,behavior:'smooth'})", "0"),
             ("document.body.style.height=(innerHeight+100)+'px'; scrollTo(0,50)", "50"), ("history.scrollRestoration='manual';history.scrollRestoration='auto'", "0")] {
         let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
@@ -100,5 +205,37 @@ test "a reload waits for late content unless the page takes over scrolling" {
         let _ = p.evaluate("$action; 1")?
         assert p.evaluate("document.body.style.height='4000px'; document.scrollingElement.scrollTop")? == want
         assert p.evaluate("scrollY")? == want
+    }
+    }
+}
+
+test "a page that the history loads again goes back to where it was scrolled" {
+    provide { jsjit.RunGenerated.Off } {
+    // Opposite modes make it observable if either entry uses the other's setting.
+    for (mode, want, next_mode, forward) in [("manual", "0", "auto", "800"), ("auto", "1500", "manual", "0")] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let html = "<body style='margin:0'><div style='height:4000px'></div><script>onload=()=>{document.title=scrollY}</script>"
+        let _ = p.set_content(html, "https://events.test/reload")
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("history.scrollRestoration = '$mode'; scrollTo(0, 1500); location.href = '/reload?next'; 1")?
+        let next_url = "https://events.test/reload?next"
+        let next_html = "<body style='margin:0'><div style='height:4000px'></div><script>onload=()=>{document.title='next '+scrollY}</script>"
+        answer_reload(mut p, next_html, next_url)
+        p.wait(.Load, 2000)?
+        assert p.evaluate("document.title")? == "\"next 0\""
+        assert p.evaluate("history.scrollRestoration = '$next_mode'; scrollTo(0, 800); scrollY")? == "800"
+        p.host.travel(0, -1)
+        p.make_journeys()
+        answer_reload(mut p, html)
+        p.wait(.Load, 2000)?
+        assert p.evaluate("scrollY + ' ' + document.title")? == "\"$want $want\""
+
+        p.host.travel(0, 1)
+        p.make_journeys()
+        answer_reload(mut p, next_html, next_url)
+        p.wait(.Load, 2000)?
+        assert p.evaluate("scrollY + ' ' + document.title")? == "\"$forward next $forward\""
+    }
     }
 }

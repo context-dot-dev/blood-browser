@@ -79,8 +79,10 @@ run('frame constructor', (g) => { fr.contentWindow.back = g; fr.contentWindow.ev
 run('frame proxy', (g) => { fr.contentWindow.back = g; fr.contentWindow.eval('var px=new Proxy({},{get:function(){return back()}})'); return () => fr.contentWindow.px.x });
 run('mixed', (g) => { var i = 0, w = [() => [2, 1].sort(g), () => '' + { toString: () => g() }, () => JSON.parse('[1]', () => g()), () => 'a'.replace(/a/, () => g()), () => ({ get a() { return g() } }).a, () => g.apply(1, [1])]; return () => w[i++ % w.length]() });
 // Data as deep as a page likes, without a script in between.
+// The page is built from the inside out: an append looks at every ancestor of its target, which took most of the 5 seconds
+// that a script has when the machine was slow.
 run('deep data', () => () => { var a = [], o = {}; for (var i = 0; i < 1e5; i++) { a = [a]; o = { o } } for (var h of [() => JSON.stringify(a), () => JSON.stringify(o), () => String(a), () => a.flat(Infinity), () => structuredClone(o), () => JSON.parse('['.repeat(1e5)), () => (0, eval)('('.repeat(1e5)), () => new RegExp('('.repeat(1e5)), () => new RegExp('('.repeat(5e4) + ')'.repeat(5e4)).test('a')]) try { h() } catch (e) {} });
-run('deep page', () => () => { var d = document.createElement('div'), t = d; for (var i = 0; i < 2e4; i++) { var c = document.createElement(i % 2 ? 'span' : 'div'); t.append(c); t = c } box.replaceChildren(d); box.offsetHeight; box.innerHTML.length; box.innerText; d.cloneNode(true); box.replaceChildren() });
+run('deep page', () => () => { var d = document.createElement('span'); for (var i = 2e4; i--;) { var c = document.createElement(i % 2 ? 'span' : 'div'); c.append(d); d = c } box.replaceChildren(d); box.offsetHeight; box.innerHTML.length; box.innerText; d.cloneNode(true); box.replaceChildren() });
 document.title = 'deep done';
 </script>`;
 const EXPRESSION = `document.title + '|' + out.filter(function (l) { return !/ (RangeError|ended \\d+)$/.test(l) }).join(',') + '|' + out.length`;

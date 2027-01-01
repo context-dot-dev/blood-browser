@@ -1,0 +1,714 @@
+/// `match`, `matchAll`, `search`, `replace`, `replaceAll` and `split` as long as nobody can tell how
+/// they go about it: the regular expression has no properties of its own besides `lastIndex`, and
+/// `RegExp.prototype` and `RegExp[Symbol.species]` are as they were made. Then nothing between the call
+/// and its result runs a script, except a replacement function, and the matches needn't become the
+/// objects that `exec` returns. Anything else is left to `regexp_methods`, which follows the standard
+/// step by step.
+namespace js
+
+/// What the legacy properties of the constructor `owner` say from now on.
+@inline
+priv fn rx_note(mut rt: Runtime, known: u32, slot: u64, text: Value, caps: [i64; 20], owner: Value) {
+    let groups = rt.regexp_cache.programs[slot].program.group_count
+    if groups != 0 || owner.bits != rt.heap[known + RS_SELF] || rt.str_len(text) > 0xFF_FFFE { return rx_statics_lazy(mut rt, groups, text, caps, owner) }
+    rt.heap[known] = text.bits
+    rt.heap[known + 14] = 1
+    rt.heap[known + 15] = rx_pack_span(caps[0], caps[1]).bits
+}
+
+/// The realm's notes: hidden slot 0 of its statics.
+@inline(always)
+priv fn rx_known(rt: Runtime) -> u32 { rt.proto(REGEXP_STATICS).ix() + 2 }
+
+/// Hidden slots of the realm's statics, after what the legacy properties need: what `rx_intact` found
+/// last time and for which objects.
+priv const RS_PROTO: u32 = 27
+priv const RS_CTOR: u32 = 28
+priv const RS_LISTS: u32 = 29
+priv const RS_COUNT: u32 = 30
+priv const RS_VERDICT: u32 = 31
+priv const RS_SPECIES_AT: u32 = 32
+priv const RS_SPECIES: u32 = 33
+/// `RegExp.prototype`, where its `exec` is, and the original if it was there.
+priv const RS_HOME: u32 = 34
+priv const RS_EXEC_AT: u32 = 35
+priv const RS_EXEC: u32 = 36
+/// How the header of a regular expression begins that has only `lastIndex`, in the place of its cell
+/// that `regexp_literal` gives it.
+priv const RS_HEAD: u32 = 37
+/// Shape of an empty array.
+priv const RS_ARRAY: u32 = 38
+/// The constructor.
+priv const RS_SELF: u32 = 39
+priv const RS_SLOTS: u32 = 40
+priv const RS_MOST: u32 = 60
+priv const RS_SIZE: u32 = 107
+/// Shape, class and laziness.
+priv const RX_HEAD: u64 = 0xFF_FFFF_FFFF | HF_LAZY
+
+/// Whether `exec` of plain regular expressions is still the original: all that `test` depends on.
+@inline
+priv fn rx_exec_intact(mut rt: Runtime, known: u32) -> bool { rx_exec_same(rt, known) || rx_intact(mut rt, known) }
+
+/// Whether it is what `rx_inspect` found: one look at the shape and one at the slot.
+@inline(always)
+priv fn rx_exec_same(rt: Runtime, known: u32) -> bool {
+    let of = rt.heap[known.to_u64()..(known + RS_SLOTS).to_u64()]
+    let p = of[RS_HOME].to_u32()
+    rt.heap[p].to_u32().to_u64() == of[RS_PROTO] && rt.heap[p + 1] >> 32 == of[RS_LISTS] & 0xFFFF_FFFF &&
+        rt.heap[of[RS_EXEC_AT]] == of[RS_EXEC]
+}
+
+/// Whether `RegExp.prototype` still has the original `exec`, flag getters and symbol methods, and its
+/// constructor the original species. A shape says which properties there are, with which attributes;
+/// what they hold is compared with a copy. A new getter is a new accessor cell, so the slots tell.
+@inline
+priv fn rx_intact(mut rt: Runtime, known: u32) -> bool {
+    let p = rt.heap[known + RS_HOME].to_u32()
+    let c = rt.heap[known + RS_SELF].to_u32()
+    let of = rt.heap[known.to_u64()..(known + RS_SIZE).to_u64()]
+    if of[RS_PROTO] != rt.heap[p].to_u32().to_u64() || of[RS_CTOR] != rt.heap[c].to_u32().to_u64() { return rx_inspect(mut rt) }
+    // Slots that don't fit the cell are in the list its second word names in the upper half.
+    let list = (rt.heap[p + 1] >> 32).to_u32()
+    if of[RS_LISTS] != (list.to_u64() | (rt.heap[c + 1] >> 32 << 32)) { return rx_inspect(mut rt) }
+    let n = of[RS_COUNT]
+    let inside = rt.heap[(p + 2).to_u64()..(p + 6).to_u64()]
+    let outside = rt.heap[(list + 1).to_u64()..(list + 1).to_u64() + n]
+    if of[RS_SLOTS] != inside[0] || of[RS_SLOTS + 1] != inside[1] || of[RS_SLOTS + 2] != inside[2] || of[RS_SLOTS + 3] != inside[3] ||
+        rt.heap[of[RS_SPECIES_AT]] != of[RS_SPECIES] ||
+        !of[(RS_SLOTS + 4).to_u64()..(RS_SLOTS + 4).to_u64() + n].eq(outside) { return rx_inspect(mut rt) }
+    of[RS_VERDICT] != 0
+}
+
+/// Looks at the properties one by one and notes what it saw.
+@inline(never)
+priv fn rx_inspect(mut rt: Runtime) -> bool {
+    let p = rt.proto(P_REGEXP).ix()
+    let ctor = rt.proto(F_REGEXP)
+    let shape = rt.shape_of(p)
+    let s = rt.shapes[shape]
+    if s.count > RS_MOST { return false }
+    // Asking makes lazy properties real.
+    let _ = ordinary_get_own(mut rt, ctor.ix(), js.sym.AT_SPECIES)
+    if (rt.heap[p] | rt.heap[ctor.ix()]) & HF_LAZY != 0 || s.hidden != 0 || s.inline_slots != 4 || s.count < 4 { return false }
+    let fine = rx_original(rt, js.sym.EXEC, 1) && rx_getter(rt, P_REGEXP, js.sym.FLAGS, 5) &&
+        rx_original(rt, js.sym.AT_MATCH, 10) && rx_original(rt, js.sym.AT_MATCH_ALL, 11) && rx_original(rt, js.sym.AT_SEARCH, 12) &&
+        rx_original(rt, js.sym.AT_REPLACE, 13) && rx_original(rt, js.sym.AT_SPLIT, 14) && rx_getter(rt, F_REGEXP, js.sym.AT_SPECIES, 8)
+    for i in 0..RX_FLAG_KEYS.len() { fine = fine && rx_getter(rt, P_REGEXP, RX_FLAG_KEYS[i], 30 + i) }
+    let pos = rt.find_prop(shape, js.sym.CONSTRUCTOR)
+    fine = fine && pos != NIL && rt.prop_at(shape, pos).flags & ACCESSOR == 0 && rt.val(rt.slot_at(p, shape, rt.prop_at(shape, pos).slot)) == ctor
+    let cs = rt.shape_of(ctor.ix())
+    let species = rt.find_prop(cs, js.sym.AT_SPECIES)
+    let at = if species == NIL { ctor.ix() + 1 } else { rt.slot_at(ctor.ix(), cs, rt.prop_at(cs, species).slot) }
+    let known = rx_known(rt)
+    rt.heap[known + RS_PROTO] = shape.to_u64()
+    rt.heap[known + RS_CTOR] = cs.to_u64()
+    rt.heap[known + RS_LISTS] = (rt.heap[p + 1] >> 32) | (rt.heap[ctor.ix() + 1] >> 32 << 32)
+    // `eq` compares by sixteens and the rest one by one, so rather look at some free places too. They
+    // fill when a property is added, which changes the shape.
+    let list = (rt.heap[p + 1] >> 32).to_u32()
+    let some = s.count - 4
+    let round = ((some + 14) & ~15) + 1
+    if round <= rt.list_cap(list) && round <= RS_SIZE - RS_SLOTS - 4 { some = round }
+    rt.heap[known + RS_COUNT] = some.to_u64()
+    rt.heap[known + RS_VERDICT] = if fine { 1 } else { 0 }
+    rt.heap[known + RS_SPECIES_AT] = at.to_u64()
+    rt.heap[known + RS_SPECIES] = rt.heap[at]
+    for i in 0u32..4 { rt.heap[known + RS_SLOTS + i] = rt.heap[p + 2 + i] }
+    for i in 0u32..some { rt.heap[known + RS_SLOTS + 4 + i] = rt.heap[list + 1 + i] }
+    let exec = rt.find_prop(shape, js.sym.EXEC)
+    let there = exec != NIL && rx_original(rt, js.sym.EXEC, 1)
+    rt.heap[known + RS_EXEC_AT] = if there { rt.slot_at(p, shape, rt.prop_at(shape, exec).slot).to_u64() } else { p.to_u64() }
+    rt.heap[known + RS_EXEC] = if there { rt.proto(F_RX_EXEC).bits } else { 0 }
+    fine
+}
+
+/// Whether `f` is function `id` of the regular expressions of this realm.
+priv fn rx_is_own(rt: Runtime, f: Value, id: u64) -> bool {
+    rt.class_of(f) == CLASS_NATIVE && (rt.heap[f.ix() + 2] >> 40) == rt.realm.to_u64() &&
+        rt.heap[f.ix() + 2] & 0xFFF_FFFF == (rt.heap[rt.proto(F_REGEXP).ix() + 2] & 4095) | (id << 12)
+}
+
+priv fn rx_original(rt: Runtime, key: Key, id: u64) -> bool {
+    let o = rt.proto(P_REGEXP).ix()
+    let shape = rt.shape_of(o)
+    let pos = rt.find_prop(shape, key)
+    if pos == NIL { return false }
+    let p = rt.prop_at(shape, pos)
+    p.flags & ACCESSOR == 0 && rx_is_own(rt, rt.val(rt.slot_at(o, shape, p.slot)), id)
+}
+
+priv fn rx_getter(rt: Runtime, of: u32, key: Key, id: u64) -> bool {
+    let o = rt.proto(of).ix()
+    let shape = rt.shape_of(o)
+    let pos = rt.find_prop(shape, key)
+    if pos == NIL { return false }
+    let p = rt.prop_at(shape, pos)
+    p.flags & ACCESSOR != 0 && rx_is_own(rt, Value { bits: rt.heap[rt.heap[rt.slot_at(o, shape, p.slot)].to_u32() + 1] }, id)
+}
+
+/// Where `lastIndex` of `o` is, if `o` is a regular expression of this realm with no other property
+/// and may be written to. 0 otherwise.
+@inline
+priv fn rx_last(rt: Runtime, known: u32, o: Value) -> u32 {
+    if !o.is_object() { return 0 }
+    let h = rt.heap[o.ix()]
+    if h & RX_HEAD == rt.heap[known + RS_HEAD] { return o.ix() + 6 }
+    if (h >> 32).to_u8() != CLASS_REGEXP || h & HF_LAZY != 0 { return 0 }
+    let shape = h.to_u32()
+    if rt.shapes[shape].count != 1 || rt.shapes[shape].proto != rt.proto(P_REGEXP).ix() { return 0 }
+    let p = rt.prop_at(shape, 0)
+    if p.key != js.sym.LAST_INDEX.bits || p.flags & (ACCESSOR | WRITABLE) != WRITABLE { return 0 }
+    rt.slot_at(o.ix(), shape, p.slot)
+}
+
+/// The program of `o`, compiled again if it was dropped.
+@inline
+priv fn rx_slot(mut rt: Runtime, o: Value) -> u64 needs { jsjit.RunGenerated } fails { Throw } {
+    let slot = rx_cached_slot(rt, o)
+    if slot != RX_KEPT { return slot }
+    rx_compile(mut rt, o, rt.hidden(o, 0), rt.hidden(o, 1))?
+}
+
+/// Whether the captures of a program fit the arrays used here.
+@inline
+priv fn rx_small(rt: Runtime, slot: u64) -> bool { rt.regexp_cache.programs[slot].program.group_count <= 9 }
+
+/// The first match from `start`, or only there if `sticky`, without what may take long: after STOPPED
+/// `rx_search` has to go on from `caps[0]`. For programs that are `rx_small`.
+@inline(always)
+priv fn rx_first(rt: Runtime, slot: u64, c: Chars, start: u64, sticky: bool, mut caps: [i64; 20]) -> u8 {
+    if !c.wide { return rt.regexp_cache.programs[slot].program.first(rt.latin, c.off.to_u64(), c.off.to_u64() + c.len.to_u64(), start, sticky, mut caps) }
+    if rt.regexp_cache.programs[slot].program.takes(true) {
+        return rt.regexp_cache.programs[slot].program.compact(rt.units(c), start, sticky, mut caps, js.regexp.easy_steps(c.len.to_u64()))
+    }
+    caps[0] = start.to_i64()
+    js.regexp.STOPPED
+}
+
+/// The first match from `start`, or only there if `sticky`. For programs that are `rx_small`.
+@inline(never)
+priv fn rx_find(mut rt: Runtime, slot: u64, c: Chars, start: u64, sticky: bool, mut caps: [i64; 20]) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    let end = rx_first(rt, slot, c, start, sticky, mut caps)
+    if end != js.regexp.STOPPED { return end == js.regexp.MATCHED }
+    rx_search(mut rt, slot, c, caps[0].to_u64(), sticky, mut caps)?
+}
+
+/// The next matches a global operation finds, in place of those in `h`. Whether there are any.
+@inline(never)
+priv fn rx_more(mut rt: Runtime, slot: u64, c: Chars, sticky: bool, mut h: js.regexp.Hits) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    if h.done { return false }
+    if !h.hard {
+        let r: view js.regexp.Regex = rt.regexp_cache.programs[slot].program
+        if c.wide { js.regexp.each_any(r, rt.units(c), sticky, mut h) }
+        else { r.each_latin(rt.latin, c.off.to_u64(), c.off.to_u64() + c.len.to_u64(), sticky, mut h) }
+        if h.count != 0 || h.done { return h.count != 0 }
+    }
+    // One, the hard way. The next may be easy again.
+    h.count = 0
+    h.hard = false
+    let caps: [i64; 20] = [-1; 20]
+    if h.next > c.len.to_u64() || !rx_search(mut rt, slot, c, h.next, sticky, mut caps)? {
+        h.done = true
+        return false
+    }
+    let flags = rt.regexp_cache.programs[slot].program.flags
+    let b = caps[1].to_u64()
+    h.add(caps, if caps[0] == caps[1] { rx_advance(rt, c, b, c.wide && (flags.unicode || flags.unicode_sets)) } else { b })
+    true
+}
+
+/// Looks at the clock and the limits after every 256 matches.
+@inline
+priv fn rx_pause(mut rt: Runtime, before: u64, count: u64) needs { jsjit.RunGenerated } fails { Throw } {
+    if before >> 8 != count >> 8 { rx_poll(mut rt, count >> 8 << 8)? }
+}
+
+/// What the legacy properties say after a global operation: match `i` of the last ones it looked at.
+priv fn rx_note_hit(mut rt: Runtime, slot: u64, text: Value, h: js.regexp.Hits, i: u64, owner: Value) {
+    let caps: [i64; 20] = [-1; 20]
+    for g in 0..rt.regexp_cache.programs[slot].program.group_count.to_u64() + 1 {
+        let (a, b) = h.span(i, g)
+        if a != NIL { caps[g * 2] = a.to_i64(); caps[g * 2 + 1] = b.to_i64() }
+    }
+    rx_note(mut rt, rx_known(rt), slot, text, caps, owner)
+}
+
+@inline(never)
+priv fn rx_search(mut rt: Runtime, slot: u64, c: Chars, start: u64, sticky: bool, mut caps: [i64; 20]) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    // No script runs while these are away.
+    let programs = std.mem.take(mut rt.regexp_cache.programs)
+    let found = std.mem.take(mut rt.regexp_cache.caps)
+    let scratch = std.mem.replace(mut rt.regexp_cache.scratch, js.regexp.Scratch.new())
+    let end = if c.wide {
+        js.regexp.search(programs[slot].program, rt.units(c), start, sticky, mut found, mut scratch, js.regexp.STEPS)
+    } else {
+        js.regexp.search(programs[slot].program, rt.narrow(c), start, sticky, mut found, mut scratch, js.regexp.STEPS)
+    }
+    if end == .Match { for i in 0..found.len() { caps[i] = found[i] } }
+    rt.regexp_cache.programs = move programs
+    rt.regexp_cache.caps = move found
+    rt.regexp_cache.scratch = move scratch
+    if end == .Budget {
+        rt.terminated = true
+        fail rt.range_error("Regular expression budget exceeded")
+    }
+    end == .Match
+}
+
+/// Units `a..b` of `text`, whose text is `c`; `undefined` for a group that took no part.
+@inline
+priv fn rx_piece(mut rt: Runtime, text: Value, c: Chars, a: u32, b: u32) -> Value {
+    if b <= a { return if a == NIL { UNDEFINED } else { EMPTY_STRING } }
+    if b - a == c.len { return text }
+    if b - a == 1 {
+        if !c.wide { return Value.string(CHAR_CELLS + rt.latin[c.off + a].to_u32() * 2) }
+        return rt.str_unit(rt.unit(c, a))
+    }
+    string_cell(mut rt, c.off + a, b - a, c.wide)
+}
+
+/// Pairs of positions, the first few without an allocation.
+priv struct Spans { near: [u32; 32], far: Vec<u32>, count: u64 }
+
+priv fn Spans.new() -> Spans { Spans { near: [0; 32], far: [], count: 0 } }
+
+@inline
+priv fn Spans.push(mut s: Spans, a: u32, b: u32) {
+    let k = s.count * 2
+    if k < 32 { s.near[k] = a; s.near[k + 1] = b } else { s.far.push(a); s.far.push(b) }
+    s.count += 1
+}
+
+@inline
+priv fn Spans.at(s: Spans, i: u64) -> (u32, u32) {
+    let k = i * 2
+    if k < 32 { (s.near[k], s.near[k + 1]) } else { (s.far[k - 32], s.far[k - 31]) }
+}
+
+/// An array of those pieces of `text`.
+priv fn rx_pieces(mut rt: Runtime, text: Value, c: Chars, s: Spans) -> Value {
+    if s.count == 0 { return rt.new_array([]) }
+    let known = rx_known(rt)
+    let shape = rt.heap[known + RS_ARRAY].to_u32()
+    if shape == 0 {
+        shape = rt.root_shape(rt.proto(P_ARRAY).ix(), CLASS_ARRAY, 1, 0)
+        rt.heap[known + RS_ARRAY] = shape.to_u64()
+    }
+    let array = Value.object(rt.new_cell(shape))
+    rt.set_array_len(array.ix(), s.count.to_u32())
+    let items = rt.new_list(s.count.to_u32())
+    rt.heap[array.ix() + 1] = items.to_u64()
+    for i in 0..s.count {
+        let (a, b) = s.at(i)
+        let v = rx_piece(mut rt, text, c, a, b)
+        rt.list_set(items, i.to_u32(), v)
+    }
+    array
+}
+
+/// Method `id` of `String.prototype` on `text` with a regular expression, or EMPTY without having done
+/// anything if it has to go by the book. `arg` is the replacement or the limit.
+priv fn rx_direct(mut rt: Runtime, id: u32, text: Value, re: Value, arg: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let known = rx_known(rt)
+    let last = rx_last(rt, known, re)
+    if last == 0 || !rx_intact(mut rt, known) { return EMPTY }
+    // The symbol method, a getter and `exec` would each have taken a frame.
+    if rt.depth + 4 >= rt.max_depth || (rt.recursion_guard && rt.depth + 4 >= rt.native_limit) ||
+        rt.top.to_u64() + 16 > rt.max_stack { return EMPTY }
+    let index = rt.val(last)
+    if !index.is_int() || index.as_int() < 0 { return EMPTY }
+    let slot = rx_slot(mut rt, re)?
+    if !rx_small(rt, slot) { return EMPTY }
+    let flags = rt.regexp_cache.programs[slot].program.flags
+    if !flags.global && (id == 21 || id == 25) { return EMPTY }
+    match id {
+        20 => {
+            if !flags.global { return rx_builtin_exec(mut rt, re, text, false)? }
+            rx_match_all(mut rt, slot, re, last, text)?
+        },
+        21 => {
+            // Its own `lastIndex`. Whether `exec` is still the original is asked at each step.
+            // Nobody sees the copy it is made for, so there is one only when `rx_step` needs it.
+            rt.new_state_object(rt.proto(P_REGEXP_STRING_ITERATOR), STATE_REGEXP_ITERATOR,
+                [NULL, text, TRUE, Value.bool(flags.unicode || flags.unicode_sets), FALSE, rt.hidden(re, 0), rt.hidden(re, 1), rt.hidden(re, 2), index])
+        },
+        22 => {
+            // `lastIndex` is 0 meanwhile and restored after.
+            let c = rt.chars(text)
+            let caps: [i64; 20] = [-1; 20]
+            if !rx_find(mut rt, slot, c, 0, flags.sticky, mut caps)? { return Value.int(-1) }
+            rx_note(mut rt, known, slot, text, caps, rt.hidden(re, 3))
+            Value.uint(caps[0].to_u64())
+        },
+        24 => {
+            let limit = if arg.is_undefined() { std.u32.MAX } else if arg.is_int() { arg.as_int().to_u32() } else { return EMPTY }
+            rx_divide(mut rt, slot, text, limit)?
+        },
+        _ => {
+            if arg.is_string() { return rx_replace_text(mut rt, slot, re, last, text, arg)? }
+            if !rt.is_callable(arg) { return EMPTY }
+            rx_replace_with(mut rt, slot, re, last, text, arg)?
+        },
+    }
+}
+
+/// The matches of a global expression, as strings. Only the last one shows in `RegExp.lastMatch` and the like.
+priv fn rx_match_all(mut rt: Runtime, slot: u64, re: Value, last: u32, text: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let c = rt.chars(text)
+    let s = Spans.new()
+    rt.set_val(last, Value.int(0))
+    let sticky = rt.regexp_cache.programs[slot].program.flags.sticky
+    let h = js.regexp.Hits.new(rt.regexp_cache.programs[slot].program, 0, std.u64.MAX)
+    while rx_more(mut rt, slot, c, sticky, mut h)? {
+        for i in 0..h.count {
+            let (a, b) = h.span(i, 0)
+            s.push(a, b)
+        }
+        // The last one shows in the legacy properties, and with a full buffer there may not be another.
+        rx_note_hit(mut rt, slot, text, h, h.count - 1, rt.hidden(re, 3))
+        rx_pause(mut rt, s.count - h.count, s.count)?
+    }
+    if s.count == 0 { return NULL }
+    rx_pieces(mut rt, text, c, s)
+}
+
+/// A splitter is a sticky copy tried at one place after the other, so what it finds first is what a
+/// search finds. It can't match at the end of the text, nor nothing where the last piece ended.
+priv fn rx_divide(mut rt: Runtime, slot: u64, text: Value, limit: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let c = rt.chars(text)
+    if limit == 0 { return rt.new_array([]) }
+    let flags = rt.regexp_cache.programs[slot].program.flags
+    let groups = rt.regexp_cache.programs[slot].program.group_count.to_u64()
+    let caps: [i64; 20] = [-1; 20]
+    let s = Spans.new()
+    if c.len == 0 {
+        if !rx_find(mut rt, slot, c, 0, true, mut caps)? { return rt.new_array([text]) }
+        rx_note(mut rt, rx_known(rt), slot, text, caps, rt.proto(F_REGEXP))
+        return rt.new_array([])
+    }
+    let from: u32 = 0
+    let turns: u64 = 0
+    let h = js.regexp.Hits.new(rt.regexp_cache.programs[slot].program, 0, limit.to_u64() + 1)
+    while s.count < limit.to_u64() && rx_more(mut rt, slot, c, false, mut h)? {
+        rx_pause(mut rt, turns, turns + h.count)?
+        turns += h.count
+        // The last that was looked at shows in the legacy properties.
+        let seen: u64 = h.count
+        for i in 0..h.count {
+            let (a, b) = h.span(i, 0)
+            if a >= c.len { break }
+            seen = i
+            if b == from { continue }
+            s.push(from, a)
+            for g in 1..groups + 1 {
+                if s.count >= limit.to_u64() { break }
+                let (x, y) = h.span(i, g)
+                s.push(x, if x == NIL { 0 } else { y })
+            }
+            from = b
+            if s.count >= limit.to_u64() { break }
+        }
+        if seen != h.count { rx_note_hit(mut rt, slot, text, h, seen, rt.proto(F_REGEXP)) }
+    }
+    if s.count < limit.to_u64() { s.push(from, c.len) }
+    rx_pieces(mut rt, text, c, s)
+}
+
+/// With text for a replacement.
+priv fn rx_replace_text(mut rt: Runtime, slot: u64, re: Value, last: u32, text: Value, arg: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let c = rt.chars(text)
+    let with = rt.chars(arg)
+    let dollars = false
+    if with.wide { for u in rt.units(with) { dollars = dollars || u == '$' } } else { for u in rt.narrow(with) { dollars = dollars || u == '$' } }
+    if !dollars && !c.wide && !with.wide { return rx_replace_plain(mut rt, slot, re, last, text, c, with)? }
+    let global = rt.regexp_cache.programs[slot].program.flags.global
+    let sticky = rt.regexp_cache.programs[slot].program.flags.sticky
+    let groups = rt.regexp_cache.programs[slot].program.group_count + 1
+    let out = StrBuf.new()
+    let from: u32 = 0
+    let count: u64 = 0
+    let h = js.regexp.Hits.new(rt.regexp_cache.programs[slot].program, if !global && sticky { rt.val(last).ix().to_u64() } else { 0 }, if global { std.u64.MAX } else { 1 })
+    if global { rt.set_val(last, Value.int(0)) }
+    while (global || count == 0) && rx_more(mut rt, slot, c, sticky, mut h)? {
+        for i in 0..h.count {
+            let (a, b) = h.span(i, 0)
+            out.push_chars(rt, c, from, a)
+            if dollars {
+                let parts: [Value; 10] = [UNDEFINED; 10]
+                for g in 0u32..groups { let (x, y) = h.span(i, g.to_u64()); parts[g] = rx_piece(mut rt, text, c, x, y) }
+                let named = rx_named(mut rt, slot, parts)
+                rx_substitute(mut rt, mut out, arg, text, a, parts[0..groups.to_u64()], named)?
+            } else { out.push_chars(rt, with, 0, with.len) }
+            if out.len() > MAX_STRING { fail rt.range_error("Invalid string length") }
+            from = b
+        }
+        rx_note_hit(mut rt, slot, text, h, h.count - 1, rt.hidden(re, 3))
+        rx_pause(mut rt, count, count + h.count)?
+        count += h.count
+    }
+    if !global && sticky { rt.set_val(last, Value.uint(from.to_u64())) }
+    if count == 0 { return text }
+    out.push_chars(rt, c, from, c.len)
+    rx_finish(mut rt, move out)?
+}
+
+@inline
+priv fn rx_group(mut rt: Runtime, text: Value, c: Chars, caps: [i64; 20], g: u32) -> Value {
+    let a = caps[(g * 2).to_u64()]
+    if a < 0 { UNDEFINED } else { rx_piece(mut rt, text, c, a.to_u32(), caps[(g * 2 + 1).to_u64()].to_u32()) }
+}
+
+/// With a function. All matches are found before the first call, as it can see and change `lastIndex`,
+/// and use other regular expressions.
+priv fn rx_replace_with(mut rt: Runtime, slot: u64, re: Value, last: u32, text: Value, f: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let c = rt.chars(text)
+    let global = rt.regexp_cache.programs[slot].program.flags.global
+    let sticky = rt.regexp_cache.programs[slot].program.flags.sticky
+    let groups = rt.regexp_cache.programs[slot].program.group_count + 1
+    let s = Spans.new()
+    let count: u64 = 0
+    let h = js.regexp.Hits.new(rt.regexp_cache.programs[slot].program, if !global && sticky { rt.val(last).ix().to_u64() } else { 0 }, if global { std.u64.MAX } else { 1 })
+    if global { rt.set_val(last, Value.int(0)) }
+    while (global || count == 0) && rx_more(mut rt, slot, c, sticky, mut h)? {
+        for i in 0..h.count { for g in 0..groups.to_u64() { let (a, b) = h.span(i, g); s.push(a, if a == NIL { 0 } else { b }) } }
+        if !global && sticky { rt.set_val(last, Value.uint(h.span(0, 0).1.to_u64())) }
+        rx_note_hit(mut rt, slot, text, h, h.count - 1, rt.hidden(re, 3))
+        rx_pause(mut rt, count, count + h.count)?
+        count += h.count
+    }
+    if count == 0 {
+        if !global && sticky { rt.set_val(last, Value.int(0)) }
+        return text
+    }
+    // The function may drop the program or give `re` another one.
+    let names: Vec<Value> = []
+    if !rt.regexp_cache.programs[slot].program.group_names.is_empty() {
+        for i in 0..count {
+            let parts: [Value; 10] = [UNDEFINED; 10]
+            for g in 0u32..groups {
+                let (x, y) = s.at(i * groups.to_u64() + g.to_u64())
+                parts[g] = rx_piece(mut rt, text, c, x, y)
+            }
+            let named = rx_named(mut rt, slot, parts)
+            names.push(named)
+        }
+    }
+    let out = StrBuf.new()
+    let from: u32 = 0
+    for i in 0..count {
+        let args: [Value; 13] = [UNDEFINED; 13]
+        let (a, b) = s.at(i * groups.to_u64())
+        args[0] = rx_piece(mut rt, text, c, a, b)
+        for g in 1u32..groups {
+            let (x, y) = s.at(i * groups.to_u64() + g.to_u64())
+            args[g] = rx_piece(mut rt, text, c, x, y)
+        }
+        args[groups] = Value.uint(a.to_u64())
+        args[groups + 1] = text
+        let n = groups + 2
+        if !names.is_empty() {
+            args[n] = names[i]
+            n += 1
+        }
+        out.push_chars(rt, c, from, a)
+        let v = rt.call(f, UNDEFINED, args[0..n.to_u64()])?
+        let piece = if v.is_string() { v } else { rt.to_string(v)? }
+        out.push_value(mut rt, piece)
+        if out.len() > MAX_STRING { fail rt.range_error("Invalid string length") }
+        from = b
+    }
+    out.push_chars(rt, c, from, c.len)
+    rx_finish(mut rt, move out)?
+}
+
+/// Latin-1 all over and no `$`: the result is written to the end of the realm's text as it comes.
+priv fn rx_replace_plain(mut rt: Runtime, slot: u64, re: Value, last: u32, text: Value, c: Chars, with: Chars) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let global = rt.regexp_cache.programs[slot].program.flags.global
+    let sticky = rt.regexp_cache.programs[slot].program.flags.sticky
+    let h = js.regexp.Hits.new(rt.regexp_cache.programs[slot].program, if !global && sticky { rt.val(last).ix().to_u64() } else { 0 }, if global { std.u64.MAX } else { 1 })
+    if global { rt.set_val(last, Value.int(0)) }
+    let begin = rt.latin.len()
+    let off = c.off.to_u64()
+    let size = c.len.to_u64()
+    let add = with.len.to_u64()
+    let from: u64 = 0
+    let count: u64 = 0
+    // An error on the way keeps what is written so far: the text of its message stands behind it. Like any text
+    // that no string has, it goes with the next collection.
+    while (global || count == 0) && rx_more(mut rt, slot, c, sticky, mut h)? {
+        // Room for all of these at once, and 32 more so that short pieces are one load and one store.
+        let at = rt.latin.len()
+        let most = h.span(h.count - 1, 0).1.to_u64() - from + h.count * add
+        if at - begin + most > MAX_STRING.to_u64() + size {
+            rt.latin.truncate(begin)
+            fail rt.range_error("Invalid string length")
+        }
+        rx_stretch(mut rt, most + 32)
+        let first = at
+        for i in 0..h.count {
+            let (a, b) = h.span(i, 0)
+            at = rx_put(mut rt, at, off + from, a.to_u64() - from)
+            at = rx_put(mut rt, at, with.off.to_u64(), add)
+            from = b.to_u64()
+        }
+        rt.latin.truncate(at)
+        rt.charge(at - first)
+        rx_note_hit(mut rt, slot, text, h, h.count - 1, rt.hidden(re, 3))
+        count += h.count
+        rx_pause(mut rt, count - h.count, count)?
+    }
+    if !global && sticky { rt.set_val(last, Value.uint(from)) }
+    if count == 0 { return text }
+    let at = rt.latin.len()
+    rx_stretch(mut rt, size - from + 32)
+    at = rx_put(mut rt, at, off + from, size - from)
+    rt.latin.truncate(at)
+    rt.charge(size - from)
+    let made = at - begin
+    if made > MAX_STRING.to_u64() {
+        rt.latin.truncate(begin)
+        fail rt.range_error("Invalid string length")
+    }
+    if made == 0 { return EMPTY_STRING }
+    if made == 1 {
+        let u = rt.latin[begin].to_u32()
+        rt.latin.truncate(begin)
+        return rt.str_unit(u)
+    }
+    string_cell(mut rt, begin.to_u32(), made.to_u32(), false)
+}
+
+/// Makes the realm's Latin-1 text longer by something to write over and to cut. The caller charges for what
+/// is left.
+priv fn rx_stretch(mut rt: Runtime, count: u64) {
+    let at = rt.latin.len()
+    if at + count > rt.latin.cap() { rt.latin.reserve(std.num.max(count, at + 4096)) }
+    rt.latin.resize_u8(at + count, 0)
+}
+
+/// Copies a part of the realm's Latin-1 text to `at`, where there is room for 32 units or as many as it has.
+/// Answers where it ends.
+@inline
+priv fn rx_put(mut rt: Runtime, at: u64, from: u64, count: u64) -> u64 {
+    if count <= 32 {
+        let v = std.simd.u8x32.load_slice(rt.latin, from)
+        std.simd.u8x32.store_slice(v, mut rt.latin, at)
+    } else { std.buf.copy_within<u8>(mut rt.latin.items, at, from, count) }
+    at + count
+}
+
+/// What `exec` returns: an array of the captures with `index`, `input` and `groups`.
+priv fn rx_match_array(mut rt: Runtime, slot: u64, text: Value, c: Chars, caps: [i64; 20]) -> Value {
+    let shape = rx_match_shape(mut rt)
+    let a = rt.new_cell(shape)
+    let n = rt.regexp_cache.programs[slot].program.group_count + 1
+    let items = rt.new_list(n)
+    rt.heap[a + 1] = items.to_u64()
+    for g in 0u32..n {
+        let v = rx_group(mut rt, text, c, caps, g)
+        rt.heap[items + 1 + g] = v.bits
+    }
+    rt.heap[a + 2] = Value.uint(n.to_u64()).bits
+    rt.heap[a + 3] = Value.uint(caps[0].to_u64()).bits
+    rt.heap[a + 4] = text.bits
+    if !rt.regexp_cache.programs[slot].program.group_names.is_empty() {
+        let parts: [Value; 10] = [UNDEFINED; 10]
+        for g in 0u32..n { parts[g] = rt.list_get(items, g) }
+        let named = rx_named(mut rt, slot, parts)
+        rt.heap[a + 5] = named.bits
+    }
+    Value.object(a)
+}
+
+/// The object of named groups, or `undefined` for a pattern without. Its shape is the program's.
+priv fn rx_named(mut rt: Runtime, slot: u64, parts: [Value; 10]) -> Value {
+    let n = rt.regexp_cache.programs[slot].program.group_names.len()
+    if n == 0 { return UNDEFINED }
+    let shape = rt.regexp_cache.programs[slot].groups
+    if shape == 0 { shape = rx_group_shape(mut rt, slot) }
+    let o = rt.new_cell(shape)
+    if rt.shapes[shape].count.to_u64() == n {
+        for i in 0..n {
+            let v = parts[rt.regexp_cache.programs[slot].program.group_names[i].group]
+            rt.heap[o + 2 + i.to_u32()] = v.bits
+        }
+        return Value.object(o)
+    }
+    // Groups that share a name share a place, and at most one of them took part.
+    for i in 0..n {
+        let k = rt.key(rt.regexp_cache.programs[slot].program.group_names[i].name.clone())
+        let v = parts[rt.regexp_cache.programs[slot].program.group_names[i].group]
+        if !v.is_undefined() { rt.heap[o + 2 + rt.find_prop(shape, k)] = v.bits }
+    }
+    Value.object(o)
+}
+
+@inline(never)
+priv fn rx_group_shape(mut rt: Runtime, slot: u64) -> u32 {
+    let n = rt.regexp_cache.programs[slot].program.group_names.len()
+    let shape = rt.root_shape(0, CLASS_OBJECT, 0, std.num.max(n.to_u32(), 4))
+    for i in 0..n {
+        let k = rt.key(rt.regexp_cache.programs[slot].program.group_names[i].name.clone())
+        if rt.find_prop(shape, k) == NIL { shape = rt.shape_with(shape, k, PLAIN) }
+    }
+    rt.regexp_cache.programs[slot].groups = shape
+    shape
+}
+
+/// The next match of a `matchAll` iterator. One that `rx_direct` made has no matcher in slot 1 but
+/// pattern, flags, program and position in slots 6 to 9.
+priv fn rx_step(mut rt: Runtime, o: Value) -> Option<Value> needs { jsjit.RunGenerated } fails { Throw } {
+    if rt.hidden(o, 5) == TRUE { return .None }
+    let matcher = rt.hidden(o, 1)
+    let text = rt.hidden(o, 2)
+    if matcher.is_null() {
+        // The prototype can change between two steps.
+        let slot = rx_place(rt, rt.hidden(o, 8))
+        if slot != RX_KEPT && rx_exec_intact(mut rt, rx_known(rt)) && rx_can_inline(rt) && !rt.regexp_cache.programs[slot].program.flags.indices {
+            rt.poll()?
+            let c = rt.chars(text)
+            let caps: [i64; 20] = [-1; 20]
+            if !rx_find(mut rt, slot, c, rt.hidden(o, 9).ix().to_u64(), rt.regexp_cache.programs[slot].program.flags.sticky, mut caps)? {
+                rt.set_hidden(o, 5, TRUE)
+                return .None
+            }
+            rx_note(mut rt, rx_known(rt), slot, text, caps, rt.proto(F_REGEXP))
+            let next = if caps[0] == caps[1] { rx_advance(rt, c, caps[1].to_u64(), rt.hidden(o, 4) == TRUE) } else { caps[1].to_u64() }
+            rt.set_hidden(o, 9, Value.uint(next))
+            return .Some(rx_match_array(mut rt, slot, text, c, caps))
+        }
+        matcher = regexp_literal(mut rt, rt.hidden(o, 6), rt.hidden(o, 7))
+        rt.set_hidden(matcher, 2, rt.hidden(o, 8))
+        rt.set_val(matcher.ix() + 6, rt.hidden(o, 9))
+        rt.set_hidden(o, 1, matcher)
+    }
+    let m = rx_exec(mut rt, matcher, text)?
+    if m.is_null() {
+        rt.set_hidden(o, 5, TRUE)
+        return .None
+    }
+    if rt.hidden(o, 3) != TRUE {
+        rt.set_hidden(o, 5, TRUE)
+        return .Some(m)
+    }
+    let matched = rt.to_string(rt.get(m, Key.index(0))?)?
+    if rt.str_len(matched) == 0 { rx_bump(mut rt, matcher, text, rt.hidden(o, 4) == TRUE)? }
+    .Some(m)
+}
+
+/// String methods with a regular expression and no function to call, without a frame for a native.
+@inline(never)
+priv fn quick_replace(mut rt: Runtime, at: u32, argc: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let f = rt.heap[rt.stack[at].ix() + 2]
+    if argc < 1 || rt.fuel <= 4 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit ||
+        f >> 40 != rt.realm.to_u64() { return EMPTY }
+    let text = rt.stack[at + 1]
+    let re = rt.stack[at + 2]
+    let id = (f >> 12).to_u32() & 65535
+    let arg = if argc > 1 { rt.stack[at + 3] } else { UNDEFINED }
+    if !text.is_string() || !re.is_object() || ((id == 23 || id == 25) && !arg.is_string()) { return EMPTY }
+    let v = rx_direct(mut rt, id, text, re, arg)?
+    if !v.is_empty() { rt.fuel -= 4; rt.ret = UNDEFINED }
+    v
+}

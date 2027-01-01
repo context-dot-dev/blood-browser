@@ -8,10 +8,12 @@ pub struct MotionEvent { pub doc: u32, pub at: f64, pub anim: u32, pub name: str
 pub struct StylesBefore { priv of_node: Vec<u32>, priv bases: Map<(u32, css.Pseudo), u32>, priv pseudos: Map<(u32, css.Pseudo), u32>, priv styled: bool, priv epoch: u64 = 0 }
 
 pub fn styles_before(mut h: Host) -> StylesBefore {
-    let watch = h.view.styled && (h.view.styles.motion & 1 != 0 || !h.cssom.anims.is_empty())
+    let watch = h.view.styled && (h.view.styles.motion != 0 || !h.cssom.anims.is_empty())
     h.view.css.keep_old = h.view.styled
     if !h.view.styled { return StylesBefore { of_node: [], bases: Map.new(), pseudos: Map.new(), styled: false } }
-    let _ = watch
+    if h.view.layout_dirty && !watch {
+        return StylesBefore { of_node: [], bases: Map.new(), pseudos: Map.new(), styled: true, epoch: h.view.styles.epoch }
+    }
     StylesBefore { of_node: h.view.styles.of_node.clone(), bases: h.view.styles.bases.clone(), pseudos: h.view.styles.pseudos.clone(), styled: true, epoch: h.view.styles.epoch }
 }
 
@@ -129,7 +131,7 @@ priv fn end_event(mut h: Host, a: u32) {
     let elapsed = std.num.max(t - h.cssom.effects[e].delay, 0.0)
     let name = if h.cssom.anims[a].kind is .Transition { .. } { "transitioncancel" } else { "animationcancel" }
     let doc = h.at
-    h.cssom.motion_events.push(MotionEvent { doc, at: h.cssom.clock, anim: a, name, elapsed: elapsed / 1000.0 })
+    h.cssom.motion_events.push(MotionEvent { doc, at: timeline_now(h), anim: a, name, elapsed: elapsed / 1000.0 })
 }
 
 // -- Transitions ------------------------------------------------------------------------------------------
@@ -395,7 +397,7 @@ priv fn notice_phases(mut h: Host) {
         let start_delay = h.cssom.effects[ix].delay
         let active = active_duration(h.cssom.effects[ix])
         let first = std.num.min(std.num.max(0.0 - start_delay, 0.0), active) / 1000.0
-        let begun = (h.cssom.anims[a].start ?? h.cssom.clock) + start_delay
+        let begun = (h.cssom.anims[a].start ?? timeline_now(h)) + start_delay
         let css_anim = h.cssom.anims[a].kind is .Css { .. }
         let list: Vec<(str, f64, f64)> = []
         if css_anim {
@@ -403,7 +405,7 @@ priv fn notice_phases(mut h: Host) {
             let skip = was is .Idle | .Before && c.phase is .After
             let back = was is .After && c.phase is .Active
             if enter || skip || back { list.push(("animationstart", if back { active / 1000.0 } else { first }, begun)) }
-            if was is .Active && c.phase is .Before { list.push(("animationend", first, h.cssom.clock)) }
+            if was is .Active && c.phase is .Before { list.push(("animationend", first, timeline_now(h))) }
             if was is .Active && c.phase is .Active && k != last {
                 let at = (k - h.cssom.effects[ix].iteration_start) * (h.cssom.effects[ix].duration ?? 0.0)
                 list.push(("animationiteration", at / 1000.0, begun + at))
@@ -416,9 +418,9 @@ priv fn notice_phases(mut h: Host) {
             if was is .Idle && !(c.phase is .Idle) { list.push(("transitionrun", first, begun - start_delay)) }
             if was is .Idle | .Before && c.phase is .Active | .After { list.push(("transitionstart", first, begun)) }
             if !(was is .After) && c.phase is .After { list.push(("transitionend", active / 1000.0, begun + active)) }
-            if was is .After && c.phase is .Active { list.push(("transitionstart", active / 1000.0, h.cssom.clock)) }
-            if was is .After && c.phase is .Before { list.push(("transitionstart", active / 1000.0, h.cssom.clock)) }
-            if was is .After | .Active && c.phase is .Before { list.push(("transitionend", first, h.cssom.clock)) }
+            if was is .After && c.phase is .Active { list.push(("transitionstart", active / 1000.0, timeline_now(h))) }
+            if was is .After && c.phase is .Before { list.push(("transitionstart", active / 1000.0, timeline_now(h))) }
+            if was is .After | .Active && c.phase is .Before { list.push(("transitionend", first, timeline_now(h))) }
         }
         for e in list { h.cssom.motion_events.push(MotionEvent { doc, at: e.2, anim: a, name: e.0.clone(), elapsed: e.1 }) }
         // A transition that ran out makes room for the next.
@@ -426,7 +428,7 @@ priv fn notice_phases(mut h: Host) {
     }
 }
 /// Send what waits, by time, cancels first, then composite order.
-priv fn send_motion_events(mut rt: js.Runtime, move mine: Vec<MotionEvent>) {
+priv fn send_motion_events(mut rt: js.Runtime, move mine: Vec<MotionEvent>) needs { jsjit.RunGenerated } {
     if mine.is_empty() { return }
     let place = places(rt.host, mine.len())
     mine.sort_by { x, y =>

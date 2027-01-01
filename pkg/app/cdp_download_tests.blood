@@ -8,6 +8,74 @@ test "download name handles quoted semicolons and prefers UTF-8 over fallback" {
     assert safe_name("..") == "download"
 }
 
+priv fn file_answer(status: u16, range: str) -> net.Head {
+    net.Head { status, status_text: "", url: "https://example.test/report.pdf", redirected: false, protocol: "http/1.1"
+        headers: [net.Header { name: "content-disposition", value: "attachment" }, net.Header { name: "content-range", value: base.own(range) }] }
+}
+
+priv fn download_target() -> Cdp {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    c
+}
+
+test "only the answers whose body Chrome saves complete a download" {
+    for status in [200u16, 201u16, 202u16, 203u16] { assert saves_body(file_answer(status, "")) }
+    for status in [204u16, 205u16, 206u16, 207u16, 226u16, 300u16, 304u16, 400u16, 401u16, 403u16, 404u16, 410u16, 416u16, 429u16, 500u16, 503u16] {
+        assert !saves_body(file_answer(status, ""))
+    }
+    assert saves_body(file_answer(206, "ByTeS 00-2/3"))
+    for bad in ["bytes 0-abc/3", "bytes 0-2/2", "bytes 0-2", "bytes 0-2/3x", "bytes 0--2/3", "bytes 0-2/0"] {
+        assert !saves_body(file_answer(206, bad))
+    }
+    assert saves_body(file_answer(206, "bytes 0-12/13")) && saves_body(file_answer(206, "bytes 0-12/40"))
+    assert !saves_body(file_answer(206, "bytes 5-17/18")) && !saves_body(file_answer(206, "bytes 0-12/*"))
+}
+
+test "a download link answered with an HTTP error ends without a file and fails the tool" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = download_target()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    tool_enter(mut c, mut p, std.json.Value.parse("{\"seq\":1,\"name\":\"click\"}")?)
+    c.tools.acted = true
+    c.downloads.push(Download { tool_seq: 1, req: 5, guid: "one", name: "report.pdf", url: "https://example.test/report.pdf", body: std.bytes.Bytes.new() })
+    download_head(mut c, mut p, 5, file_answer(404, ""))
+    assert c.downloads.is_empty()
+    provide { std.tasks.PoolTasks } { tool_turn(mut c, mut p) }
+    let ops: Vec<str> = []
+    loop {
+        let frame = take_frame(mut c.tx) ?? break
+        if frame.kind != FRAME_CTL { continue }
+        let value = std.json.decode_value_bytes(frame.body, 32)?
+        ops.push(j_str(value, "op"))
+        if j_str(value, "op") == "download" { assert j_str(value, "name") == "report.pdf" }
+        if j_str(value, "op") == "downloaded" { assert j_str(value, "guid") == "one" && j_bool(value, "failed", false) }
+        if j_str(value, "op") == "tool" { assert j_bool(value, "failed", false) && j_str(value, "text").contains("HTTP 404") }
+    }
+    assert std.text.join(ops, " ") == "download downloaded tool"
+    }
+}
+
+test "a navigation to an attachment with an HTTP error is no download" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = download_target()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    c.nav = .Some(Nav { req: 5, url: "https://example.test/report.pdf", frame: 0, referrer: "", loader: "second", session: 0, cmd: 0, start_ns: 0 })
+    nav_head(mut c, mut p, file_answer(404, ""))
+    assert c.nav.is_none() && c.downloads.is_empty()
+    assert c.unreached == "https://example.test/report.pdf"
+    assert c.frames[0].url == web.REFUSED_URL && p.title() == "example.test"
+    }
+}
+
 test "download save never overwrites a file of the same name" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("download")?
@@ -17,5 +85,86 @@ test "download save never overwrites a file of the same name" {
         assert second.ends_with("/a (1).txt")
         assert std.sys.Fs.read_text(first)? == "first"
         assert std.sys.Fs.read_text(second)? == "next"
+    }
+}
+
+priv fn named(kind: str, disposition: str, url: str, hint: str) -> str {
+    let headers: Vec<net.Header> = [net.Header { name: "content-type", value: base.own(kind) }, net.Header { name: "content-disposition", value: base.own(disposition) }]
+    suggested_name(net.Head { url: base.own(url), status: 200, status_text: "OK", protocol: "http/1.1", redirected: false, headers: move headers }, url, hint)
+}
+
+test "download names lose their percent escapes and get the extension of the type, as in Chrome" {
+    let at = "https://files.test/get/report"
+    assert named("application/pdf", "attachment; filename=\"a%20b%C3%A9.pdf\"", at, "") == "a bé.pdf"
+    assert named("application/pdf", "attachment; filename=\"50%25.pdf\"", at, "") == "50%.pdf"
+    assert named("application/pdf", "attachment; filename=\"100%.pdf\"", at, "") == "100%.pdf"
+    assert named("application/pdf", "attachment; filename=\"%2e%2e%2Fx\"", at, "") == ".._x"
+    assert named("application/pdf; charset=binary", "attachment", at, "") == "report.pdf"
+    assert named("image/png", "", at, "chart") == "chart.png"
+    assert named("text/csv", "", "data:text/csv,x", "") == "download.csv"
+    let exact = ""
+    for _ in 0..216 { exact.push("a") }
+    assert named("application/pdf", "", at, exact) == "$exact.pdf"
+    let multi = ""
+    for _ in 0..214 { multi.push("a") }
+    assert named("application/pdf", "", at, "${multi}é") == "${multi}é.pdf"
+    assert named("application/pdf", "", at, "${multi}界") == "${multi}.pdf"
+    // A long name still has its extension when it's cut again to save the file.
+    for letter in ["a","é","漢"] {
+        let long = ""
+        for _ in 0..220 { long.push(letter) }
+        let name = named("application/pdf", "", at, long)
+        assert name.len() <= 220 && name.ends_with("$letter.pdf") && safe_name(name) == name
+    }
+    // A server's own name, one with an extension and an unknown type stay as they are.
+    assert named("application/pdf", "attachment; filename=report", at, "") == "report"
+    assert named("application/pdf", "", at, "report.v2") == "report.v2"
+    assert named("application/octet-stream", "", at, "") == "report"
+}
+
+test "late download errors do not fail a different tool call" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = download_target()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    c.tools.seq = 1
+    p.host.tools.downloads.push(("https://example.test/file", "file", .None))
+    link_downloads(mut c, mut p)
+    assert c.downloads.len() == 1 && c.downloads[0].tool_seq == 1
+    let id = c.downloads[0].req
+    c.tools.seq = 2
+    download_head(mut c, mut p, id, file_answer(404, ""))
+    assert c.downloads.is_empty() && c.tools.refused == 0
+    }
+}
+
+test "a frame download belongs to the tool that started its navigation" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = download_target()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    c.frames.push(FrameRec { doc: 0, id: "child", parent: 0, loader: "old", url: "about:blank" })
+    c.tools.seq = 1
+    c.tools.acted = true
+    let id = net.ReqId { raw: 5 }
+    c.frames[1].pending_request = id.raw
+    c.frames[1].pending_tool = 1
+    provide { std.tasks.PoolTasks } {
+        assert tool_step(mut c, mut p)?.is_none()
+        finish_frame_request(mut c, mut p, id, .Some(file_answer(200, "")))
+        assert c.downloads.len() == 1 && c.downloads[0].tool_seq == 1
+        assert tool_step(mut c, mut p)?.is_none()
+        assert download_data(mut c, mut p, id.raw, b"abc", true, false)
+        assert tool_step(mut c, mut p)?.is_some()
+    }
+    for owner in [2u64, 1u64] {
+        c.frames[1].pending_request = id.raw
+        c.frames[1].pending_tool = owner
+        finish_frame_request(mut c, mut p, id, .Some(file_answer(207, "")))
+        assert c.downloads.is_empty() && c.frames[1].pending_tool == 0
+        assert c.tools.refused == (if owner == 1 { 207u16 } else { 0u16 })
+    }
     }
 }

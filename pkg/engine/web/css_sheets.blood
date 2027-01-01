@@ -11,6 +11,10 @@ pub struct SheetNode {
     pub slot: u32 = NO_SLOT
     /// Rules at the top, once `read`.
     pub rules: Vec<u32> = []
+    /// Top-level rules appended since the last flush that can be applied incrementally.
+    pub pending: Vec<u32> = []
+    /// For a constructed sheet adopted in exactly one cascade slot, its index there (`NO_SLOT` otherwise).
+    pub adopted_index: u32 = NO_SLOT
     pub read: bool = false
     /// The tree changed since the flat sheet was made from it.
     pub stale: bool = false
@@ -62,6 +66,7 @@ priv fn sync_owners(mut h: Host) {
         let n = h.view.sheets[i].owner
         if !connected(h.doc, n) {
             h.view.sheets[i].dead = true
+            h.view.css.host_stamp = 0
             h.view.sheets_dirty = true
         } else if edited && h.doc.at(n).name == base.atom.STYLE {
             // While the parser is inside the element its text isn't whole: `scan` comes back to it.
@@ -70,6 +75,7 @@ priv fn sync_owners(mut h: Host) {
     }
     for n in again {
         for i in 0..h.view.sheets.len() { if h.view.sheets[i].owner == n { h.view.sheets[i].dead = true } }
+        h.view.css.host_stamp = 0
         h.view.sheets_dirty = true
         h.inserted(n)
     }
@@ -112,8 +118,208 @@ priv fn in_cascade(h:Host,id:u32) -> bool {
     false
 }
 
+@overflow(wrap)
+priv fn mix_stamp(h: u64, v: u64) -> u64 {
+    (h ^ v) * 1099511628211
+}
+
+/// A connected owner (or an ancestor) can move without changing its slot.
+/// Use the same order and tree roots as a full rebuild.
+priv fn order_stamp(h: Host, order: [u32]) -> u64 {
+    let s: u64 = 14695981039346656037
+    for ix in order {
+        let root = h.doc.root_of(h.view.sheets[ix].owner)
+        s = mix_stamp(s, (ix.to_u64() << 32) | root.ix.to_u64())
+    }
+    s
+}
+
+/// Fingerprint of installed sheet slots and adopted sheets.
+@overflow(wrap)
+priv fn sheets_stamp(h: Host) -> u64 {
+    let s: u64 = mix_stamp(h.view.sheet_order_stamp, h.view.sheets.len())
+    for i in 0..h.view.sheets.len() {
+        let sh: view SheetSlot = h.view.sheets[i]
+        let flags: u64 = (if sh.dead { 1 } else { 0 }) | (if sh.disabled { 2 } else { 0 }) | (if sh.state is .Done { 4 } else { 0 })
+        s = mix_stamp(s, flags | (sh.depth.to_u64() << 4) | (sh.cascade_index.to_u64() << 32))
+        s = mix_stamp(s, sh.edition)
+        let bytes: [u8] = sh.media
+        for k in 0..bytes.len() { s = mix_stamp(s, bytes[k].to_u64()) }
+        s = mix_stamp(s, 0xFF)
+    }
+    let doc = h.at
+    for key in h.cssom.adopted.keys_view() {
+        if key.0 != doc { continue }
+        let .Some(a) = h.cssom.adopted.get_view(key) else { continue }
+        let tree = base.NodeId { ix: key.1 }
+        let ok: u64 = if tree.ix < h.doc.nodes.len() && connected(h.doc, tree) { 1 } else { 0 }
+        s = mix_stamp(s, (key.1.to_u64() << 1) | ok)
+        for id in a.sheets {
+            let sn: view SheetNode = h.cssom.sheets[id]
+            let af: u64 = (if sn.disabled { 1 } else { 0 }) | (if sn.stale { 2 } else { 0 })
+            s = mix_stamp(s, (id.to_u64() << 2) | af)
+        }
+        s = mix_stamp(s, 0xFE)
+    }
+    if s == 0 { 1 } else { s }
+}
+
+priv fn can_append_rule(h: Host, rule_id: u32) -> bool {
+    let r: view RuleNode = h.cssom.rules[rule_id]
+    let ok = match r.name {
+        "" | "&" | "media" | "supports" | "container" | "scope" | "starting-style" => true
+        _ => false
+    }
+    if !ok { return false }
+    for k in r.kids {
+        if !can_append_rule(h, k) { return false }
+    }
+    true
+}
+
+priv fn can_incremental_append(h: Host, sheet_id: u32, rule_id: u32) -> bool {
+    let sn: view SheetNode = h.cssom.sheets[sheet_id]
+    if sn.stale || sn.disabled { return false }
+    if !h.view.styled || h.view.css.host_stamp == 0 || !h.view.css.selective_updates() || h.view.css.reader { return false }
+    if sn.slot != NO_SLOT {
+        let sl: view SheetSlot = h.view.sheets[sn.slot]
+        if sl.dead || sl.disabled || sl.depth != 0 || !(sl.state is .Done) || sl.cascade_index == NO_SLOT { return false }
+    } else if sn.made {
+        if sn.adopted_index == NO_SLOT { return false }
+    } else { return false }
+    can_append_rule(h, rule_id)
+}
+
+priv fn parsed_is_appendable(sh: css.Sheet) -> bool {
+    if !sh.layers.is_empty() { return false }
+    for at in sh.at_rules {
+        if at.name is "property" | "counter-style" | "keyframes" | "font-face" | "import" | "namespace" | "page" | "layer" { return false }
+    }
+    for rule in sh.rules {
+        if !rule.layer_name.is_empty() { return false }
+    }
+    true
+}
+
+priv fn record_adopted_indices(mut h: Host, start: u32) {
+    let doc = h.at
+    let pos = start
+    let counts: Map<u32, (u32, u32)> = Map.new()
+    for key in h.cssom.adopted.keys_view() {
+        if key.0 != doc { continue }
+        let .Some(a) = h.cssom.adopted.get_view(key) else { continue }
+        let tree = base.NodeId { ix: key.1 }
+        if tree.ix >= h.doc.nodes.len() || !connected(h.doc, tree) { continue }
+        for id in a.sheets {
+            let s: view SheetNode = h.cssom.sheets[id]
+            if s.disabled || !media_ok(h, std.text.join(s.media, ", ")) { continue }
+            if s.flat is .Some(_) {
+                if counts.lookup(id) is .Some(prev) {
+                    counts.insert(id, (prev.0, prev.1 + 1))
+                } else {
+                    counts.insert(id, (pos, 1))
+                }
+                pos += 1
+            }
+        }
+    }
+    for id in counts.keys_view() {
+        if counts.lookup(id) is .Some(info) && info.1 == 1 {
+            h.cssom.sheets[id].adopted_index = info.0
+        }
+    }
+}
+
+/// Fast path for `rebuild_sheets`: when ONLY tail-appended simple rules are pending
+/// on already-installed sheets and no structural change occurred, parse and index
+/// ONLY those newly appended rules directly into `h.view.css`.
+priv fn try_incremental_sheets(mut h: Host) -> bool {
+    if !h.view.styled || h.view.css.host_stamp == 0 { return false }
+    if !h.view.css.can_append_rules(h.doc.quirks) { return false }
+    // Avoid walking the DOM on every insertRule when no elements moved.
+    if h.view.sheet_elements != h.doc.elements {
+        h.view.sheet_order_stamp = order_stamp(h, slot_order(h))
+        h.view.sheet_elements = h.doc.elements
+    }
+    if h.view.css.host_stamp != sheets_stamp(h) { return false }
+    let doc = h.at
+    let pending_sheets: Vec<(u32, u32)> = []
+    for id in 0..h.cssom.sheets.len().to_u32() {
+        let s: view SheetNode = h.cssom.sheets[id]
+        if s.doc != doc { continue }
+        if s.stale && in_cascade(h, id) { return false }
+        if s.pending.is_empty() { continue }
+        let cascade_index = if s.slot != NO_SLOT {
+            let slot: view SheetSlot = h.view.sheets[s.slot]
+            if slot.dead || slot.disabled || slot.depth != 0 || !(slot.state is .Done) { return false }
+            slot.cascade_index
+        } else if s.made {
+            if s.disabled { return false }
+            s.adopted_index
+        } else { NO_SLOT }
+        if cascade_index == NO_SLOT || !h.view.css.can_append_sheet(cascade_index) { return false }
+        pending_sheets.push((id, cascade_index))
+    }
+    if pending_sheets.is_empty() { return false }
+
+    // Parse and validate every pending batch before mutating css.Engine.
+    let parsed_list: Vec<(u32, u32, str, css.Sheet)> = Vec.with_capacity(pending_sheets.len())
+    for pair in pending_sheets {
+        let id = pair.0
+        let cascade_index = pair.1
+        let text = ""
+        for r in h.cssom.sheets[id].pending {
+            text.push(rule_text(h, r))
+            text.push("\n")
+        }
+        let from = h.cssom.sheets[id].base_url.clone()
+        let parsed = css.parse_document_sheet(text, from, h.doc.quirks)
+        if !parsed_is_appendable(parsed) { return false }
+        parsed_list.push((id, cascade_index, move text, move parsed))
+    }
+
+    for item in move parsed_list {
+        let id = item.0
+        let cascade_index = item.1
+        let text = item.2
+        let parsed = item.3
+        let slot = h.cssom.sheets[id].slot
+        if slot != NO_SLOT {
+            if !h.view.sheets[slot].sheet.source.is_empty() && !h.view.sheets[slot].sheet.source.ends_with("\n") {
+                h.view.sheets[slot].sheet.source.push("\n")
+            }
+            h.view.sheets[slot].sheet.source.push(text)
+        } else if h.cssom.sheets[id].flat is .Some(_) {
+            let flat = std.mem.replace(mut h.cssom.sheets[id].flat, Option<css.Sheet>.None)
+            if move flat is .Some(f) {
+                if !f.source.is_empty() && !f.source.ends_with("\n") {
+                    f.source.push("\n")
+                }
+                f.source.push(text)
+                for r in parsed.rules { f.rules.push(r.clone()) }
+                for at in parsed.at_rules { f.at_rules.push(at.clone()) }
+                h.cssom.sheets[id].flat = .Some(move f)
+            }
+        }
+        h.view.css.append_rules(cascade_index, move parsed.rules, move parsed.at_rules)
+        h.cssom.sheets[id].pending.clear()
+    }
+    true
+}
+
 /// Bring flat sheets in step with changed trees and hand them all to the cascade.
-priv fn rebuild_sheets(mut h: Host) {
+/// Returns `true` when the incremental append fast path handled the update.
+priv fn rebuild_sheets(mut h: Host) -> bool {
+    if try_incremental_sheets(mut h) { return true }
+    let doc = h.at
+    for id in 0..h.cssom.sheets.len().to_u32() {
+        if h.cssom.sheets[id].doc != doc { continue }
+        h.cssom.sheets[id].adopted_index = NO_SLOT
+        if !h.cssom.sheets[id].pending.is_empty() {
+            h.cssom.sheets[id].pending.clear()
+            h.cssom.sheets[id].stale = true
+        }
+    }
     for i in 0..h.view.sheets.len() {
         let index = h.view.sheets[i].cascade_index
         if index != NO_SLOT {
@@ -121,11 +327,12 @@ priv fn rebuild_sheets(mut h: Host) {
             h.view.sheets[i].cascade_index = NO_SLOT
         }
     }
-    let doc = h.at
     for id in 0..h.cssom.sheets.len().to_u32() {
         if h.cssom.sheets[id].doc == doc && h.cssom.sheets[id].stale && in_cascade(h,id) { flatten(mut h, id) }
     }
     let order = slot_order(h)
+    h.view.sheet_order_stamp = order_stamp(h, order)
+    h.view.sheet_elements = h.doc.elements
     let out: Vec<css.Sheet> = Vec.with_capacity(order.len())
     for ix in order {
         if h.view.sheets[ix].depth != 0 {
@@ -145,9 +352,13 @@ priv fn rebuild_sheets(mut h: Host) {
         h.view.sheets[ix].cascade_index = out.len().to_u32()
         out.push(move sh)
     }
+    let adopted_start = out.len().to_u32()
     adopted_sheets(h, mut out)
+    record_adopted_indices(mut h, adopted_start)
     h.view.css.discover_shadow_styles = false
     h.view.css.set_sheets(move out)
+    h.view.css.host_stamp = sheets_stamp(h)
+    false
 }
 
 /// Sheets in cascade order, including imported, scoped and adopted sheets.
@@ -242,7 +453,11 @@ priv fn flatten(mut h: Host, id: u32) {
 priv fn touch(mut h: Host, id: u32) {
     if id == NO_SLOT { return }
     h.cssom.sheets[id].stale = true
-    if in_cascade(h,id) { h.view.sheets_dirty = true }
+    h.cssom.sheets[id].pending.clear()
+    if in_cascade(h,id) {
+        h.view.css.host_stamp = 0
+        h.view.sheets_dirty = true
+    }
 }
 
 // -- Trees ------------------------------------------------------------------------------------------
@@ -250,23 +465,25 @@ priv fn touch(mut h: Host, id: u32) {
 /// This document's sheets go. What scripts hold of them stays as it is and belongs to no slot, which the
 /// next sheet will have.
 priv fn forget_slots(mut h: Host) {
+    h.view.css.host_stamp = 0
     for i in 0..h.view.sheets.len().to_u32() {
-        let key = (h.at, i)
+        let key = (h.at.to_u64() << 32) | i.to_u64()
         let .Some(id) = h.cssom.by_slot.lookup(key) else { continue }
         read_rules(mut h, id)
         h.cssom.sheets[id].slot = NO_SLOT
         h.cssom.sheets[id].stale = false
+        h.cssom.sheets[id].pending.clear()
         let _ = h.cssom.by_slot.remove(key)
     }
 }
 
 priv fn sheet_of_slot(mut h: Host, slot: u32) -> u32 {
-    if h.cssom.by_slot.lookup((h.at, slot)) is .Some(id) { return id }
+    if h.cssom.by_slot.lookup((h.at.to_u64() << 32) | slot.to_u64()) is .Some(id) { return id }
     let id = h.cssom.sheets.len().to_u32()
     let s: view SheetSlot = h.view.sheets[slot]
     let node = SheetNode { doc: h.at, slot, media: css.media_list(s.media), disabled: s.disabled, base_url: s.sheet.base_url.clone() }
     h.cssom.sheets.push(move node)
-    h.cssom.by_slot.insert((h.at, slot), id)
+    h.cssom.by_slot.insert((h.at.to_u64() << 32) | slot.to_u64(), id)
     id
 }
 priv fn read_rules(mut h: Host, id: u32) {
@@ -355,10 +572,13 @@ pub fn StyleSheet_set_disabled(mut rt: js.Runtime, this: Handle, v: bool) {
     rt.host.cssom.sheets[id].disabled = v
     let s = rt.host.cssom.sheets[id].slot
     if s != NO_SLOT { rt.host.view.sheets[s].disabled = v }
-    if in_cascade(rt.host,id) { rt.host.view.sheets_dirty = true }
+    if in_cascade(rt.host,id) {
+        rt.host.view.css.host_stamp = 0
+        rt.host.view.sheets_dirty = true
+    }
 }
 
-pub fn CSSStyleSheet_new(mut rt: js.Runtime, options: CSSStyleSheetInit) -> Handle fails { js.Throw } {
+pub fn CSSStyleSheet_new(mut rt: js.Runtime, options: CSSStyleSheetInit) -> Handle needs { jsjit.RunGenerated } fails { js.Throw } {
     let from = if rt.host.doc.base_url.is_empty() { rt.host.doc.url.clone() } else { rt.host.doc.base_url.clone() }
     if options.base_url is .Some(u) {
         let .Some(full) = rt.host.resolve(u) else { fail dom_error(mut rt, "NotAllowedError", "The base URL is invalid") }
@@ -382,7 +602,8 @@ pub fn CSSStyleSheet_owner_rule(mut rt: js.Runtime, this: Handle) -> Handle {
     read_rules(mut rt.host, id)
     // The import rules of the parent, in order, are its imports.
     let k: u64 = 0
-    for r in rt.host.cssom.sheets[id].rules.clone() {
+    for i in 0..rt.host.cssom.sheets[id].rules.len() {
+        let r = rt.host.cssom.sheets[id].rules[i]
         if rt.host.cssom.rules[r].name != "import" { continue }
         if k < rt.host.view.sheets[up].imports.len() && rt.host.view.sheets[up].imports[k] == s { return rule_handle(mut rt, r) }
         k += 1
@@ -390,7 +611,7 @@ pub fn CSSStyleSheet_owner_rule(mut rt: js.Runtime, this: Handle) -> Handle {
     NO_HANDLE
 }
 /// The rules of a sheet from another origin stay hidden unless it was loaded with CORS.
-priv fn may_read(mut rt: js.Runtime, id: u32) fails { js.Throw } {
+priv fn may_read(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
     let s = rt.host.cssom.sheets[id].slot
     if s == NO_SLOT || rt.host.view.sheets[s].url.is_empty() { return }
     if (try std.url.parse(rt.host.view.sheets[s].url)) is .Ok(u) {
@@ -403,37 +624,37 @@ priv fn may_read(mut rt: js.Runtime, id: u32) fails { js.Throw } {
     if rt.host.doc.has_attr(rt.host.view.sheets[s].owner, key) && !(rt.host.view.sheets[s].state is .Failed) { return }
     fail unreadable(mut rt)
 }
-priv fn unreadable(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules") }
-pub fn CSSStyleSheet_css_rules(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+priv fn unreadable(mut rt: js.Runtime) -> js.Throw needs { jsjit.RunGenerated } { dom_error(mut rt, "SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules") }
+pub fn CSSStyleSheet_css_rules(mut rt: js.Runtime, this: Handle) -> Handle needs { jsjit.RunGenerated } fails { js.Throw } {
     let id = sheet_id(rt, this)
     may_read(mut rt, id)?
     read_rules(mut rt.host, id)
     add_css_rule_list(mut rt, CSSRuleList { of: .Sheet(id) })
 }
-pub fn CSSStyleSheet_rules(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } { CSSStyleSheet_css_rules(mut rt, this)? }
-priv fn may_change(mut rt: js.Runtime, id: u32) fails { js.Throw } {
+pub fn CSSStyleSheet_rules(mut rt: js.Runtime, this: Handle) -> Handle needs { jsjit.RunGenerated } fails { js.Throw } { CSSStyleSheet_css_rules(mut rt, this)? }
+priv fn may_change(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
     may_read(mut rt, id)?
     if rt.host.cssom.sheets[id].replacing { fail dom_error(mut rt, "NotAllowedError", "The sheet is being replaced") }
     read_rules(mut rt.host, id)
 }
-pub fn CSSStyleSheet_insert_rule(mut rt: js.Runtime, this: Handle, rule: str, index: u32) -> u32 fails { js.Throw } {
+pub fn CSSStyleSheet_insert_rule(mut rt: js.Runtime, this: Handle, rule: str, index: u32) -> u32 needs { jsjit.RunGenerated } fails { js.Throw } {
     let id = sheet_id(rt, this)
     may_change(mut rt, id)?
     insert_rule(mut rt, .Sheet(id), rule, index)?
 }
-pub fn CSSStyleSheet_delete_rule(mut rt: js.Runtime, this: Handle, index: u32) fails { js.Throw } {
+pub fn CSSStyleSheet_delete_rule(mut rt: js.Runtime, this: Handle, index: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
     let id = sheet_id(rt, this)
     may_change(mut rt, id)?
     delete_rule(mut rt, .Sheet(id), index)?
 }
-pub fn CSSStyleSheet_add_rule(mut rt: js.Runtime, this: Handle, selector: str, style: str, index: Option<u32>) -> i32 fails { js.Throw } {
+pub fn CSSStyleSheet_add_rule(mut rt: js.Runtime, this: Handle, selector: str, style: str, index: Option<u32>) -> i32 needs { jsjit.RunGenerated } fails { js.Throw } {
     let id = sheet_id(rt, this)
     may_change(mut rt, id)?
     let at = index ?? rt.host.cssom.sheets[id].rules.len().to_u32()
     let _ = insert_rule(mut rt, .Sheet(id), "$selector { $style }", at)?
     -1
 }
-pub fn CSSStyleSheet_remove_rule(mut rt: js.Runtime, this: Handle, index: u32) fails { js.Throw } { CSSStyleSheet_delete_rule(mut rt, this, index)? }
+pub fn CSSStyleSheet_remove_rule(mut rt: js.Runtime, this: Handle, index: u32) needs { jsjit.RunGenerated } fails { js.Throw } { CSSStyleSheet_delete_rule(mut rt, this, index)? }
 
 priv fn replace_text(mut h: Host, id: u32, text: str) {
     let raw = css.parse_rules(text)
@@ -445,17 +666,17 @@ priv fn replace_text(mut h: Host, id: u32, text: str) {
     h.cssom.sheets[id].rules = move ids
     touch(mut h, id)
 }
-priv fn need_made(mut rt: js.Runtime, id: u32) fails { js.Throw } {
+priv fn need_made(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
     if !rt.host.cssom.sheets[id].made || rt.host.cssom.sheets[id].replacing {
         fail dom_error(mut rt, "NotAllowedError", "Can't call replace on non-constructed CSSStyleSheets")
     }
 }
-pub fn CSSStyleSheet_replace_sync(mut rt: js.Runtime, this: Handle, text: str) fails { js.Throw } {
+pub fn CSSStyleSheet_replace_sync(mut rt: js.Runtime, this: Handle, text: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     let id = sheet_id(rt, this)
     need_made(mut rt, id)?
     replace_text(mut rt.host, id, text)
 }
-pub fn CSSStyleSheet_replace(mut rt: js.Runtime, this: Handle, text: str) -> js.Value fails { js.Throw } {
+pub fn CSSStyleSheet_replace(mut rt: js.Runtime, this: Handle, text: str) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let id = sheet_id(rt, this)
     need_made(mut rt, id)?
     replace_text(mut rt.host, id, text)
@@ -467,21 +688,25 @@ pub fn CSSStyleSheet_replace(mut rt: js.Runtime, this: Handle, text: str) -> js.
 
 // -- Rules in a sheet or a group ------------------------------------------------------------------------
 
-priv fn rules_in(h: Host, of: RulesOf) -> Vec<u32> {
-    match of { .None => [], .Sheet(s) => h.cssom.sheets[s].rules.clone(), .Rule(r) => h.cssom.rules[r].kids.clone() }
+priv fn rules_len(h: Host, of: RulesOf) -> u64 {
+    match of { .None => 0, .Sheet(s) => h.cssom.sheets[s].rules.len(), .Rule(r) => h.cssom.rules[r].kids.len() }
 }
-priv fn put_rules(mut h: Host, of: RulesOf, move list: Vec<u32>) {
+priv fn rule_at_index(h: Host, of: RulesOf, index: u64) -> u32 {
     match of {
-        .None => {}
-        .Sheet(s) => {
-            h.cssom.sheets[s].rules = move list
-            touch(mut h, s)
-        }
-        .Rule(r) => {
-            h.cssom.rules[r].kids = move list
-            touch(mut h, h.cssom.rules[r].sheet)
-        }
+        .None => NO_SLOT
+        .Sheet(s) => if index < h.cssom.sheets[s].rules.len() { h.cssom.sheets[s].rules[index] } else { NO_SLOT }
+        .Rule(r) => if index < h.cssom.rules[r].kids.len() { h.cssom.rules[r].kids[index] } else { NO_SLOT }
     }
+}
+priv fn insert_at(mut list: Vec<u32>, index: u64, value: u32) {
+    let n = list.len()
+    list.push(value)
+    let i = n
+    while i > index {
+        list[i] = list[i - 1]
+        i -= 1
+    }
+    list[index] = value
 }
 priv fn grouping_context(h:Host,rule:u32) -> str {
     let at = rule
@@ -492,9 +717,9 @@ priv fn grouping_context(h:Host,rule:u32) -> str {
     }
     "group"
 }
-pub fn insert_rule(mut rt: js.Runtime, of: RulesOf, text: str, index: u32) -> u32 fails { js.Throw } {
-    let list = rules_in(rt.host, of)
-    if index > list.len() { fail dom_error(mut rt, "IndexSizeError", "The index provided ($index) is larger than the maximum index (${list.len()}).") }
+pub fn insert_rule(mut rt: js.Runtime, of: RulesOf, text: str, index: u32) -> u32 needs { jsjit.RunGenerated } fails { js.Throw } {
+    let len = rules_len(rt.host, of)
+    if index > len { fail dom_error(mut rt, "IndexSizeError", "The index provided ($index) is larger than the maximum index ($len).") }
     let parent = if of is .Rule(r) { r } else { NO_SLOT }
     let kind = if parent == NO_SLOT { "" } else { grouping_context(rt.host,parent) }
     let raw = css.parse_rule(text, kind)
@@ -509,46 +734,81 @@ pub fn insert_rule(mut rt: js.Runtime, of: RulesOf, text: str, index: u32) -> u3
     let .Some(one) = raw else { fail dom_error(mut rt, "SyntaxError", "Failed to parse the rule '$text'.") }
     let sheet = match of { .Sheet(s) => s, .Rule(r) => rt.host.cssom.rules[r].sheet, .None => NO_SLOT }
     if one.name == "import" && sheet != NO_SLOT && rt.host.cssom.sheets[sheet].made { fail dom_error(mut rt, "SyntaxError", "Can't insert @import rules into a constructed stylesheet.") }
-    if parent == NO_SLOT { order_ok(mut rt, list, one.name, one.block, index)? }
+    if parent == NO_SLOT { order_ok(mut rt, sheet, one.name, one.block, index)? }
+    let is_tail = index.to_u64() == len
     let id = keep_rule(mut rt.host, one, sheet, parent)
-    let next: Vec<u32> = []
-    for i in 0..list.len() {
-        if i == index.to_u64() { next.push(id) }
-        next.push(list[i])
+    match of {
+        .None => {}
+        .Sheet(s) => {
+            if is_tail {
+                rt.host.cssom.sheets[s].rules.push(id)
+                if can_incremental_append(rt.host, s, id) {
+                    rt.host.cssom.sheets[s].pending.push(id)
+                    rt.host.view.sheets_dirty = true
+                } else {
+                    touch(mut rt.host, s)
+                }
+            } else {
+                insert_at(mut rt.host.cssom.sheets[s].rules, index.to_u64(), id)
+                touch(mut rt.host, s)
+            }
+        }
+        .Rule(r) => {
+            if is_tail {
+                rt.host.cssom.rules[r].kids.push(id)
+            } else {
+                insert_at(mut rt.host.cssom.rules[r].kids, index.to_u64(), id)
+            }
+            touch(mut rt.host, rt.host.cssom.rules[r].sheet)
+        }
     }
-    if index.to_u64() == list.len() { next.push(id) }
-    put_rules(mut rt.host, of, move next)
     index
 }
 /// `@layer a;` may stand anywhere, imports before namespaces, and both before everything else.
-priv fn order_ok(mut rt: js.Runtime, list: [u32], name: str, block: bool, index: u32) fails { js.Throw } {
+priv fn order_ok(mut rt: js.Runtime, sheet: u32, name: str, block: bool, index: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
+    if sheet == NO_SLOT { return }
     let rank: u32 = if name == "layer" && !block { 0 } else if name == "import" { 1 } else if name == "namespace" { 2 } else { 3 }
-    for i in 0..list.len() {
-        let r: view RuleNode = rt.host.cssom.rules[list[i]]
+    if rank == 0 { return }
+    let len = rt.host.cssom.sheets[sheet].rules.len()
+    // Appending a normal/conditional rule (rank 3) at the end cannot violate ordering.
+    if rank == 3 && index.to_u64() == len { return }
+    for i in 0..len {
+        let r: view RuleNode = rt.host.cssom.rules[rt.host.cssom.sheets[sheet].rules[i]]
         let other: u32 = if r.name == "layer" && !r.block { 0 } else if r.name == "import" { 1 } else if r.name == "namespace" { 2 } else { 3 }
-        if other == 0 || rank == 0 { continue }
+        if other == 0 { continue }
         if name == "namespace" && other == 3 { fail dom_error(mut rt, "InvalidStateError", "Failed to insert the rule") }
         let before = i < index.to_u64()
         if before && other > rank || !before && other < rank { fail dom_error(mut rt, "HierarchyRequestError", "Failed to insert the rule") }
     }
 }
-pub fn delete_rule(mut rt: js.Runtime, of: RulesOf, index: u32) fails { js.Throw } {
-    let list = rules_in(rt.host, of)
-    if index >= list.len() { fail dom_error(mut rt, "IndexSizeError", if list.is_empty() { "Style sheet is empty (length 0)." } else { "The index provided ($index) is larger than the maximum index (${list.len() - 1})." }) }
-    if rt.host.cssom.rules[list[index]].name == "namespace" {
-        for r in list {
+pub fn delete_rule(mut rt: js.Runtime, of: RulesOf, index: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let len = rules_len(rt.host, of)
+    if index >= len { fail dom_error(mut rt, "IndexSizeError", if len == 0 { "Style sheet is empty (length 0)." } else { "The index provided ($index) is larger than the maximum index (${len - 1})." }) }
+    let target = rule_at_index(rt.host, of, index.to_u64())
+    if rt.host.cssom.rules[target].name == "namespace" {
+        for i in 0..len {
+            let r = rule_at_index(rt.host, of, i)
             let n: view str = rt.host.cssom.rules[r].name
             if n != "namespace" && n != "import" && n != "layer" { fail dom_error(mut rt, "InvalidStateError", "Failed to delete the rule") }
         }
     }
-    drop_rule(mut rt.host, list[index])
-    let _ = try list.remove(index.to_u64())
-    put_rules(mut rt.host, of, move list)
+    drop_rule(mut rt.host, target)
+    match of {
+        .None => {}
+        .Sheet(s) => {
+            let _ = try rt.host.cssom.sheets[s].rules.remove(index.to_u64())
+            touch(mut rt.host, s)
+        }
+        .Rule(r) => {
+            let _ = try rt.host.cssom.rules[r].kids.remove(index.to_u64())
+            touch(mut rt.host, rt.host.cssom.rules[r].sheet)
+        }
+    }
 }
-pub fn CSSRuleList_length(rt: js.Runtime, this: Handle) -> u32 { rules_in(rt.host, rt.host.slots.css_rule_list.at[this.ix].of).len().to_u32() }
+pub fn CSSRuleList_length(rt: js.Runtime, this: Handle) -> u32 { rules_len(rt.host, rt.host.slots.css_rule_list.at[this.ix].of).to_u32() }
 pub fn CSSRuleList_item(mut rt: js.Runtime, this: Handle, index: u32) -> Handle {
-    let list = rules_in(rt.host, rt.host.slots.css_rule_list.at[this.ix].of)
-    if index >= list.len() { NO_HANDLE } else { rule_handle(mut rt, list[index]) }
+    let r = rule_at_index(rt.host, rt.host.slots.css_rule_list.at[this.ix].of, index.to_u64())
+    if r == NO_SLOT { NO_HANDLE } else { rule_handle(mut rt, r) }
 }
 
 // -- MediaList -------------------------------------------------------------------------------------------
@@ -573,7 +833,10 @@ priv fn put_media(mut h: Host, of: MediaOf, move list: Vec<str>) {
             if h.view.css.selective_updates() && h.cssom.sheets[s].media == list && (slot == NO_SLOT || h.view.sheets[slot].media == text) { return }
             h.cssom.sheets[s].media = move list
             if slot != NO_SLOT { h.view.sheets[slot].media = move text }
-            if in_cascade(h,s) { h.view.sheets_dirty = true }
+            if in_cascade(h,s) {
+                h.view.css.host_stamp = 0
+                h.view.sheets_dirty = true
+            }
         }
         .Rule(r) => {
             if h.cssom.rules[r].name == "import" {
@@ -608,7 +871,7 @@ pub fn MediaList_append_medium(mut rt: js.Runtime, this: Handle, medium: str) {
     list.push(one[0].clone())
     put_media(mut rt.host, of, move list)
 }
-pub fn MediaList_delete_medium(mut rt: js.Runtime, this: Handle, medium: str) fails { js.Throw } {
+pub fn MediaList_delete_medium(mut rt: js.Runtime, this: Handle, medium: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     let one = css.media_list(medium)
     if one.len() != 1 { return }
     let of = media_of_list(rt, this)
@@ -653,10 +916,13 @@ pub fn LinkStyle_sheet(mut rt: js.Runtime, this: base.NodeId) -> Handle {
 }
 
 /// `adoptedStyleSheets` is an array whose writes are checked and noticed: a proxy with two traps.
-pub fn DocumentOrShadowRoot_adopted_style_sheets(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } {
+pub fn DocumentOrShadowRoot_adopted_style_sheets(mut rt: js.Runtime, this: base.NodeId) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let key = (rt.host.at, this.ix)
     if rt.host.cssom.adopted.get_view(key) is .Some(a) { return rt.rooted(a.root) }
-    let m = rt.add_mod(js.NativeMod { f: adopted_call })
+    if rt.host.platform.realm.adopted_mod == NO_SLOT {
+        rt.host.platform.realm.adopted_mod = rt.add_mod(js.NativeMod.AdoptedCall)
+    }
+    let m = rt.host.platform.realm.adopted_mod
     let target = rt.new_array([])
     let node = js.Value.raw(this.ix.to_u64())
     let handler = rt.new_object()
@@ -672,7 +938,7 @@ pub fn DocumentOrShadowRoot_adopted_style_sheets(mut rt: js.Runtime, this: base.
     rt.host.cssom.adopted.insert(key, Adopted { root })
     p
 }
-pub fn DocumentOrShadowRoot_set_adopted_style_sheets(mut rt: js.Runtime, this: base.NodeId, v: js.Value) fails { js.Throw } {
+pub fn DocumentOrShadowRoot_set_adopted_style_sheets(mut rt: js.Runtime, this: base.NodeId, v: js.Value) needs { jsjit.RunGenerated } fails { js.Throw } {
     if !v.is_object() { fail rt.type_error("adoptedStyleSheets takes a sequence of CSSStyleSheet") }
     let items = rt.iterate_to_vec(v)?
     for x in items { let _ = adoptable(mut rt, x)? }
@@ -680,7 +946,7 @@ pub fn DocumentOrShadowRoot_set_adopted_style_sheets(mut rt: js.Runtime, this: b
     rt.set_str(list, "length", js.Value.int(0))?
     for i in 0..items.len() { rt.set(list, js.Key.index(i.to_u32()), items[i])? }
 }
-priv fn adoptable(mut rt: js.Runtime, v: js.Value) -> u32 fails { js.Throw } {
+priv fn adoptable(mut rt: js.Runtime, v: js.Value) -> u32 needs { jsjit.RunGenerated } fails { js.Throw } {
     let r = unwrap(rt, v)
     if r.cls != CLS_CSS_STYLE_SHEET { fail rt.type_error("Failed to convert value to 'CSSStyleSheet'.") }
     let id = rt.host.slots.style_sheet.at[r.ix].id
@@ -688,12 +954,12 @@ priv fn adoptable(mut rt: js.Runtime, v: js.Value) -> u32 fails { js.Throw } {
     if rt.host.cssom.sheets[id].doc != rt.host.at { fail dom_error(mut rt, "NotAllowedError", "Sharing constructed stylesheets in multiple documents is not allowed") }
     id
 }
-priv fn adopted_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+pub fn adopted_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let v = adopted_trap(mut rt, id, js.Args { base, argc }) catch { js.Throw { v } => return rt.threw(v) }
     rt.ret = v
     true
 }
-priv fn adopted_trap(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.Throw } {
+priv fn adopted_trap(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let node = rt.hidden(rt.callee(a), 2).bits.to_u32()
     let target = rt.arg(a, 0)
     let key = rt.to_key(rt.arg(a, 1))?
@@ -715,6 +981,7 @@ priv fn adopted_trap(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails 
     if rt.host.cssom.adopted.remove((doc, node)) is .Some(old) {
         rt.host.cssom.adopted.insert((doc, node), Adopted { root: old.root, sheets: move sheets })
     }
+    rt.host.view.css.host_stamp = 0
     rt.host.view.sheets_dirty = true
     js.TRUE
 }

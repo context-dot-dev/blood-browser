@@ -9,24 +9,46 @@ priv enum AsciiState { Unknown, No, Yes }
 priv struct AsciiTable {
     adv: Vec<f32>
     glyph: Vec<u16>
-    /// 128 x 128 kerning values in font units; `PAIR_NEW` until asked, `PAIR_SLOW` when the pair
-    /// does more than kern.
-    pair: Vec<i16>
+    /// 128 x 128 kerning values in font units (empty when no pair/kern/ligature applies);
+    /// `PAIR_NEW` until asked, `PAIR_SLOW` when the pair does more than kern.
+    pair: Vec<f32>
+    /// True when `' '` never participates in any GSUB lookup or GPOS contextual/mark lookup,
+    /// so a slow word (ligature or contextual char) can fall back to `shape_run` without
+    /// discarding the rest of the ASCII paragraph.
+    space_barrier: bool = false
 }
 
-priv const PAIR_NEW: i16 = 32767
-priv const PAIR_SLOW: i16 = 32766
+priv const PAIR_NEW: f32 = 1.0e30
+priv const PAIR_SLOW: f32 = 1.0e31
 priv const SLOW_GLYPH: u16 = 0xFFFF
 
 /// Keep short runs whose ligatures or contextual lookups defeat the pair fast path.
 priv struct CachedRun { text: str, opts: ShapeOptions, run: Run }
 
+priv const WORD_SLOTS: u64 = 128
+
+@overflow(wrap)
+priv fn word_slot(text: str, f: FaceId, o: ShapeOptions) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    h = mix(h, f.ix.to_u64())
+    h = mix(h, o.size.to_bits().to_u64())
+    let flags: u64 = (if o.rtl { 1 } else { 0 }) | (if o.ligatures { 2 } else { 0 })
+        | (if o.kerning { 4 } else { 0 }) | (if o.spacing_trim { 8 } else { 0 })
+    h = mix(h, flags)
+    let b: [u8] = text
+    for c in b { h = mix(h, c.to_u64()) }
+    (h ^ (h >> 16)) & (WORD_SLOTS - 1)
+}
+
 /// Shape `text` in one face. The glyphs come back in visual order. Letter and word spacing are
 /// part of the advances. Tabs and line breaks get the space glyph.
 pub fn FontDb.shape(mut db: FontDb, text: str, f: FaceId, o: ShapeOptions) -> Run {
     let cache = text.len() <= 256 && o.features.is_empty() && o.lang.len() <= 32
+    let slot: u64 = 0
     if cache {
-        for w in db.words {
+        slot = word_slot(text, f, o)
+        if slot < db.words.len() {
+            let w: view CachedRun = db.words[slot]
             if w.run.face == f && w.opts.size == o.size && w.opts.rtl == o.rtl && w.text == text
                 && w.opts.lang == o.lang && w.opts.letter_spacing == o.letter_spacing
                 && w.opts.word_spacing == o.word_spacing && w.opts.ligatures == o.ligatures
@@ -36,8 +58,13 @@ pub fn FontDb.shape(mut db: FontDb, text: str, f: FaceId, o: ShapeOptions) -> Ru
     let ok = db_ready(mut db,f)
     let run = shape_uncached(mut db,text,f,o,ok)
     if ok && cache && run.glyphs.len() <= 256 {
-        if db.words.len() == 32 { db.words.clear() }
-        db.words.push(CachedRun { text: base.own(text), opts: o.clone(), run: run.clone() })
+        if db.words.is_empty() {
+            db.words = Vec.with_capacity<CachedRun>(WORD_SLOTS)
+            for _ in 0..WORD_SLOTS {
+                db.words.push(CachedRun { text: "", opts: ShapeOptions { size: 0.0 }, run: Run { face: NO_FACE, size: 0.0, glyphs: [] } })
+            }
+        }
+        db.words[slot] = CachedRun { text: base.own(text), opts: o.clone(), run: run.clone() }
     }
     run
 }
@@ -114,8 +141,14 @@ priv fn shape_text(d: [u8], mut face: Face, mut buf: Buf, text: [u8], o: ShapeOp
         let p = plan_for(d, mut face, SC_LATN, lang, o, opts)
         if face.plans[p].ascii == .Unknown { study_ascii(d, mut face, mut buf, p) }
         if face.plans[p].ascii == .Yes {
-            if ascii_run(d, mut face, mut buf, p, text, k, design, mut out) { return }
-            out.clear()
+            if !face.plans[p].table.space_barrier {
+                if ascii_run(d, mut face, mut buf, p, text, k, design, mut out) { return }
+                out.clear()
+            } else {
+                let done = ascii_segmented(d, mut face, mut buf, p, text, k, design, mut out)
+                if done == text.len() { return }
+                from = done
+            }
         }
     }
     while from < text.len() {
@@ -152,25 +185,124 @@ priv fn kin(a: u32, b: u32) -> bool {
     (a == SC_HANI || a == SC_HIRA || a == SC_KANA) && (b == SC_HANI || b == SC_HIRA || b == SC_KANA)
 }
 
+/// Fast path with per-word fallback when `' '` is a proven shaping barrier.
+/// Returns the byte offset reached (`text.len()` when completely shaped); any remaining
+/// non-ASCII tail starts at the returned offset (or 0 if a safety check bails out).
+priv fn ascii_segmented(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], k: f32, design: f32, mut out: Vec<Glyph>) -> u64 {
+    let n = text.len()
+    let pos: u64 = 0
+    let sp_glyph = face.plans[p].table.glyph[32].to_u32()
+    let sp_adv = face.plans[p].table.adv[32]
+    while pos < n {
+        let (fail_at, last_sp, out_at_sp) = ascii_run_from(d, mut face, mut buf, p, text, pos, k, design, mut out)
+        if fail_at == n { return n }
+        if text[fail_at] >= 128 {
+            out.clear()
+            return 0
+        }
+        out.truncate(out_at_sp)
+        let end = if text[fail_at] == ' ' { fail_at + 1 } else { fail_at }
+        let non_ascii = false
+        while end < n && text[end] != ' ' {
+            if text[end] >= 128 { non_ascii = true; break }
+            end += 1
+        }
+        if non_ascii {
+            out.clear()
+            return 0
+        }
+        if end <= pos {
+            out.clear()
+            return 0
+        }
+        let has_trail = end < n
+        let seg_end = if has_trail { end + 1 } else { end }
+        shape_run(d, face.font, face.plans[p], mut buf, text, last_sp, seg_end)
+        let m = buf.items.len()
+        if has_trail {
+            if m == 0 {
+                out.clear()
+                return 0
+            }
+            let last_g = buf.items[m - 1]
+            let last_q = buf.places[m - 1]
+            if last_g.cluster != end.to_u32() || last_g.id != sp_glyph
+                || last_q.dx != 0.0 || last_q.dy != 0.0 || last_q.adv != sp_adv {
+                out.clear()
+                return 0
+            }
+            for i in 0..m - 1 {
+                let g = buf.items[i]
+                let q = buf.places[i]
+                let adv: f32 = if q.adv == 0.0 { 0.0 } else { scale_advance(q.nominal, k) + scale_advance(q.adv - q.nominal, design) }
+                out.push(Glyph { id: g.id, cluster: g.cluster, advance: adv, dx: q.dx * design, dy: q.dy * design })
+            }
+            pos = end
+        } else {
+            for i in 0..m {
+                let g = buf.items[i]
+                let q = buf.places[i]
+                let adv: f32 = if q.adv == 0.0 { 0.0 } else { scale_advance(q.nominal, k) + scale_advance(q.adv - q.nominal, design) }
+                out.push(Glyph { id: g.id, cluster: g.cluster, advance: adv, dx: q.dx * design, dy: q.dy * design })
+            }
+            return n
+        }
+    }
+    n
+}
+
+priv fn ascii_run_from(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], start: u64, k: f32, design: f32, mut out: Vec<Glyph>) -> (u64, u64, u64) {
+    let n = text.len()
+    if start >= n { return (n, start, out.len()) }
+    let last_sp = start
+    let out_at_sp = out.len()
+    let c = text[start].to_u64()
+    if c >= 128 { return (start, last_sp, out_at_sp) }
+    let has_pair = !face.plans[p].table.pair.is_empty()
+    for i in start..n {
+        if c == 32 {
+            last_sp = i
+            out_at_sp = out.len()
+        }
+        let next: u64 = if i + 1 < n { text[i + 1].to_u64() } else { 0 }
+        if next >= 128 { return (i + 1, last_sp, out_at_sp) }
+        let id = face.plans[p].table.glyph[c]
+        if id == SLOW_GLYPH { return (i, last_sp, out_at_sp) }
+        let adv = scale_advance(face.plans[p].table.adv[c], k)
+        if has_pair && i + 1 < n {
+            let e = face.plans[p].table.pair[c * 128 + next]
+            if e >= PAIR_NEW {
+                if e == PAIR_NEW { e = learn_pair(d, mut face, mut buf, p, c, next) }
+                if e >= PAIR_SLOW { return (i, last_sp, out_at_sp) }
+            }
+            if e != 0.0 { adv += scale_advance(e, design) }
+        }
+        out.push(Glyph { id: id.to_u32(), cluster: i.to_u32(), advance: adv, dx: 0.0, dy: 0.0 })
+        c = next
+    }
+    (n, last_sp, out_at_sp)
+}
+
 /// The fast path. False when the text needs the long way after all.
 priv fn ascii_run(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], k: f32, design: f32, mut out: Vec<Glyph>) -> bool {
     let n = text.len()
     if n == 0 { return true }
     let c = text[0].to_u64()
     if c >= 128 { return false }
+    let has_pair = !face.plans[p].table.pair.is_empty()
     for i in 0..n {
         let next: u64 = if i + 1 < n { text[i + 1].to_u64() } else { 0 }
         if next >= 128 { return false }
         let id = face.plans[p].table.glyph[c]
-        let adv = scale_advance(face.plans[p].table.adv[c], k)
         if id == SLOW_GLYPH { return false }
-        if i + 1 < n {
+        let adv = scale_advance(face.plans[p].table.adv[c], k)
+        if has_pair && i + 1 < n {
             let e = face.plans[p].table.pair[c * 128 + next]
-            if e >= PAIR_SLOW {
+            if e >= PAIR_NEW {
                 if e == PAIR_NEW { e = learn_pair(d, mut face, mut buf, p, c, next) }
-                if e == PAIR_SLOW { return false }
+                if e >= PAIR_SLOW { return false }
             }
-            adv += scale_advance(e.to_f32(), design)
+            if e != 0.0 { adv += scale_advance(e, design) }
         }
         out.push(Glyph { id: id.to_u32(), cluster: i.to_u32(), advance: adv, dx: 0.0, dy: 0.0 })
         c = next
@@ -179,7 +311,7 @@ priv fn ascii_run(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], k: 
 }
 
 @cold
-priv fn learn_pair(d: [u8], mut face: Face, mut buf: Buf, p: u64, a: u64, b: u64) -> i16 {
+priv fn learn_pair(d: [u8], mut face: Face, mut buf: Buf, p: u64, a: u64, b: u64) -> f32 {
     let t: [u8; 2] = [a.to_u8(), b.to_u8()]
     shape_run(d, face.font, face.plans[p], mut buf, t, 0, 2)
     let v = PAIR_SLOW
@@ -188,9 +320,8 @@ priv fn learn_pair(d: [u8], mut face: Face, mut buf: Buf, p: u64, a: u64, b: u64
         let x = buf.places[0]
         let y = buf.places[1]
         let kern = x.adv - tab.adv[a]
-        let whole = std.f32.round(kern)
-        if x.dx == 0.0 && x.dy == 0.0 && y.dx == 0.0 && y.dy == 0.0 && y.adv == tab.adv[b] && kern == whole
-            && kern > -30000.0 && kern < 30000.0 { v = whole.to_i16() }
+        if x.dx == 0.0 && x.dy == 0.0 && y.dx == 0.0 && y.dy == 0.0 && y.adv == tab.adv[b]
+            && (x.adv != 0.0 || tab.adv[a] == 0.0) && kern.is_finite() && kern > -1.0e20 && kern < 1.0e20 { v = kern }
     }
     if v != PAIR_SLOW && (ligates(d, face.font, face.plans[p], buf.items[0].id, buf.items[1].id)) { v = PAIR_SLOW }
     face.plans[p].table.pair[a * 128 + b] = v
@@ -223,6 +354,7 @@ priv fn study_ascii(d: [u8], mut face: Face, mut buf: Buf, p: u64) {
     if face.plans[p].subs.len() + face.plans[p].pos.len() > 256 { return }
     let glyph: Vec<u16> = Vec.with_capacity<u16>(128)
     let adv: Vec<f32> = Vec.with_capacity<f32>(128)
+    let nominal: Vec<u32> = Vec.with_capacity<u32>(128)
     let ids: Vec<u32> = []
     for c in 0..128 {
         let t: [u8; 1] = [c.to_u8()]
@@ -231,37 +363,242 @@ priv fn study_ascii(d: [u8], mut face: Face, mut buf: Buf, p: u64) {
         glyph.push(if plain { buf.items[0].id.to_u16() } else { SLOW_GLYPH })
         adv.push(if plain { buf.places[0].adv } else { 0.0 })
         if plain { ids.push(buf.items[0].id) }
-        let nominal = glyph_for(d, face.font, c.to_u32())
-        if nominal != 0 && (!plain || nominal != buf.items[0].id) { ids.push(nominal) }
+        let nom = glyph_for(d, face.font, c.to_u32())
+        nominal.push(nom)
+        if nom != 0 && (!plain || nom != buf.items[0].id) { ids.push(nom) }
     }
-    if deep(d, face.plans[p].subs, ids, false) || deep(d, face.plans[p].pos, ids, true) { return }
-    let pair = Vec.filled(16384,PAIR_NEW)
-    face.plans[p].table = AsciiTable { adv: move adv, glyph: move glyph, pair: move pair }
+    // A lookup that skips space can match nonadjacent ASCII glyphs. Neither
+    // independent pairs nor splitting at spaces can reproduce that. A mark
+    // can also be skipped by an attachment filter or the legacy kern table.
+    let space_props = glyph_props(face.font, nominal[32], 0)
+    if (space_props & G_MARK) != 0 { return }
+    for l in face.plans[p].subs { if (l.look.flag & space_props & 0xE) != 0 { return } }
+    for l in face.plans[p].pos { if (l.look.flag & space_props & 0xE) != 0 { return } }
+    let (ok_sub, sub_pairs) = mark_deep(d, face.plans[p].subs, ids, nominal, mut glyph, false)
+    if !ok_sub { return }
+    let (ok_pos, pos_pairs) = mark_deep(d, face.plans[p].pos, ids, nominal, mut glyph, true)
+    if !ok_pos { return }
+    let fast_letters: u32 = 0
+    for c in 65u64..91 { if glyph[c] != SLOW_GLYPH { fast_letters += 1 } }
+    for c in 97u64..123 { if glyph[c] != SLOW_GLYPH { fast_letters += 1 } }
+    if fast_letters < 26 { return }
+    let has_pairs = sub_pairs || pos_pairs || face.plans[p].kern_table
+    let space_barrier = glyph[32] != SLOW_GLYPH && glyph[32].to_u32() == nominal[32]
+        && is_space_barrier(d, face.plans[p], nominal[32], ids)
+    let pair = if has_pairs { Vec.filled(16384, PAIR_NEW) } else { [] }
+    face.plans[p].table = AsciiTable { adv: move adv, glyph: move glyph, pair: move pair, space_barrier }
     face.plans[p].ascii = .Yes
 }
 
-/// Does a lookup that looks further than one neighbour start on one of these glyphs?
-priv fn deep(d: [u8], ls: Vec<PlanLookup>, ids: Vec<u32>, pos: bool) -> bool {
-    let substituted = false
-    // Use the same conservative coverage filters as the shaper. A lookup
-    // with no possible first glyph needs no binary searches per subtable.
+/// True when the space glyph cannot participate in any GSUB lookup (including as a non-initial
+/// ligature component or context neighbor) or any GPOS lookup past pair positioning.
+priv fn is_space_barrier(d: [u8], p: Plan, sp: u32, ids: Vec<u32>) -> bool {
     let alphabet = Digest {}
-    for g in ids { digest_add(mut alphabet,g) }
-    for l in ls {
-        if (l.mask & GLOBAL) == 0 || !may_meet(l.dig,alphabet) { continue }
+    for g in ids { digest_add(mut alphabet, g) }
+    let budget: u64 = 16384
+    // A prior substitution can introduce glyphs outside the ASCII alphabet
+    // (e.g. an fi ligature). Check context coverage for space even then.
+    for l in p.subs {
+        if (l.mask & GLOBAL) == 0 { continue }
+        if may_have(l.dig, sp) {
+            for s in 0..l.look.subs {
+                let (kind, at) = subtable(d, l.look, s, false)
+                if cover(d, first_cover(d, kind, at, false), sp) >= 0 { return false }
+            }
+        }
         for s in 0..l.look.subs {
-            let (kind, at) = subtable(d, l.look, s, pos)
-            if pos && kind <= 2 { continue }
-            let c = first_cover(d, kind, at, pos)
-            for g in ids {
-                if !may_have(l.dig,g) || cover(d, c, g) < 0 { continue }
-                if !pos && kind <= 4 { substituted = true; break }
-                if !pos && !substituted && kind == 6 && rd16(d, at) == 2 && !ascii_context(d, at, g, ids) { continue }
-                return true
+            let (kind, at) = subtable(d, l.look, s, false)
+            if kind == 4 {
+                // Check every set, including ones whose first glyph has no
+                // character mapping. Bound work even for aliased tables.
+                let nset = off16(d, at + 4)
+                if !barrier_room(mut budget, nset) { return false }
+                for ci in 0..nset {
+                    let set = at + off16(d, at + 6 + ci * 2)
+                    let nr = off16(d, set)
+                    if !barrier_room(mut budget, nr) { return false }
+                    for r in 0..nr {
+                        let q = set + off16(d, set + 2 + r * 2)
+                        let comps = off16(d, q + 2)
+                        if comps > 64 || !barrier_room(mut budget, comps) { return false }
+                        for c in 1..comps { if rd16(d, q + 2 + c * 2) == sp { return false } }
+                    }
+                }
+            } else if kind == 5 || kind == 6 || kind == 8 {
+                if !space_free_context(d, kind, at, false, sp, mut budget) { return false }
             }
         }
     }
+    for l in p.pos {
+        if (l.mask & GLOBAL) == 0 { continue }
+        for s in 0..l.look.subs {
+            let (kind, at) = subtable(d, l.look, s, true)
+            if kind <= 2 { continue }
+            if may_have(l.dig, sp) && cover(d, first_cover(d, kind, at, true), sp) >= 0 { return false }
+            if kind == 7 || kind == 8 {
+                if !space_free_context(d, kind, at, true, sp, mut budget) { return false }
+            } else if may_meet(l.dig, alphabet) {
+                // Cursive or mark-to-base/lig/mark can look back across glyphs to a base.
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Charge every visit, even if several offsets point to the same data.
+/// A failed proof only means the run must stay together.
+priv fn barrier_room(mut budget: u64, count: u64) -> bool {
+    if count > budget { return false }
+    budget -= count
+    true
+}
+
+priv fn space_free_context(d: [u8], kind: u32, at: u64, pos: bool, sp: u32, mut budget: u64) -> bool {
+    if !barrier_room(mut budget, 1) { return false }
+    let is_chain = if pos { kind == 8 } else { kind == 6 }
+    let fmt = rd16(d, at)
+    if fmt == 3 {
+        if !is_chain {
+            let n = off16(d, at + 2)
+            if n > 64 || !barrier_room(mut budget, n) { return false }
+            for j in 0..n { if cover(d, at + off16(d, at + 6 + j * 2), sp) >= 0 { return false } }
+            return true
+        }
+        let nb = off16(d, at + 2)
+        if nb > 64 || !barrier_room(mut budget, nb) { return false }
+        let p = at + 4 + nb * 2
+        let n = off16(d, p)
+        if n > 64 || !barrier_room(mut budget, n) { return false }
+        let q = p + 2 + n * 2
+        let na = off16(d, q)
+        if na > 64 || !barrier_room(mut budget, na) { return false }
+        for j in 0..nb { if cover(d, at + off16(d, at + 4 + j * 2), sp) >= 0 { return false } }
+        for j in 0..n { if cover(d, at + off16(d, p + 2 + j * 2), sp) >= 0 { return false } }
+        for j in 0..na { if cover(d, at + off16(d, q + 2 + j * 2), sp) >= 0 { return false } }
+        return true
+    }
+    if fmt == 2 && is_chain {
+        let cb = class_of(d, at + off16(d, at + 4), sp)
+        let ci = class_of(d, at + off16(d, at + 6), sp)
+        let ca = class_of(d, at + off16(d, at + 8), sp)
+        let nset = off16(d, at + 10)
+        if nset > 256 || !barrier_room(mut budget, nset) { return false }
+        for row in 0..nset {
+            let rel = off16(d, at + 12 + row * 2)
+            if rel == 0 { continue }
+            let set = at + rel
+            let nr = off16(d, set)
+            if nr > 256 || !barrier_room(mut budget, nr) { return false }
+            for r in 0..nr {
+                let rule = set + off16(d, set + 2 + r * 2)
+                let nb = off16(d, rule)
+                if nb > 64 || !barrier_room(mut budget, nb) { return false }
+                for j in 0..nb { if rd16(d, rule + 2 + j * 2) == cb { return false } }
+                let p = rule + 2 + nb * 2
+                let n = off16(d, p)
+                if n == 0 || n > 64 || !barrier_room(mut budget, n) { return false }
+                for j in 0..n - 1 { if rd16(d, p + 2 + j * 2) == ci { return false } }
+                let q = p + 2 + (n - 1) * 2
+                let na = off16(d, q)
+                if na > 64 || !barrier_room(mut budget, na) { return false }
+                for j in 0..na { if rd16(d, q + 2 + j * 2) == ca { return false } }
+            }
+        }
+        return true
+    }
     false
+}
+
+/// Check lookups for anything that looks past one neighbour. Any ASCII glyph that can trigger
+/// a contextual or mark lookup is marked `SLOW_GLYPH` so words containing it use `shape_run`,
+/// while ordinary words keep the fast path. Returns `(usable, has_pairs)`.
+priv fn mark_deep(d: [u8], ls: Vec<PlanLookup>, ids: Vec<u32>, nominal: Vec<u32>, mut glyph: Vec<u16>, pos: bool) -> (bool, bool) {
+    let single_subst = false
+    let has_pairs = false
+    let alphabet = Digest {}
+    for g in ids { digest_add(mut alphabet, g) }
+    for l in ls {
+        if (l.mask & GLOBAL) == 0 || !may_meet(l.dig, alphabet) { continue }
+        for s in 0..l.look.subs {
+            let (kind, at) = subtable(d, l.look, s, pos)
+            if pos && kind == 1 { continue }
+            let c = first_cover(d, kind, at, pos)
+            if pos && kind == 2 {
+                // A second value record consumes the second glyph even when
+                // all deltas are zero. Restarting there would kern it twice.
+                if rd16(d, at + 6) != 0 { return (false, false) }
+                if !has_pairs {
+                    for g in ids {
+                        if may_have(l.dig, g) && cover(d, c, g) >= 0 { has_pairs = true; break }
+                    }
+                }
+                continue
+            }
+            if !pos && kind <= 4 {
+                for g in ids {
+                    if may_have(l.dig, g) && cover(d, c, g) >= 0 {
+                        if kind == 4 { has_pairs = true } else { single_subst = true }
+                        break
+                    }
+                }
+                continue
+            }
+            let fmt = rd16(d, at)
+            let is_ctx = if pos { kind == 7 } else { kind == 5 }
+            let is_chain = if pos { kind == 8 } else { kind == 6 }
+            if !single_subst && (is_ctx || is_chain) && fmt == 3 && !ascii_context_fmt3(d, at, is_chain, ids) { continue }
+            let hit_any = false
+            for ch in 0..128u64 {
+                let g1 = glyph[ch]
+                if g1 == SLOW_GLYPH { continue }
+                let g0 = nominal[ch]
+                let m0 = may_have(l.dig, g0) && cover(d, c, g0) >= 0
+                let m1 = g1.to_u32() != g0 && may_have(l.dig, g1.to_u32()) && cover(d, c, g1.to_u32()) >= 0
+                if !m0 && !m1 { continue }
+                if !single_subst && is_chain && fmt == 2 {
+                    let ok0 = m0 && ascii_context(d, at, g0, ids)
+                    let ok1 = m1 && ascii_context(d, at, g1.to_u32(), ids)
+                    if !ok0 && !ok1 { continue }
+                }
+                hit_any = true
+                glyph[ch] = SLOW_GLYPH
+            }
+            if hit_any && single_subst { return (false, false) }
+        }
+    }
+    (true, has_pairs)
+}
+
+/// Format 3 context/chaining subtables list one coverage per backtrack/input/lookahead position.
+/// Prove the subtable impossible on ASCII if any required position matches no ASCII glyph.
+priv fn ascii_context_fmt3(d: [u8], at: u64, chained: bool, ids: Vec<u32>) -> bool {
+    if !chained {
+        let n = off16(d, at + 2)
+        if n == 0 || n > 64 { return true }
+        return all_covers_match(d, at, at + 6, n, ids)
+    }
+    let nb = off16(d, at + 2)
+    if nb > 64 { return true }
+    let p = at + 4 + nb * 2
+    let n = off16(d, p)
+    if n == 0 || n > 64 { return true }
+    let q = p + 2 + n * 2
+    let na = off16(d, q)
+    if na > 64 { return true }
+    all_covers_match(d, at, at + 4, nb, ids)
+        && all_covers_match(d, at, p + 2, n, ids)
+        && all_covers_match(d, at, q + 2, na, ids)
+}
+
+priv fn all_covers_match(d: [u8], origin: u64, p: u64, count: u64, ids: Vec<u32>) -> bool {
+    for j in 0..count {
+        let cov = origin + off16(d, p + j * 2)
+        for id in ids {
+            if cover(d, cov, id) >= 0 { break }
+        } else { return false }
+    }
+    true
 }
 
 /// Class-based chained substitutions often start on ASCII letters but require
@@ -307,7 +644,9 @@ priv fn shape_run(d: [u8], f: Font, p: Plan, mut buf: Buf, text: [u8], from: u64
     buf.serial = 0
     buf.rtl = p.rtl
     buf.gone = false
-    read_chars(text, from, to, mut buf)
+    buf.has_chain = false
+    buf.items.reserve(to - from)
+    let has_ignorable = read_chars(text, from, to, mut buf)
     if p.shaper is .Khmer | .Myanmar { sea_orphans(d,f,mut buf,p.shaper) }
     let n = buf.items.len()
     buf.max = n * 16 + 256
@@ -318,6 +657,7 @@ priv fn shape_run(d: [u8], f: Font, p: Plan, mut buf: Buf, text: [u8], from: u64
     for g in mut buf.items { g.props = glyph_props(f, g.id, g.word) }
     set_masks(p, mut buf)
     substitute(d, f, p, mut buf)
+    buf.places.reserve(buf.items.len())
     for g in buf.items { buf.places.push(Place { adv: units_advance(d, f, g.id) }) }
     fix_spaces(d, f, mut buf)
     let early = p.shaper == .Use || p.shaper == .Myanmar
@@ -326,19 +666,21 @@ priv fn shape_run(d: [u8], f: Font, p: Plan, mut buf: Buf, text: [u8], from: u64
     for q in mut buf.places { q.nominal = q.adv }
     position(d, f, p, mut buf)
     if late { zero_marks(p, mut buf) }
-    hide_ignorables(d, f, mut buf)
+    if has_ignorable { hide_ignorables(d, f, mut buf) }
     settle(mut buf)
     if late && !p.has_gpos { place_marks_by_shape(d, f, mut buf) }
 }
 
-priv fn read_chars(text: [u8], from: u64, to: u64, mut buf: Buf) {
+priv fn read_chars(text: [u8], from: u64, to: u64, mut buf: Buf) -> bool {
     let i = from
     let cluster = from.to_u32()
     let prev: u32 = 0
     let flags: u32 = 0
+    let has_ignorable = false
     while i < to {
         let (c, n) = char_at(text, i)
         let w = if c < 0x80 { if (c | 32) >= 'a' && (c | 32) <= 'z' { ASCII_LETTER } else { 0 } } else { char_props(c) }
+        if w_ignorable(w) { has_ignorable = true }
         // Marks, joiners and what follows them belong to the character before.
         let flag = c >= 0x1F1E6 && c <= 0x1F1FF
         let joined = i > from && (w_mark(w) != 0 || c == 0x200D || (c >= 0x1F3FB && c <= 0x1F3FF) || (c >= 0xE0020 && c <= 0xE007F)
@@ -352,6 +694,7 @@ priv fn read_chars(text: [u8], from: u64, to: u64, mut buf: Buf) {
         prev = c
         i += n
     }
+    has_ignorable
 }
 
 priv const ASCII_LETTER: u32 = 76 << 13
@@ -513,7 +856,7 @@ priv fn splits(p: Plan, a: u32, m: u32) -> bool {
 }
 
 priv fn mirror(d: [u8], f: Font, p: Plan, mut b: Buf) {
-    let bit = plan_bit(p, 0x72746C6D)
+    let bit = p.rtlm_bit
     for g in mut b.items {
         let m = mirrored(g.ch)
         if m != g.ch {
@@ -528,11 +871,11 @@ priv fn mirror(d: [u8], f: Font, p: Plan, mut b: Buf) {
 
 /// Fractions: digits around U+2044 get `numr`, `dnom` and `frac`.
 priv fn set_masks(p: Plan, mut b: Buf) {
-    let halt = plan_bit(p, 0x68616C74)
+    let halt = p.halt_bit
     if halt != 0 { punctuation_masks(mut b,halt,p.lang) }
-    let frac = plan_bit(p, 0x66726163)
-    let numr = plan_bit(p, 0x6E756D72)
-    let dnom = plan_bit(p, 0x646E6F6D)
+    let frac = p.frac_bit
+    let numr = p.numr_bit
+    let dnom = p.dnom_bit
     if (frac | numr | dnom) != 0 {
         let n = b.items.len()
         for i in 0..n {

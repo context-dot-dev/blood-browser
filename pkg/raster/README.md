@@ -18,6 +18,10 @@ layer with the operator on the layer itself.
   self-intersections. Beyond 1,024 active edges or 262,144 edge visits in
   a band the remainder uses signed area directly; fractional overlaps can
   be approximate there.
+- With `crisp` set, fills and strokes paint whole pixels, those whose centre
+  is inside, for SVG's `shape-rendering: crispEdges`. Clips stay smooth. A
+  line under a pixel wide is a fainter one of a whole pixel, or smooth if a
+  transform makes it thin in one direction only.
 - Width zero is a one-device-pixel hairline. Its dash lengths use the larger
   transformed axis scale, an approximation under anisotropic transforms.
   Gradients expect stops in order. Interpolation defaults to premultiplied;

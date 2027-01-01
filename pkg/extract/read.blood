@@ -32,8 +32,13 @@ priv struct Reader {
     at: base.NodeId
     slot: base.NodeId = base.NO_NODE
     prune: bool = false
+    landmarks_only: bool = false
+    /// The `main_path`, for pruning.
+    keep: Set<u32> = Set.new()
+    deduplicate: bool = true
     /// A sign was left out here.
     mark: bool = false
+    hidden_text: bool = false
 }
 
 priv fn read_event(mut r: Reader, d: dom.Document, st: Option<view css.Styles>, tags: [Tag], known: [ClassFlag]) -> Option<Event> {
@@ -55,14 +60,15 @@ priv fn read_event(mut r: Reader, d: dom.Document, st: Option<view css.Styles>, 
         let x: view dom.Node = d.nodes[n.ix]
         if x.kind is .Text | .CData {
             if r.stack.len() == 0 || !r.stack[r.stack.len() - 1].mute { return .Some(e) }
+            if !r.hidden_text && !x.text.trim_view().is_empty() { r.hidden_text = true }
             continue
         }
         if x.kind is .Element {
             e.tag = tag_of(tags, x)
             if e.tag is .Skip | .Script | .Rp && x.name != base.atom.AREA { continue }
-            if r.prune && noise(d, n) { continue }
+            if r.prune && noise(d, n, r.keep, r.landmarks_only) { continue }
             if e.tag is .Dialog && st.is_none() && !d.has_attr(n, base.atom.OPEN) { continue }
-            let v = shows(d, st, n, e.tag, known)
+            let v = shows(d, st, n, e.tag, tags, known, r.deduplicate)
             if v is .Mark && !d.text_content(n).trim().is_empty() { r.mark = true }
             if v is .No | .Mark { continue }
             e.mute = v is .Invisible
@@ -79,17 +85,16 @@ priv struct Plain {
     bytes: std.bytes.Bytes
     gap: bool = false
     lines: u64 = 0
-    tab: bool = false
 }
 
 priv fn flush_plain(mut p: Plain) {
     if p.lines > 0 {
         for _ in 0..p.lines { p.bytes.push_byte('\n') }
-    } else if p.tab {
-        p.bytes.push_byte('\t')
-    } else if p.gap && p.bytes.len() > 0 && p.bytes.byte(p.bytes.len()-1) != '\n' { p.bytes.push_byte(' ') }
+    } else if p.gap && p.bytes.len() > 0 {
+        let last = p.bytes.byte(p.bytes.len()-1)
+        if last != '\n' && last != '\t' { p.bytes.push_byte(' ') }
+    }
     p.lines = 0
-    p.tab = false
     p.gap = false
 }
 
@@ -119,19 +124,49 @@ priv fn collapse(s: str) -> str {
     p.bytes.into_str_lossy()
 }
 
-priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.NodeId, tags: [Tag], known: [ClassFlag], prune: bool, alt: bool) -> str {
-    let r = Reader { at: top, prune }
+/// Use the same bounded lookbehind as innerText across inline nodes.
+priv fn plain_in_word(p: Plain) -> bool {
+    if p.gap || p.lines > 0 { return false }
+    let b: [u8] = p.bytes.view_of()
+    let from = if b.len() > 24 { b.len() - 24 } else { 0 }
+    while from < b.len() && b[from] & 0xC0 == 0x80 { from += 1 }
+    layout.inside_word(std.text.from_utf8_lossy(b[from..]))
+}
+
+priv fn text_mode(st: Option<view css.Styles>, n: base.NodeId, fallback: (css.WhiteSpace, css.TextTransform, u8)) -> (css.WhiteSpace, css.TextTransform, u8) {
+    if st is .Some(styles) && n.ix.to_u64() < styles.of_node.len() {
+        let ix = styles.of_node[n.ix]
+        if ix != css.NO_STYLE {
+            let t: view css.TextStyle = styles.texts[styles.pool[ix].text]
+            return (t.white_space, t.transform, if t.transform is .None { 0 } else { unorm.case_language(t.lang) })
+        }
+    }
+    fallback
+}
+
+priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.NodeId, tags: [Tag], known: [ClassFlag], prune: bool, alt: bool, deduplicate: bool = true) -> str {
+    let (value, _) = read_text(d, st, top, tags, known, prune, alt, deduplicate)
+    move value
+}
+
+priv fn read_text(d: dom.Document, st: Option<view css.Styles>, top: base.NodeId, tags: [Tag], known: [ClassFlag], prune: bool, alt: bool, deduplicate: bool = true) -> (str, bool) {
+    let r = Reader { at: top, prune, deduplicate }
+    if prune { r.keep = main_path(d, st, tags, known) }
     let p = Plain { bytes: std.bytes.Bytes.new() }
-    let modes: Vec<(css.WhiteSpace, css.TextTransform)> = [(.Normal, .None)]
+    let last_cell_parent = base.NO_NODE
+    let modes: Vec<(css.WhiteSpace, css.TextTransform, u8)> = [(.Normal, .None, 0)]
     while read_event(mut r, d, st, tags, known) is .Some(e) {
         let n = e.n
         let x: view dom.Node = d.nodes[n.ix]
         if r.mark { r.mark = false; p.gap = true }
         if x.kind is .Text | .CData {
             let mode = modes[modes.len()-1]
+            // A standalone text sibling has no parent event to set its inherited style.
+            if n == top && x.parent.is_some() { mode = text_mode(st, x.parent, mode) }
             match mode.1 {
-                .Uppercase => plain_run(mut p, std.text.upper(x.text), mode.0)
-                .Lowercase => plain_run(mut p, std.text.lower(x.text), mode.0)
+                .Uppercase => plain_run(mut p, unorm.upper_in(x.text, mode.2), mode.0)
+                .Lowercase => plain_run(mut p, unorm.lower_in(x.text, mode.2), mode.0)
+                .Capitalize => plain_run(mut p, layout.capitalize(x.text, mode.2, plain_in_word(p)), mode.0)
                 _ => plain_run(mut p, x.text, mode.0)
             }
             continue
@@ -141,13 +176,7 @@ priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.Nod
         } else {
             let mode = modes[modes.len()-1]
             if e.tag is .Pre { mode.0 = .Pre }
-            if st is .Some(styles) && n.ix.to_u64() < styles.of_node.len() {
-                let ix = styles.of_node[n.ix]
-                if ix != css.NO_STYLE {
-                    let t: view css.TextStyle = styles.texts[styles.pool[ix].text]
-                    mode = (t.white_space, t.transform)
-                }
-            }
+            mode = text_mode(st, n, mode)
             modes.push(mode)
             if e.tag is .Br && !e.mute {
                 p.gap = false
@@ -157,7 +186,14 @@ priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.Nod
             if alt && e.tag is .Img && !e.mute { plain_run(mut p, attr_or(d, n, base.atom.ALT), .Normal) }
         }
         if e.tag is .Cell {
-            if e.leave { p.tab = true }
+            // Separate visible cells, even when neither contains a text run.
+            if e.leave {
+                last_cell_parent = x.parent
+            } else if last_cell_parent.is_some() && last_cell_parent == x.parent {
+                p.gap = false
+                flush_plain(mut p)
+                p.bytes.push_byte('\t')
+            }
             continue
         }
         let flow = flow_of(st, n)
@@ -169,7 +205,7 @@ priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.Nod
             if count > p.lines { p.lines = count }
         }
     }
-    p.bytes.into_str_lossy()
+    (p.bytes.into_str_lossy(), r.hidden_text)
 }
 
 pub fn text(doc: dom.Document, styles: Option<view css.Styles>, o: Options) -> str {
@@ -177,7 +213,13 @@ pub fn text(doc: dom.Document, styles: Option<view css.Styles>, o: Options) -> s
 }
 
 pub fn text_at(d: dom.Document, st: Option<view css.Styles>, o: Options, root: base.NodeId) -> str {
-    if root.ix.to_u64() >= d.nodes.len() { return "" }
+    let (value, _) = text_with_visibility_at(d, st, o, root)
+    move value
+}
+
+/// Visible text and whether CSS visibility suppressed any non-blank text in the same traversal.
+pub fn text_with_visibility_at(d: dom.Document, st: Option<view css.Styles>, o: Options, root: base.NodeId) -> (str, bool) {
+    if root.ix.to_u64() >= d.nodes.len() { return ("", false) }
     let lookup = TextLookup {}
     text_with_lookup(d, st, o, root, mut lookup)
 }
@@ -186,16 +228,16 @@ pub fn text_at(d: dom.Document, st: Option<view css.Styles>, o: Options, root: b
 // A selector pass can reuse both tables, but not the visibility of a subtree.
 priv struct TextLookup { tags: Vec<Tag> = [], known: Vec<ClassFlag> = [] }
 
-priv fn text_with_lookup(d: dom.Document, st: Option<view css.Styles>, o: Options, root: base.NodeId, mut lookup: TextLookup) -> str {
+priv fn text_with_lookup(d: dom.Document, st: Option<view css.Styles>, o: Options, root: base.NodeId, mut lookup: TextLookup) -> (str, bool) {
     if lookup.tags.is_empty() {
         lookup.tags = tag_table(d, st.is_some())
         lookup.known = class_flags(d)
     }
     let tags: [Tag] = lookup.tags
     let known: [ClassFlag] = lookup.known
-    if root != d.root && excluded(d, st, root, tags, known) { return "" }
+    if root != d.root && excluded(d, st, root, tags, known) { return ("", false) }
     let top = if o.main_only { main_node(d, st, root, tags, known) } else { root }
-    visible_text(d, st, top, tags, known, top != root, false)
+    read_text(d, st, top, tags, known, top != root, false)
 }
 
 pub fn links(d: dom.Document, st: Option<view css.Styles>, o: Options) -> Vec<Link> {
@@ -209,6 +251,7 @@ pub fn links_at(d: dom.Document, st: Option<view css.Styles>, o: Options, root: 
     if root != d.root && excluded(d, st, root, tags, known) { return [] }
     let top = if o.main_only { main_node(d, st, root, tags, known) } else { root }
     let r = Reader { at: top, prune: top != root }
+    if r.prune { r.keep = main_path(d, st, tags, known) }
     let b = base_of(d, o.base_url)
     let page = parse_base(d.url)
     let seen: Set<str> = Set.new()

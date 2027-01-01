@@ -23,7 +23,7 @@ priv fn edit<T>(mut m: Map<u64, T>, k: u64, f: (mut T) -> () from { f }) {
 }
 
 /// The `result` of an evaluation.
-priv fn give(mut rt: js.Runtime, v: js.Value, how: Give, mut b: Book) -> Got {
+priv fn give(mut rt: js.Runtime, v: js.Value, how: Give, mut b: Book) -> Got needs { jsjit.RunGenerated } {
     if how.deep is .Some(o) {
         let made = remote(mut rt, v, how.ctx, mut b)
         let all = deep_text(mut rt, v, o)
@@ -51,16 +51,15 @@ priv enum Code {
     Held(js.Root)
 }
 
-priv fn run_code(mut rt: js.Runtime, code: Code, mut made: Option<js.Root>) -> js.Value fails { js.Throw } {
+priv fn run_code(mut rt: js.Runtime, code: Code, mut made: Option<js.Root>) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     match code {
         .Script { source, name } => { let held = rt.relax(); defer { rt.restrict(held) }; rt.eval_script(source, name)? }
         .Held(r) => rt.rooted(r)
         .Call { text, known, on, args } => {
             let f = js.UNDEFINED
             if known is .Some(k) { f = rt.rooted(k) } else {
-                f = rt.eval_script("($text\n)", source_name(text))?
+                f = rt.eval_call_expression("($text\n)", source_name(text))?
                 if !rt.is_callable(f) { fail rt.type_error("Given expression does not evaluate to a function") }
-                made = .Some(rt.root(f))
             }
             let this = arg_value(mut rt, on)
             let values: Vec<js.Value> = []
@@ -73,18 +72,18 @@ priv fn run_code(mut rt: js.Runtime, code: Code, mut made: Option<js.Root>) -> j
     }
 }
 
-priv fn result_of(mut rt: js.Runtime, v: js.Value, how: Give, mut b: Book) -> Got {
+priv fn result_of(mut rt: js.Runtime, v: js.Value, how: Give, mut b: Book) -> Got needs { jsjit.RunGenerated } {
     match give(mut rt, v, how, mut b) { .Json(t) => .Json("{\"result\":$t}"), .Failed(e) => .Failed(CdpError { code: e.code, message: e.message.clone() }), .Wait(r) => .Wait(r) }
 }
 
-priv fn threw_of(mut rt: js.Runtime, v: js.Value, how: Give, n: u64, promise: bool, mut b: Book) -> Got {
+priv fn threw_of(mut rt: js.Runtime, v: js.Value, how: Give, n: u64, promise: bool, mut b: Book) -> Got needs { jsjit.RunGenerated } {
     b.threw = true
     let x = exception_json(mut rt, v, how.ctx, n, promise, mut b)
     let o = remote(mut rt, v, how.ctx, mut b)
     .Json("{\"result\":$o,\"exceptionDetails\":$x}")
 }
 
-priv fn run_got(mut rt: js.Runtime, code: Code, how: Give, await_it: bool, n: u64, mut made: Option<js.Root>, mut b: Book) -> Got {
+priv fn run_got(mut rt: js.Runtime, code: Code, how: Give, await_it: bool, n: u64, mut made: Option<js.Root>, mut b: Book) -> Got needs { jsjit.RunGenerated } {
     match try run_code(mut rt, code, mut made) {
         .Ok(v) => if await_it && v.is_object() && is_thenable(mut rt, v) { wait_for(mut rt, v) } else { result_of(mut rt, v, how, mut b) }
         .Err(e) => threw_of(mut rt, e.v, how, n, false, mut b)
@@ -92,17 +91,18 @@ priv fn run_got(mut rt: js.Runtime, code: Code, how: Give, await_it: bool, n: u6
 }
 
 /// Run code in a world. The answer, or `None` when it waits for a promise.
-priv fn run_in(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code) -> Option<str> fails { CdpError } {
+priv fn run_in(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code, gesture: bool = false) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     let made: Option<js.Root> = .None
-    run_keep(mut c, mut p, session, id, how, await_it, code, mut made)?
+    run_keep(mut c, mut p, session, id, how, await_it, code, mut made, gesture)?
 }
 
-priv fn run_keep(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code, mut made: Option<js.Root>) -> Option<str> fails { CdpError } {
+priv fn run_keep(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code, mut made: Option<js.Root>, gesture: bool) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     let frame = find_world(c, how.ctx) ?? fail cdp_fail("Cannot find context with specified id")
     let doc = c.frames[frame].doc
     let b = Book { next: c.next_object, made: [] }
     c.exceptions += 1
     let h = open_context(c, mut p, how.ctx)?
+    if gesture { p.runtimes[h.ix].host.user_gesture() }
     if how.limit > 0 { p.runtimes[h.ix].set_deadline(std.perf.now_ns() + how.limit * 1_000_000) }
     p.runtimes[h.ix].host.tools.asked = true
     let got = run_got(mut p.runtimes[h.ix], code, how, await_it, c.exceptions, mut made, mut b)
@@ -114,12 +114,12 @@ priv fn run_keep(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, 
         p.runtimes[h.ix].set_deadline(0)
         if late {
             p.close_heap(h)
-            c.keep(b, doc, how.ctx, how.group)
+            c.keep(b, doc, how.ctx, how.group, session)
             fail cdp_fail("Execution was terminated")
         }
     }
     p.close_heap(h)
-    c.keep(b, doc, how.ctx, how.group)
+    c.keep(b, doc, how.ctx, how.group, session)
     match got {
         .Json(t) => .Some(t.clone())
         .Failed(e) => fail CdpError { code: e.code, message: e.message.clone() }
@@ -130,13 +130,13 @@ priv fn run_keep(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, 
     }
 }
 
-priv fn is_thenable(mut rt: js.Runtime, v: js.Value) -> bool {
+priv fn is_thenable(mut rt: js.Runtime, v: js.Value) -> bool needs { jsjit.RunGenerated } {
     if rt.class_of(v) == js.CLASS_PROMISE { return true }
     let f = rt.get(v, js.sym.THEN) ?? js.UNDEFINED
     rt.is_callable(f)
 }
 
-priv fn wait_for(mut rt: js.Runtime, v: js.Value) -> Got {
+priv fn wait_for(mut rt: js.Runtime, v: js.Value) -> Got needs { jsjit.RunGenerated } {
     if rt.class_of(v) == js.CLASS_PROMISE {
         rt.set_hidden(v, 4, js.TRUE)
         return Got.Wait(rt.root(v))
@@ -149,7 +149,7 @@ priv fn wait_for(mut rt: js.Runtime, v: js.Value) -> Got {
 }
 
 /// What `promise` came to, or `Wait` while it hasn't.
-priv fn settled(mut rt: js.Runtime, promise: js.Root, how: Give, n: u64, mut b: Book) -> Got {
+priv fn settled(mut rt: js.Runtime, promise: js.Root, how: Give, n: u64, mut b: Book) -> Got needs { jsjit.RunGenerated } {
     let v = rt.rooted(promise)
     let state = rt.hidden(v, 0).bits
     if state == 0 { return .Wait(promise) }
@@ -158,19 +158,32 @@ priv fn settled(mut rt: js.Runtime, promise: js.Root, how: Give, n: u64, mut b: 
     if state == 1 { result_of(mut rt, r, how, mut b) } else { threw_of(mut rt, r, how, n, true, mut b) }
 }
 
+/// A pending promise in the current document needs no world switch, job checkpoint
+/// or serialization. rooted checks heap ownership. Open the original context as
+/// usual for other documents, stale handles and every completed result.
+priv fn still_pending(p: web.Page, w: PromiseWait) -> bool {
+    if w.doc != p.host.at { return false }
+    let ix = p.host.view.scripts.realm
+    if ix >= p.runtimes.len_linear() { return false }
+    let v = p.runtimes[ix].rooted(w.promise)
+    p.runtimes[ix].class_of(v) == js.CLASS_PROMISE && p.runtimes[ix].hidden(v, 0).bits == 0
+}
+
 /// Answer the commands whose promises have settled.
-priv fn check_waits(mut c: Cdp, mut p: web.Page) {
+priv fn check_waits(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
     let i: u64 = 0
     while i < c.waits.len() {
+        if still_pending(p, c.waits[i]) { i += 1; continue }
         let promise = c.waits[i].promise
         let how = c.waits[i].how.clone()
         let doc = c.waits[i].doc
+        let sess = c.waits[i].session
         let b = Book { next: c.next_object, made: [] }
         let n = c.exceptions + 1
         let h = open_context(c, mut p, how.ctx) catch { CdpError { .. } => { i += 1; continue } }
         let got = settled(mut p.runtimes[h.ix], promise, how, n, mut b)
         p.close_heap(h)
-        c.keep(b, doc, how.ctx, how.group)
+        c.keep(b, doc, how.ctx, how.group, sess)
         if got is .Wait(_) { i += 1; continue }
         let w = c.waits.remove(i) catch { NotFound {} => return }
         match got {
@@ -217,7 +230,7 @@ priv fn holds(rt: js.Runtime, held: [js.Root]) -> bool {
     true
 }
 
-priv fn runtime_events(mut c: Cdp, mut p: web.Page) {
+priv fn runtime_events(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
     if !p.host.tools.drags.is_empty() { tell_drags(mut c, mut p) }
     let events = take_events(c, mut p)
     for i in 0..events.len() {
@@ -340,8 +353,7 @@ priv fn source_name(text: str) -> str {
     base.own(name)
 }
 
-priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
-    if j_bool(v, "userGesture", false) { p.user_gesture() }
+priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, method: str, v: std.json.Value) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     match method {
         "Runtime.enable" => {
             let was = false
@@ -369,25 +381,29 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
             let name = source_name(source)
             let helpers = if j_bool(v, "includeCommandLineAPI", false) { add_helpers(mut c, mut p, ctx) } else { "" }
             defer { drop_helpers(mut c, mut p, ctx, helpers) }
-            return run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Script { source, name })?
+            return run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Script { source, name }, j_bool(v, "userGesture", false))?
         }
         "Runtime.callFunctionOn" => return call_function(mut c, mut p, session, id, v)?
-        "Runtime.getProperties" => return .Some(get_properties(mut c, mut p, v)?)
+        "Runtime.getProperties" => return .Some(get_properties(mut c, mut p, session, v)?)
         "Runtime.releaseObject" => {
             let o = j_str(v, "objectId")
             let _ = find_object(c, o)?
             let n = object_number(o)
             if c.objects.remove(n) is .Some(r) { p.unroot(r.doc, r.root) }
         }
-        "Runtime.releaseObjectGroup" => { let g = j_str(v, "objectGroup"); forget_objects(mut c, mut p, { r => r.group == g }, true) }
+        "Runtime.releaseObjectGroup" => {
+            let g = j_str(v, "objectGroup")
+            forget_objects(mut c, mut p, { r => r.group == g && (r.session == session || r.session == 0) }, .CurrentTarget)
+        }
         "Runtime.discardConsoleEntries" => {
             let home = c.home
             c.past.retain { x => x.home != home }
-            forget_objects(mut c, mut p, { r => r.group == "console" }, true)
+            forget_objects(mut c, mut p, { r => r.group == "console" }, .CurrentTarget)
         }
         "Runtime.awaitPromise" => {
             let r = find_object(c, j_str(v, "promiseObjectId"))?
             let how = give_of(c, v, r.ctx)
+            if !j_has(v, "objectGroup") { how.group = r.group.clone() }
             return run_in(mut c, mut p, session, id, how, true, .Held(r.root))?
         }
         "Runtime.addBinding" => {
@@ -427,7 +443,7 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
             if p.open_heap(doc) is .Some(h) { used = p.runtimes[h.ix].live_bytes + p.runtimes[h.ix].debt; p.close_heap(h) }
             return .Some("{\"usedSize\":$used,\"totalSize\":$used,\"embedderHeapUsedSize\":0,\"backingStorageSize\":0}")
         }
-        "Runtime.queryObjects" => return .Some(query_objects(mut c, mut p, v)?)
+        "Runtime.queryObjects" => return .Some(query_objects(mut c, mut p, session, v)?)
         "Runtime.setAsyncCallStackDepth" | "Runtime.setMaxCallStackSizeToCapture" | "Runtime.setCustomObjectFormatterEnabled" => {}
         "Runtime.collectGarbage" => for f in 0..c.frames.len() { if c.frames[f].live { p.collect_garbage(c.frames[f].doc) } }
         "Runtime.terminateExecution" | "Runtime.runIfWaitingForDebugger" => {}
@@ -436,20 +452,21 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
     .Some("{}")
 }
 
-priv fn call_function(mut c: Cdp, mut p: web.Page, session: u32, id: i64, v: std.json.Value) -> Option<str> fails { CdpError } {
+priv fn call_function(mut c: Cdp, mut p: web.Page, session: u32, id: i64, v: std.json.Value) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     let text = j_str(v, "functionDeclaration")
     let on: Arg = .Missing
     let ctx: u32 = 0
+    let inherited_group = ""
     if j_has(v, "objectId") {
         let r = find_object(c, j_str(v, "objectId"))?
         ctx = r.ctx
+        inherited_group = r.group.clone()
         on = .Held(r.root)
     } else {
         if !j_has(v, "executionContextId") && !j_has(v, "uniqueContextId") { fail cdp_params("Either objectId or executionContextId or uniqueContextId must be specified") }
         ctx = world_param(c, v, "executionContextId")?
     }
-    let frame = find_world(c, ctx) ?? fail cdp_fail("Cannot find context with specified id")
-    let doc = c.frames[frame].doc
+    let _ = find_world(c, ctx) ?? fail cdp_fail("Cannot find context with specified id")
     let args: Vec<Arg> = []
     let list = j_at(v, "arguments")
     for i in 0..list.len() {
@@ -463,22 +480,11 @@ priv fn call_function(mut c: Cdp, mut p: web.Page, session: u32, id: i64, v: std
         }
     }
     let how = give_of(c, v, ctx)
-    // Libraries send the same functions over and over.
-    let key = "$ctx $text"
-    let known: Option<js.Root> = if c.functions.get_view(key) is .Some(f) { .Some(f.root) } else { .None }
-    let made: Option<js.Root> = .None
-    let r = try run_keep(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Call { text, known, on, args }, mut made)
-    if made is .Some(m) {
-        if c.functions.len() >= 256 {
-            c.functions.for_each { _, f => p.unroot(f.doc, f.root) }
-            c.functions = Map.new()
-        }
-        c.functions.insert(key, CachedFn { root: m, doc })
-    }
-    match r { .Ok(x) => x.clone(), .Err(e) => fail CdpError { code: e.code, message: e.message.clone() } }
+    if !j_has(v, "objectGroup") && inherited_group != "" { how.group = inherited_group }
+    run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Call { text, known: .None, on, args }, j_bool(v, "userGesture", false))?
 }
 
-priv fn get_properties(mut c: Cdp, mut p: web.Page, v: std.json.Value) -> str fails { CdpError } {
+priv fn get_properties(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) -> str needs { jsjit.RunGenerated } fails { CdpError } {
     let r = find_object(c, j_str(v, "objectId"))?
     let own = j_bool(v, "ownProperties", false)
     let accessors = j_bool(v, "accessorPropertiesOnly", false)
@@ -487,11 +493,11 @@ priv fn get_properties(mut c: Cdp, mut p: web.Page, v: std.json.Value) -> str fa
     let o = p.runtimes[h.ix].rooted(r.root)
     let text = properties(mut p.runtimes[h.ix], o, r.ctx, own, accessors, mut b)
     p.close_heap(h)
-    c.keep(b, r.doc, r.ctx, "")
+    c.keep(b, r.doc, r.ctx, r.group, if r.session != 0 { r.session } else { session })
     text
 }
 
-priv fn properties(mut rt: js.Runtime, of: js.Value, ctx: u32, own: bool, accessors: bool, mut b: Book) -> str {
+priv fn properties(mut rt: js.Runtime, of: js.Value, ctx: u32, own: bool, accessors: bool, mut b: Book) -> str needs { jsjit.RunGenerated } {
     let out: Vec<str> = []
     let seen: Set<u64> = Set.new()
     let o = of

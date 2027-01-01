@@ -50,6 +50,7 @@ priv struct Job {
     issuer: bool = false
     /// Opaque response blocking applies, but the page asked with `fetch`: it gets the answer without its body.
     hollow: bool = false
+    attachment: bool = false
     status: u16 = 0
     decoding: Vec<Decoding> = []
     body: Vec<u8> = []
@@ -113,6 +114,9 @@ pub linear struct Io {
     dns: Dns
     lookups: Vec<DnsWait>
     roots: Vec<tls12.Client>
+    roots_loaded: i64 = 0
+    roots_insecure: bool = false
+    roots_custom_ca: bool = false
     root_checks: Vec<RootCheck>
     jar: Jar
     cache: Cache
@@ -286,7 +290,7 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
             .Cookie { id, .. } => { let _ = events.send(.Cookies { id, text: "" }) }
             .BeginPage {id,..} => { let _ = events.send(.Done {id,bytes:[]}) }
             .SnapshotHttp(id) => { let _ = events.send(.Done { id, bytes: [] }) }
-            .AllCookies(id) => { let _ = events.send(.CookieList { id, cookies: [] }) }
+            .AllCookies(id) | .CookieChanges(id) => { let _ = events.send(.CookieList { id, cookies: [] }) }
             .LoadCache { id, .. } => { let _ = events.send(.Done { id, bytes: [] }) }
             .ListFonts(id) | .CheckFonts { id, .. } => { let _ = events.send(.Fonts { id, files: [] }) }
             _ => {}
@@ -333,7 +337,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
             if (t & TOKEN_CONN) != 0 && t != std.u64.MAX {
                 io.conn_event((t & 0xff_ffff).to_u32(), ((t >> 24) & 0xff).to_u32(), ((t >> 32) & 0xff_ffff).to_u32(), e.readable || e.hangup || e.error, e.writable || e.hangup || e.error)
             } else if (t & TOKEN_DNS) != 0 && t != std.u64.MAX {
-                io.dns_event(t & 0xffff_ffff, ((t >> 32) & 0xff_ffff).to_u32())
+                dns_event(mut io, t & 0xffff_ffff, ((t >> 32) & 0xff_ffff).to_u32())
             }
         }
         while true {
@@ -400,7 +404,7 @@ priv fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
         io.soon(io.jobs[i].idle_ns)
     }
     for i in 0..io.conns.len_linear() { io.conn_tick(i.to_u32()) }
-    for i in 0..io.lookups.len_linear() { io.dns_tick(i) }
+    for i in 0..io.lookups.len_linear() { dns_tick(mut io, i) }
 }
 
 priv fn Io.release_fonts(mut io: Io) needs { std.sys.Fs } {
@@ -472,7 +476,7 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
         }
         .PutCookies(lines) => {
             for i in 0..lines.len() {
-                if (try std.url.parse(lines[i].0)).ok() is .Some(u) { io.jar.set_line(u, lines[i].1, CookieFrom.Http, .Same, true, io.unix) }
+                if (try std.url.parse(lines[i].0)).ok() is .Some(u) { io.set_cookie(u, lines[i].1, CookieFrom.Http, .Same, true, io.unix) }
             }
         }
         .RestoreHttp(text) => restore_http(mut io.cache, text)
@@ -480,6 +484,8 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
             let bytes = snapshot_http(io.cache)
             io.emit(.Done { id, bytes: move bytes })
         }
+        .WatchCookies => io.jar.watch_changes()
+        .CookieChanges(id) => { let changes = io.jar.take_changes(); io.emit(.CookieList { id, cookies: move changes }) }
         .AllCookies(id) => { let all = io.jar.all(io.unix); io.emit(.CookieList { id, cookies: move all }) }
         .LoadCookies(list) => { for i in 0..list.len() { io.jar.put(list[i].clone(), io.unix) } }
         .ClearHttp => io.cache = Cache.new(io.config.cache_bytes, io.config.cache_dir)
@@ -549,11 +555,17 @@ priv fn Io.dns_ids(mut io: Io) -> [u16; 2] needs { std.sys.Random } {
 }
 
 /// Begin a lookup of `host`, or join the one under way.
-pub fn Io.dns_ask(mut io: Io, host: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn Io.dns_ask(mut io: Io, host: str, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let slot = io.lookups.len_linear()
     let gen: u32 = 0
     for i in 0..io.lookups.len_linear() {
-        if io.lookups[i].live && io.lookups[i].look.host == host { return }
+        if io.lookups[i].live && io.lookups[i].look.host == host {
+            if io.lookups[i].look.waiting_for_a() {
+                let addrs = io.lookups[i].look.addrs()
+                io.conn_resolved(ci, addrs, true)
+            }
+            return
+        }
         if !io.lookups[i].live && slot == io.lookups.len_linear() { slot = i; gen = (io.lookups[i].look.gen + 1) & 0xff_ffff }
     }
     let ids = io.dns_ids()
@@ -611,22 +623,44 @@ priv fn Io.dns_done(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>) needs { std.
     io.lookups[i].live = false
     let host = io.lookups[i].look.host.clone()
     let ttl = if addrs.is_empty() { 5 } else { io.lookups[i].look.ttl() }
-    io.dns.remember(host, addrs, ttl, io.now)
+    if io.lookups[i].look.cacheable() { io.dns.remember(host, addrs, ttl, io.now) }
+    io.dns_notify(host, addrs, false)
+}
+
+priv fn Io.dns_wait(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    io.soon(io.lookups[i].look.deadline_ns)
+    if !io.lookups[i].look.waiting_for_a() { return }
+    io.soon(io.lookups[i].look.retry_a_ns)
+    let host = io.lookups[i].look.host.clone()
+    let addrs = io.lookups[i].look.addrs()
+    io.dns_notify(host, addrs, true)
+}
+
+priv fn Io.dns_notify(mut io: Io, host: str, addrs: Vec<std.sys.IpAddr>, partial: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     for c in 0..io.conns.len_linear() {
-        if io.conns[c].live && io.conns[c].asking == host { io.conn_resolved(c.to_u32(), addrs) }
+        if io.conns[c].live && io.conns[c].asking == host { io.conn_resolved(c.to_u32(), addrs, partial) }
     }
 }
 
-priv fn Io.dns_event(mut io: Io, i: u64, gen: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn dns_event(mut io: Io, i: u64, gen: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if i >= io.lookups.len_linear() || !io.lookups[i].live || io.lookups[i].look.gen != gen { return }
     if io.lookups[i].look.stream { io.dns_stream_event(i); return }
     for _ in 0..32 {
         if io.lookups[i].fd.is_empty_linear() { return }
         io.net_in.clear()
         let got = read_packet(io.lookups[i].fd, mut io.net_in, 4096)
-        if got < 0 { if got == -2 { io.dns_send(i) }; return }
-        match io.lookups[i].look.take(io.net_in, io.now) {
-            .Waiting => io.soon(io.lookups[i].look.deadline_ns)
+        if got < 0 {
+            if got == -2 {
+                if !io.lookups[i].look.addrs().is_empty() { io.dns_finish(i) } else { io.dns_send(i) }
+            }
+            return
+        }
+        let state = io.lookups[i].look.take(io.net_in, io.now)
+        // Learn before a retry or negative answer advances to the next name.
+        io.dns.learn(io.lookups[i].look)
+        match state {
+            .Waiting => io.dns_wait(i)
             .Done => { io.dns_finish(i); return }
             .NextTry => { io.dns_send(i); return }
             .AskStream => { io.dns_stream(i); return }
@@ -679,9 +713,10 @@ priv fn Io.dns_stream_event(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Pol
         let end = 2 + std.bytes.load_u16_be(io.lookups[i].rx, 0).to_u64()
         if io.lookups[i].rx.len() < end { return }
         let state = io.lookups[i].look.take(io.lookups[i].rx.view_range(2, end), io.now)
+        io.dns.learn(io.lookups[i].look)
         io.lookups[i].rx.consume(end)
         match state {
-            .Waiting => io.soon(io.lookups[i].look.deadline_ns)
+            .Waiting => io.dns_wait(i)
             .Done => { io.dns_finish(i); return }
             .NextTry | .AskStream => {
                 // A valid reply for the other family is still useful if this family failed.
@@ -701,10 +736,25 @@ priv fn Io.dns_finish(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std
     io.dns_done(i, addrs)
 }
 
-priv fn Io.dns_tick(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn dns_tick(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if !io.lookups[i].live { return }
-    if io.now < io.lookups[i].look.deadline_ns { io.soon(io.lookups[i].look.deadline_ns); return }
-    match io.lookups[i].look.expired() {
+    if io.now < io.lookups[i].look.deadline_ns {
+        if io.lookups[i].look.retry_a(io.now) is .Some(q) {
+            // An early SOCKS target still needs A until CONNECT succeeds.
+            // asking now tracks the proxy, not the destination.
+            let host: view str = io.lookups[i].look.host
+            for c in 0..io.conns.len_linear() {
+                if io.conns[c].live && (io.conns[c].asking == host ||
+                    io.conns[c].target_ns != std.u64.MAX && io.conns[c].host == host) {
+                    let _ = try std.sys.Net.send(io.lookups[i].fd[0], q)
+                    break
+                }
+            }
+        }
+        io.soon(std.num.min(io.lookups[i].look.retry_a_ns, io.lookups[i].look.deadline_ns))
+        return
+    }
+    match io.lookups[i].look.expired(io.dns) {
         .Done => io.dns_finish(i)
         _ => io.dns_send(i)
     }

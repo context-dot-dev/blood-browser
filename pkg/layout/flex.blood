@@ -11,6 +11,7 @@ pub struct FlexItem {
     pub cross:f32
     pub baseline:f32 = std.f32.NAN
     pub align:css.Align
+    pub safe:bool = false
     pub before:f32
     pub after:f32
     pub start:f32
@@ -20,6 +21,8 @@ pub struct FlexItem {
     pub until:u64 = 0
     pub size:f32 = 0.0
     pub ascent:f32 = 0.0
+    /// Below the last baselines that the items of the line share.
+    pub below:f32 = 0.0
     /// The automatic minimum isn't measured yet: it only matters if the item has to shrink.
     pub late:bool = false
     pub free:bool = false
@@ -50,10 +53,25 @@ priv fn self_align(a:css.Align, parent:css.Align) -> css.Align {
     if a is .Auto { parent } else { a }
 }
 
+// Bits of `LStyle.safe`.
+priv const SAFE_JUSTIFY_CONTENT:u8 = 1
+priv const SAFE_ALIGN_CONTENT:u8 = 2
+priv const SAFE_ALIGN_ITEMS:u8 = 4
+priv const SAFE_ALIGN_SELF:u8 = 8
+priv const SAFE_JUSTIFY_ITEMS:u8 = 16
+priv const SAFE_JUSTIFY_SELF:u8 = 32
+
+/// `safe` alignment gives way to `start` where there isn't enough room.
+priv fn fitting(a:css.Align,safe:bool,room:f32) -> css.Align { if safe && room < 0.0 { .Start } else { a } }
+
 priv fn stretches(a:css.Align) -> bool { a is .Stretch | .Normal | .Auto }
 
 pub fn Ctx.flex_intrinsic(mut c:Ctx,b:u32) -> (f32,f32) {
-    if row_axis(c.st(b).flex_direction) != (c.tx(b).mode is .HorizontalTb) { return block_intrinsic(mut c,b) }
+    if row_axis(c.st(b).flex_direction) != (c.tx(b).mode is .HorizontalTb) {
+        let r = block_intrinsic(mut c,b)
+        if c.st(b).flex_wrap is .NoWrap || !(c.tx(b).mode is .HorizontalTb) { return r }
+        return (r.0,fmax(r.1,columns_width(mut c,b)))
+    }
     let wrap = !(c.st(b).flex_wrap is .NoWrap)
     let gap = c.gap(c.st(b).column_gap,0.0,0.0)
     let lo:f32 = 0.0
@@ -99,7 +117,7 @@ pub fn Ctx.flex_intrinsic(mut c:Ctx,b:u32) -> (f32,f32) {
                 if !base.is_nan() {
                     let m = c.t.boxes[at].margin
                     let outer = c.clamp_w(at,base,std.f32.NAN,std.f32.NAN) + m.l + m.r
-                    if c.ls[i].grow == 0.0 {
+                    if c.ls[i].grow == 0.0 && (r.0 > outer || r.1 > outer) {
                         let most = fmax(outer,c.intrinsic(at).0 + c.bp_x(at) + m.l + m.r)
                         r = (fmin(r.0,most),fmin(r.1,most))
                     }
@@ -113,6 +131,39 @@ pub fn Ctx.flex_intrinsic(mut c:Ctx,b:u32) -> (f32,f32) {
         at = c.t.boxes[at].next
     }
     (lo,hi)
+}
+
+/// The columns of a wrapping column container side by side, when its height is known. 0 otherwise.
+priv fn columns_width(mut c:Ctx,b:u32) -> f32 {
+    let ph = percent_chain(c,c.t.boxes[b].parent)
+    // Percentages of an automatic height stay unresolved, also when a maximum decides where a column ends.
+    let height = content_basis(c,b,ph)
+    let room = or_else(height,c.height_limits(b,ph).1 - c.bp_y(b))
+    if !room.is_finite() { return 0.0 }
+    let gap = c.gap(c.st(b).row_gap,height,0.0)
+    let between = c.gap(c.st(b).column_gap,0.0,0.0)
+    ordered(mut c,b)
+    // Measuring a nested container uses the same list.
+    let items:Vec<u32> = [pair.1 for pair in c.order]
+    let total:f32 = 0.0
+    let widest:f32 = 0.0
+    let length:f32 = -gap
+    let any = false
+    for x in items {
+        if c.has(x,W_OOF) { continue }
+        let w = c.contribution(x).1
+        let a = flex_item(mut c,b,x,w,height,false,false,false)
+        let next = length + gap + a.before + a.target + a.after
+        if any && next > room + EPS {
+            total += widest + between
+            widest = 0.0
+            next = a.before + a.target + a.after
+        }
+        any = true
+        length = next
+        widest = fmax(widest,w)
+    }
+    total + widest
 }
 
 /// Use order-modified document order without changing DOM or paint links.
@@ -148,6 +199,10 @@ priv fn flex_image_height(c:Ctx,b:u32,width:f32,ch:f32) -> f32 {
     within(height,c.height_limits(b,ch))
 }
 
+/// Where the last line of text in `b` stands, NaN without any.
+@inline
+priv fn last_line(c:Ctx,b:u32) -> f32 { c.t.boxes[b].last_baseline + c.t.boxes[b].last_line }
+
 /// The height a picture has by its ratio at border box width `width`; NaN without one.
 priv fn shown_height(c:Ctx,b:u32,width:f32,ch:f32) -> f32 {
     if c.has(b,W_ALT) || width.is_nan() { return std.f32.NAN }
@@ -176,63 +231,96 @@ priv fn flex_item(mut c:Ctx,p:u32,b:u32,w:f32,h:f32,row:bool,rev:bool,flip:bool)
     let replaced = c.t.boxes[b].kind is .Replaced
     if row {
         bp = c.bp_x(b)
-        main = c.width_of(b,basis,w,avail)
+        main = if basis is .Auto { std.f32.NAN } else { c.width_of(b,basis,w,avail) }
         if c.ls[i].basis is .Auto && !main.is_nan() && c.keyword_ratio(b,h) { main = within(main,c.ratio_limits(b,h)) }
-        deferred = main.is_nan() && c.exprs.size_basis(basis).is_some()
-        let specified = c.width_of(b,c.ls[i].width,w,avail)
-        let size = c.intrinsic(b)
-        // The zero cyclic contribution of a percentage width or max-width applies
-        // while measuring the container, not once its width is definite.
-        // Recover the natural suggestion, then clamp to the resolved max.
-        let resolved_max = replaced && !w.is_nan() && if dim_pct(c.ls[i].width) { c.w[b].sign != YIELDS } else { dim_pct(c.ls[i].max_width) }
+        deferred = main.is_nan() && basis is .Len(css.Len.Expr(_)) && c.exprs.size_basis(basis).is_some()
+        let specified = if c.ls[i].width is .Auto { std.f32.NAN } else { c.width_of(b,c.ls[i].width,w,avail) }
+        let ratio = c.ls[i].aspect
+        let max = if c.ls[i].max_width is .None | .Auto { std.f32.INFINITY } else { or_else(c.width_of(b,c.ls[i].max_width,w,avail),std.f32.INFINITY) }
+        let min = if c.ls[i].min_width is .Auto { bp } else { or_else(c.width_of(b,c.ls[i].min_width,w,avail),bp) }
+        let calc_min = c.ls[i].min_width is .Len(css.Len.Expr(_)) && c.exprs.size_basis(c.ls[i].min_width) is .Some(css.Dim.Auto)
         // A contained image has a fallback for intrinsic sizing, but no
         // natural size to protect against flex shrink.
         let contained = replaced && c.has(b,W_IMAGE) && c.ls[i].contain & 1 != 0 && c.w[b].nat.ratio == 0.0
-        let auto_min = (if contained { 0.0 } else if resolved_max { size.1 } else { size.0 }) + bp
-        let ratio = c.ls[i].aspect
-        let ht = c.height_of(b,c.ls[i].height,h)
-        let natural = if replaced && c.w[b].nat.ratio > 0.0 && (ratio <= 0.0 || c.ls[i].aspect_auto) { c.w[b].nat.ratio } else { 0.0 }
-        // A stretched item of a single line in a container of known height has a known height too.
-        if (natural > 0.0 || ratio > 0.0) && ht.is_nan() && !h.is_nan() && stretches(align) && c.st(p).flex_wrap is .NoWrap &&
-            c.ls[i].height is .Auto && !c.margin_auto(b,0) && !c.margin_auto(b,2) {
-            ht = h - m.t - m.b
-        }
-        if natural > 0.0 {
-            if !ht.is_nan() {
-                let transfer = bp + fmax(within(ht,limits) - c.bp_y(b),0.0) * natural
-                if main.is_nan() { main = transfer }
-                auto_min = fmin(auto_min,transfer)
+        let wants_auto_min = (c.ls[i].min_width is .Auto || calc_min) && c.ls[i].overflow_x is .Visible | .Clip && !contained
+        let is_table = c.t.boxes[b].kind is .Table
+        // Only measure intrinsic widths when the basis, ratio, table minimum,
+        // or an active automatic minimum actually depends on them.
+        let need_intrinsic = main.is_nan() || is_table ||
+            (wants_auto_min && (replaced || ratio > 0.0 || calc_min || deferred || specified.is_nan() || main < specified))
+        if need_intrinsic {
+            let size = c.intrinsic(b)
+            // The zero cyclic contribution of a percentage width or max-width applies
+            // while measuring the container, not once its width is definite.
+            // Recover the natural suggestion, then clamp to the resolved max.
+            let resolved_max = replaced && !w.is_nan() && if dim_pct(c.ls[i].width) { c.w[b].sign != YIELDS } else { dim_pct(c.ls[i].max_width) }
+            let auto_min = (if contained { 0.0 } else if resolved_max { size.1 } else { size.0 }) + bp
+            let ht = c.height_of(b,c.ls[i].height,h)
+            let natural = if replaced && c.w[b].nat.ratio > 0.0 && (ratio <= 0.0 || c.ls[i].aspect_auto) { c.w[b].nat.ratio } else { 0.0 }
+            // A stretched item of a single line in a container of known height has a known height too.
+            if (natural > 0.0 || ratio > 0.0) && ht.is_nan() && !h.is_nan() && stretches(align) && c.st(p).flex_wrap is .NoWrap &&
+                c.ls[i].height is .Auto && !c.margin_auto(b,0) && !c.margin_auto(b,2) {
+                ht = h - m.t - m.b
             }
-        } else if ratio > 0.0 && !ht.is_nan() {
-            let transfer = c.ratio_w(b,within(ht,limits))
-            auto_min = if replaced { fmin(auto_min,transfer) } else { fmax(auto_min,transfer) }
-            if main.is_nan() { main = if replaced || !(c.ls[i].overflow_x is .Visible | .Clip) { transfer } else { auto_min } }
-        } else if ratio > 0.0 && !replaced {
-            let z = c.ratio_limits(b,h)
-            auto_min = within(auto_min,z)
-            if main.is_nan() { main = within(size.1 + bp,z) }
-        }
-        if main.is_nan() {
-            let nat = c.w[b].nat
-            let bounded = !(c.ls[i].max_width is .Auto | .None) || !(c.ls[i].min_width is .Auto)
-            if replaced && bounded && nat.ratio > 0.0 && nat.w > 0.0 && ratio <= 0.0 && !c.has(b,W_ALT) {
-                // Its own limits hold after flexing, not in the size it starts from. Those of its height do.
-                let by = c.bp_y(b)
-                main = bp + within(nat.w,(fmax(limits.0 - by,0.0) * nat.ratio,fmax(limits.1 - by,0.0) * nat.ratio))
+            if natural > 0.0 {
+                if !ht.is_nan() {
+                    let transfer = bp + fmax(within(ht,limits) - c.bp_y(b),0.0) * natural
+                    if main.is_nan() { main = transfer }
+                    auto_min = fmin(auto_min,transfer)
+                }
+            } else if ratio > 0.0 && !ht.is_nan() {
+                let transfer = c.ratio_w(b,within(ht,limits))
+                auto_min = if replaced { fmin(auto_min,transfer) } else { fmax(auto_min,transfer) }
+                if main.is_nan() { main = if replaced || !(c.ls[i].overflow_x is .Visible | .Clip) { transfer } else { auto_min } }
+            } else if ratio > 0.0 && !replaced {
+                let z = c.ratio_limits(b,h)
+                auto_min = within(auto_min,z)
+                if main.is_nan() { main = within(size.1 + bp,z) }
             }
-            else if replaced { main = c.replaced_size(b,w,h,avail).0 }
-            else { main = size.1 + bp }
-        }
-        let max = or_else(c.width_of(b,c.ls[i].max_width,w,avail),std.f32.INFINITY)
-        let min = or_else(c.width_of(b,c.ls[i].min_width,w,avail),bp)
-        // A table is never narrower than its cells.
-        if c.t.boxes[b].kind is .Table { max = fmax(max,size.0 + bp) }
-        let calc_min = c.exprs.size_basis(c.ls[i].min_width) is .Some(css.Dim.Auto)
-        if c.ls[i].min_width is .Auto || calc_min {
-            let suggestion = if c.ls[i].overflow_x is .Visible | .Clip { fmin(max,fmin(auto_min,or_else(specified,auto_min))) } else { bp }
+            if main.is_nan() {
+                let nat = c.w[b].nat
+                let bounded = !(c.ls[i].max_width is .Auto | .None) || !(c.ls[i].min_width is .Auto)
+                if replaced && bounded && nat.ratio > 0.0 && nat.w > 0.0 && ratio <= 0.0 && !c.has(b,W_ALT) {
+                    // Its own limits hold after flexing, not in the size it starts from. Those of its height do.
+                    let by = c.bp_y(b)
+                    main = bp + within(nat.w,(fmax(limits.0 - by,0.0) * nat.ratio,fmax(limits.1 - by,0.0) * nat.ratio))
+                }
+                else if replaced { main = c.replaced_size(b,w,h,avail).0 }
+                else { main = size.1 + bp }
+            }
+            // A table is never narrower than its cells.
+            if is_table { max = fmax(max,size.0 + bp) }
+            if c.ls[i].min_width is .Auto || calc_min {
+                let suggestion = if c.ls[i].overflow_x is .Visible | .Clip { fmin(max,fmin(auto_min,or_else(specified,auto_min))) } else { bp }
+                min = if calc_min { c.adjust_size(b,c.ls[i].min_width,w,suggestion,bp) } else { suggestion }
+            }
+            if is_table { min = fmax(min,size.0 + bp) }
+        } else if wants_auto_min {
+            // Definite main >= specified: automatic minimum <= specified <= main,
+            // so it only matters if the flex line shrinks.
+            min = bp
+            if fmin(max,specified) > bp { late = true }
+        } else if c.ls[i].min_width is .Auto || calc_min {
+            let suggestion = if contained && c.ls[i].overflow_x is .Visible | .Clip {
+                let auto_min = bp
+                let ht = c.height_of(b,c.ls[i].height,h)
+                let natural = if replaced && c.w[b].nat.ratio > 0.0 && (ratio <= 0.0 || c.ls[i].aspect_auto) { c.w[b].nat.ratio } else { 0.0 }
+                if (natural > 0.0 || ratio > 0.0) && ht.is_nan() && !h.is_nan() && stretches(align) && c.st(p).flex_wrap is .NoWrap &&
+                    c.ls[i].height is .Auto && !c.margin_auto(b,0) && !c.margin_auto(b,2) {
+                    ht = h - m.t - m.b
+                }
+                if natural > 0.0 && !ht.is_nan() {
+                    auto_min = fmin(auto_min,bp + fmax(within(ht,limits) - c.bp_y(b),0.0) * natural)
+                } else if ratio > 0.0 && !ht.is_nan() {
+                    let transfer = c.ratio_w(b,within(ht,limits))
+                    auto_min = if replaced { fmin(auto_min,transfer) } else { fmax(auto_min,transfer) }
+                } else if ratio > 0.0 && !replaced {
+                    auto_min = within(auto_min,c.ratio_limits(b,h))
+                }
+                fmin(max,fmin(auto_min,or_else(specified,auto_min)))
+            } else { bp }
             min = if calc_min { c.adjust_size(b,c.ls[i].min_width,w,suggestion,bp) } else { suggestion }
         }
-        if c.t.boxes[b].kind is .Table { min = fmax(min,size.0 + bp) }
         limits = (fmax(min,bp),fmax(max,min))
     } else {
         cross = c.auto_width(b,w,h,avail,true)
@@ -240,9 +328,9 @@ priv fn flex_item(mut c:Ctx,p:u32,b:u32,w:f32,h:f32,row:bool,rev:bool,flip:bool)
         // A box with a ratio needs the height its width gives it, whatever is in it.
         let shaped = !replaced && c.ls[i].aspect > 0.0
         if stretch { cross = c.clamp_w(b,avail,w,avail) }
-        main = c.height_of(b,basis,h)
-        deferred = main.is_nan() && c.exprs.size_basis(basis).is_some() && !(c.ls[i].basis is .Auto)
-        let calc_min = c.exprs.size_basis(c.ls[i].min_height) is .Some(css.Dim.Auto)
+        main = if basis is .Auto { std.f32.NAN } else { c.height_of(b,basis,h) }
+        deferred = main.is_nan() && !(c.ls[i].basis is .Auto) && basis is .Len(css.Len.Expr(_)) && c.exprs.size_basis(basis).is_some()
+        let calc_min = c.ls[i].min_height is .Len(css.Len.Expr(_)) && c.exprs.size_basis(c.ls[i].min_height) is .Some(css.Dim.Auto)
         let auto_min = (c.ls[i].min_height is .Auto || calc_min) && c.ls[i].overflow_y is .Visible | .Clip
         // The minimum is the content's height as if the item's own were auto, whether that is a length or a percentage.
         // Not of a table with a length: its captions come on top of that.
@@ -286,7 +374,8 @@ priv fn flex_item(mut c:Ctx,p:u32,b:u32,w:f32,h:f32,row:bool,rev:bool,flip:bool)
     let y = if row { m.r } else { m.b }
     let u = if row { m.t } else { m.l }
     let v = if row { m.b } else { m.r }
-    FlexItem { b,basis:main,inner:fmax(main - bp,0.0),limits,target:within(main,limits),cross,align
+    let safe = if c.ls[i].align_self is .Auto { c.st(p).safe & SAFE_ALIGN_ITEMS != 0 } else { c.ls[i].safe & SAFE_ALIGN_SELF != 0 }
+    FlexItem { b,basis:main,inner:fmax(main - bp,0.0),limits,target:within(main,limits),cross,align,safe
         before:if rev { y } else { x }, after:if rev { x } else { y }
         start:if flip { v } else { u }, end:if flip { u } else { v }, late, free:unbound }
 }
@@ -299,6 +388,32 @@ priv fn column_content(mut c:Ctx,b:u32,cross:f32,w:f32,avail:f32,free:bool) -> f
     let bp = c.bp_x(b)
     let fit = c.clamp_w(b,fmin(fmax(n.0 + bp,avail),n.1 + bp),w,avail)
     c.content_at(b,fit,w)
+}
+
+/// Measure deferred row automatic minimums only when the flex line shrinks.
+priv fn late_row_minimums(mut c:Ctx,from:u64,to:u64,room:f32,w:f32) {
+    let left = room
+    let any = false
+    for j in from..to {
+        let a = c.flex[j]
+        left -= a.before + a.after + a.target
+        if a.late && c.st(a.b).shrink > 0.0 { any = true }
+    }
+    if !any || left >= 0.0 { return }
+    for j in from..to {
+        let a = c.flex[j]
+        if !a.late || c.st(a.b).shrink == 0.0 { continue }
+        let b = a.b
+        let m = c.t.boxes[b].margin
+        let bp = c.bp_x(b)
+        let width = c.st(b).width
+        let specified = c.width_of(b,width,w,w - m.l - m.r)
+        let auto_min = c.intrinsic(b).0 + bp
+        let suggestion = fmin(a.limits.1,fmin(auto_min,or_else(specified,auto_min)))
+        let low = fmax(suggestion,bp)
+        c.flex[j].limits = (low,fmax(a.limits.1,low))
+        c.flex[j].late = false
+    }
 }
 
 /// Measure the minimums that were put off, now that these items have to shrink.
@@ -334,12 +449,15 @@ priv fn flexible(mut c:Ctx,from:u64,to:u64,room:f32) {
     }
     let grow = hypo > 0.0
     let initial = free
+    let unfrozen:u32 = 0
     for j in from..to {
         let a = c.flex[j]
         let frozen = if grow { c.st(a.b).grow == 0.0 || a.basis > a.target } else { c.st(a.b).shrink == 0.0 || a.basis < a.target }
         c.flex[j].frozen = frozen
+        if !frozen { unfrozen += 1 }
         initial -= if frozen { a.target } else { a.basis }
     }
+    if unfrozen == 0 { return }
     loop {
         let left = free
         let sum:f32 = 0.0
@@ -394,6 +512,57 @@ priv fn anchor(a:css.Align,reverse:bool) -> u8 {
     if (d == 2.0) != reverse { 2 } else { 0 }
 }
 
+/// Whether a block just measured at `(width, NaN, false, cw, ch1)` can adopt a
+/// definite stretched height `ht` without re-laying out its contents or duplicating lines.
+priv fn can_fast_stretch(c:Ctx,x:u32,width:f32,cw:f32,ch1:f32,ht:f32) -> bool {
+    if ht.is_nan() || c.quirks || !(c.t.boxes[x].kind is .Block) { return false }
+    let slot = c.w[x].measure
+    if slot == NONE || !hit(c,c.measures[slot],x,width,std.f32.NAN,false,cw,ch1) { return false }
+    let l = c.st(x)
+    if c.has(x,W_RUBY | W_BUTTON | W_FIELDSET | W_BODY | W_ROOT_ELEMENT) || c.turned(x) || c.contained(x) { return false }
+    if !(l.height is .Auto) || l.aspect > 0.0 || l.column_count > 0 || !(l.column_width is .Auto) ||
+        l.line_clamp > 0 || !(l.align_content is .Normal | .Auto) { return false }
+    if c.has(x,W_INLINE) {
+        let q = c.ifcs[c.w[x].ifc]
+        if q.has_boxes { return false }
+        let m = c.t.boxes[x].first
+        if m != NONE && c.has(m,W_MARKER_OUT) { return false }
+        for i in q.from..q.to {
+            if c.items[i].k is .Open && c.st(c.items[i].box).position is .Relative { return false }
+        }
+        return true
+    }
+    let at = c.t.boxes[x].first
+    while at != NONE {
+        if c.has(at,W_OOF | W_FLOAT | W_ANON | W_MARKER_OUT | W_RUBY | W_BODY | W_ROOT_ELEMENT) { return false }
+        if !(c.t.boxes[at].kind is .Block | .Flex | .Grid) { return false }
+        let cl = c.st(at)
+        if cl.pct_height || cl.aspect > 0.0 || cl.position is .Relative || c.turned(at) { return false }
+        if cl.height is .Stretch | .Len(css.Len.Expr(_)) || cl.min_height is .Len(css.Len.Expr(_)) || cl.max_height is .Len(css.Len.Expr(_)) { return false }
+        at = c.t.boxes[at].next
+    }
+    true
+}
+
+priv fn apply_fast_stretch(mut c:Ctx,x:u32,width:f32,cw:f32,ch:f32,ht:f32) {
+    if c.resuming { c.edges(x,cw) }
+    let content = c.measures[c.w[x].measure].content
+    c.t.boxes[x].h = ht
+    remember(mut c,x,Cached { w:width,h:ht,cw,ch,def:true,out:ht,content,loose:false })
+}
+
+/// Whether an auto-height block in a column flex container that kept its measured
+/// height with `def == false` needs no second layout pass.
+priv fn can_fast_col_keep(c:Ctx,x:u32,width:f32,cw:f32,ph:f32,ht:f32) -> bool {
+    if ht.is_nan() || c.quirks || !(c.t.boxes[x].kind is .Block) { return false }
+    let slot = c.w[x].measure
+    if slot == NONE || !hit(c,c.measures[slot],x,width,std.f32.NAN,false,cw,ph) { return false }
+    if c.measures[slot].out != ht { return false }
+    let l = c.st(x)
+    if c.has(x,W_RUBY | W_FIELDSET | W_BODY | W_ROOT_ELEMENT) || c.turned(x) || c.contained(x) { return false }
+    l.height is .Auto && l.aspect == 0.0 && l.column_count == 0 && l.column_width is .Auto && l.line_clamp == 0
+}
+
 pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 {
     let s = c.w[b].ls
     // The solver consumes physical axes. Resolve the writing direction first,
@@ -419,10 +588,13 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
         if ph.is_nan() { let _ = c.placed_heights.remove(b) } else { c.placed_heights.insert(b,ph) }
     }
     let start = c.flex.len()
+    let has_oof = false
     ordered(mut c,b)
     // Reserve all slots before measuring; a nested flex can reuse the sort buffer.
     for pair in c.order {
-        if !c.has(pair.1,W_OOF) {
+        if c.has(pair.1,W_OOF) {
+            has_oof = true
+        } else {
             c.flex.push(FlexItem { b:pair.1,basis:0.0,inner:0.0,limits:(0.0,0.0),target:0.0,cross:0.0,align:.Auto,before:0.0,after:0.0,start:0.0,end:0.0 })
         }
     }
@@ -465,11 +637,14 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
             length = next
             j += 1
         }
-        if !row { late_minimums(mut c,from,j,main - gap * (j - from - 1).to_f32(),w) }
-        flexible(mut c,from,j,main - gap * (j - from - 1).to_f32())
+        let line_room = main - gap * (j - from - 1).to_f32()
+        if row { late_row_minimums(mut c,from,j,line_room,w) } else { late_minimums(mut c,from,j,line_room,w) }
+        flexible(mut c,from,j,line_room)
         let size:f32 = 0.0
         let ascent:f32 = -std.f32.INFINITY
         let descent:f32 = -std.f32.INFINITY
+        let above:f32 = -std.f32.INFINITY
+        let below:f32 = -std.f32.INFINITY
         for i in from..j {
             let a = c.flex[i]
             if row {
@@ -479,7 +654,13 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
                     let transfer = flex_image_height(c,a.b,a.target,ph)
                     a.cross = if transfer.is_nan() { c.height_at(a.b,a.target,w,ph) } else { transfer }
                 }
-                if a.align is .Baseline | .LastBaseline {
+                if flex_auto(c,a.b,false,flip) || flex_auto(c,a.b,false,!flip) {
+                    // Cross-axis auto margins override baseline alignment.
+                } else if a.align is .LastBaseline && !flip {
+                    let last = or_else(last_line(c,a.b),a.cross)
+                    above = fmax(above,a.start + last)
+                    below = fmax(below,a.end + a.cross - last)
+                } else if a.align is .Baseline | .LastBaseline {
                     a.baseline = or_else(c.t.boxes[a.b].baseline,a.cross)
                     ascent = fmax(ascent,a.start + a.baseline)
                     descent = fmax(descent,a.end + a.cross - a.baseline)
@@ -500,11 +681,12 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
             }
             size = fmax(size,a.cross + a.start + a.end)
         }
-        size = fmax(size,ascent + descent)
+        size = fmax(fmax(size,ascent + descent),above + below)
         if !wrap && !cross.is_nan() { size = cross }
         c.flex[from].size = size
         c.flex[from].until = j
         c.flex[from].ascent = ascent
+        c.flex[from].below = below
         if lines > 0 { used += cg }
         used += size
         lines += 1
@@ -512,12 +694,15 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
     if cross.is_nan() { cross = within(used,(lo,hi)) }
     let extra = cross - used
     let content = c.ls[s].align_content
-    let dist = distribute(content,extra,lines,cross_reverse)
+    let dist = distribute(fitting(content,c.ls[s].safe & SAFE_ALIGN_CONTENT != 0,extra),extra,lines,cross_reverse)
     let line_at = if wrap { dist.0 } else { 0.0 }
     let x0 = c.left_edge(b)
     let y0 = c.top_edge(b)
     let baseline = std.f32.NAN
     let aligned = false
+    // The lowest line of flex items speaks for the last baseline: items that share one, or else its last item.
+    let lowest = std.f32.NAN
+    let rank:u8 = 0
     j = start
     while j < end {
         let line = c.flex[j]
@@ -531,7 +716,9 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
             if flex_auto(c,a.b,row,true) { autos += 1 }
         }
         let share = if autos > 0 && free > 0.0 { free / autos.to_f32() } else { 0.0 }
-        let d = distribute(c.ls[s].justify_content,free - share * autos.to_f32(),line.until - j,if c.ls[s].justify_content is .Left | .Right { rev } else { main_reverse })
+        let room = free - share * autos.to_f32()
+        let justify = fitting(c.ls[s].justify_content,c.ls[s].safe & SAFE_JUSTIFY_CONTENT != 0,room)
+        let d = distribute(justify,room,line.until - j,if justify is .Left | .Right { rev } else { main_reverse })
         let pos = d.0
         for i in j..line.until {
             let a = c.flex[i]
@@ -546,13 +733,21 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
             let after = flex_auto(c,x,!row,!flip)
             let delta = if before || after {
                 if before { if after { half(fmax(rem,0.0)) } else { fmax(rem,0.0) } } else { 0.0 }
-            } else if !a.baseline.is_nan() { line.ascent - a.baseline - a.start } else { distribute(a.align,rem,1,cross_reverse).0 }
+            } else if row && a.align is .LastBaseline && !flip {
+                // Together at the end of the line.
+                size - line.below - or_else(last_line(c,x),a.cross) - a.start
+            } else if !a.baseline.is_nan() { line.ascent - a.baseline - a.start } else { distribute(fitting(a.align,a.safe,rem),rem,1,cross_reverse).0 }
             let u = if rev { main - pos - a.target } else { pos }
             let v = line_at + a.start + delta
             if flip { v = cross - v - a.cross }
             if row {
                 let force = stretch || c.t.boxes[x].kind is .Replaced
-                c.layout_box(x,a.target,if force { a.cross } else { std.f32.NAN },force,w,ph)
+                let fh = if force { a.cross } else { std.f32.NAN }
+                if force && can_fast_stretch(c,x,a.target,w,ph,fh) {
+                    apply_fast_stretch(mut c,x,a.target,w,ph,fh)
+                } else {
+                    c.layout_box(x,a.target,fh,force,w,ph)
+                }
             } else {
                 // A definite flex basis lets descendants resolve percentage
                 // heights even when the column itself is content-sized.
@@ -562,7 +757,15 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
                 let definite = !ph.is_nan() || !c.height_of(x,basis,ph).is_nan()
                 if !definite && basis is .Auto && l.aspect > 0.0 &&
                     ((stretch && !wrap) || !c.dim(l.width,w).is_nan()) { definite = true }
-                c.layout_box(x,a.cross,a.target,definite,w,ph)
+                if !definite && can_fast_col_keep(c,x,a.cross,w,ph,a.target) {
+                    if c.resuming { c.edges(x,w) }
+                    let content = c.measures[c.w[x].measure].content
+                    remember(mut c,x,Cached { w:a.cross,h:a.target,cw:w,ch:ph,def:false,out:a.target,content,loose:false })
+                } else if definite && can_fast_stretch(c,x,a.cross,w,ph,a.target) {
+                    apply_fast_stretch(mut c,x,a.cross,w,ph,a.target)
+                } else {
+                    c.layout_box(x,a.cross,a.target,definite,w,ph)
+                }
             }
             c.set_relative(x,w,ph)
             c.t.boxes[x].x = x0 + (if row { u } else { v }) + c.w[x].rx
@@ -579,6 +782,15 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
                     aligned = participates
                 }
             }
+            if (if cross_reverse { j == start } else { line.until == end }) {
+                let shares = row && a.align is .LastBaseline && !flip && !before && !after
+                let next:u8 = if shares { 3 } else if !a.baseline.is_nan() && !before && !after { 2 } else if (if main_reverse { i == j } else { i + 1 == line.until }) { 1 } else { 0 }
+                if next > rank {
+                    rank = next
+                    let own = if next == 2 { c.t.boxes[x].baseline } else { last_line(c,x) }
+                    lowest = c.t.boxes[x].y - c.w[x].ry + or_else(own,c.t.boxes[x].h)
+                }
+            }
             pos += a.target + a.after + gap + d.1
             if flex_auto(c,x,row,!rev) { pos += share }
         }
@@ -589,18 +801,21 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
     c.t.boxes[b].baseline = baseline
     // A wrapping inline-block propagates the same baseline as inline-flex.
     c.t.boxes[b].last_baseline = baseline
+    c.t.boxes[b].last_line = if lowest.is_nan() || baseline.is_nan() { 0.0 } else { lowest - baseline }
     let height = if row { cross } else { main }
-    let at = c.t.boxes[b].first
-    while at != NONE {
-        if c.has(at,W_OOF) {
-            let a = anchor(c.ls[s].justify_content,rev)
-            let z = anchor(self_align(c.st(at).align_self,c.ls[s].align_items),flip)
-            c.w[at].ex = if row { a } else { z }
-            c.w[at].ey = if row { z } else { a }
-            c.w[at].sx = x0 + c.w[at].ex.to_f32() * w * 0.5
-            c.w[at].sy = y0 + c.w[at].ey.to_f32() * height * 0.5
+    if has_oof {
+        let at = c.t.boxes[b].first
+        while at != NONE {
+            if c.has(at,W_OOF) {
+                let a = anchor(c.ls[s].justify_content,rev)
+                let z = anchor(self_align(c.st(at).align_self,c.ls[s].align_items),flip)
+                c.w[at].ex = if row { a } else { z }
+                c.w[at].ey = if row { z } else { a }
+                c.w[at].sx = x0 + c.w[at].ex.to_f32() * w * 0.5
+                c.w[at].sy = y0 + c.w[at].ey.to_f32() * height * 0.5
+            }
+            at = c.t.boxes[at].next
         }
-        at = c.t.boxes[at].next
     }
     height
 }

@@ -45,12 +45,13 @@ pub struct Parser {
     priv tmp: std.bytes.Bytes = std.bytes.Bytes.new()
     priv name: std.bytes.Bytes = std.bytes.Bytes.new()
     priv val: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ref_buf: str = ""
     priv comment: std.bytes.Bytes = std.bytes.Bytes.new()
     priv naming_tag: bool = false
     priv attr_open: bool = false
     priv pi_target: str = ""
     priv doctype: DoctypeToken = DoctypeToken {}
-    priv names: Vec<CachedName>
+    priv names: Vec<CachedName> = []
     /// Per attribute atom, the last tag that had it.
     priv seen: Vec<u32> = []
     priv tag_serial: u32 = 0
@@ -88,14 +89,19 @@ pub struct Parser {
 }
 
 const NO_CONTEXT: Open = Open { node: base.NO_NODE, name: base.NO_ATOM, tag: .Other, ns: .None, flags: 0 }
-const NAME_SLOTS: u64 = 1024
+const NAME_SLOTS: u64 = 512
 
 pub fn Parser.new(options: Options) -> Parser {
     let charset = base.own(options.charset)
     let o = Options { scripting: options.scripting, charset: "", shadow_roots: options.shadow_roots, srcdoc: options.srcdoc, max_nodes: options.max_nodes }
+    Parser { o, segments: [Segment {}], source: Source.new(charset, options.guess, options.around) }
+}
+
+priv fn ensure_name_cache(mut p: Parser) {
+    if !p.names.is_empty() { return }
     let names: Vec<CachedName> = Vec.with_capacity(NAME_SLOTS)
     for _ in 0..NAME_SLOTS { names.push(CachedName {}) }
-    Parser { o, segments: [Segment {}], source: Source.new(charset, options.guess, options.around), names: move names }
+    p.names = move names
 }
 
 /// The document reached `Options.max_nodes` and holds only the beginning of the input.
@@ -124,10 +130,9 @@ pub fn Parser.feed(mut p: Parser, mut doc: dom.Document, bytes: [u8]) {
     // an arena for a huge script or stylesheet. Never rely on this count.
     if doc.nodes.len() == 1 && bytes.len() >= 32768 {
         let tags = std.bytes.count_byte(bytes[..std.num.min(bytes.len(), 2097152)], '<')
-        doc.nodes.reserve(std.num.min(tags + tags / 8, 98304))
+        doc.nodes.reserve(std.num.min(tags + tags / 8, 262144))
     }
-    p.source.push(bytes)
-    take_source(mut p, mut doc)
+    if p.source.feed_and_take(bytes, mut p.segments[0].text, p.ended) { doc.encoding = p.source.name(); doc.encoding_named = p.source.named }
 }
 
 /// Text that needs no decoding, such as `srcdoc` or what `DOMParser` gets.
@@ -162,10 +167,12 @@ priv fn pump(mut p: Parser, mut doc: dom.Document) -> Step {
         if n <= floor { return .NeedInput }
         if n == 1 && p.segments[0].at >= p.segments[0].text.len() {
             let done = std.mem.take(mut p.segments[0].text)
-            count_rows(mut p, done, done.len())
-            // Bytes of the unfinished line count on.
-            p.line_at = p.line_at.wrapping_sub(done.len())
-            p.rows_at = 0
+            if p.o.scripting {
+                count_rows(mut p, done, done.len())
+                // Bytes of the unfinished line count on.
+                p.line_at = p.line_at.wrapping_sub(done.len())
+                p.rows_at = 0
+            }
             p.segments[0].at = 0
             take_source(mut p, mut doc)
             if p.segments[0].text.len() == 0 {
@@ -178,6 +185,7 @@ priv fn pump(mut p: Parser, mut doc: dom.Document) -> Step {
         }
         let text = std.mem.take(mut p.segments[n - 1].text)
         p.at = p.segments[n - 1].at
+        if p.names.is_empty() && text.len() >= 256 { ensure_name_cache(mut p) }
         tokenize(mut p, mut doc, text)
         if p.source.wanted.is_some() {
             // Only ever while the network's text is being parsed.
@@ -327,7 +335,23 @@ pub fn parse(bytes: [u8], options: Options) -> dom.Document {
 /// Like `parse`, for text that is decoded already.
 pub fn parse_text(text: str, options: Options) -> dom.Document {
     let doc = dom.Document.new()
+    if text.len() >= 1024 {
+        let b: [u8] = text
+        let tags = std.bytes.count_byte(b[..std.num.min(b.len(), 2097152)], '<')
+        doc.nodes.reserve(std.num.min(tags + tags / 8, 262144))
+    }
     let p = Parser.new(options)
+    if !options.scripting && scan1(text, 0, '\r') == text.len() {
+        p.source.set_text()
+        p.max_len = doc.nodes.len().saturating_add(p.o.max_nodes)
+        if text.len() >= 256 { ensure_name_cache(mut p) }
+        tokenize(mut p, mut doc, text)
+        if doc.nodes.len() > p.max_len && !p.cut { cut_input(mut p) }
+        tokenize_end(mut p, mut doc)
+        on_end(mut p, mut doc)
+        p.done = true
+        return doc
+    }
     p.feed_text(mut doc, text)
     p.finish()
     while !(p.run(mut doc) is .Done) {}
@@ -370,9 +394,25 @@ pub fn parse_fragment_with(mut doc: dom.Document, context: base.NodeId, text: st
     let f = ctx
     while f.is_some() && !doc.is_element(f, base.atom.FORM) { f = doc.nodes[f.ix].parent }
     p.form = f
-    p.feed_text(mut doc, text)
-    p.finish()
-    while !(p.run(mut doc) is .Done) {}
+    if text.len() >= 1024 {
+        let b: [u8] = text
+        let tags = std.bytes.count_byte(b[..std.num.min(b.len(), 2097152)], '<')
+        doc.nodes.reserve(std.num.min(tags + tags / 8, 262144))
+    }
+    if scan1(text, 0, '\r') == text.len() {
+        p.source.set_text()
+        p.max_len = doc.nodes.len().saturating_add(p.o.max_nodes)
+        if text.len() >= 256 { ensure_name_cache(mut p) }
+        tokenize(mut p, mut doc, text)
+        if doc.nodes.len() > p.max_len && !p.cut { cut_input(mut p) }
+        tokenize_end(mut p, mut doc)
+        on_end(mut p, mut doc)
+        p.done = true
+    } else {
+        p.feed_text(mut doc, text)
+        p.finish()
+        while !(p.run(mut doc) is .Done) {}
+    }
     let out = doc.create_fragment()
     move_children(mut doc, root, out)
     doc.log_mutations = logging

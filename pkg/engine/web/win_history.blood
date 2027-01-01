@@ -15,7 +15,7 @@ pub fn Window_origin(rt: js.Runtime) -> str { frame_origin(rt.host, rt.host.at) 
 
 /// Frame access already enters the target heap. Keep exactly one Location
 /// per heap; a retired browsing context retains its URL but cannot navigate.
-pub fn Window_location(mut rt: js.Runtime) -> js.Value {
+pub fn Window_location(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } {
     sync_world(mut rt)
     if rt.host.bindings.singletons.lookup(CLS_LOCATION) is .Some(v) { return v }
     let h = add_location(mut rt, Location {})
@@ -27,17 +27,17 @@ pub fn Window_location(mut rt: js.Runtime) -> js.Value {
     rt.host.bindings.singletons.insert(CLS_LOCATION,v)
     v
 }
-pub fn Document_location(mut rt: js.Runtime, this: base.NodeId) -> js.Value {
+pub fn Document_location(mut rt: js.Runtime, this: base.NodeId) -> js.Value needs { jsjit.RunGenerated } {
     if this == rt.host.doc.root && !rt.host.view.retired { Window_location(mut rt) } else { js.NULL }
 }
-pub fn Window_history(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_HISTORY) }
+pub fn Window_history(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_HISTORY) }
 
 pub struct DOMStringList { pub values: Vec<str> = [] }
 pub fn DOMStringList_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.dom_string_list.at[this.ix].values.len().to_u32() }
 pub fn DOMStringList_item(rt: js.Runtime, this: Handle, i: u32) -> Option<str> { rt.host.slots.dom_string_list.at[this.ix].values.get_cloned(i.to_u64()) }
 pub fn DOMStringList_contains(rt: js.Runtime, this: Handle, s: str) -> bool { rt.host.slots.dom_string_list.at[this.ix].values.contains(s) }
 
-pub fn Location_ancestor_origins(mut rt: js.Runtime, this: Handle) -> js.Value {
+pub fn Location_ancestor_origins(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } {
     let old = rt.host.slots.location.at[this.ix].ancestors
     if old.is_object() {
         if rt.host.view.retired {
@@ -96,7 +96,7 @@ pub fn Location_hash(rt: js.Runtime, this: Handle) -> str { location_field(rt.ho
 priv fn doc_location_origin(d: dom.Document) -> str { location_field(d.url, "origin") }
 pub fn Location_origin(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "origin") }
 
-priv fn history_write(mut rt: js.Runtime, move url: str, data: js.Value, replace: bool) fails { js.Throw } {
+priv fn history_write(mut rt: js.Runtime, move url: str, data: js.Value, replace: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
     let graph = WireGraph {}
     if !data.is_null() { let _ = wire_encode(mut rt, mut graph, data, 0)? }
     journal_write(mut rt.host, url, if data.is_null() { .None } else { .Some(move graph) }, replace)
@@ -118,8 +118,11 @@ priv fn hash_event(mut rt: js.Runtime, old: str) {
     win_event(mut rt, rt.global(), "hashchange", e)
 }
 
-priv fn navigate_location(mut rt: js.Runtime, s: str, replace: bool) fails { js.Throw } {
+priv fn navigate_location(mut rt: js.Runtime, s: str, replace: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
     let .Some(url) = rt.host.resolve(s) else { fail win_error(mut rt, "SyntaxError", "'$s' is not a valid URL.") }
+    if !may_navigate_target(mut rt.host, rt.host.nav_source(), rt.host.at) {
+        fail win_error(mut rt, "SecurityError", "The frame is sandboxed and is not allowed to navigate this window.")
+    }
     if is_script_url(url) {
         let here = rt.host.at
         send_script_url(mut rt.host, here, url)
@@ -132,28 +135,29 @@ priv fn navigate_location(mut rt: js.Runtime, s: str, replace: bool) fails { js.
         return
     }
     if is_unloading(rt.host, rt.host.at) { return }
-    if navigate_turn(mut rt, NavAsk { kind, url: url.clone() })? { leave_for(mut rt, url, if instead { .Replace } else { .Auto }) }
+    if navigate_turn(mut rt, NavAsk { kind, url: url.clone() })? { leave_for(mut rt, url, if instead { .Replace } else { .Auto }, navigation_source(rt.host)) }
 }
 
 /// Commit cross-document navigations only through the page loader.
-priv fn leave_for(mut rt: js.Runtime, move url: str, how: Arrival) {
+priv fn leave_for(mut rt: js.Runtime, move url: str, how: Arrival, source: NavigationSource) {
     // A real navigation takes the place of `javascript:` ones that haven't run.
     rt.host.view.script_urls.clear()
-    rt.host.view.refresh = .Some((0.0, move url))
+    rt.host.view.refresh = .Some((0.0, move url, source.clone()))
     rt.host.view.arrival = how
-    rt.host.view.initiator = rt.host.at
+    rt.host.view.initiator = source.doc
 }
 /// `location.reload()` and `history.go(0)`.
-priv fn reload_document(mut rt: js.Runtime) {
+priv fn reload_document(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     // A lazy frame that hasn't loaded yet has nothing to load again: it still comes when it's near.
     if rt.host.view.retired || rt.host.view.asleep || is_unloading(rt.host, rt.host.at) { return }
+    if !may_navigate_target(mut rt.host, rt.host.nav_source(), rt.host.at) { return }
     let url = rt.host.doc.url.clone()
     if !(navigate_turn(mut rt, NavAsk { kind: .Reload, url: url.clone() }) ?? false) { return }
-    rt.host.view.refresh = .Some((0.0, move url))
+    rt.host.view.refresh = .Some((0.0, move url, navigation_source(rt.host)))
     rt.host.view.arrival = .Reload
 }
 
-priv fn set_location(mut rt: js.Runtime, this: Handle, field: str, s: str, replace: bool) fails { js.Throw } {
+priv fn set_location(mut rt: js.Runtime, this: Handle, field: str, s: str, replace: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
     if rt.host.view.retired { return }
     if field == "href" { navigate_location(mut rt, s, replace)?; return }
     let current = rt.host.doc.url.clone()
@@ -179,22 +183,22 @@ priv fn set_location(mut rt: js.Runtime, this: Handle, field: str, s: str, repla
     if dest.text == current { return }
     navigate_location(mut rt, dest.text, replace)?
 }
-pub fn Location_assign(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"href",s,false)? }
-pub fn Location_replace(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"href",s,true)? }
-pub fn Location_reload(mut rt: js.Runtime, this: Handle) {
+pub fn Location_assign(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"href",s,false)? }
+pub fn Location_replace(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"href",s,true)? }
+pub fn Location_reload(mut rt: js.Runtime, this: Handle) needs { jsjit.RunGenerated } {
     reload_document(mut rt)
 }
-pub fn Location_set_href(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"href",s,false)? }
-pub fn Location_set_protocol(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"protocol",s,false)? }
-pub fn Location_set_host(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"host",s,false)? }
-pub fn Location_set_hostname(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"hostname",s,false)? }
-pub fn Location_set_port(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"port",s,false)? }
-pub fn Location_set_pathname(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"pathname",s,false)? }
-pub fn Location_set_search(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"search",s,false)? }
-pub fn Location_set_hash(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"hash",s,false)? }
+pub fn Location_set_href(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"href",s,false)? }
+pub fn Location_set_protocol(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"protocol",s,false)? }
+pub fn Location_set_host(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"host",s,false)? }
+pub fn Location_set_hostname(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"hostname",s,false)? }
+pub fn Location_set_port(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"port",s,false)? }
+pub fn Location_set_pathname(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"pathname",s,false)? }
+pub fn Location_set_search(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"search",s,false)? }
+pub fn Location_set_hash(mut rt: js.Runtime, this: Handle, s: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_location(mut rt,this,"hash",s,false)? }
 
 pub fn History_length(rt: js.Runtime) -> u32 { journal_length(rt.host) }
-pub fn History_state(mut rt: js.Runtime) -> js.Value { current_state(mut rt) }
+pub fn History_state(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { current_state(mut rt) }
 pub fn History_scroll_restoration(rt: js.Runtime) -> ScrollRestoration {
     if rt.host.view.manual_scroll { .Manual } else { .Auto }
 }
@@ -217,12 +221,12 @@ priv fn history_allowed(mut nav: WinNavigation) -> bool {
     true
 }
 
-priv fn history_refused(mut rt: js.Runtime, url: str) -> js.Throw {
+priv fn history_refused(mut rt: js.Runtime, url: str) -> js.Throw needs { jsjit.RunGenerated } {
     let origin = Window_origin(rt)
     let here = rt.host.doc.url.clone()
     win_error(mut rt, "SecurityError", "A history state object with URL '$url' cannot be created in a document with origin '$origin' and URL '$here'.")
 }
-priv fn update_state(mut rt: js.Runtime, data: js.Value, url: Option<str>, replace: bool) fails { js.Throw } {
+priv fn update_state(mut rt: js.Runtime, data: js.Value, url: Option<str>, replace: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
     if rt.host.view.retired { fail win_error(mut rt,"SecurityError","Inactive document") }
     let state = clone_value(mut rt, data)?
     let to = rt.host.doc.url.clone()
@@ -243,15 +247,15 @@ priv fn update_state(mut rt: js.Runtime, data: js.Value, url: Option<str>, repla
         }
     }
 }
-pub fn History_push_state(mut rt: js.Runtime, data: js.Value, unused: str, url: Option<str>) fails { js.Throw } {
+pub fn History_push_state(mut rt: js.Runtime, data: js.Value, unused: str, url: Option<str>) needs { jsjit.RunGenerated } fails { js.Throw } {
     update_state(mut rt, data, url, false)?
 }
-pub fn History_replace_state(mut rt: js.Runtime, data: js.Value, unused: str, url: Option<str>) fails { js.Throw } {
+pub fn History_replace_state(mut rt: js.Runtime, data: js.Value, unused: str, url: Option<str>) needs { jsjit.RunGenerated } fails { js.Throw } {
     update_state(mut rt, data, url, true)?
 }
-pub fn History_back(mut rt: js.Runtime) fails { js.Throw } { History_go(mut rt, -1)? }
-pub fn History_forward(mut rt: js.Runtime) fails { js.Throw } { History_go(mut rt, 1)? }
-pub fn History_go(mut rt: js.Runtime, delta: i32) fails { js.Throw } {
+pub fn History_back(mut rt: js.Runtime) needs { jsjit.RunGenerated } fails { js.Throw } { History_go(mut rt, -1)? }
+pub fn History_forward(mut rt: js.Runtime) needs { jsjit.RunGenerated } fails { js.Throw } { History_go(mut rt, 1)? }
+pub fn History_go(mut rt: js.Runtime, delta: i32) needs { jsjit.RunGenerated } fails { js.Throw } {
     if rt.host.view.retired { fail win_error(mut rt,"SecurityError","Inactive document") }
     if !history_allowed(mut rt.host.platform.realm.nav) { return }
     if delta == 0 { reload_document(mut rt); return }

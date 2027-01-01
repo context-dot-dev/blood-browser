@@ -14,28 +14,44 @@ priv struct SavedFile { path: str, size: u64, mtime: i64, faces: Vec<SavedFace> 
 
 /// The index of every system file, in the order of their paths.
 pub fn FontDb.save_index(db: FontDb) -> Vec<u8> {
-    let files: Vec<SavedFile> = []
-    let slot: Vec<u32> = []
+    let order: Vec<u64> = []
     for i in 0..db.files.len() {
-        slot.push(0xFFFF_FFFF)
-        if db.files[i].web { continue }
-        slot[i] = files.len().to_u32()
+        if !db.files[i].web { order.push(i) }
+    }
+    order.sort_by { a, b => db.files[a].path.cmp(db.files[b].path) }
+    let slot = Vec.filled<u32>(db.files.len(), 0xFFFF_FFFF)
+    let files: Vec<SavedFile> = Vec.with_capacity(order.len())
+    let entry_lists: Vec<Vec<u64>> = Vec.with_capacity(order.len())
+    for k in 0..order.len() {
+        let i = order[k]
+        slot[i] = k.to_u32()
         files.push(SavedFile { path: base.own(db.files[i].path), size: db.files[i].size, mtime: db.files[i].mtime, faces: [] })
+        entry_lists.push([])
     }
     for i in 0..db.entries.len() {
         let s = slot[db.entries[i].file]
-        if s != 0xFFFF_FFFF { files[s].faces.push(SavedFace { info: db.entries[i].info.clone(), at: db.entries[i].base }) }
+        if s != 0xFFFF_FFFF { entry_lists[s.to_u64()].push(i) }
     }
-    files.sort_by { a, b => a.path.cmp(b.path) }
     // Coverage dominates the index, especially with CJK. Store it as a
     // fixed-width trailer instead of decoding every code point as a varint
     // through the generic Pack reader at every process start.
     let ranges = std.bytes.Bytes.new()
-    for file in mut files {
-        for face in mut file.faces {
-            let points = std.mem.take(mut face.info.coverage)
-            ranges.push_u32_le(points.len().to_u32())
-            for p in points { ranges.push_u32_le(p) }
+    for k in 0..files.len() {
+        for ei in entry_lists[k] {
+            let e: view Entry = db.entries[ei]
+            let info = e.info.clone()
+            let points = std.mem.take(mut info.coverage)
+            if !points.is_empty() {
+                ranges.push_u32_le(points.len().to_u32())
+                for p in points { ranges.push_u32_le(p) }
+            } else if e.cov_len > 0 {
+                ranges.push_u32_le(e.cov_len)
+                let start = e.cov_at.to_u64()
+                ranges.push_bytes(db.saved_cov.view_of()[start..start + e.cov_len.to_u64() * 4])
+            } else {
+                ranges.push_u32_le(0)
+            }
+            files[k].faces.push(SavedFace { info: move info, at: e.base })
         }
     }
     let out: buf<u8> = std.buf.new()
@@ -54,6 +70,16 @@ pub fn old_index(bytes: [u8]) -> bool { bytes.len() > SAVED_MAGIC.len() && bytes
 /// Take from a saved index the files that are still as they were. `now` gives size and time by path.
 /// Returns how many were taken; bytes that aren't an index give none.
 pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>) -> u64 {
+    load_index_impl(mut db, bytes, now, .None)
+}
+
+/// Same as `load_index`, reusing the owned index buffer directly for lazy coverage lookups.
+pub fn FontDb.load_index_owned(mut db: FontDb, move bytes: Vec<u8>, now: Map<str, (u64, i64)>) -> u64 {
+    load_index_impl(mut db, [], now, .Some(move bytes))
+}
+
+priv fn load_index_impl(mut db: FontDb, borrowed: [u8], now: Map<str, (u64, i64)>, move owned: Option<Vec<u8>>) -> u64 {
+    let bytes: [u8] = if owned is .Some(v) { v.view_of() } else { borrowed }
     let r = bind.reader_with_budget(0, 268_435_456, 1_048_576)
     let legacy = old_index(bytes)
     let files: Vec<SavedFile> = try {
@@ -61,42 +87,65 @@ pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>)
         let v: Vec<SavedFile> = bind.Pack.unpack(bytes, mut r)?
         move v
     } catch { std.Malformed { .. } => return 0 }
-    // A corrupt cache can encode wider offsets than an sfnt can ever supply.
-    let at = r.at
-    for file in mut files {
+    // Validate the whole trailer before installing any entries, recording slice spans
+    // instead of eagerly allocating a Vec<u32> for every unused system face.
+    let trailer_start = r.at
+    let at = trailer_start
+    let total_faces: u64 = 0
+    for file in files { total_faces += file.faces.len() }
+    let spans: Vec<(u32, u32)> = if legacy { [] } else { Vec.with_capacity(total_faces) }
+    let keep_owned = owned.is_some() && db.saved_cov.is_empty()
+    let base_shift: u64 = if keep_owned { 0 } else { trailer_start }
+    let cov_base: u64 = if keep_owned { 0 } else { db.saved_cov.len() }
+    for file in files {
         if file.faces.len() > 256 { return 0 }
-        for face in mut file.faces {
+        for face in file.faces {
             if face.at > 0xFFFFFFFF || face.info.upem == 0 || face.info.upem > 65535 || face.info.axes.len() > 64 { return 0 }
             if legacy {
                 if face.info.coverage.len() % 2 != 0 || face.info.coverage.len() > 2 * 1_114_112 { return 0 }
                 continue
             }
-            // Check the whole trailer before installing any entries.
             if !face.info.coverage.is_empty() || bytes.len() - at < 4 { return 0 }
             let count = std.bytes.load_u32_le(bytes, at).to_u64()
             at += 4
             if count > 2 * 1_114_112 || count % 2 != 0 || count > (bytes.len() - at) / 4 { return 0 }
-            let ranges: Vec<u32> = Vec.with_capacity(count)
-            for i in 0..count {
-                ranges.push(std.bytes.load_u32_le(bytes, at + i * 4))
-            }
+            spans.push(((cov_base + (at - base_shift)).to_u32(), count.to_u32()))
             at += count * 4
-            face.info.coverage = move ranges
         }
     }
     if at != bytes.len() { return 0 }
+    if !legacy && bytes.len() > trailer_start {
+        if keep_owned {
+            if move owned is .Some(v) { db.saved_cov = std.bytes.Bytes.from_vec(move v) }
+        } else {
+            db.saved_cov.push_bytes(bytes[trailer_start..])
+        }
+    }
+    db.files.reserve(files.len())
+    db.entries.reserve(total_faces)
     let n: u64 = 0
+    let si: u64 = 0
     for f in move files {
         let same = false
         if now.get_view(f.path) is .Some(st) { same = st.0 == f.size && st.1 == f.mtime }
-        if !same || db.by_path.contains_str(f.path) { continue }
+        let face_count = f.faces.len()
+        if !same || db.by_path.contains_str(f.path) {
+            si += face_count
+            continue
+        }
         let SavedFile { path, size, mtime, faces } = move f
         let file = db.files.len().to_u32()
         db.by_path.insert(base.own(path), file)
         db.files.push(FontFile { path: move path, size, mtime, bad: faces.is_empty() })
         for s in move faces {
             let SavedFace { info, at } = move s
-            db_add_entry(mut db, move info, file, at)
+            if legacy {
+                db_add_entry(mut db, move info, file, at)
+            } else {
+                let (ca, cl) = spans[si]
+                db_add_entry(mut db, move info, file, at, ca, cl)
+            }
+            si += 1
         }
         n += 1
     }

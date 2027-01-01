@@ -1,0 +1,102 @@
+namespace net
+
+priv fn allows(groups: Vec<Vec<str>>, own: str, target: str) -> bool fails { std.Malformed } {
+    let ps: Vec<FormActionPolicy> = []
+    for g in groups { ps.push(FormActionPolicy { sources: g.clone() }) }
+    form_action_allows(std.url.parse(target)?, own, ps)
+}
+
+test "form-action matching: origins, schemes, hosts, ports and paths" {
+    let selfOnly: Vec<Vec<str>> = [["'self'"]]
+    assert allows(selfOnly, "https://a.test", "https://a.test/other")?
+    assert !allows(selfOnly, "https://a.test", "https://b.test/other")?
+    assert !allows(selfOnly, "https://a.test", "http://a.test/other")?
+    assert allows(selfOnly, "http://a.test", "https://a.test/other")?
+    assert !allows(selfOnly, "https://a.test:8443", "https://a.test/x")?
+
+    let mixed: Vec<Vec<str>> = [["https://*.a.test:8443/path/"]]
+    assert allows(mixed, "https://a.test", "https://x.a.test:8443/path/more")?
+    assert !allows(mixed, "https://a.test", "https://a.test/x/path/more")?
+    assert !allows(mixed, "https://a.test", "https://x.a.test/path/more")?
+    assert !allows(mixed, "https://a.test", "https://x.a.test:8443/other")?
+    assert allows([["'self'"]], "https://a.test", "https://a.test/after")?
+    assert allows([["https:"]], "https://a.test", "https://b.test/")?
+    assert !allows([["https:"]], "https://a.test", "http://b.test/")?
+    assert allows([["a.test"]], "https://a.test", "https://a.test")?
+    assert !allows([["a.test"]], "https://a.test", "https://x.a.test/")?
+    assert allows([["*"]], "https://a.test", "http://b.test/")?
+    assert !allows([["'none'"]], "https://a.test", "https://a.test")?
+}
+
+test "form-action matching: every policy must allow, and an empty one refuses" {
+    let both: Vec<Vec<str>> = [["'self'"], ["https://b.test"]]
+    assert !allows(both, "https://a.test", "https://a.test")?
+    assert !allows(both, "https://a.test", "https://b.test/")?
+    assert !allows([["'self'"], ["https://a.test"]], "https://a.test", "https://b.test/")?
+    assert !allows([[]], "https://a.test", "https://a.test")?
+    let none: Vec<Vec<str>> = []
+    assert allows(none, "https://a.test", "https://any.test/")?
+}
+
+test "form-action matching: redirect keeps origin restrictions but not source path" {
+    let scoped: Vec<Vec<str>> = [["https://a.test/submit/"]]
+    assert allows(scoped, "https://page.test", "https://a.test/submit/one")?
+    assert !allows(scoped, "https://page.test", "https://a.test/else")?
+    let ps: Vec<FormActionPolicy> = [FormActionPolicy { sources: ["https://a.test/submit/"] }]
+    assert form_action_allows(std.url.parse("https://a.test/else")?, "https://page.test", ps, false)
+    let ports: Vec<Vec<str>> = [["http://a.test"]]
+    assert allows(ports, "https://page.test", "https://a.test/")?
+    assert !allows(ports, "https://page.test", "https://a.test:80/")?
+}
+
+test "form-action: report-only redirects do not cancel the request" {
+    let p = FormActionPolicy { sources: ["'none'"], report: true }
+    assert form_action_allows(std.url.parse("https://a.test/next")?, "https://page.test", [p], false)
+}
+
+test "form-action: a redirect reports to its source and enforcement runs before cache lookup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = with_io(net.Config {}, { move h =>
+            let passed = true
+            for report in [false, true] {
+                // A cache-only miss proves the report-only job continued without using a socket.
+                let lists: Vec<FormActionPolicy> = [FormActionPolicy { sources: ["'self'"], doc: 2, page: 123, report }]
+                let id = h.start(Request {
+                    url: "https://other.test/result?private=1", mode: .Navigate, dest: .Document, cache: .OnlyIfCached
+                    chain: Chain { form_submission: true, secure_context: true, hops: 1 }
+                    form_origin: "https://page.test", form_action: std.json.encode(lists)
+                })
+                let violation = h.next(3000000000)
+                let last = h.next(3000000000)
+                passed = passed && violation is .Some(.FormViolation { id: got, doc, page, origin, report: only, .. }) &&
+                    got == id && doc == 2 && page == 123 && only == report && origin == "https://other.test"
+                passed = passed && last is .Some(.Failed { id: done, kind, .. }) && done == id &&
+                    kind == (if report { ErrorKind.NotFound } else { ErrorKind.Blocked })
+            }
+            h.close()
+            passed
+        })
+        assert ok
+    }
+}
+
+test "form-action: decode once per segment and preserve literal prefix boundaries" {
+    let own = "https://a.test"
+    let exact: Vec<Vec<str>> = [["https://a.test/save"]]
+    assert allows(exact, own, "https://a.test/%73av%65")?
+    assert allows([["https://a.test/s%61ve"]], own, "https://a.test/save")?
+    assert !allows(exact, own, "https://a.test/%2573ave")?
+    assert !allows(exact, own, "https://a.test/%53ave")?
+    assert !allows(exact, own, "https://a.test/save/")?
+    let prefix: Vec<Vec<str>> = [["https://a.test/%61/b/"]]
+    assert allows(prefix, own, "https://a.test/a/%62/next")?
+    assert allows(prefix, own, "https://a.test/a/b/")?
+    assert !allows(prefix, own, "https://a.test/a/b")?
+    assert !allows(prefix, own, "https://a.test/a%2Fb/next")?
+    assert !allows(prefix, own, "https://a.test/a/b%2Fnext")?
+    let escaped: Vec<Vec<str>> = [["https://a.test/a%2fb%2F"]]
+    assert allows(escaped, own, "https://a.test/a%2Fb%2f")?
+    assert !allows(escaped, own, "https://a.test/a/b/")?
+    assert !allows(escaped, own, "https://a.test/a%2Fb%2Fnext")?
+    assert !allows([["https://a.test/%FF"]], own, "https://a.test/%FE")?
+}

@@ -162,6 +162,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.answer(encoder(b'x' * 32768), Content_Encoding=coding)
         if path == 'bighead':
             return self.raw(b'HTTP/1.1 200 OK\r\nX-Large: ' + b'x' * 270000 + b'\r\n\r\n')
+        if path in ('short-file', 'short-chunked-file', 'whole-file'):
+            disposition = b'Content-Disposition: Attachment; filename="report.bin"\r\n'
+            framing = { 'short-file': b'Content-Length: 1000\r\n\r\nabc',
+                        'short-chunked-file': b'Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n',
+                        'whole-file': b'Content-Length: 3\r\n\r\nabc' }
+            return self.raw(b'HTTP/1.1 200 OK\r\n' + disposition + framing[path])
+        if path in ('short-last-html', 'short-last-binary', 'short-joined-html'):
+            fields = {
+                'short-last-html': b'application/octet-stream\r\nContent-Type: text/html',
+                'short-last-binary': b'text/html\r\nContent-Type: application/octet-stream',
+                'short-joined-html': b'application/octet-stream, text/html; note="x, application/octet-stream", */*',
+            }
+            return self.raw(b'HTTP/1.1 200 OK\r\nContent-Type: ' + fields[path] + b'\r\nContent-Length: 1000\r\n\r\nabc')
+        if path == 'short-binary':
+            return self.raw(b'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\nabc')
         if path == 'truncated':
             return self.raw(b'HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc')
         if path == 'bad':
@@ -208,6 +223,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(ETag='"one"', Cache_Control='no-cache')
         if path == 'ws':
             return self.websocket()
+        if path == 'ws-bad':
+            # The upgrade, a good frame and one with a reserved bit set, all in one packet.
+            key = self.headers['Sec-WebSocket-Key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+            accept = base64.b64encode(hashlib.sha1(key.encode()).digest())
+            return self.raw(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                            b'Sec-WebSocket-Accept: ' + accept + b'\r\nSec-WebSocket-Protocol: test\r\n\r\n'
+                            b'\x81\x05Hello\xc1\x02no')
         self.answer()
 
     def websocket(self):
@@ -389,6 +411,13 @@ def main():
         assert plain.connects == 1
         for p in [*ENC, 'chunk', 'close', 'redirect']:
             check(p, http_url + p, ok)
+        for p in ['short-file', 'short-chunked-file', 'short-binary']:
+            check(p, http_url + p, 'http/1.1 200 Protocol:*', action='site')
+        check('last type downloads', http_url + 'short-last-binary', 'http/1.1 200 Protocol:*', action='site')
+        for p in ['short-last-html', 'short-joined-html']:
+            check(p, http_url + p, 'http/1.1 200 3 bytes', action='site')
+        check('complete attachment', http_url + 'whole-file', 'http/1.1 200 3 bytes', action='site')
+        check('partial document', http_url + 'truncated', 'http/1.1 200 3 bytes', action='site')
         for p in ['bad', 'badlength', 'badchunk', 'truncated', 'bighead']:
             check(p, http_url + p, ('http/1.1 200 ' if p in ['badchunk', 'truncated'] else '') + 'Protocol:*')
         for p in ['204', '304']:
@@ -444,6 +473,7 @@ def main():
         wss = tls.replace('https:', 'wss:') + 'ws'
         check('ws', ws, 'ws test Hello 1000', action='ws')
         check('wss', wss, 'ws test Hello 1000', action='ws')
+        check('ws message before a bad frame', ws + '-bad', 'ws test Hello 1006', action='ws')
         for auth in (False, True):
             for scheme in ['http', 'https', 'socks5', 'socks5h']:
                 socks = scheme.startswith('socks')

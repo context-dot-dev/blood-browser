@@ -7,6 +7,7 @@
 // --save joins shards into one file, to be the next run's baseline.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { args, readJson, writeJson } from './util.mjs';
 
 /** All rows of a run, whether it was one process or a fleet of shards. */
@@ -64,7 +65,7 @@ export function causes(rows) {
   return [...m.values()].sort((a,b)=>b.files-a.files);
 }
 
-if(process.argv[1]===new URL(import.meta.url).pathname) {
+if(process.argv[1]===fileURLToPath(import.meta.url)) {
   const a=args(undefined,['causes']);
   if(!a._.length) throw Error('which results?');
   const run=open(a._);

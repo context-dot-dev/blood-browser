@@ -31,7 +31,7 @@
 With Node, there's nothing to install at all:
 
 ```sh
-npx -y @context-dot-dev/blood-browser html example.com
+npx -y @context-dot-dev/blood-browser@latest html example.com
 ```
 
 **Windows x64** — Download and review [install.ps1](https://github.com/context-dot-dev/blood-browser/releases/latest/download/install.ps1) from the latest release, then run it from the download directory in x64 PowerShell.
@@ -49,7 +49,7 @@ The [Windows CLI](docs/WINDOWS.md) requires AVX2. To update, run the installer a
 curl -fsSL https://raw.githubusercontent.com/context-dot-dev/blood-browser/main/install.sh | sh
 ```
 
-On Linux and macOS, the installer above enables a daily check for new releases in interactive terminals. At `Update now? [Y/n]`, press Enter to upgrade in place or type `n` to skip. Set `BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1` to disable the check. CI and piped commands skip it automatically.
+**Updates.** New Linux and macOS installs ask before updating in interactive terminals. Type `y` or `yes` to accept, or press Enter to skip. Windows starts with updates off. To opt in to automatic updates, end the installer line above with `sh -s -- --update-mode auto` or add `-UpdateMode auto` on Windows. Use `off` instead to disable updates. [Update options and pins](apps/web/content/docs/install.mdx#update-or-remove).
 
 Open a new terminal. Grab a page's HTML, after its JavaScript has run:
 
@@ -108,7 +108,12 @@ batch is ready, or keep the default.
 | Save a PDF | `blood-browser pdf example.com -o page.pdf` |
 | Start a server for your scripts | `blood-browser serve` |
 
-`blood-browser --help` lists everything.
+`blood-browser --help` lists the command-line options.
+
+Hot JavaScript can use a [native execution tier](docs/JS-JIT.md)
+automatically on supported Linux x86-64 hosts. No flags or extra downloads
+are needed. Other environments use the interpreter. Set `BLOOD_JS_JIT=0`
+to opt out or use `--timings` to see which paths actually ran.
 
 ## Use it with your tools
 
@@ -148,7 +153,7 @@ claude mcp add blood-browser -- "$(command -v blood-browser)" mcp
 codex mcp add blood-browser -- "$(command -v blood-browser)" mcp
 ```
 
-In one click: [Cursor](https://cursor.com/en/install-mcp?name=blood-browser&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjb250ZXh0LWRvdC1kZXYvYmxvb2QtYnJvd3NlciIsIm1jcCJdfQ%3D%3D) or [VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=blood-browser&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40context-dot-dev/blood-browser%22%2C%22mcp%22%5D%7D). In Claude Code: `/plugin install blood-browser --marketplace context-dot-dev/blood-browser`. These run it through npx, so there's nothing to install first.
+In one click: [Cursor](https://cursor.com/en/install-mcp?name=blood-browser&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjb250ZXh0LWRvdC1kZXYvYmxvb2QtYnJvd3NlckBsYXRlc3QiLCJtY3AiXX0%3D) or [VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=blood-browser&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40context-dot-dev/blood-browser%40latest%22%2C%22mcp%22%5D%7D). In Claude Code: `/plugin install blood-browser --marketplace context-dot-dev/blood-browser`. With npx, `-y` approves installing npm's latest on launch. For repeatability replace `@latest` with an exact version like `@0.1.13`. Edit existing npx entries or update the plugin, then restart the MCP server.
 
 **HTTP**
 
@@ -208,11 +213,16 @@ browser.quit()
 ## Docker
 
 ```sh
-docker run --rm ghcr.io/context-dot-dev/blood-browser html example.com
-docker run --rm -p 127.0.0.1:9222:9222 -e BLOOD_BROWSER_TOKEN=secret ghcr.io/context-dot-dev/blood-browser
+docker run --rm --pull=always ghcr.io/context-dot-dev/blood-browser:latest html example.com
+docker run --rm --pull=always -p 127.0.0.1:9222:9222 -e BLOOD_BROWSER_TOKEN=secret ghcr.io/context-dot-dev/blood-browser:latest
 ```
 
 Connect to `ws://127.0.0.1:9222/?token=secret`. Pick your own token, and never open that port to the internet.
+
+These commands pull the latest image before creating a container. Restarting an existing container won't upgrade it: recreate it instead. For repeatable runs replace `:latest` with a published version (no leading v) or use a digest. Use `--pull=never` for cached images. [Compose and local builds](apps/web/content/docs/server.mdx#linux-with-docker).
+
+If you don't supply a token, the container needs a writable temporary directory to save the one it generates.
+The startup log shows the file path, not the token itself.
 
 ## Good to know
 

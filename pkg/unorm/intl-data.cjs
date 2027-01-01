@@ -35,21 +35,36 @@ const pattern=p=>p.map(x=>({integer:"#",currency:"@",minusSign:"-",plusSign:"+",
 table("numbers", l=>{
   const f=nf(l), p=f.formatToParts(-12345678.9)
   const affix=(style,currency,currencySign)=>pattern(nf(l,{style,currency,currencySign}).formatToParts(-1))
+  // The spacing depends on whether the edge of the symbol is a letter. In some locales EUR is "EUR".
+  const letter=affix("currency","ZZZ").endsWith("@")?/^[\p{L}\p{N}]/u:/[\p{L}\p{N}]$/u
+  const sign=["EUR",...money].find(currency=>!letter.test(value(nf(l,{style:"currency",currency}).formatToParts(1),"currency")))??"EUR"
   return [f.resolvedOptions().numberingSystem,value(p,"decimal"),value(p,"group"),value(p,"minusSign"),
     p.find(x=>x.type==="integer").value.length===1?2:3, value(f.formatToParts(1000),"group")?1:2,
     f.format(NaN),value(nf(l,{notation:"scientific"}).formatToParts(10),"exponentSeparator"),
-    affix("decimal"),affix("percent"),affix("currency","EUR"),affix("currency","ZZZ"),
-    affix("currency","EUR","accounting"),affix("currency","ZZZ","accounting"),
+    affix("decimal"),affix("percent"),affix("currency",sign),affix("currency","ZZZ"),
+    affix("currency",sign,"accounting"),affix("currency","ZZZ","accounting"),
     value(nf(l,{style:"percent"}).formatToParts(1),"percentSign"),
     f.formatRange(1,2).slice(1,-1),value(f.formatRangeToParts(1,1),"approximatelySign"),
     ...money.map(currency=>value(nf(l,{style:"currency",currency}).formatToParts(1),"currency")) ,
-    ...["decimal","percent","currency","currency"].map((style,i)=>pattern(nf(l,{style,currency:i==3?"ZZZ":"EUR"}).formatToParts(1)))]
+    ...["decimal","percent","currency","currency"].map((style,i)=>pattern(nf(l,{style,currency:i==3?"ZZZ":sign}).formatToParts(1)))]
 })
 table("compact",l=>["short","long"].flatMap(compactDisplay=>{
-  const f=nf(l,{notation:"compact",compactDisplay,useGrouping:false})
+  const f=nf(l,{notation:"compact",compactDisplay,useGrouping:false,maximumFractionDigits:1}), pr=new Intl.PluralRules(l)
   return Array.from({length:13},(_,i)=>{
     const p=f.formatToParts(2*10**(i+3)), k=i+4-value(p,"integer").length
-    return value(p,"compact")?k+pattern(p):""
+    if(!value(p,"compact"))return ""
+    // The word follows the plural category of the shortened number. "=" is
+    // for exactly 1, where French and Italian leave the number out.
+    const low=10**(i+3-k), forms={}
+    for(const n of [...Array.from({length:30},(_,j)=>low+j).filter(n=>n<low*10),low+.5]) {
+      if(n!==1)forms[pr.select(n)]??=pattern(f.formatToParts(n*10**k))
+    }
+    const one=low===1?pattern(f.formatToParts(10**k)):undefined
+    if(one)forms[pr.select(1)]??=one
+    const def=forms.other??forms.many??forms.few??forms.one
+    const rest=Object.keys(forms).filter(c=>forms[c]!==def).map(c=>"~"+c[0]+forms[c])
+    if(one&&one!==forms[pr.select(1)])rest.push("~="+one)
+    return k+def+rest.join("")
   })
 }))
 const widths=["long","short","narrow"]
@@ -153,6 +168,14 @@ table("months",l=>{
     const f=dt(l,{weekday})
     for(let i=0;i<7;i++)a.push(value(f.formatToParts(Date.UTC(2020,2,i+1)),"weekday"))
   }
+  // Names used next to a year, for the widths where they aren't the ones above.
+  const named=widths3.map((month,w)=>{
+    const f=dt(l,{month,year:"numeric"})
+    const names=Array.from({length:12},(_,i)=>value(f.formatToParts(Date.UTC(2020,i+(l==="fa"?3:0),9)),"month"))
+    const same=names.every((s,i)=>s===a[36+w*12+i]||/^\p{Nd}+$/u.test(s))
+    return same?Array(12).fill(""):names
+  })
+  if(named.flat().some(Boolean))a.push(...named.flat())
   return a
 })
 table("periods",l=>{

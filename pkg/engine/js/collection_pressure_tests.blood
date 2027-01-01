@@ -1,6 +1,7 @@
 namespace js
 
 test "a suspended native can pin old garbage, but cannot poison later tasks after a full collection" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = Runtime.new()?
     defer rt.close()
     rt.collect()
@@ -18,9 +19,11 @@ test "a suspended native can pin old garbage, but cannot poison later tasks afte
     assert rt.terminated && !rt.out_of_memory && rt.live_bytes <= rt.heap_limit
     rt.set_deadline(0)
     assert rt.eval_script("6*7","later")? == Value.int(42)
+    }
 }
 
 test "a rooted allocation over the budget still prevents later page script execution" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = Runtime.new()?
     defer rt.close()
     rt.collect()
@@ -36,4 +39,102 @@ test "a rooted allocation over the budget still prevents later page script execu
     assert rt.out_of_memory && rt.live_bytes > rt.heap_limit
     rt.set_deadline(0)
     assert (try rt.eval_script("6*7","blocked")).is_err() && rt.terminated
+    }
+}
+
+test "partial collections under a large CDP heap limit do not ratchet gc_at or skip follow-up full GC" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // Match initialize_realm for CDP-controlled pages (2 GiB JS limit > 768 MiB PAGE_LIMIT).
+    rt.set_heap_limit(2_147_483_648)
+    rt.collect()
+    let baseline_gc_at = rt.gc_at
+    let baseline_live = rt.live_bytes
+    // Allocate >2*gc_at of unrooted garbage that predates a native callback, then trigger a partial collection.
+    for _ in 0..10 { let _ = rt.new_array_sized(200000) }
+    rt.no_gc += 1
+    let before = enter(mut rt)
+    rt.collect_young()
+    // Partial collection must not ratchet gc_at up to conservatively retained garbage,
+    // and must schedule a follow-up full collection once the native unwinds.
+    assert rt.gc_at == baseline_gc_at
+    assert rt.full_due
+    leave(mut rt, before)
+    rt.no_gc -= 1
+    rt.safepoint()
+    assert !rt.full_due
+    assert rt.live_bytes < baseline_live + 1_000_000
+    }
+}
+
+test "partial collections preserve a pending full_due request until a full collection runs" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+    // Simulate weigh() flagging high native/process RSS while JS live_bytes stay low.
+    rt.full_due = true
+    rt.no_gc += 1
+    let before = enter(mut rt)
+    rt.collect_young()
+    assert rt.full_due
+    leave(mut rt, before)
+    rt.no_gc -= 1
+    let before_count = rt.gc_count
+    rt.safepoint()
+    assert !rt.full_due
+    assert rt.gc_count > before_count
+    }
+}
+
+test "alloc_slow reuses earlier retired runs beyond the last 8 instead of growing the heap" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+    // Place one large dead array ahead of >8 smaller dead arrays, separated by rooted
+    // sentinels so sweep() retires each into its own entry in `rt.runs` and cannot
+    // truncate the trailing run.
+    let _ = rt.new_array_sized(4000)
+    let _ = rt.root(rt.new_array_sized(2))
+    for _ in 0..10 {
+        let _ = rt.new_array_sized(200)
+        let _ = rt.root(rt.new_array_sized(2))
+    }
+    rt.collect()
+    assert rt.runs.len() >= 11
+    let heap_before = rt.heap.len()
+    // Only the earliest retired run (>=4000 words) can satisfy this request;
+    // the last 8 retired runs are ~200 words each.
+    let _ = rt.new_array_sized(3000)
+    assert rt.heap.len() == heap_before
+    }
+}
+
+test "weak maps: values that are keys of others stay as long as the chain is held, from either end" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // Entered from the front, from the back, and across two maps, longer than the rounds before entries are indexed.
+    let _ = rt.eval_script("""
+        var m = new WeakMap(), n = new WeakMap(), heads = [], refs = [];
+        function chain(order, lost) {
+            const c = Array.from({ length: 300 }, (_, i) => ({ i }));
+            for (const i of order(299)) (i % 3 ? m : n).set(c[i], c[i + 1]);
+            refs.push(new WeakRef(c[299]));
+            if (!lost) heads.push(c[0]);
+        }
+        const up = k => Array.from({ length: k }, (_, i) => i), down = k => up(k).reverse();
+        chain(up); chain(down); chain(up, true); chain(down, true); 0
+        """, "test.js")?
+    // The end of the task, until which targets of a new WeakRef stay.
+    rt.kept_clear()
+    rt.collect()
+    rt.collect()
+    let v = rt.eval_script("""
+        heads.map(h => { let n0 = 0; for (let k = h; k; k = m.get(k) || n.get(k)) n0++; return n0 }).join() + ' ' + refs.map(r => r.deref() === undefined).join()
+        """, "test.js")?
+    assert (rt.to_text(v)?) == "300,300 false,false,true,true"
+    }
 }

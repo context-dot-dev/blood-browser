@@ -44,7 +44,7 @@ async function example(id, file) {
   if (existsSync(modules)) symlinkSync(modules, path.join(cwd, 'node_modules'));
   const port = await freePort();
   // The build under test stands in for the published npm package, which packaging/npm/test covers.
-  const local = code.replaceAll('npx -y @context-dot-dev/blood-browser', 'blood-browser').replace(/^npm install -g .*$/m, '');
+  const local = code.replaceAll('npx -y @context-dot-dev/blood-browser@latest', 'blood-browser').replace(/^npm install -g .*$/m, '');
   writeFileSync(path.join(cwd, file), local.replaceAll('https://example.com', url).replaceAll('example.com', new URL(url).host).replaceAll('9222', port));
   let server;
   const start = /^(?:#|\/\/) First: blood-browser (serve .*)$/m.exec(code);

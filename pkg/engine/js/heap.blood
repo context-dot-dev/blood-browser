@@ -79,15 +79,15 @@ pub fn Runtime.val(rt: Runtime, at: u32) -> Value { Value { bits: rt.heap[at] } 
 @inline(always)
 pub fn Runtime.set_val(mut rt: Runtime, at: u32, v: Value) { rt.heap[at] = v.bits }
 
+@inline(always)
 @overflow(wrap)
 priv fn cell_words(h: u64) -> u32 {
-    match (h >> 32).to_u8() {
-        KIND_FREE => h.to_u32()
-        KIND_LIST => (h.to_u32() + 2) & 0xFFFF_FFFE
-        KIND_RAW => (h.to_u32() + 2) & 0xFFFF_FFFE
-        KIND_BIGINT => (h.to_u32() + 2) & 0xFFFF_FFFE
-        _ => (h >> 48).to_u32()
-    }
+    // Fixed-size cells (including all object classes) encode their
+    // extent directly. Only free runs and variable payloads store zero.
+    let words = (h >> 48).to_u32()
+    if words != 0 { return words }
+    if (h >> 32).to_u8() == KIND_FREE { return h.to_u32() }
+    (h.to_u32() + 2) & 0xFFFF_FFFE
 }
 
 /// Room for `words` words, an even number of at least 2. The caller fills all of them before
@@ -95,6 +95,9 @@ priv fn cell_words(h: u64) -> u32 {
 @inline
 @overflow(wrap)
 pub fn Runtime.alloc(mut rt: Runtime, words: u32) -> u32 {
+    // A callback may use only a few words of a large free run. Count
+    // the words it uses, including those taken from the current bump range.
+    if rt.entry.level != 0 { rt.handed += words.to_u64() }
     let at = rt.bump
     if rt.bump_end - at >= words {
         rt.bump = at + words
@@ -114,25 +117,32 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
             return at
         }
     }
-    // The newest free runs, a few of them; the rest wait for smaller requests.
+    // Search retired runs (newest first) when a run large enough can exist.
+    // On a miss, tighten `max_run` to the true maximum so future large
+    // allocations skip the scan in O(1) until another large run is retired.
     let n = rt.runs.len()
-    for back in 0u64..std.num.min(n, 8) {
-        let i = n - 1 - back
-        let run = rt.runs[i]
-        let len = (run >> 32).to_u32()
-        if len >= words {
-            let at = run.to_u32()
-            let _ = try rt.runs.swap_remove(i)
-            hand_out(mut rt, at, at + len)
-            if words >= 1024 {
-                rt.retire(at + words, at + len)
+    if n > 0 && rt.max_run >= words {
+        let best: u32 = 0
+        for back in 0u64..n {
+            let i = n - 1 - back
+            let run = rt.runs[i]
+            let len = (run >> 32).to_u32()
+            if len >= words {
+                let at = run.to_u32()
+                let _ = try rt.runs.swap_remove(i)
+                hand_out(mut rt, at, at + len)
+                if words >= 1024 {
+                    rt.retire(at + words, at + len)
+                    return at
+                }
+                rt.retire(rt.bump, rt.bump_end)
+                rt.bump = at + words
+                rt.bump_end = at + len
                 return at
             }
-            rt.retire(rt.bump, rt.bump_end)
-            rt.bump = at + words
-            rt.bump_end = at + len
-            return at
+            if len > best { best = len }
         }
+        rt.max_run = best
     }
     let end = rt.heap.len().to_u32()
     if rt.bump_end != end {
@@ -156,12 +166,49 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
     at
 }
 
+/// Ensure `rt.bump_end - rt.bump >= words` (`words < 1024`) from `rt.runs` or heap growth (never `free_lists`).
+@inline(never)
+pub fn Runtime.ensure_bump(mut rt: Runtime, words: u32) {
+    if rt.bump_end - rt.bump >= words { return }
+    let n = rt.runs.len()
+    for back in 0u64..std.num.min(n, 8) {
+        let i = n - 1 - back
+        let run = rt.runs[i]
+        let len = (run >> 32).to_u32()
+        if len >= words {
+            let at = run.to_u32()
+            let _ = try rt.runs.swap_remove(i)
+            hand_out(mut rt, at, at + len)
+            rt.retire(rt.bump, rt.bump_end)
+            rt.bump = at
+            rt.bump_end = at + len
+            return
+        }
+    }
+    let end = rt.heap.len().to_u32()
+    if rt.bump_end != end {
+        rt.retire(rt.bump, rt.bump_end)
+        rt.bump = end
+    }
+    let have = end - rt.bump
+    let need = words - have
+    let grow = if need > REGION { need } else if end < REGION { std.num.max(8192u32, need) } else { REGION }
+    let left = grow
+    while left > 0 {
+        let m = std.num.min(left, REGION).to_u64()
+        grow_words(mut rt, m)
+        left -= m.to_u32()
+    }
+    rt.bump_end = end + grow
+    hand_out(mut rt, end, end + grow)
+    rt.charge(grow.to_u64() * 8)
+}
+
 /// Remember that what lies in `from..to` was allocated under the present `entry`.
 @inline
 priv fn hand_out(mut rt: Runtime, from: u32, to: u32) {
     if rt.entry.level != 0 {
         rt.young.push((from.to_u64() << 32) | to.to_u64())
-        rt.handed += (to - from).to_u64()
     }
 }
 
@@ -209,6 +256,7 @@ pub fn Runtime.retire(mut rt: Runtime, from: u32, to: u32) {
         rt.free_lists[len / 2] = from
     } else {
         rt.heap[from + 1] = 0
+        if len > rt.max_run { rt.max_run = len }
         rt.runs.push(from.to_u64() | (len.to_u64() << 32))
     }
 }
@@ -354,11 +402,43 @@ priv fn mark_shape(mut rt: Runtime, shape: u32) {
     }
 }
 
-priv fn drain_marks(mut rt: Runtime) {
+/// Values of weak maps by the cells of their keys, while those aren't marked. Only filled when keys and values
+/// hang on each other in a long chain: see `mark_ephemerons`.
+struct Waiting {
+    /// Number + 1 of the first entry for a key.
+    first: Map<u32, u32> = Map.new()
+    /// The value's cell, and in the upper half the number + 1 of the key's next entry.
+    entries: Vec<u64> = []
+}
+
+priv fn Waiting.add(mut w: Waiting, key: u32, value: u32) {
+    let next = w.first.lookup(key) ?? 0
+    w.entries.push(value.to_u64() | (next.to_u64() << 32))
+    w.first.insert(key, w.entries.len().to_u32())
+}
+
+/// `key` is marked now: so are the values that waited for it.
+@inline(never)
+priv fn wake(mut rt: Runtime, mut w: Waiting, key: u32) {
+    let at = w.first.lookup(key) ?? 0
+    if at == 0 { return }
+    let _ = w.first.remove(key)
+    while at != 0 {
+        let e = w.entries[at - 1]
+        rt.mark_cell(e.to_u32())
+        at = (e >> 32).to_u32()
+    }
+}
+
+/// mark_roots has already traced every shape and property table.
+/// Only the per-instance links and slots remain here.
+priv fn drain_marks(mut rt: Runtime, mut w: Waiting) {
+    let waiting = !w.entries.is_empty()
     while rt.marks.len() > 0 {
         let n = rt.marks.len() - 1
         let at = rt.marks[n]
         rt.marks.truncate(n)
+        if waiting { wake(mut rt, mut w, at) }
         let h = rt.heap[at]
         if !rt.private_slots.is_empty() && (h >> 32).to_u8() >= CLASS_OBJECT {
             if rt.private_slots.lookup(at) is .Some(record) { rt.mark(record) }
@@ -383,29 +463,32 @@ priv fn drain_marks(mut rt: Runtime) {
             KIND_FREE => {}
             CLASS_WEAK_REF => {
                 // The target in slot 0 isn't marked; `clear_weak` looks at it later.
-                mark_shape(mut rt, h.to_u32())
                 let w = rt.heap[at + 1]
-                rt.mark_cell(w.to_u32())
-                rt.mark_cell((w >> 32).to_u32())
+                if w != 0 {
+                    rt.mark_cell(w.to_u32())
+                    rt.mark_cell((w >> 32).to_u32())
+                }
                 mark_words(mut rt, at + 3, at + (h >> 48).to_u32())
                 rt.weak.push(at)
             }
             CLASS_WEAK_MAP => {
                 // Slot 0 is the table, a list of key, value pairs. See `mark_ephemerons`.
-                mark_shape(mut rt, h.to_u32())
                 let w = rt.heap[at + 1]
-                rt.mark_cell(w.to_u32())
-                rt.mark_cell((w >> 32).to_u32())
+                if w != 0 {
+                    rt.mark_cell(w.to_u32())
+                    rt.mark_cell((w >> 32).to_u32())
+                }
                 mark_words(mut rt, at + 3, at + (h >> 48).to_u32())
                 rt.weak.push(at)
             }
             _ => {
                 let kind = (h >> 32).to_u8()
                 if kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL || kind == CLASS_GLOBAL { web.trace_binding(mut rt, at) }
-                mark_shape(mut rt, h.to_u32())
                 let w = rt.heap[at + 1]
-                rt.mark_cell(w.to_u32())
-                rt.mark_cell((w >> 32).to_u32())
+                if w != 0 {
+                    rt.mark_cell(w.to_u32())
+                    rt.mark_cell((w >> 32).to_u32())
+                }
                 mark_words(mut rt, at + 2, at + (h >> 48).to_u32())
             }
         }
@@ -418,18 +501,29 @@ pub fn Runtime.reached(rt: Runtime, o: u32) -> bool { rt.heap[o] & HF_MARK != 0 
 
 priv fn is_marked(rt: Runtime, v: Value) -> bool { v.bits < OBJECT_BITS || rt.heap[v.ix()] & HF_MARK != 0 }
 
+/// Rounds through the open entries before they are indexed by key.
+priv const CHAIN_ROUNDS: u32 = 4
+
 /// Mark the values of weak maps whose keys turned out to be alive, until nothing changes.
 /// `WeakRef` targets kept until the end of the task: there is none.
 pub fn Runtime.kept_clear(mut rt: Runtime) { if rt.frames.is_empty() { rt.kept.clear() } }
 
-priv fn mark_ephemerons(mut rt: Runtime) {
-    let again = true
-    while again {
-        again = false
-        let k: u64 = 0
-        while k < rt.weak.len() {
-            let o = rt.weak[k]
-            k += 1
+///
+/// An entry whose key isn't marked is kept in `open`, which is looked through again after whatever was marked since.
+/// Nearly always that is once or twice, and what stays are entries of dead keys. When values keep turning out to be
+/// keys of others it would go on for as many rounds as the chain has links, so after a few the entries go to
+/// `Waiting`, where marking a key finds its values at once. All in all the work is linear in the entries.
+priv fn mark_ephemerons(mut rt: Runtime, mut w: Waiting) {
+    let trees = web.Alive {}
+    // Key and value, a cell each.
+    let open: Vec<u64> = []
+    let seen: u64 = 0
+    let rounds: u32 = 0
+    loop {
+        // Weak maps that marking came to since.
+        while seen < rt.weak.len() {
+            let o = rt.weak[seen]
+            seen += 1
             if rt.kind_of(o) != CLASS_WEAK_MAP { continue }
             let t = rt.val(o + 2)
             if !t.is_cell() { continue }
@@ -439,22 +533,35 @@ priv fn mark_ephemerons(mut rt: Runtime) {
             let i: u32 = 0
             while i + 1 < cap {
                 let key = rt.list_get(table, i)
-                if !key.is_empty() && key.bits >= OBJECT_BITS && is_marked(rt, key) {
+                if key.bits >= OBJECT_BITS {
                     let v = rt.list_get(table, i + 1)
-                    if !is_marked(rt, v) {
-                        rt.mark(v)
-                        again = true
+                    if v.bits >= OBJECT_BITS {
+                        if is_marked(rt, key) { rt.mark_cell(v.ix()) }
+                        else if rounds < CHAIN_ROUNDS { open.push(key.ix().to_u64() | (v.ix().to_u64() << 32)) }
+                        else { w.add(key.ix(), v.ix()) }
                     }
                 }
                 i += 2
             }
         }
-        drain_marks(mut rt)
-        // Nodes keep each other's wrappers alive in ways only the page knows.
-        if web.mark_trees(mut rt) {
-            drain_marks(mut rt)
-            again = true
+        if !rt.marks.is_empty() { drain_marks(mut rt, mut w); continue }
+        let kept: u64 = 0
+        for i in 0..open.len() {
+            let e = open[i]
+            if rt.heap[e.to_u32()] & HF_MARK != 0 { rt.mark_cell((e >> 32).to_u32()) }
+            else { open[kept] = e; kept += 1 }
         }
+        open.truncate(kept)
+        if !rt.marks.is_empty() {
+            rounds += 1
+            if rounds == CHAIN_ROUNDS {
+                for e in open { w.add(e.to_u32(), (e >> 32).to_u32()) }
+                open.clear()
+            }
+            continue
+        }
+        // Nodes keep each other's wrappers alive in ways only the page knows.
+        if !web.mark_trees(mut rt, mut trees) { break }
     }
     web.drop_wrappers(mut rt)
     for k in 0..rt.weak.len() {
@@ -493,7 +600,7 @@ pub fn Runtime.refuel(mut rt: Runtime) { rt.fuel = if rt.gc_stress { 0 } else { 
 
 /// Collect now if enough was allocated and no native on the stack holds bare values.
 @inline
-pub fn Runtime.safepoint(mut rt: Runtime) {
+pub fn Runtime.safepoint(mut rt: Runtime) needs { jsjit.RunGenerated } {
     // A long job may be followed by one that runs under a native and
     // can't reclaim anything from this job. Don't wait for exhaustion
     // if we've already used most of the heap and can collect in full.
@@ -506,7 +613,7 @@ pub fn Runtime.safepoint(mut rt: Runtime) {
 }
 
 /// `safepoint` for a host between scripts. What ran out of memory gets another chance.
-pub fn Runtime.tidy(mut rt: Runtime) {
+pub fn Runtime.tidy(mut rt: Runtime) needs { jsjit.RunGenerated } {
     if !rt.gc_due && !rt.full_due && !rt.gc_stress || rt.no_gc != 0 || !rt.frames.is_empty() { return }
     rt.collect()
     if rt.live_bytes <= rt.heap_limit { rt.out_of_memory = false }
@@ -524,9 +631,10 @@ pub fn Runtime.restrict(mut rt: Runtime, held: u32) { rt.no_gc = held }
 /// Collect now. Everything reachable from the stack below `top`, the roots, code and jobs survives;
 /// values held only in Blood variables do not.
 @inline(never)
-pub fn Runtime.collect(mut rt: Runtime) {
+pub fn Runtime.collect(mut rt: Runtime) needs { jsjit.RunGenerated } {
     rt.entry = Entry {}
     rt.young.clear()
+    rt.handed = 0
     collection(mut rt, false)
 }
 
@@ -568,13 +676,13 @@ priv fn enter(mut rt: Runtime) -> Entry {
 /// hold anything, so this is the last chance for what the script left behind. Only worth it after much
 /// work: it takes time in proportion to the whole heap.
 @inline
-priv fn last_chance(mut rt: Runtime, result: Value) {
+priv fn last_chance(mut rt: Runtime, result: Value) needs { jsjit.RunGenerated } {
     if rt.entry.level == 0 || rt.no_gc != rt.entry.level { return }
     // A collection further in has been through part of it already. With natives inside natives each would
     // else begin again on the way out.
     let seen = rt.sifted_to.saturating_sub(std.num.max(rt.sifted_from, rt.entry.handed))
     let words = rt.handed - rt.entry.handed - seen
-    if words * 8 < LEFTOVER || words * 32 < rt.live_bytes { return }
+    if !worth_collecting(rt, words) { return }
     let top = rt.top
     let _ = rt.push(result)
     rt.collect_young()
@@ -583,17 +691,33 @@ priv fn last_chance(mut rt: Runtime, result: Value) {
 const LEFTOVER: u64 = 8_388_608
 
 @inline
+priv fn worth_collecting(rt: Runtime, words: u64) -> bool {
+    words * 8 >= LEFTOVER && words * 32 >= rt.live_bytes
+}
+
+@inline
 priv fn leave(mut rt: Runtime, before: Entry) {
     rt.entry = before
-    // The waiting script can collect all of it, or whoever is next begins anew.
-    if before.level == 0 { rt.young.clear() }
+    if before.level == 0 {
+        rt.young.clear()
+        // No entry refers to the old counts now. A young collection can
+        // reclaim only its own range, leaving earlier callbacks to a full one.
+        if rt.sifted_to != 0 {
+            rt.handed -= rt.sifted_to - rt.sifted_from
+            rt.sifted_from = 0
+            rt.sifted_to = 0
+        }
+        // A full collection marks all that lives. Let as much be allocated first as growth may take (`gc_at`): with a
+        // quarter of it, a page of 25 MB marked them for every 8 MB that event handlers and callbacks left behind.
+        if rt.handed * 8 >= std.num.max(LEFTOVER, rt.live_bytes) { rt.full_due = true }
+    }
 }
 
 /// Collect while natives further down the stack hold values nobody can see. They were allocated before
 /// `entry`, so whatever is older stays, with all it refers to, reachable or not. Garbage of the script
 /// that runs now goes; the rest waits for `collect`.
 @inline(never)
-pub fn Runtime.collect_young(mut rt: Runtime) { collection(mut rt, true) }
+pub fn Runtime.collect_young(mut rt: Runtime) needs { jsjit.RunGenerated } { collection(mut rt, true) }
 
 /// `young` from `entry` on as ascending ranges that don't touch, and mark every cell outside them.
 priv fn mark_older(mut rt: Runtime) {
@@ -614,14 +738,15 @@ priv fn mark_older(mut rt: Runtime) {
     let end = rt.heap.len().to_u32()
     while at < end {
         let h = rt.heap[at]
-        while k < rt.young.len() && (rt.young[k] & 0xFFFF_FFFF).to_u32() <= at { k += 1 }
-        let old = k >= rt.young.len() || (rt.young[k] >> 32).to_u32() > at
-        let kind = (h >> 32).to_u8()
-        if h & HF_MARK == 0 && kind != KIND_FREE {
-            // The native may know a web object by the number of its state, which goes with its last wrapper.
-            if old || (kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL) && !web.made_since(rt, at, e.clock) {
-                rt.mark_cell(at)
-                drain_marks(mut rt)
+        if h & HF_MARK == 0 {
+            let kind = (h >> 32).to_u8()
+            if kind != KIND_FREE {
+                while k < rt.young.len() && (rt.young[k] & 0xFFFF_FFFF).to_u32() <= at { k += 1 }
+                let old = k >= rt.young.len() || (rt.young[k] >> 32).to_u32() > at
+                // The native may know a web object by the number of its state, which goes with its last wrapper.
+                if old || (kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL) && !web.made_since(rt, at, e.clock) {
+                    rt.mark_cell(at)
+                }
             }
         }
         at += cell_words(h)
@@ -629,7 +754,8 @@ priv fn mark_older(mut rt: Runtime) {
 }
 
 priv fn heap_pressure(rt: Runtime) -> bool {
-    rt.live_bytes + rt.debt >= rt.heap_limit - rt.heap_limit / 4
+    let cap = std.num.min(rt.heap_limit, page_limit(rt))
+    rt.live_bytes + rt.debt >= cap - cap / 4
 }
 
 /// Syntax beyond this goes with a full collection. Whatever runs later is parsed again on its own.
@@ -649,7 +775,7 @@ priv fn shed_syntax(mut rt: Runtime) {
     rt.shed_at = rt.metadata_bytes + SYNTAX_KEPT
 }
 
-priv fn collection(mut rt: Runtime, partial: bool) {
+priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } {
     let t0 = std.perf.now_ns()
     if !partial { shed_syntax(mut rt) }
     rt.retire(rt.bump, rt.bump_end)
@@ -660,22 +786,24 @@ priv fn collection(mut rt: Runtime, partial: bool) {
     for i in 0..rt.shapes.len() { rt.shapes[i].marked = false }
     for i in 0..rt.tables.len() { rt.tables[i].marked = false }
     mark_roots(mut rt)
-    drain_marks(mut rt)
-    if partial { mark_older(mut rt) }
-    mark_ephemerons(mut rt)
+    let waiting = Waiting {}
+    drain_marks(mut rt, mut waiting)
+    if partial { mark_older(mut rt); drain_marks(mut rt, mut waiting) }
+    mark_ephemerons(mut rt, mut waiting)
     // Forget atoms nobody uses. Symbols of `Symbol.for` are in `roots`.
     for i in 0..rt.atoms.len() {
         let c = rt.atoms[i]
         if c != 0 && rt.heap[c] & HF_MARK == 0 { rt.atoms[i] = DEAD_ATOM }
     }
-    sweep(mut rt)
+    sweep(mut rt, partial)
     rt.gc_count += 1
+    // I_JSON_* shape caches refer to append-only rt.shapes (permanently marked in mark_roots) and are epoch-guarded.
     rt.debt = 0
     rt.gc_due = false
     rt.sifted_from = if partial { rt.entry.handed } else { 0 }
     rt.sifted_to = rt.handed
-    rt.gc_at = std.num.max(rt.gc_min, rt.live_bytes)
-    let size = std.perf.rss_bytes() ?? 0
+    if !partial { rt.gc_at = std.num.max(rt.gc_min, rt.live_bytes) }
+    let size = jsjit.RunGenerated.resident_bytes() ?? 0
     rt.gc_size = enough(size)
     rt.gc_ns += std.perf.now_ns() - t0
     // A partial collection counts the older generation as live, even
@@ -683,7 +811,7 @@ priv fn collection(mut rt: Runtime, partial: bool) {
     // collection can clear that provisional failure. Never resume the
     // interrupted task: only set_deadline can clear terminated.
     if !partial && rt.full_due && rt.live_bytes <= rt.heap_limit { rt.out_of_memory = false }
-    rt.full_due = partial && heap_pressure(rt)
+    rt.full_due = partial && (rt.full_due || heap_pressure(rt) || rt.live_bytes > rt.gc_at.saturating_mul(2))
     if rt.live_bytes > rt.heap_limit { rt.out_of_memory = true }
 }
 
@@ -721,9 +849,10 @@ priv fn mark_roots(mut rt: Runtime) {
     for i in 1..rt.shapes.len() { mark_shape(mut rt, i.to_u32()) }
 }
 
-priv fn sweep(mut rt: Runtime) {
+priv fn sweep(mut rt: Runtime, partial: bool) {
     for i in 0..rt.free_lists.len() { rt.free_lists[i] = 0 }
     rt.runs.clear()
+    rt.max_run = 0
     rt.live_chars.clear()
     rt.live_wide.clear()
     let at: u32 = 2
@@ -736,8 +865,15 @@ priv fn sweep(mut rt: Runtime) {
         if h & HF_MARK != 0 {
             rt.heap[at] = h & ~HF_MARK
             if (h >> 32).to_u8() == KIND_STRING && h & HF_ROPE == 0 {
-                let e = (rt.heap[at + 1] << 32) | at.to_u64()
-                if h & HF_WIDE != 0 { rt.live_wide.push(e) } else { rt.live_chars.push(e) }
+                // Strings completely within [0, entry.latin/wide) cannot move during partial GC
+                // and cannot extend compact_text's initial pinned range.
+                let off = rt.heap[at + 1].to_u32().to_u64()
+                let wide = h & HF_WIDE != 0
+                let lim = if wide { rt.entry.wide } else { rt.entry.latin }
+                if off + h.to_u32().to_u64() > lim {
+                    let e = (off << 32) | at.to_u64()
+                    if wide { rt.live_wide.push(e) } else { rt.live_chars.push(e) }
+                }
             }
             if run != 0 {
                 rt.retire(run, at)
@@ -754,7 +890,10 @@ priv fn sweep(mut rt: Runtime) {
         }
         at += n
     }
-    if run != 0 { rt.retire(run, end) }
+    if run != 0 {
+        if !partial && run >= 2 { rt.heap.truncate(run.to_u64()) }
+        else { rt.retire(run, end) }
+    }
     rt.heap[0] = KIND_LIST.to_u64() << 32
     let before = rt.latin.len() + rt.wide.len() * 2
     if before > 1_048_576 || before > rt.heap_limit / 4 { compact_text(mut rt) }
@@ -762,7 +901,7 @@ priv fn sweep(mut rt: Runtime) {
 }
 
 /// Every object there is after a full collection, by address, for tools that look at the whole heap.
-pub fn Runtime.all_objects(mut rt: Runtime) -> Vec<u32> {
+pub fn Runtime.all_objects(mut rt: Runtime) -> Vec<u32> needs { jsjit.RunGenerated } {
     rt.collect()
     let out: Vec<u32> = []
     let at: u32 = 2

@@ -1,0 +1,115 @@
+namespace app
+
+priv fn console_job(html: str) -> Job {
+    Job { what: .Text, console: true, timeout_ms: 3000, url: "https://example.test/a", html: .Some(base.own(html)) }
+}
+
+test "a page's console and its uncaught errors come back with their place" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let job = console_job("<p>x<script>\nconsole.log('a', 1); console.clear(); console.warn('w')\n</script><script>\nnull.x\n</script><script>\nPromise.reject(new TypeError('late'))\n</script>")
+        job.delay_ms = 30
+        let o = render(job)
+        assert o.ok() && o.console_left == 0
+        let .Some(lines) = o.console else { assert false; return }
+        assert lines.len() == 4
+        assert lines[0].level == "log" && lines[0].text == "a 1" && lines[0].line == 2
+        assert lines[1].level == "warn" && lines[1].text == "w"
+        assert lines[2].level == "error" && lines[2].text.starts_with("Uncaught TypeError: ")
+        assert lines[3].level == "error" && lines[3].text == "Uncaught (in promise) TypeError: late"
+        for i in 0..4 { assert lines[i].url == "https://example.test/a" && lines[i].line > 0 && lines[i].column > 0 }
+        job.console = false
+        assert render(job).console.is_none()
+    }
+    }
+}
+
+test "the console survives a timeout, an endless script and a navigation" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let waits = console_job("<script>console.log('before')</script>")
+        waits.wait_function = "false"
+        waits.timeout_ms = 400
+        let o = render(waits)
+        assert o.fail is .Timeout && o.console is .Some(lines) && lines.len() == 1 && lines[0].text == "before"
+        let spins = console_job("<script>console.log('before');for(;;){}</script>")
+        spins.timeout_ms = 400
+        assert render(spins).console is .Some(lines) && lines[0].text == "before"
+        let moves = console_job("<script>console.log('one');setTimeout(()=>location.assign(\"data:text/html,%3Cscript%3Econsole.log('two')%3C/script%3E%3Cb%3Enext%3C/b%3E\"),1)</script>")
+        moves.wait_selector = "b"
+        let next = render(moves)
+        assert next.ok() && next.console is .Some(lines) && lines.len() == 2 && lines[0].text == "one" && lines[1].text == "two"
+    }
+    }
+}
+
+test "an error still shows after a page has filled its console" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(console_job("<script>for(let i=0;i<5000;i++)console.log(i);null.x</script>"))
+        let .Some(lines) = o.console else { assert false; return }
+        assert lines.len() == 4097 && o.console_left == 904 && lines[4096].level == "error"
+        let text = console_text(o, 2)
+        assert text.contains("page 2: console log: 199 (") && !text.contains("console log: 200 (")
+        assert text.contains("page 2: console error: Uncaught TypeError: ")
+        assert text.ends_with("blood-browser: page 2: console: 4800 more lines left out\n")
+    }
+    }
+}
+
+test "reporting an error runs none of the page's getters" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let job = console_job("<script>var calls=0;Promise.reject({get stack(){calls++},toString(){calls++}});Promise.reject(Object.defineProperty(new Error('own'),'stack',{get(){calls++}}))</script>")
+        job.what = .Evaluate
+        job.source = "calls"
+        job.delay_ms = 30
+        let o = render(job)
+        assert o.ok() && std.text.from_utf8_lossy(o.body) == "0"
+        assert o.console is .Some(lines) && lines.len() == 2 && lines[1].text == "Uncaught (in promise) Error: own"
+    }
+    }
+}
+
+priv fn said() -> Vec<web.ConsoleLine> {
+    [web.ConsoleLine { level: "log", text: "a\nblood-browser: page 1: ok\u{1b}[2J\u{202e}", url: "https://a.test/x.js", line: 3, column: 9 }, web.ConsoleLine { level: "info", text: "b" }]
+}
+
+test "page text can't add lines or terminal codes to stderr" {
+    let o = Output { console: .Some(said()), console_left: 1 }
+    assert console_text(o, 1) == "blood-browser: page 1: console log: a\\nblood-browser: page 1: ok\\u001b[2J\\u202e (https://a.test/x.js:3:9)\nblood-browser: page 1: console info: b\nblood-browser: page 1: console: 1 more line left out\n"
+    assert console_text(Output { console: .Some([]) }, 1) == ""
+    assert console_text(Output.failed(.Timeout, "page deadline exceeded"), 1).contains("its process was stopped")
+    assert console_safe("héé", 3) == "hé…" && console_safe("hé", 3) == "hé" && console_safe("a\tb\u{85}", 99) == "a\\tb\\u0085"
+}
+
+test "results and errors in JSON get the same console" {
+    let o = Output.decode(Output { url: "http://a/", content_type: "text/plain", body: b"x", console: .Some(said()), console_left: 7 }.encode())?
+    let want = r#","console":[{"level":"log","text":"a\nblood-browser"#
+    let last = r#""url":"https://a.test/x.js","line":3,"column":9},{"level":"info","text":"b"}],"console_left_out":7}"#
+    for failed in [false, true] {
+        let data = std.bytes.Bytes.into_vec(if failed { error_body("timeout", "late", "1") } else { output_json(o, "1") })
+        add_console(mut data, o)
+        let text = std.text.from_utf8_lossy(data)
+        assert text.contains(want) && text.ends_with("$last\n")
+        assert std.json.decode_value_bytes(data, 8)?.get("console")?.len() == 2
+    }
+    let none = std.bytes.Bytes.into_vec(error_body("timeout", "late", "1"))
+    add_console(mut none, Output {})
+    assert std.text.from_utf8_lossy(none) == "{\"error\":{\"code\":\"timeout\",\"message\":\"late\"},\"request_id\":\"1\"}\n"
+}
+
+test "--console writes the console into the JSON of a failed page" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-console")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("result")?
+        let b = batch(.Text, cli.matches(page_spec(), ["localhost", "--console", "--json", "-o", path.clone()])?)?
+        assert b.job.console && !batch(.Text, cli.matches(page_spec(), ["localhost"])?)?.job.console
+        let o = Output.failed(.NoSuchElement, "nothing matches #a")
+        o.console = .Some(said())
+        assert emit(b, 1, move o)? == 6
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("no_such_element") && text.contains("\"console\":[{\"level\":\"log\"")
+    }
+}

@@ -1,0 +1,136 @@
+/// What `:valid`, `:invalid`, `:in-range`, `:out-of-range` and `:placeholder-shown` find. The selector matcher sees
+/// a document, not what its controls hold, so the answers of `checkValidity()` are written into the document for it.
+namespace web
+
+/// Bring what `doc.form_state` tells up to date. Every difference is logged as a change of state, which is what restyles
+/// a control that a script filled in, and the form around it.
+pub fn Host.refresh_forms(mut h: Host) {
+    let count = h.doc.nodes.len()
+    let known = h.doc.form_nodes
+    if known == count && (h.doc.form_version == h.doc.version || only_looks(h)) { h.doc.form_version = h.doc.version; return }
+    let parts = h.doc.form_parts()
+    let next = form_states(mut h, parts)
+    for n in parts {
+        let bits = next.get(n.ix) ?? 0
+        if h.doc.form_state(n) == bits { continue }
+        h.doc.set_form_state(n, bits)
+        // A new element is styled anyway.
+        if n.ix.to_u64() < known { h.doc.note_state(n) }
+    }
+    h.doc.form_nodes = count
+    h.doc.form_version = h.doc.version
+}
+
+/// Everything since the last time was a class, a `style` or hovering, which change no control. Most of what restyles a page is.
+priv fn only_looks(h: Host) -> bool {
+    let all = h.doc.changes.len()
+    let steps = h.doc.version.wrapping_sub(h.doc.form_version)
+    // Every step of the version has to be in the log, or it doesn't say what happened.
+    if !h.doc.log_mutations || all != h.doc.version.wrapping_sub(h.view.styles.version) || steps > all { return false }
+    for i in all - steps..all {
+        let fine = match h.doc.changes[i] {
+            .Attr { name, ns, .. } => ns is .None && (name == base.atom.CLASS || name == base.atom.STYLE)
+            .State { looks, .. } => looks
+            _ => false
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+/// The same for one control and nothing around it, for a loop that asks each in turn.
+pub fn Host.refresh_control(mut h: Host, n: base.NodeId) {
+    let tag = base.own(html_tag(h.doc, n))
+    if tag is "form" | "fieldset" { h.refresh_forms(); return }
+    if !(tag is "input" | "textarea" | "select" | "button") && !html_custom_control(h.doc, n) { return }
+    if tag == "input" { remember_pattern(mut h, n) }
+    let (bits, _) = control_state(h, n, tag, value_missing(h, n))
+    if h.doc.form_state(n) == bits { return }
+    h.doc.set_form_state(n, bits)
+    h.doc.note_state(n)
+}
+
+/// The bits of one control, and whether it makes a form around it invalid.
+priv fn control_state(h: Host, n: base.NodeId, tag: str, missing: bool) -> (u8, bool) {
+    let bits: u8 = if shows_placeholder(h, n, tag) { dom.FORM_PLACEHOLDER } else { 0 }
+    if !can_validate(h.doc, n) { return (bits, false) }
+    let flags = flags_given(h, n, missing)
+    bits |= if flags == 0 { dom.FORM_VALID } else { dom.FORM_INVALID }
+    if tag == "input" && has_range(h.doc, n) {
+        bits |= if flags & (UNDERFLOW | OVERFLOW) == 0 { dom.FORM_IN_RANGE } else { dom.FORM_OUT_OF_RANGE }
+    }
+    (bits, flags != 0)
+}
+
+priv fn form_states(mut h: Host, controls: [base.NodeId]) -> Map<u32, u8> {
+    let out: Map<u32, u8> = Map.new()
+    for n in controls { out.insert(n.ix, if html_tag(h.doc, n) is "form" | "fieldset" { dom.FORM_VALID } else { 0 }) }
+    let radios = radio_answers(h, controls)
+    for n in controls {
+        let tag = base.own(html_tag(h.doc, n))
+        if tag is "form" | "fieldset" { continue }
+        if tag == "input" { remember_pattern(mut h, n) }
+        let missing = if radios.get_view(n.ix) is .Some(m) { m.to_owned() } else { value_missing(h, n) }
+        let (bits, invalid) = control_state(h, n, tag, missing)
+        if bits != 0 { out.insert(n.ix, bits) }
+        if !invalid { continue }
+        let form = form_owner(h.doc, n)
+        if form.is_some() { out.insert(form.ix, dom.FORM_INVALID) }
+        let up = h.doc.at(n).parent
+        while up.is_some() {
+            if html_tag(h.doc, up) == "fieldset" { out.insert(up.ix, dom.FORM_INVALID) }
+            up = h.doc.at(up).parent
+        }
+    }
+    out
+}
+
+/// Whether each radio button misses a choice. `value_missing` walks the whole tree for one of them, which is too much for all.
+priv fn radio_answers(h: Host, controls: [base.NodeId]) -> Map<u32, bool> {
+    let d: view dom.Document = h.doc
+    let groups: Map<(u32, u32, str), (bool, bool)> = Map.new()
+    let keys: Vec<(base.NodeId, (u32, u32, str))> = []
+    for n in controls {
+        if !d.is_element(n, base.atom.INPUT) || input_type(d, n) != "radio" || ha(d, n, "name").is_empty() { continue }
+        let key = (html_tree_root(d, n).ix, form_owner(d, n).ix, base.own(ha(d, n, "name")))
+        let was = groups.get(key) ?? (false, false)
+        groups.insert(key.clone(), (was.0 || has_html(d, n, "required"), was.1 || d.input_checked(n)))
+        keys.push((n, move key))
+    }
+    let out: Map<u32, bool> = Map.new()
+    for k in keys {
+        let g = groups.get(k.1) ?? (false, false)
+        out.insert(k.0.ix, g.0 && !g.1)
+    }
+    out
+}
+
+priv fn has_range(d: dom.Document, n: base.NodeId) -> bool {
+    let t = input_type(d, n)
+    t == "range" || numeric_input(t) && (input_parse(t, ha(d, n, "min")).is_finite() || input_parse(t, ha(d, n, "max")).is_finite())
+}
+
+priv fn shows_placeholder(h: Host, n: base.NodeId, tag: str) -> bool {
+    if !has_html(h.doc, n, "placeholder") { return false }
+    if tag != "textarea" && !(tag == "input" && input_type(h.doc, n) is "text" | "search" | "url" | "tel" | "email" | "password" | "number") { return false }
+    // What was typed into a number field shows, though it is no value.
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) && h.html_api.data[i.to_owned()].bad_input { return false }
+    field_text(h, n).is_empty()
+}
+
+/// Find the first element, or all, in `root`, with what the selector asks of forms up to date.
+pub fn Host.query(mut h: Host, root: base.NodeId, list: css.SelectorList, first: bool) -> Vec<base.NodeId> {
+    if list.reads_forms() { h.refresh_forms() }
+    let found = css.query(h.doc, root, list, first)
+    // Native callers such as Page.find can keep a NodeId without ever
+    // requesting a JS wrapper. Treat a hit in the insertion as publication.
+    if h.view.markup_target.is_some() {
+        for n in found {
+            if n.ix.to_u64() >= h.view.markup_start {
+                h.view.markup_target = base.NO_NODE
+                break
+            }
+        }
+    }
+    move found
+}

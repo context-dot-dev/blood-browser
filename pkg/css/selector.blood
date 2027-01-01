@@ -3,8 +3,45 @@ namespace css
 @derive(Copy, Show)
 pub struct BadSelector {}
 pub struct SelectorList { priv items: Vec<Selector> = [] }
+/// Whether it asks for something in `Document.form_state`, which then has to be up to date.
+pub fn SelectorList.reads_forms(l: SelectorList) -> bool {
+    for s in l.items { if reads_forms(s) { return true } }
+    false
+}
+/// Whether it asks that only of the element that it is matched with.
+pub fn SelectorList.reads_own_form(l: SelectorList) -> bool {
+    for s in l.items {
+        let last = s.parts.len() - 1
+        for i in 0..s.parts.len() {
+            for t in s.parts[i].tests { if t.sub.reads_forms() || i != last && reads_form(t.k) { return false } }
+        }
+    }
+    true
+}
+priv fn reads_form(k: u16) -> bool { k is kw.VALID | kw.INVALID | kw.IN_RANGE | kw.OUT_OF_RANGE | kw.PLACEHOLDER_SHOWN }
+priv fn reads_forms(s: Selector) -> bool {
+    for c in s.parts {
+        for t in c.tests {
+            if reads_form(t.k) || t.sub.reads_forms() { return true }
+        }
+    }
+    false
+}
 /// A list that matches nothing.
 pub fn SelectorList.empty() -> SelectorList { SelectorList {} }
+
+/// Whether a DOM query at a fixed root depends only on the tree and
+/// attributes. Other tests can read state outside the mutation journal
+/// (for example, :target reads the current URL).
+pub fn SelectorList.tree_and_attributes(list: SelectorList) -> bool {
+    for s in list.items {
+        if !(s.pseudo is .None) { return false }
+        for c in s.parts {
+            for t in c.tests { if t.k != kw.SCOPE { return false } }
+        }
+    }
+    true
+}
 
 priv struct Selector {
     parts: Vec<Compound> = []
@@ -18,7 +55,7 @@ priv struct Selector {
     // decoded attribute names and surviving nested selector branches.
     inline_deps: u8 = 0
     /// Of an argument of `:has()`: a hash of its text, to remember answers by. 0 when they hang on more than
-    /// the tree and the one who asks.
+    /// the tree and the one who asks. Of any other selector with `~` an even hash, to remember siblings by.
     uid: u64 = 0
 }
 priv struct Compound {
@@ -32,7 +69,17 @@ priv struct Compound {
     attrs: Vec<Attribute> = []
     tests: Vec<TestSel> = []
 }
-priv struct Attribute { name: str, op: u8 = 0, val: str = "", fold: bool = false, explicit:bool = false }
+priv struct Attribute {
+    name: str
+    /// The name as written when that isn't lower case, for elements that keep the case of theirs: `viewBox`.
+    written: str = ""
+    /// `*|name`: in any namespace, as `xlink:href` is.
+    any_ns: bool = false
+    op: u8 = 0
+    val: str = ""
+    fold: bool = false
+    explicit: bool = false
+}
 priv struct TestSel {
     k: u16
     arg: str = ""
@@ -40,6 +87,8 @@ priv struct TestSel {
     sub: SelectorList
     a: i64 = 0
     b: i64 = 1
+    /// Of `of S`: a hash of S, to remember counts by. 0 when its prefixes are declared elsewhere.
+    uid: u64 = 0
 }
 
 priv fn end_of(s: Src) -> u32 { (s.toks.len() - 1).to_u32() }
@@ -78,14 +127,20 @@ priv fn selectors(s: Src, start: u32, end: u32, depth: u32, forgiving: bool, rel
 
 priv fn attr_sel(s: Src, start: u32, end: u32) -> Option<Attribute> {
     let i = start
+    let any_ns = false
+    let prefixed = false
     skip_ws(s, mut i, end)
     if i + 1 < end && is_delim(s, i + 1, '|') && !is_delim(s, i + 2, '=') {
-        if s.toks[i].kind is .Ident { let _ = namespace_name(s,tok_text(s,i))? }
-        else if !is_delim(s,i,'*') { return .None }
+        if s.toks[i].kind is .Ident { let _ = namespace_name(s,tok_text(s,i))?; prefixed = true }
+        else if is_delim(s,i,'*') { any_ns = true }
+        else { return .None }
         i += 2
     } else if i < end && is_delim(s,i,'|') { i += 1 }
     if i >= end || !(s.toks[i].kind is .Ident) { return .None }
-    let a = Attribute { name: to_lower(tok_text(s, i)) }
+    let original = tok_text(s, i)
+    let a = Attribute { name: to_lower(original), any_ns }
+    // The namespace of a declared prefix isn't compared, so its names don't get any more matches here.
+    if !prefixed && original != a.name { a.written = move original }
     i += 1
     skip_ws(s, mut i, end)
     if i == end { return .Some(move a) }
@@ -122,7 +177,10 @@ priv fn nth(s: Src, start: u32, end: u32, mut t: TestSel, d: u32) -> Option<bool
         if !(s.toks[i].kind is .Ws) { x.push(to_lower(span_text(s, i, i + 1))) }
         i += 1
     }
-    if i < end { t.sub = selectors(s, i + 1, end, d + 1, false, false)? }
+    if i < end {
+        t.sub = selectors(s, i + 1, end, d + 1, false, false)?
+        if s.prefixes.is_empty() { t.uid = text_id(span_text(s, i + 1, end)) }
+    }
     if x == "odd" || x == "even" {
         t.a = 2
         t.b = if x == "even" { 0 } else { 1 }
@@ -261,6 +319,7 @@ priv fn complex_sel(s: Src, start: u32, end: u32, d: u32, relative: bool) -> Opt
     let sel = Selector { anchored:relative }
     skip_ws(s, mut i, end)
     if i >= end || end - i > 4096 { return .None }
+    let later = false
     if relative { sel.parts.push(Compound { tests: [TestSel { k: kw.SCOPE, sub: SelectorList {} }] }) }
     while i < end {
         if sel.parts.len() >= 64 || !(sel.pseudo is .None) { return .None }
@@ -269,6 +328,7 @@ priv fn complex_sel(s: Src, start: u32, end: u32, d: u32, relative: bool) -> Opt
             if sel.parts.is_empty() { return .None }
             c.comb = s.toks[i].ch
             if c.comb != '>' { sel.contextual = true; sel.inline_deps |= 2 }
+            if c.comb == '~' { later = true }
             i += 1
             skip_ws(s, mut i, end)
         }
@@ -336,6 +396,7 @@ priv fn complex_sel(s: Src, start: u32, end: u32, d: u32, relative: bool) -> Opt
         sel.parts.push(move c)
     }
     if relative && s.prefixes.is_empty() && !scoped_inside(sel) { sel.uid = text_id(span_text(s,start,end)) }
+    if !relative && later && s.prefixes.is_empty() { sel.uid = text_id(span_text(s,start,end)) ^ 1 }
     .Some(move sel)
 }
 

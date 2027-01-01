@@ -5,13 +5,15 @@ namespace layout
 /// same run asked for one more layout.
 priv struct Solved {
     w:Vec<Work> = []
+    notes:Vec<Note> = []
     measures:Vec<Cached> = []
     history:Vec<Remembered> = []
     cuts:Vec<Cut> = []
-    /// Out-of-flow boxes and what their static position is relative to.
-    oof:Vec<(u32,u32)> = []
-    sticky:Vec<u32> = []
-    widened:Vec<Widened> = []
+    /// Three lists in one, as the compiler has room for only so many in what a page can reach: out-of-flow boxes and what
+    /// their static position is relative to, `stuck` sticky boxes, and two pairs for each of `widened`.
+    boxes:Vec<(u32,u32)> = []
+    placed:u64 = 0
+    stuck:u64 = 0
     ls_of:Vec<u32> = []
     anon:Map<(u32,u8),u32> = Map.new()
     grid_area:Map<u32,base.Rect> = Map.new()
@@ -27,6 +29,7 @@ priv struct Solved {
     dead:u64 = 0
     live_text:u64 = 0
     gen_texts:Vec<str> = []
+    clipped_spans:Map<u32,(u32,u32)> = Map.new()
     wide_tables:Map<u32,f32> = Map.new()
     placed_heights:Map<u32,f32> = Map.new()
     subgrid:Map<u32,InheritedTracks> = Map.new()
@@ -54,19 +57,30 @@ priv struct Redo {
     wide:Option<f32>
     baseline:f32
     last_baseline:f32
+    last_line:f32
     margin:base.Edges
 }
 
 priv fn keep_solved(mut c:Ctx) -> Solved {
-    let odd = c.start != 0 || !c.exprs.shapes.is_empty()
-    for i in 0..c.w.len() {
-        if c.w[i].flags & W_GONE != 0 && c.t.boxes[i].kind is .TableCell { odd = true; break }
+    // Extra grid tracks are shared in solve order. Even below the limit, an edit
+    // to an earlier grid can change the allowance for an untouched later one.
+    let odd = c.start != 0 || !c.exprs.shapes.is_empty() || c.long_tracks != 0
+    // A continued solve would not have begun, or not have made one.
+    if !c.resuming {
+        for i in 0..c.w.len() {
+            if c.w[i].flags & W_GONE != 0 && c.t.boxes[i].kind is .TableCell { odd = true; break }
+        }
     }
-    let oof:Vec<(u32,u32)> = []
-    for i in 0..c.oof.len() { oof.push((c.oof[i],if i < c.origins.len() { c.origins[i] } else { NONE })) }
-    Solved { w:std.mem.take(mut c.w),measures:std.mem.take(mut c.measures),history:std.mem.take(mut c.history),cuts:std.mem.take(mut c.cuts),
-        oof:move oof,sticky:std.mem.take(mut c.sticky),widened:std.mem.take(mut c.widened),ls_of:std.mem.take(mut c.ls_of),anon:std.mem.replace(mut c.anon,Map.new()),live:c.t.frags.len(),odd,counted:c.counted,dead:c.dead,wide_tables:std.mem.replace(mut c.wide_tables,Map.new()),placed_heights:std.mem.replace(mut c.placed_heights,Map.new()),subgrid:std.mem.replace(mut c.subgrid,Map.new()),line_spans:std.mem.replace(mut c.line_spans,Map.new()),alts:std.mem.replace(mut c.alts,Map.new()),forgetful:std.mem.replace(mut c.forgetful,Set.new())
+    let boxes:Vec<(u32,u32)> = []
+    for i in 0..c.oof.len() { boxes.push((c.oof[i],if i < c.origins.len() { c.origins[i] } else { NONE })) }
+    for b in c.sticky { boxes.push((b,NONE)) }
+    for x in c.widened { boxes.push((x.br,x.owner)); boxes.push((std.f32.to_bits(x.was),std.f32.to_bits(x.now))) }
+    let placed = c.oof.len()
+    let stuck = c.sticky.len()
+    Solved { w:std.mem.take(mut c.w),notes:std.mem.take(mut c.notes),measures:std.mem.take(mut c.measures),history:std.mem.take(mut c.history),cuts:std.mem.take(mut c.cuts),
+        boxes:move boxes,placed,stuck,ls_of:std.mem.take(mut c.ls_of),anon:std.mem.replace(mut c.anon,Map.new()),live:c.t.frags.len(),odd,counted:c.counted,dead:c.dead,wide_tables:std.mem.replace(mut c.wide_tables,Map.new()),placed_heights:std.mem.replace(mut c.placed_heights,Map.new()),subgrid:std.mem.replace(mut c.subgrid,Map.new()),line_spans:std.mem.replace(mut c.line_spans,Map.new()),alts:std.mem.replace(mut c.alts,Map.new()),forgetful:std.mem.replace(mut c.forgetful,Set.new())
         reaches:std.mem.replace(mut c.reaches,Map.new()),orthogonal_widths:std.mem.replace(mut c.orthogonal_widths,Map.new()),gen_texts:std.mem.take(mut c.gen_texts),live_text:if c.resuming { c.live_text } else { c.t.text.len() }
+        clipped_spans:std.mem.replace(mut c.clipped_spans,Map.new())
         grid_area:std.mem.replace(mut c.grid_area,Map.new()),grid_alias:std.mem.replace(mut c.grid_alias,Map.new()) }
 }
 
@@ -185,6 +199,8 @@ pub fn Tree.try_restyle(mut t:Tree,d:dom.Document,s:css.Styles,mut db:fonts.Font
         if c.t.spliced { c.unsure = true }
     }
     if ok { resume(mut c,s,mut db,dirty,now) }
+    // An edit can introduce the first long grid. Retry in full solve order.
+    if c.long_tracks != 0 { c.unsure = true; c.why = "long grid tracks" }
     // Only a new solve can use the boxes now, and it only takes the text.
     if c.unsure { ok = false }
     let unsure = c.unsure
@@ -323,10 +339,6 @@ priv fn refusal(t:Tree,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,replaced:
     let news = s.pseudos.keys_view()
     let fresh = s.pseudos.values_view()
     for key in news { if key.1 is .FirstLine { return "first lines" } }
-    if !plan.homes.is_empty() {
-        for key in news { if key.1 is .FirstLetter { return "first letters" } }
-        for key in keys { if key.1 is .FirstLetter { return "first letters" } }
-    }
     for i in 0..keys.len() {
         // Both maps nearly always have the same order.
         let now = if i < news.len() && news[i] == keys[i] { fresh[i] } else { s.pseudos.lookup(keys[i]) ?? css.NO_STYLE }
@@ -338,7 +350,31 @@ priv fn refusal(t:Tree,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,replaced:
         if i < keys.len() && news[i] == keys[i] || k.shared.pseudos.contains(news[i]) { continue }
         if !repseudo(mut plan,t,k,d,news[i],apart) { return if apart { "pseudo-elements, no home" } else { "pseudo-elements, $not" } }
     }
+    // Now that all is planned.
+    if !plan.homes.is_empty() {
+        for key in news { if key.1 is .FirstLetter && letter_moves(t,s,plan,key.0) { return "first letters" } }
+        for key in keys { if key.1 is .FirstLetter && letter_moves(t,s,plan,key.0) { return "first letters" } }
+    }
     ""
+}
+
+/// Whether making the planned boxes can change or make the first letter of element `ix`: when its own box is among
+/// those made again, or the container of such boxes is inside of it. Elsewhere its box stays, with everything in it.
+priv fn letter_moves(t:Tree,s:css.Styles,plan:Plan,ix:u32) -> bool {
+    if ix >= s.of_node.len() || !css.rendered_style(s,s.of_node[ix]) { return false }
+    if ix >= t.of_node.len() || t.of_node[ix] == NONE { return true }
+    let b = t.of_node[ix]
+    for home in plan.homes {
+        let at = t.of_node[home.ix]
+        while at != NONE && at != b { at = t.boxes[at].parent }
+        if at == b { return true }
+    }
+    let at = b
+    while at != NONE {
+        if t.boxes[at].node.is_some() && plan.broken.contains(t.boxes[at].node.ix) { return true }
+        at = t.boxes[at].parent
+    }
+    false
 }
 
 /// A pseudo-element came, went or makes another box.
@@ -361,7 +397,19 @@ priv fn revive(mut t:Tree,s:css.Styles) -> Ctx {
     if !held.prefix.is_empty() && held.solved.cuts.is_empty() { held.solved.cuts = std.mem.take(mut held.prefix[0].cuts) }
     let oof:Vec<u32> = []
     let origins:Vec<u32> = []
-    for x in held.solved.oof { oof.push(x.0); origins.push(x.1) }
+    let sticky:Vec<u32> = []
+    let widened:Vec<Widened> = []
+    let solved = held.solved.placed + held.solved.stuck
+    for i in 0..solved {
+        let x = held.solved.boxes[i]
+        if i < held.solved.placed { oof.push(x.0); origins.push(x.1) } else { sticky.push(x.0) }
+    }
+    while solved < held.solved.boxes.len() {
+        let x = held.solved.boxes[solved]
+        let w = held.solved.boxes[solved + 1]
+        widened.push(Widened { br:x.0,owner:x.1,was:std.f32.from_bits(w.0),now:std.f32.from_bits(w.1) })
+        solved += 2
+    }
     let loan_of:Vec<u32> = Vec.filled(held.runs.len(),NONE)
     for x in held.loans { loan_of[x.0] = x.1 }
     let ls_of = move held.solved.ls_of
@@ -369,13 +417,14 @@ priv fn revive(mut t:Tree,s:css.Styles) -> Ctx {
     let shared = move held.shared
     let c = Ctx {
         resuming:true,loan_of:move loan_of,origins:move origins,sources:move held.sources
-        max_boxes:0,scale:shared.scale,t:move tree,w:move held.solved.w,measures:move held.solved.measures,history:move held.solved.history
+        max_boxes:0,scale:shared.scale,t:move tree,w:move held.solved.w,notes:move held.solved.notes,measures:move held.solved.measures,history:move held.solved.history
         ls:std.mem.take(mut shared.ls),ls_of:move ls_of,anon:move held.solved.anon,ts:move held.ts
         exprs:css.Styles { of_node:[],pool:[],texts:[],pseudos:Map.new(),exprs:s.exprs.clone(),strings:[],version:s.version }
         quirks:shared.quirks,quirky_lines:shared.quirky_lines,ifcs:move held.ifcs,items:move held.items,segs:move held.segs,runs:move held.runs
-        cuts:move held.solved.cuts,oof:move oof,sticky:move held.solved.sticky,widened:move held.solved.widened
+        cuts:move held.solved.cuts,oof:move oof,sticky:move sticky,widened:move widened
         flex:[],grids:std.mem.take(mut shared.grids),grid_of:std.mem.replace(mut shared.grid_of,Map.new()),grid_area:move held.solved.grid_area
         grid_alias:move held.solved.grid_alias,pieces:[],ibs:[],line_stack:[],open:[],order:[],leaves:move held.leaves,live:held.solved.live
+        clipped_spans:move held.solved.clipped_spans
         counted:held.solved.counted,dead:held.solved.dead,wide_tables:move held.solved.wide_tables,placed_heights:move held.solved.placed_heights,subgrid:move held.solved.subgrid,line_spans:move held.solved.line_spans,alts:move held.solved.alts,forgetful:move held.solved.forgetful
         reaches:move held.solved.reaches,orthogonal_widths:move held.solved.orthogonal_widths,gen_texts:move held.solved.gen_texts,live_text:held.solved.live_text
     }
@@ -421,6 +470,7 @@ priv fn restyle_boxes(mut c:Ctx,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,
         out.push(now)
         ids.push(NONE)
         if now == was { continue }
+        c.notes[i].touched = true
         if now >= s.pool.len() || was >= s.pool.len() { c.why = "unowned box"; return false }
         let b = c.t.boxes[i]
         let lines = same_lines(mut c,s,mut db,s.pool[was].text,s.pool[now].text)
@@ -509,6 +559,7 @@ priv fn lines_moved(mut c:Ctx,s:css.Styles,b:u32,tx:u32) {
 priv fn table_side(c:Ctx,b:u32) -> bool { c.t.boxes[b].kind is .Table | .TableGroup | .TableRow | .TableCell | .TableColumn && c.tx(b).collapse_borders }
 
 priv fn forget(mut c:Ctx,b:u32) {
+    lay_anew(mut c,b)
     if c.w[b].measure != NONE { c.measures[c.w[b].measure].out = std.f32.NAN }
     c.w[b].history = NONE
     if !c.forgetful.is_empty() { let _ = c.forgetful.remove(b) }
@@ -523,9 +574,7 @@ priv fn forget(mut c:Ctx,b:u32) {
 priv fn entangled(c:Ctx,b:u32) -> bool {
     let at = b
     while at != NONE && at != 0 {
-        let l = c.st(at)
-        if l.column_count > 0 || !(l.column_width is .Auto) || c.w[at].flags & (W_RUBY | W_ANNOTATION) != 0 ||
-            !(c.tx(at).mode is .HorizontalTb) { return true }
+        if c.w[at].flags & (W_RUBY | W_ANNOTATION) != 0 || !(c.tx(at).mode is .HorizontalTb) { return true }
         if !c.grid_of.is_empty() && c.t.boxes[at].kind is .Grid && c.grid_of.lookup(c.w[at].ls) is .Some(g) &&
             (c.grids[g].columns.subgrid || c.grids[g].rows.subgrid) { return true }
         at = c.t.boxes[at].parent
@@ -533,11 +582,49 @@ priv fn entangled(c:Ctx,b:u32) -> bool {
     false
 }
 
+priv fn in_columns(l:LStyle) -> bool { l.column_count > 0 || !(l.column_width is .Auto) }
+
+/// The outermost box around `b`, or `b`, that breaks its contents into columns: nothing in there can be laid out
+/// again apart from the rest. NONE without one.
+priv fn columns_around(c:Ctx,b:u32) -> u32 {
+    let out = NONE
+    let at = b
+    while at != NONE && at != 0 {
+        if c.t.boxes[at].kind is .Block && in_columns(c.st(at)) { out = at }
+        if c.has(at,W_OOF | W_GONE) { break }
+        at = c.t.boxes[at].parent
+    }
+    out
+}
+
+/// What is in `b` has to be laid out from the start: breaking it into columns has moved and resized it.
+priv fn forget_inside(mut c:Ctx,b:u32) {
+    let at = c.t.boxes[b].first
+    while at != NONE && at != b {
+        c.notes[at].flow = 0
+        if c.w[at].measure != NONE { c.measures[c.w[at].measure].out = std.f32.NAN }
+        if c.t.boxes[at].first != NONE { at = c.t.boxes[at].first; continue }
+        while at != b && at != NONE && c.t.boxes[at].next == NONE { at = c.t.boxes[at].parent }
+        if at != b && at != NONE { at = c.t.boxes[at].next }
+    }
+}
+
 /// Forget the sizes of `b`'s ancestors up to an independent one whose
 /// container may turn out not to notice, and queue that one.
 priv fn climb(mut c:Ctx,mut todo:Vec<Redo>,b:u32) {
     if entangled(c,b) { c.unsure = true; return }
-    seek(mut c,mut todo,c.t.boxes[b].parent)
+    let up = c.t.boxes[b].parent
+    if up != NONE { widen(mut c,mut todo,up) }
+}
+
+/// `seek`, from the columns around `from` if there are any.
+priv fn widen(mut c:Ctx,mut todo:Vec<Redo>,from:u32) {
+    let all = columns_around(c,from)
+    if all != NONE {
+        let at = from
+        while at != all && at != NONE { forget(mut c,at); at = c.t.boxes[at].parent }
+    }
+    seek(mut c,mut todo,if all != NONE { all } else { from })
 }
 
 /// The same from `from` on, that box included.
@@ -557,7 +644,7 @@ priv fn seek(mut c:Ctx,mut todo:Vec<Redo>,from:u32) {
             }
             let x = c.t.boxes[at]
             todo.push(Redo { b:at,last:c.measures[slot],earlier:move earlier,min_w:c.w[at].min_w,max_w:c.w[at].max_w,wide:c.wide_tables.lookup(at),
-                baseline:x.baseline,last_baseline:x.last_baseline,margin:x.margin })
+                baseline:x.baseline,last_baseline:x.last_baseline,last_line:x.last_line,margin:x.margin })
             forget(mut c,at)
             return
         }
@@ -587,7 +674,7 @@ priv fn redo(mut c:Ctx,x:Redo) -> bool {
     let r = c.measures[c.w[x.b].measure]
     c.t.boxes[x.b].margin = x.margin
     let b = c.t.boxes[x.b]
-    same_out && r.out == k.out && r.content == k.content && same(b.baseline,x.baseline) && same(b.last_baseline,x.last_baseline)
+    same_out && r.out == k.out && r.content == k.content && same(b.baseline,x.baseline) && same(b.last_baseline,x.last_baseline) && same(b.last_line,x.last_line)
 }
 
 /// Only an out-of-flow box's own size or place, which its parent doesn't see.
@@ -635,10 +722,11 @@ priv fn resume(mut c:Ctx,s:css.Styles,mut db:fonts.FontDb,dirty:Vec<(u32,LStyle)
     for x in dirty {
         let b = x.0
         let z = c.st(b).to_owned()
+        if in_columns(x.1) { forget_inside(mut c,b) }
         // It got other contents and is what it was itself: its own size may be all there is to ask.
         if x.1 == z && !c.has(b,W_OOF) {
             if entangled(c,b) { c.unsure = true; return }
-            seek(mut c,mut todo,b)
+            widen(mut c,mut todo,b)
             continue
         }
         forget(mut c,b)

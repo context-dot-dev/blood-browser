@@ -16,7 +16,7 @@ pub struct Speculation {
     pub hinted: Map<u32, str> = Map.new()
 }
 
-pub struct Ahead { pub parser: html.Parser, pub doc: dom.Document, pub seen: u64, pub bytes: u64 = 0 }
+pub struct Ahead { pub parser: html.Parser, pub doc: dom.Document, pub seen: u64, pub policy: str, pub has_base: bool }
 
 pub struct Preload {
     pub url: str
@@ -24,6 +24,7 @@ pub struct Preload {
     pub mode: net.Mode
     pub credentials: net.Credentials
     pub id: net.ReqId
+    pub csp_redirect: Option<net.CspRedirectPolicy> = .None
     pub owner: base.NodeId = base.NO_NODE
     pub used: bool = false
     pub available: bool = false
@@ -65,8 +66,9 @@ priv fn speculate(mut h: Host, move req: net.Request, declared: bool = false) {
     for e in h.view.spec.entries { if matches_request(e, req) { return } }
     let i = h.view.spec.entries.len().to_u32()
     let item = Preload { url: req.url.clone(), dest: req.dest, mode: req.mode, credentials: req.credentials, id: net.ReqId { raw: 0 } }
-    item.id = h.request(move req, .Preload(i))
     h.view.spec.entries.push(move item)
+    let id = h.request(move req, .Preload(i))
+    h.view.spec.entries[i].id = id
 }
 
 priv fn claim(mut h: Host, req: net.Request, move what: Load, i: u64) -> net.ReqId {
@@ -93,27 +95,45 @@ priv fn claim(mut h: Host, req: net.Request, move what: Load, i: u64) -> net.Req
     other
 }
 
+/// Discard a clone that no longer leads the live parser. Keep requests already
+/// started so the live parser or a replacement scanner can reuse them.
+priv fn invalidate_ahead(mut h: Host) {
+    if h.view.spec.scan.is_empty() { return }
+    h.view.spec.scan.clear()
+    h.view.spec.scanned = false
+}
+
 /// Bounded speculation. Pages without blocking scripts only walk the real tree.
 priv fn ahead(mut h: Host, more: [u8], finish: bool) {
     let ix = h.view.scripts.blocking
-    if h.view.spec.scan.is_empty() {
-        if h.view.spec.scanned || ix == NO_SLOT || h.view.parser.is_empty() || h.doc.nodes.len() > 8192 || more.len() > 524288 { return }
+    // Check cumulative input before every clone, including EOF and rebuilds.
+    if h.view.spec.fed > 524288 || spent(h.view.spec).0 >= SCAN_LIMIT { h.view.spec.scan.clear(); return }
+    let fresh = h.view.spec.scan.is_empty()
+    if fresh {
+        if h.view.spec.scanned || ix == NO_SLOT || h.view.parser.is_empty() || h.doc.nodes.len() > 8192 { return }
         if !(h.view.scripts.items[ix].state is .Loading) && !blocked(h) { return }
         h.view.spec.scanned = true
-        h.view.spec.scan.push(Ahead { parser: h.view.parser[0].clone(), doc: h.doc.clone(), seen: h.doc.nodes.len() })
+        h.view.spec.scan.push(Ahead { has_base: h.view.base_node.is_some(), policy: h.view.referer_policy.clone(), parser: h.view.parser[0].clone(), doc: h.doc.clone(), seen: h.doc.nodes.len() })
     }
     let a = h.view.spec.scan.pop() catch { NotFound {} => return }
-    if a.bytes > 524288 || spent(h.view.spec).0 >= SCAN_LIMIT { return }
-    if a.bytes != 0 && !more.is_empty() { a.parser.feed(mut a.doc, more) }
-    a.bytes = h.view.spec.fed.saturating_add(1)
+    if !fresh && !more.is_empty() { a.parser.feed(mut a.doc, more) }
     if finish { a.parser.finish() }
     while a.parser.run(mut a.doc) is .Script(_) {}
     for i in a.seen..a.doc.nodes.len() {
         let n = base.NodeId { ix: i.to_u32() }
-        if !(a.doc.at(n).kind is .Element) || !connected(a.doc, n) { continue }
+        if !(a.doc.at(n).kind is .Element) || !(a.doc.at(n).ns is .Html) || !connected(a.doc, n) { continue }
         let tag = a.doc.at(n).name
-        if tag == base.atom.BASE && a.doc.base_url.is_empty() {
-            if url_resolve(a.doc.url, attr_or_empty(a.doc, n, base.atom.HREF)) is .Some(u) { a.doc.base_url = u.text.clone() }
+        if tag == base.atom.META {
+            // Leave scanned set and drop the clone. Only the live parser
+            // can install this policy and rearm speculation at a later blocker.
+            if a.doc.root_of(n) == a.doc.root && std.text.eq_ignore_ascii_case(attr_or_empty(a.doc, n, base.atom.HTTP_EQUIV), "content-security-policy") { return }
+            if meta_policy(a.doc, n) is .Some(policy) { a.policy = move policy }
+            continue
+        }
+        if tag == base.atom.BASE && !a.has_base && a.doc.has_attr(n, base.atom.HREF) && a.doc.root_of(n) == a.doc.root {
+            a.has_base = true
+            let from: view str = if a.doc.base_url.is_empty() { a.doc.url } else { a.doc.base_url }
+            if allowed_base(mut h, from, attr_or_empty(a.doc, n, base.atom.HREF), base.NO_NODE) is .Some(url) { a.doc.base_url = move url }
             continue
         }
         let req = net.Request { url: "", referrer: h.doc.url.clone() }
@@ -127,7 +147,7 @@ priv fn ahead(mut h: Host, more: [u8], finish: bool) {
             ask_with_cors(a.doc, n, mut req)
         } else if tag == base.atom.SCRIPT {
             let t = lower(attr_or_empty(a.doc, n, base.atom.TYPE).trim_view())
-            if !classic_type(t) && t != "module" { continue }
+            if t != "module" && (!classic_type(t) || a.doc.has_attr(n, base.atom.NOMODULE)) { continue }
             req.dest = .Script
             if t == "module" || a.doc.has_attr(n, base.atom.CROSSORIGIN) {
                 req.mode = .Cors
@@ -153,7 +173,12 @@ priv fn ahead(mut h: Host, more: [u8], finish: bool) {
         } else { continue }
         if src.is_empty() { continue }
         if resolve(a.doc, src) is .Some(url) {
+            // A predicted script is parser-inserted, not a trusted dynamic
+            // load under strict-dynamic. Leave nonce/hash decisions to the DOM.
+            if tag == base.atom.SCRIPT && !csp_url(mut h, "script-src-elem", url, base.NO_NODE, true, true) { continue }
             req.url = url.clone()
+            if tag == base.atom.IMG { req.referer_policy = referrer_rule(a.doc, n) }
+            if req.referer_policy.is_empty() { req.referer_policy = a.policy.clone() }
             let slow = tag == base.atom.SCRIPT && (a.doc.has_attr(n, base.atom.ASYNC) || a.doc.has_attr(n, base.atom.DEFER))
             req.priority = fetch_priority(a.doc, n, if slow { .Low } else { .Auto })
             speculate(mut h, move req)

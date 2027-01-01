@@ -39,6 +39,7 @@ class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path=='/frame':self.reply('<button onclick="this.textContent=99">Frame</button>')
         elif self.path.startswith('/lookup?'):self.reply('<h1>'+urllib.parse.parse_qs(self.path.split('?')[1])["q"][0]+'</h1>')
+        elif self.path=='/gone':self.send_error(404)
         elif self.path=='/file':self.reply('receipt',**{'Content-Disposition':'attachment; filename=receipt.txt'})
         else:self.reply(HTML)
     def do_POST(self):
@@ -68,6 +69,10 @@ async def run(base,directory,mode):
             if tool=='screenshot' and not fail:assert base64.b64decode(r.content[1].data).startswith(b'\x89PNG')
             return t
         await call('goto',url='file:///etc/hosts',fail=True)
+        # Nothing may lay the page out between opening it and the first lookup by name.
+        for role,name in (('textbox','User'),('button','Add'),('link','Catalog')):
+            await call('goto',url=base+'/')
+            assert f'{role} "{name}"' in await call('find',role=role,name=name)
         await call('goto',url=base+'/')
         await call('fill',selector='#pw',value='not-a-credential',fail=True)
         text=await call('markdown')
@@ -81,6 +86,8 @@ async def run(base,directory,mode):
         assert 'Sign in' in await call('forms')
         tree=await call('tree')
         assert 'Frame' in tree and 'Shadow' in tree
+        assert 'heading "Local shop" level=1\n' in tree
+        assert re.search(r'checkbox "" id="agree" type="checkbox" checked=false\n',tree)
         elements=await call('elements')
         ref=re.search(r'(e\d+) button "Add"',elements)[1]
         assert ref in await call('find',selector='#add')
@@ -103,6 +110,10 @@ async def run(base,directory,mode):
         await call('click',selector='#download')
         await call('wait',ms=120)
         assert (Path(directory)/'receipt.txt').read_text()=='receipt'
+        await call('evaluate',expression="document.querySelector('#download').href='/gone'")
+        saved=sorted(os.listdir(directory))
+        assert 'HTTP 404' in await call('click',selector='#download',fail=True)
+        assert sorted(os.listdir(directory))==saved
         await call('scroll',y=300)
         await call('press',key='Home')
         await call('screenshot')
