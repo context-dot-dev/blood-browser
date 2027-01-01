@@ -19,9 +19,10 @@ export function args(allowed, positional = false) {
     }
     const name = argv[i].slice(2), value = argv[i + 1];
     if (!allowed.includes(name)) throw Error('Unknown option: --' + name);
-    const v = name === 'live' || value === undefined || value.startsWith('--') ? true : (i++, value);
+    const flag = name === 'live' || name === 'large-edits';
+    const v = flag || value === undefined || value.startsWith('--') ? true : (i++, value);
     if (name === '_' || (name in o && name !== 'browser')) throw Error('Repeated or invalid option: --' + name);
-    if (name !== 'live' && (!v || v === true)) throw Error('Missing value for --' + name);
+    if (!flag && (!v || v === true)) throw Error('Missing value for --' + name);
     if (name in o) o[name] = [].concat(o[name], v); else o[name] = v;
   }
   return o;

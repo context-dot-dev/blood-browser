@@ -374,3 +374,133 @@ test "wide property operands name the full destination, receiver and site" {
     """, "19")?
     }
 }
+
+test "text compaction follows the allocation budget but not under heap pressure" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let list = rt.new_list(2_097_151)
+    let _ = rt.root(Value.cell(list))
+    rt.collect()
+    assert rt.gc_at > 12_000_000
+    let _ = rt.eval_script("'a'.repeat(1200000)", "discard")?
+    let kept = rt.root(rt.str("after the gap"))
+    let before = rt.latin.len()
+    rt.collect()
+    assert before > 1_048_576 && rt.latin.len() == before
+    // Leave less than a quarter of the heap free. The same text now pays
+    // for a compaction, even with no new allocation since the last sweep.
+    rt.set_heap_limit(rt.live_bytes + 1_000_000)
+    rt.collect()
+    assert rt.latin.len() < before - 1_000_000
+    assert rt.to_utf8(rt.rooted(kept)) == "after the gap"
+    }
+}
+
+test "the text compaction cap covers Latin and UTF-16 together" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.gc_min = 64 * 1024 * 1024
+    rt.collect()
+    let _ = rt.str("a".repeat(2_000_000))
+    let latin = rt.root(rt.str("Latin tail"))
+    rt.collect()
+    assert rt.latin.len() >= 2_000_000
+    let _ = rt.str("雪".repeat(1_200_000))
+    let wide = rt.root(rt.str("雪の尾"))
+    rt.collect()
+    assert rt.latin.len() < 1_048_576 && rt.wide.len() < 1_048_576
+    assert rt.to_utf8(rt.rooted(latin)) == "Latin tail"
+    assert rt.to_utf8(rt.rooted(wide)) == "雪の尾"
+    }
+}
+
+test "heap pressure and GC stress reclaim text before the scaled threshold" {
+    provide { jsjit.RunGenerated.Off } {
+    for stress in [false, true] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let list = rt.new_list(2_097_151)
+        let _ = rt.root(Value.cell(list))
+        rt.collect()
+        rt.gc_stress = stress
+        if !stress { rt.set_heap_limit(rt.live_bytes + 3_000_000) }
+        let _ = rt.str("z".repeat(1_300_000))
+        let before = rt.latin.len()
+        assert before < rt.gc_at / 8 && before < rt.heap_limit / 4
+        rt.collect()
+        assert rt.latin.len() < before - 1_000_000
+    }
+    }
+}
+
+/// Leave a 15 MiB hole before a rooted list. Filling that hole grows the
+/// live heap without growing the arena or charging the allocation budget.
+priv fn reuse_for_text(mut rt: Runtime) needs { jsjit.RunGenerated } {
+    let words: u32 = 15 * 131072
+    let _ = rt.new_list(words - 1)
+    let held = rt.new_list(2_097_151)
+    let _ = rt.root(Value.cell(held))
+    rt.collect()
+    rt.set_heap_limit(rt.live_bytes + 16 * 1_048_576)
+    let reused = rt.new_list(words - 1)
+    let _ = rt.root(Value.cell(reused))
+}
+
+test "dead text cannot push a reused heap over its limit" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    reuse_for_text(mut rt)
+    assert rt.debt == 0
+    let _ = rt.str("a".repeat(1_500_000))
+    let tail = rt.root(rt.str("kept"))
+    assert rt.latin.len() > 1_048_576 && rt.latin.len() < rt.gc_at / 8
+    assert !heap_pressure(rt)
+    rt.collect()
+    assert rt.out_of_memory == false
+    assert rt.live_bytes <= rt.heap_limit && rt.latin.len() < 1_048_576
+    assert rt.to_utf8(rt.rooted(tail)) == "kept"
+    }
+}
+
+test "late text compaction matches immediate compaction in full and partial sweeps" {
+    provide { jsjit.RunGenerated.Off } {
+    for partial in [false, true] {
+        let latin: Vec<u8> = []
+        let wide: Vec<u16> = []
+        for immediate in [true, false] {
+            let rt = Runtime.new()?
+            defer rt.close()
+            reuse_for_text(mut rt)
+            let _ = rt.str("pinned prefix")
+            let _ = rt.str("雪雪")
+            if partial {
+                // Exercise the page limit instead, with an immovable prefix.
+                rt.host.o.memory_limit = rt.heap_limit
+                rt.set_heap_limit(268_435_456)
+                rt.no_gc += 1
+                let _ = enter(mut rt)
+            }
+            // Retire several adjacent cells: only the first gets a free header.
+            for _i in 0..4 { let _ = rt.str("a".repeat(200_000)) }
+            let a = rt.root(rt.str("retained Latin"))
+            let _ = rt.str("雪".repeat(350_000))
+            let b = rt.root(rt.str("残る"))
+            assert !heap_pressure(rt)
+            rt.gc_stress = immediate
+            if partial { rt.collect_young() } else { rt.collect() }
+            assert rt.to_utf8(rt.rooted(a)) == "retained Latin" && rt.to_utf8(rt.rooted(b)) == "残る"
+            if immediate {
+                latin = rt.latin.clone()
+                wide = rt.wide.clone()
+            } else {
+                assert rt.latin.len() == latin.len() && rt.wide.len() == wide.len()
+                for i in 0..latin.len() { assert rt.latin[i] == latin[i] }
+                for i in 0..wide.len() { assert rt.wide[i] == wide[i] }
+            }
+        }
+    }
+    }
+}

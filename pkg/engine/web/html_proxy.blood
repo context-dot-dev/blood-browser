@@ -218,9 +218,31 @@ priv fn peer_op(mut rt: js.Runtime, id: u32, index: u32, a: js.Args) -> js.Value
     if window && (id == 9 || id == 10) { return js.FALSE }
     if window && id == 12 { return js.TRUE }
     if id == 0 && prop.is_string() && peer_peek(mut rt, r, target, prop) is .Some(v) { return v }
+    // An object that inherits from this one: accessors are called on it, and what is written becomes its own. It crosses, which
+    // takes a handle for good, only when something over there has to see it.
+    let heir = js.EMPTY
+    if !window && id <= 1 {
+        let receiver = rt.arg(a, id + 2)
+        if rt.host.html_api.bridge.imports.lookup((rt.host.at, peer_key(r.doc, r.ix))) != .Some(receiver) {
+            // One that lives elsewhere already has its handle, and is best written to from there.
+            let found = if is_far(rt, receiver) { js.EMPTY } else { peer_inherited(mut rt, r, target, prop) }
+            if found.is_object() {
+                let k = rt.to_key(prop)?
+                return if id == 0 { rt.get_prop(found.ix(), k, receiver)? } else { js.Value.bool(rt.set_prop(found.ix(), k, rt.arg(a, 2), receiver)?) }
+            }
+            if found.is_empty() { heir = receiver }
+            else if id == 1 {
+                if found == js.FALSE { return js.FALSE }
+                let k = rt.to_key(prop)?
+                return js.Value.bool(js.put_on_receiver(mut rt, k, rt.arg(a, 2), receiver)?)
+            }
+        }
+    }
     let args: Vec<PeerValue> = []
     if id == 7 || id == 8 {
-        if id == 7 { args.push(peer_export(mut rt, prop)) }
+        // First `this`, or `new.target`, whose `prototype` the new object gets.
+        let first = if id == 7 { prop } else { rt.arg(a, 2) }
+        args.push(peer_export(mut rt, first))
         let list = rt.arg(a, if id == 7 { 2 } else { 1 })
         let n = rt.array_len(list.ix())
         if n > 65536 { fail rt.range_error("Too many frame arguments") }
@@ -243,6 +265,7 @@ priv fn peer_op(mut rt: js.Runtime, id: u32, index: u32, a: js.Args) -> js.Value
             let v = rt.arg(a, 2)
             args.push(peer_export(mut rt, v))
         }
+        if !heir.is_empty() { args.push(peer_export(mut rt, heir)) }
     }
     if id == 5 { return peer_own(mut rt, r, target, args)? }
     // A location write to a blank popup navigates from the caller, not from about:blank.
@@ -287,6 +310,34 @@ priv fn peer_peek(mut rt: js.Runtime, r: PeerRef, target: u32, prop: js.Value) -
         .Object(ix) => rt.host.html_api.bridge.imports.lookup((rt.host.at, peer_key(target, ix)))
         .Ask => .None
     }
+}
+
+/// What an object here inherits as `prop` from one over there: true for a value it may write over or nothing at all, false for a
+/// read-only value, an object of yet another heap where the search goes on, or `js.EMPTY` when the receiver decides.
+priv fn peer_inherited(mut rt: js.Runtime, r: PeerRef, target: u32, prop: js.Value) -> js.Value needs { jsjit.RunGenerated } {
+    let name = peer_export(mut rt, prop)
+    // What fails here fails again, and is reported, in the operation itself.
+    let back = peer_enter(mut rt, target) catch { js.Throw { .. } => return js.EMPTY }
+    let found = peer_search(mut rt, r, name) catch { js.Throw { .. } => js.EMPTY }
+    let exported = peer_export(mut rt, found)
+    peer_leave(mut rt, back)
+    peer_import(mut rt, exported) catch { js.Throw { .. } => js.EMPTY }
+}
+
+/// Runs no script: objects with rules of their own are `js.EMPTY`.
+priv fn peer_search(mut rt: js.Runtime, r: PeerRef, input: PeerValue) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
+    rt.poll()?
+    let at = peer_proxy(mut rt, r)?
+    let name = peer_import(mut rt, input)?
+    let k = rt.to_key(name)?
+    while at.is_object() {
+        let class = rt.class_of(at)
+        if class == js.CLASS_PROXY && is_far(rt, at) { return at }
+        if class is js.CLASS_PROXY | js.CLASS_TYPED_ARRAY | js.CLASS_MODULE | js.CLASS_HOST_EXOTIC | js.CLASS_HOST_ALL { return js.EMPTY }
+        if rt.get_own(at.ix(), k)? is .Some(d) { return if d.is_accessor() { js.EMPTY } else { js.Value.bool(d.flags & js.WRITABLE != 0) } }
+        at = rt.plain_proto(at)
+    }
+    js.TRUE
 }
 
 /// A property of an object over there. Only what it holds crosses, and the descriptor is made here: one made there is an object
@@ -335,14 +386,14 @@ priv fn peer_run(mut rt: js.Runtime, r: PeerRef, op: u32, inputs: [PeerValue]) -
         return rt.new_array(out)
     }
     if op == 7 { return rt.call(obj, args[0], args.view_of()[1..])? }
-    if op == 8 { return rt.construct(obj, args)? }
+    if op == 8 { return rt.apply_here(obj, js.UNDEFINED, args.view_of()[1..], args[0])? }
     if op == 9 { return js.Value.bool(rt.prevent_extensions(obj.ix())?) }
     if op == 10 { return js.Value.bool(rt.set_proto_of(obj.ix(), args[0])?) }
     if op == 12 { return js.Value.bool(rt.is_extensible(obj.ix())?) }
     let k = rt.to_key(args[0])?
     match op {
-        0 => rt.get(obj, k)?
-        1 => js.Value.bool(rt.try_set(obj, k, args[1])?)
+        0 => rt.get_prop(obj.ix(), k, if args.len() > 1 { args[1] } else { obj })?
+        1 => js.Value.bool(rt.set_prop(obj.ix(), k, args[1], if args.len() > 2 { args[2] } else { obj })?)
         2 => js.Value.bool(rt.has(obj, k)?)
         3 => js.Value.bool(rt.delete(obj, k)?)
         11 => {

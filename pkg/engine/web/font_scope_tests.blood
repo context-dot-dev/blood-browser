@@ -119,3 +119,74 @@ test "worker fonts: starting a second load replaces ready before the next frame"
     assert worker_wait(mut p,"report === true")
     }
 }
+
+priv fn start_fallback_face(mut p: Page) needs { jsjit.RunGenerated } fails { LoadError, ScriptError } {
+    p.host.io.tap.mode = .Hold
+    let _ = p.set_content("<style>@font-face { font-family: Test; src: url(https://example.test/bad.ttf), url(https://example.test/good.ttf) }</style><p>text</p>", "https://example.test/")
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("""
+        var face, events = [], ready = false, loaded = false, loadedError = false;
+        var loadResolved = false, loadRejected = false;
+        for (let type of ["loading", "loadingdone", "loadingerror"]) {
+            document.fonts.addEventListener(type, e => events.push(type + ":" + e.fontfaces.length));
+        }
+        document.fonts.ready.then(() => ready = true);
+        face = [...document.fonts][0];
+        face.loaded.then(() => loaded = true, () => loadedError = true);
+        document.fonts.load("40px Test", "iiii").then(() => loadResolved = true, () => loadRejected = true);
+        face.status;
+    """)?
+}
+
+priv fn fallback_frame(mut p: Page) needs { jsjit.RunGenerated } {
+    let _ = dispatch(mut p, .Frame { handles: [], stamp_ms: 16.0 })
+}
+
+test "a bad font source stays loading until a later source succeeds" {
+    provide { std.sys.SystemFs, jsjit.RunGenerated.Off } {
+        let good = std.sys.Fs.read("tests/corpus/assets/web.ttf")?
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+        defer p.close()
+        start_fallback_face(mut p)?
+        fallback_frame(mut p)
+        assert p.evaluate("events.join()")? == "\"loading:0\""
+        let first = net.ReqId { raw: p.host.font.wants[0].request }
+        assert first.raw != 0
+        p.host.on_event(.Done { id: first, bytes: std.bytes.of_str("invalid") })
+        fallback_frame(mut p)
+        assert p.host.font.wants[0].at == 2
+        assert p.evaluate("[face.status, ready, loaded, loadedError, loadResolved, loadRejected, document.fonts.check('40px Test', 'iiii')].join()")? == "\"loading,false,false,false,false,false,false\""
+        assert p.evaluate("events.join()")? == "\"loading:0\""
+        let second = net.ReqId { raw: p.host.font.wants[0].request }
+        assert second.raw != 0 && second.raw != first.raw
+        p.host.on_event(.Done { id: second, bytes: move good })
+        fallback_frame(mut p)
+        assert p.evaluate("face.status")? == "\"loaded\""
+        assert p.evaluate("[ready, loaded, loadedError, loadResolved, loadRejected, document.fonts.check('40px Test', 'iiii'), document.fonts.status].join()")? == "\"true,true,false,true,false,true,loaded\""
+        assert p.evaluate("events.join()")? == "\"loading:0,loadingdone:1\""
+    }
+}
+
+test "a font face fails only after every source fails" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+        defer p.close()
+        start_fallback_face(mut p)?
+        fallback_frame(mut p)
+        assert p.evaluate("events.join()")? == "\"loading:0\""
+        let first = net.ReqId { raw: p.host.font.wants[0].request }
+        assert first.raw != 0
+        p.host.on_event(.Done { id: first, bytes: std.bytes.of_str("invalid") })
+        fallback_frame(mut p)
+        assert p.host.font.wants[0].at == 2
+        assert p.evaluate("[face.status, ready, loaded, loadedError, loadResolved, loadRejected, document.fonts.check('40px Test', 'iiii')].join()")? == "\"loading,false,false,false,false,false,false\""
+        assert p.evaluate("events.join()")? == "\"loading:0\""
+        let second = net.ReqId { raw: p.host.font.wants[0].request }
+        assert second.raw != 0 && second.raw != first.raw
+        p.host.on_event(.Done { id: second, bytes: std.bytes.of_str("still invalid") })
+        fallback_frame(mut p)
+        assert p.evaluate("face.status")? == "\"error\""
+        assert p.evaluate("[ready, loaded, loadedError, loadResolved, loadRejected, document.fonts.check('40px Test', 'iiii'), document.fonts.status].join()")? == "\"true,false,true,false,true,false,loaded\""
+        assert p.evaluate("events.join()")? == "\"loading:0,loadingdone:0,loadingerror:1\""
+    }
+}

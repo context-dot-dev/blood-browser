@@ -138,3 +138,86 @@ test "weak maps: values that are keys of others stay as long as the chain is hel
     assert (rt.to_text(v)?) == "300,300 false,false,true,true"
     }
 }
+
+test "a growing live heap earns room for both allocation and resident growth" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.gc_at == rt.gc_min
+    let list = rt.new_list(1_048_575)
+    let _ = rt.root(Value.cell(list))
+    rt.collect()
+    let live = rt.live_bytes
+    assert rt.gc_at == live + live / 2
+    assert rt.gc_size > enough(jsjit.RunGenerated.resident_bytes() ?? 0)
+    // An allowance that was not there before, not a reservation.
+    rt.charge(live + 1)
+    assert !rt.gc_due
+    // No net growth in this cycle: return to the ordinary thresholds.
+    rt.collect()
+    assert rt.gc_at == rt.live_bytes && rt.gc_size == enough(jsjit.RunGenerated.resident_bytes() ?? 0)
+    }
+}
+
+test "growth cannot extend the allocation budget into heap or page pressure" {
+    provide { jsjit.RunGenerated.Off } {
+    for page in [true, false] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        if page { rt.host.o.memory_limit = 24 * 1_048_576 }
+        else { rt.set_heap_limit(24 * 1_048_576) }
+        let list = rt.new_list(1_048_575)
+        let _ = rt.root(Value.cell(list))
+        rt.collect()
+        assert rt.gc_at == rt.live_bytes
+        assert rt.gc_size == enough(jsjit.RunGenerated.resident_bytes() ?? 0)
+    }
+    }
+}
+
+test "the extra allocation budget is capped and never awarded for a partial sweep" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let list = rt.new_list(3_145_727)
+    let _ = rt.root(Value.cell(list))
+    let first = rt.gc_at
+    rt.no_gc += 1
+    let before = enter(mut rt)
+    rt.collect_young()
+    assert rt.gc_at == first
+    leave(mut rt, before)
+    rt.no_gc -= 1
+    rt.collect()
+    let more = rt.new_list(3_145_727)
+    let _ = rt.root(Value.cell(more))
+    rt.collect()
+    assert rt.gc_at == rt.live_bytes + 8 * 1_048_576
+    }
+}
+
+test "partial GC escalates against the last full live size, not the growth allowance" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let kept = rt.new_list(1_048_575)
+    let _ = rt.root(Value.cell(kept))
+    rt.collect()
+    let baseline = rt.live_bytes
+    assert baseline > rt.gc_min && !rt.full_due
+    // A native can hold this 12 MiB list. The partial sweep has to keep
+    // it, but it predates entry so leave cannot see it in handed.
+    let _ = rt.new_list(1_572_863)
+    rt.no_gc += 1
+    let before = enter(mut rt)
+    rt.collect_young()
+    assert rt.live_bytes > 2 * baseline && rt.live_bytes < 3 * baseline
+    assert !heap_pressure(rt) && !rt.gc_due && rt.debt == 0
+    assert rt.full_due
+    leave(mut rt, before)
+    rt.no_gc -= 1
+    let count = rt.gc_count
+    rt.tidy()
+    assert rt.gc_count == count + 1 && rt.live_bytes == baseline
+    }
+}
