@@ -229,46 +229,40 @@ priv fn tp_round_away(mut rt: Runtime, exact: bool, half: i32, sign: i64, whole:
     away
 }
 
-// Truncate to an increment of local days. Only the remainder is elapsed
-// time. Measure it against the next calendar boundary in the same direction.
-priv fn tp_zoned_days(mut rt: Runtime, a: TpTime, b: TpTime, inc: i64) -> (i64,TpTime,TpTime) needs { jsjit.RunGenerated } fails { Throw } {
-    let start = tp_wall(mut rt, a)
-    let boundary = tp_boundary(mut rt, a, b)
-    let days = (boundary.0.day - start.day) / inc * inc
-    let wall = TpTime { day: start.day + days, ..start }
+// Truncate only the residual days, keeping the larger units fixed.
+// Resolve each endpoint at the original wall time, not by adding 24 hours.
+priv fn tp_zoned_days(mut rt: Runtime, a: TpTime, b: TpTime, boundary: (TpTime,TpTime), days: i64, inc: i64) -> (i64,TpTime,TpTime) needs { jsjit.RunGenerated } fails { Throw } {
+    let count = days / inc
+    let skipped = days % inc
+    let wall = boundary.0
+    wall.day -= skipped
     // Preserve the actual starting instant if it was in a repeated hour.
-    let near = if days == 0 { a } else if wall.day == boundary.0.day { boundary.1 }
+    let near = if skipped == 0 { boundary.1 } else if wall.day == tp_wall(mut rt,a).day { a }
         else { tp_valid(mut rt, tp_local(mut rt, wall), 6)? }
-    if tp_cmp(near,b) == 0 { return (days, TpTime {}, TpTime {}) }
     let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
-    let next = TpTime { day: wall.day + sign * inc, ..wall }
-    let far = tp_valid(mut rt, tp_local(mut rt, next), 6)?
-    // A backward step into a gap may land exactly on b even though
-    // its resolved clock is later than the nominal wall time.
-    if tp_cmp(far,b) == 0 { return (days + sign * inc, TpTime {}, TpTime {}) }
-    let length = if sign > 0 { tp_delta(near,far) } else { tp_delta(far,near) }
-    (days, tp_delta(near,b), length)
+    // In a fold, the wall clock can put b before a boundary that its
+    // instant already passed. Advance both ends before measuring the rest.
+    while tp_cmp(near,b) != 0 {
+        wall.day += sign * inc
+        let far = tp_valid(mut rt, tp_local(mut rt, wall), 6)?
+        if tp_cmp(far,b).to_i64() * sign > 0 {
+            let length = if sign > 0 { tp_delta(near,far) } else { tp_delta(far,near) }
+            return (count * inc, tp_delta(near,b), length)
+        }
+        near = far
+        count += sign
+    }
+    (count * inc, TpTime {}, TpTime {})
 }
 
 priv fn tp_diff(mut rt: Runtime, a: TpTime, b: TpTime, big: u32, small: u32, inc: i64, mode: str) -> TpDuration needs { jsjit.RunGenerated } fails { Throw } {
     if big > small { fail rt.range_error("Invalid unit order") }
     if a.zone.is_string() && big <= 3 && small >= 3 {
         let start = tp_wall(mut rt, a)
-        let wall = start
+        let boundary = tp_boundary(mut rt, a, b)
+        let wall = boundary.0
         let elapsed = TpTime {}
-        if small == 3 {
-            let (days, rest, length) = tp_zoned_days(mut rt, a, b, inc)?
-            let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
-            // Only the side of the midpoint matters. Compare exactly even
-            // when the increment spans more nanoseconds than a double holds.
-            let twice = tp_balance(TpTime { day: rest.day * 2 * sign, ns: rest.ns * 2 * sign })
-            let half = tp_cmp(twice, length)
-            let exact = rest.day == 0 && rest.ns == 0
-            wall.day += days
-            if tp_round_away(mut rt, exact, half, sign, days / inc, mode)? { wall.day += sign * inc }
-        } else {
-            let boundary = tp_boundary(mut rt, a, b)
-            wall = boundary.0
+        if small > 3 {
             // Remaining time is elapsed time, not another calendar day:
             // a repeated hour can leave 24 hours within a 25-hour day.
             let step = TP_SCALE[small] * inc
@@ -296,6 +290,35 @@ priv fn tp_diff(mut rt: Runtime, a: TpTime, b: TpTime, big: u32, small: u32, inc
         result.parts[0] = span.0.to_f64()
         result.parts[1] = span.1.to_f64()
         if big == 2 { result.parts[2] = (days / 7).to_f64(); days %= 7 }
+        if small == 3 {
+            let (truncated, rest, length) = tp_zoned_days(mut rt, a, b, boundary, days, inc)?
+            let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
+            // Only the side of the midpoint matters. Compare exactly even
+            // when the increment spans more nanoseconds than a double holds.
+            let twice = tp_balance(TpTime { day: rest.day * 2 * sign, ns: rest.ns * 2 * sign })
+            let half = tp_cmp(twice, length)
+            let exact = rest.day == 0 && rest.ns == 0
+            let away = tp_round_away(mut rt, exact, half, sign, truncated / inc, mode)?
+            let extended = away || truncated * sign > days * sign
+            days = truncated + (if away { sign * inc } else { 0 })
+            // A rounded remainder reaching the next larger unit carries
+            // into it, rather than restarting the increment at the origin.
+            if big == 2 && days * sign >= 7 {
+                result.parts[2] += sign.to_f64()
+                days = 0
+            } else if big < 2 && extended {
+                let date = tp_date(a.cal, start.day)
+                let next = tp_shift(mut rt, date, span.0, span.1 + sign, true)?
+                if (anchor + days - next) * sign >= 0 {
+                    result.parts[1] += sign.to_f64()
+                    days = 0
+                    if big == 0 && next == tp_shift(mut rt, date, span.0 + sign, 0, true)? {
+                        result.parts[0] += sign.to_f64()
+                        result.parts[1] = 0.0
+                    }
+                }
+            }
+        }
         result.parts[3] = days.to_f64()
         return result
     }
