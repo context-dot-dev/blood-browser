@@ -83,7 +83,7 @@ priv fn render_with_port(job: Job, mut cache: web.WorkerFonts, mut port: Option<
 
 /// A job on a page of its own. Holds no host service: everything outside goes through `io`.
 priv fn run_job(job: Job, timezone: str, move io: net.Handle, mut cache: web.WorkerFonts, retained:bool, replay:bool, replay_io:bool, trace_turns:bool, move port: Option<jsjit.Port>, cap:u64 = 150) -> (Output,net.Handle) needs { jsjit.RunGenerated, std.tasks.Tasks } {
-    let share = !job.prefer_markdown && job.session_jar.is_some() && !job.insecure && job.proxy.is_empty() && job.headers.is_empty()
+    let share = !job.prefer_markdown && job.session_jar.is_some() && !job.insecure && job.proxy.is_empty() && job.env_https_proxy.is_none() && job.headers.is_empty()
     if share && !retained && !job.session_cache.is_empty() { io.send(.RestoreHttp(job.session_cache.clone())) }
     if job.session_jar is .Some(jar) { io.send(.LoadCookies(jar.clone())) }
     if !job.cookies.is_empty() {
@@ -249,9 +249,10 @@ priv fn work(mut page: web.Page, job: Job, timezone: str) -> Output needs { jsji
         let _ = page.goto_timed(job.url, left(until))?
     }
     let w: web.Wait = match job.until { .Settled | .SettledVirtual => .Settled, .Load => .Load, .DomReady => .DomReady, .NetworkIdle => .NetworkIdle, .NetworkIdle2 => .NetworkIdle2 }
+    let load_timeout = false
     page.wait(w, left(until)) catch {
         // What has loaded so far is still worth showing.
-        web.LoadError { kind, message } if kind is .Timeout => { page.host.note(message); page.finish_document() }
+        web.LoadError { kind, message } if kind is .Timeout => { load_timeout = true; page.host.note(message); page.finish_document() }
         web.LoadError { kind, message } => fail web.LoadError { kind, message }
     }
     if !job.wait_selector.is_empty() { page.wait(.Selector(job.wait_selector.clone()), left(until))? }
@@ -298,7 +299,11 @@ priv fn work(mut page: web.Page, job: Job, timezone: str) -> Output needs { jsji
         job.what is .Render && (job.outputs.is_empty() || job.outputs.contains(.Screenshot))) {
         page.host.snapshot_fonts(until)
     }
-    one_output(mut page, job, job.what, until)?
+    let out = one_output(mut page, job, job.what, until)?
+    // Finishing an incomplete response can itself stop scripts and mark
+    // the page unsettled. That is not a script snapshot eligible for grace.
+    out.snapshot_cutoff = !load_timeout && page.host.unsettled
+    move out
 }
 
 priv fn one_output(mut page: web.Page, job: Job, what: What, until: u64) -> Output needs { jsjit.RunGenerated, std.tasks.Tasks } fails { web.LoadError } {
@@ -458,8 +463,26 @@ priv fn net_config(job: Job) -> net.Config fails { web.LoadError } {
             _ => fail web.LoadError { kind: .Unsupported, message: "can't block ${job.block[i]}: image, font, style, script or media" }
         }
     }
-    if !job.proxy.is_empty() { set_proxies(mut c, job.proxy)? }
+    if job.env_https_proxy is .Some(secure) {
+        c.split_proxy = true
+        // Inherited SOCKS URLs keep native DNS semantics. Only an explicit
+        // Chrome bypass list replaces native matching (including <-loopback>).
+        c.browser_proxy = false
+        c.browser_patterns_only = job.browser_bypass_set
+        c.implicit_loopback = job.browser_proxy && !job.browser_bypass_set
+        c.proxy = inherited_proxy(job.proxy)
+        c.secure_proxy = inherited_proxy(secure)
+    } else if !job.proxy.is_empty() { set_proxies(mut c, job.proxy)? }
     move c
+}
+
+// Cache a redacted failure, not a direct route. Only a connection that
+// selects this scheme and does not bypass the proxy should see the error.
+priv fn inherited_proxy(text: str) -> Option<net.Proxy> {
+    if text.is_empty() { return .None }
+    let invalid = net.Proxy { scheme: "", host: "", port: 0, invalid: true }
+    let url = check_proxy(text) ?? return .Some(invalid)
+    parse_proxy(url) ?? .Some(invalid)
 }
 
 /// One proxy for everything, or Chrome's list by scheme: `http=a:80;https=b:443;socks=c:1080`.

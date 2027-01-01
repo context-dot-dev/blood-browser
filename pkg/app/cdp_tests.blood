@@ -1,5 +1,82 @@
 namespace app
 
+test "Network.setUserAgentOverride applies userAgentMetadata to Sec-CH-UA headers and navigator.userAgentData" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>ok</p>", "https://example.test/")
+
+    let params = std.json.Value.parse(r#"{"userAgent":"Mozilla/5.0 Chrome/123.0.0.0","acceptLanguage":"pt-BR","platform":"Win32","userAgentMetadata":{"brands":[{"brand":"Chromium","version":"123"}],"fullVersionList":[{"brand":"Chromium","version":"123.0.0.0"}],"fullVersion":"123.0.0.0","platform":"Windows","platformVersion":"10.0.0","architecture":"x86","model":"","mobile":false}}"#)?
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", params)?
+    assert p.evaluate("navigator.userAgentData.platform + '|' + navigator.userAgentData.brands[0].brand + '|' + navigator.userAgentData.brands[0].version + '|' + navigator.userAgentData.mobile")? == "\"Windows|Chromium|123|false\""
+    assert p.evaluate("navigator.userAgentData.getHighEntropyValues(['uaFullVersion','platformVersion','fullVersionList']).then(v => v.uaFullVersion + '|' + v.platformVersion + '|' + v.fullVersionList[0].version)")? == "\"123.0.0.0|10.0.0|123.0.0.0\""
+
+    // The command's own platform goes to `navigator.platform`, and the one in the metadata never does.
+    assert p.evaluate("navigator.platform")? == "\"Win32\""
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", std.json.Value.parse(r#"{"userAgent":"Other/1","userAgentMetadata":{"platform":"Windows"}}"#)?)?
+    assert p.evaluate("navigator.platform + '|' + navigator.userAgentData.platform")? == "\"${net.DEFAULT_PLATFORM}|Windows\""
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", params)?
+
+    // What a plain CDP client's requests carry: c.driver.session is 0 here.
+    assert c.driver.session == 0
+    let headers = request_headers(c, p)
+    assert headers.any({ h => h.name == "User-Agent" && h.value == "Mozilla/5.0 Chrome/123.0.0.0" })
+    assert headers.any({ h => h.name == "Sec-CH-UA" && h.value == "\"Chromium\";v=\"123\"" })
+    assert headers.any({ h => h.name == "Sec-CH-UA-Platform" && h.value == "\"Windows\"" })
+    assert headers.any({ h => h.name == "Sec-CH-UA-Mobile" && h.value == "?0" })
+
+    // Clients read the same in the event, and a header they set by name wins in both.
+    let asked = net.Request { url: "https://example.test/next" }
+    assert request_json(c, p, asked).contains(r#""Sec-CH-UA-Platform":"\"Windows\""#)
+    let _ = network_command(mut c, mut p, 1, "Network.setExtraHTTPHeaders", std.json.Value.parse(r#"{"headers":{"sec-ch-ua-platform":"\"Mine\""}}"#)?)?
+    assert request_headers(c, p).any({ h => std.text.eq_ignore_ascii_case(h.name, "sec-ch-ua-platform") && h.value == "\"Mine\"" })
+    assert request_json(c, p, asked).contains(r#":"\"Mine\""#) && !request_json(c, p, asked).contains(r#":"\"Windows\""#)
+    let _ = network_command(mut c, mut p, 1, "Network.setExtraHTTPHeaders", std.json.Value.parse(r#"{"headers":{}}"#)?)?
+
+    // A later BiDi override must replace CDP hints in events and pauses as well as on the wire.
+    let op = "userAgentClientHints.setClientHintsOverride"
+    let bidi = std.json.Value.parse(r#"{"clientHints":{"platform":"TestOS","mobile":true}}"#)?
+    let _ = page_emulate(mut c, mut p, op, bidi)?
+    assert p.evaluate("navigator.platform + '|' + navigator.userAgentData.platform")? == "\"Win32|TestOS\""
+    assert request_headers(c, p).any({ h => h.name == "Sec-CH-UA-Platform" && h.value == "\"TestOS\"" })
+    for whole in [false, true] {
+        let shown = request_json(c, p, asked, std.u64.MAX, whole)
+        assert shown.contains(r#""Sec-CH-UA-Platform":"\"TestOS\""#) && !shown.contains("Windows")
+        assert shown.contains(r#""Sec-CH-UA-Mobile":"?1""#) && !shown.contains("Chromium")
+    }
+    let _ = page_emulate(mut c, mut p, op, std.json.Value.parse(r#"{"clientHints":null}"#)?)?
+    assert !request_json(c, p, asked).contains("Sec-CH-UA")
+
+    // Without brands the browser's own are sent. An agent that BiDi sets leaves the hints alone.
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", std.json.Value.parse(r#"{"userAgent":"Other/1","userAgentMetadata":{"platform":"Windows","mobile":false}}"#)?)?
+    assert request_headers(c, p).any({ h => h.name == "Sec-CH-UA" && h.value == "\"blood-browser\";v=\"0\"" })
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", std.json.Value.parse(r#"{"userAgent":"Bidi/1"}"#)?)?
+    assert p.evaluate("navigator.userAgent + '|' + navigator.userAgentData.platform")? == "\"Bidi/1|Windows\""
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", params)?
+
+    // A refused command changes nothing: not the agent, the language or the hints.
+    let bad = std.json.Value.parse(r#"{"userAgent":"Refused/1","acceptLanguage":"fr","userAgentMetadata":{"mobile":"false"}}"#)?
+    assert (try network_command(mut c, mut p, 1, "Network.setUserAgentOverride", bad)).is_err()
+    assert c.net.user_agent == "Mozilla/5.0 Chrome/123.0.0.0" && c.net.language == "pt-BR"
+    let kept = request_headers(c, p)
+    assert kept.any({ h => h.name == "User-Agent" && h.value == "Mozilla/5.0 Chrome/123.0.0.0" })
+    assert kept.any({ h => h.name == "Sec-CH-UA-Platform" && h.value == "\"Windows\"" })
+
+    // Calling setUserAgentOverride from CDP without userAgentMetadata resets overrides to defaults.
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", std.json.Value.parse("{\"userAgent\":\"Plain/1\"}")?)?
+    assert p.evaluate("navigator.userAgentData.platform + '|' + navigator.userAgentData.brands[0].brand")? == "\"Linux|blood-browser\""
+    let cleared = request_headers(c, p)
+    assert cleared.any({ h => h.name == "User-Agent" && h.value == "Plain/1" })
+    assert !cleared.any({ h => h.name == "Sec-CH-UA" || h.name == "Sec-CH-UA-Platform" || h.name == "Sec-CH-UA-Mobile" })
+    }
+}
+
 test "Chrome's command line is understood, and unknown flags are let through" {
     let c = cdp_config(["--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--window-size=640,480", "--user-agent=X/1", "--ignore-certificate-errors", "--some-new-flag=1", "about:blank"], "")?
     assert c.port == 0 && c.page.width == 640 && c.page.height == 480 && c.page.user_agent == "X/1" && c.page.insecure && c.first_page
@@ -568,6 +645,91 @@ test "navigator keeps to the language that servers are sent when overrides follo
     }
 }
 
+test "Network.setCookie returns success:false for SameSite=None without Secure" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    // Rejected: SameSite=None without Secure (http URL)
+    {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+        let bad = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"bad\",\"value\":\"1\",\"url\":\"http://example.com/\",\"sameSite\":\"None\",\"secure\":false}")?)?;
+        assert bad == "{\"success\":false}";
+    }
+    // Accepted: SameSite=None with Secure (https URL)
+    {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+        let ok = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"good\",\"value\":\"1\",\"url\":\"https://example.com/\",\"sameSite\":\"None\",\"secure\":true}")?)?;
+        assert ok == "{\"success\":true}";
+    }
+    // Accepted: SameSite=Lax without Secure
+    {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+        let lax = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"lax\",\"value\":\"1\",\"url\":\"https://example.com/\",\"sameSite\":\"Lax\",\"secure\":false}")?)?;
+        assert lax == "{\"success\":true}";
+    }
+    // Batch setCookies still returns {}
+    {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+        let batch = storage_command(mut f, 0, "Network.setCookies", std.json.Value.parse("{\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"url\":\"https://example.com/\",\"sameSite\":\"None\",\"secure\":false},{\"name\":\"b\",\"value\":\"2\",\"url\":\"https://example.com/\",\"sameSite\":\"None\",\"secure\":true}]}")?)?;
+        assert batch == "{}";
+    }
+    }
+}
+
 priv fn runtime_test_cdp() -> Cdp {
     let c = Cdp {
         id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
@@ -761,6 +923,61 @@ test "CDP: the page settling budget comes from the launch command" {
     assert (try cdp_config(["serve", "--cdp", "--settle-ms=3600001"], "")).is_err()
     assert (try cdp_config(["serve", "--cdp", "--settle-ms=no"], "")).is_err()
     assert (try cdp_config(["serve", "--cdp", "--webdriver", "--settle-ms=9000"], "")).is_err()
+}
+
+test "callFunctionOn collects evaluated code without losing the receiver or arguments" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    // As in open_heap, the host holds the heap, but no older script is suspended.
+    rt.no_gc = 1
+    rt.gc_stress = true
+    let made: Option<js.Root> = .None
+    let args: Vec<Arg> = [.Plain(std.json.Value.parse("{\"x\":3}")?)]
+    let call = Code.Call {
+        text: "function(a){let z=1;for(let i=0;i<64;i++)eval('z');return a.x+this.y}"
+        on: .Plain(std.json.Value.parse("{\"y\":4}")?), known: .None, args: move args
+    }
+    assert run_code(mut rt, call, mut made)? == js.Value.int(7)
+    assert rt.no_gc == 1 && rt.frames.is_empty() && !rt.open
+    assert rt.units.len() < 10 && rt.gc_due
+    rt.no_gc = 0
+    rt.tidy()
+    assert !rt.gc_due
+    }
+}
+
+test "restoring a checkpoint discards script IDs and coverage hits for recycled eval slots" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<p>ok</p>", "about:blank")
+    let _ = p.evaluate("globalThis.saved=eval('(()=>41)\\n//# sourceURL=saved.js');0")?
+    let _ = checkpoint_command(mut c, mut p, 1, "Blood.checkpoint")?
+    let _ = p.evaluate("saved=null;0")?
+    p.runtimes[0].gc_stress = true
+    p.collect_garbage(0)
+    p.runtimes[0].gc_stress = false
+    let _ = p.evaluate("globalThis.branch=eval('(()=>42)\\n//# sourceURL=branch.js');0")?
+    // No debugger was watching when the slot was reused.
+    sync_coverage(mut c, mut p, true)
+    let .Some(ix) = c.cover.scripts.find_index({ s => s.url == "branch.js" }) else { assert false; return }
+    let unit = c.cover.scripts[ix].unit
+    let id = c.cover.scripts[ix].id
+    let first = p.runtimes[0].units[unit].first
+    p.host.tools.coverage_epoch = 1
+    p.host.tools.recording_coverage = true
+    assert p.evaluate("branch()")? == "42"
+    assert p.runtimes[0].coverage_hits[first + 1] == 1
+    let _ = checkpoint_command(mut c, mut p, 1, "Blood.restore")?
+    sync_coverage(mut c, mut p, true)
+    assert !c.cover.scripts.any({ s => s.id == id || s.url == "branch.js" })
+    assert c.cover.scripts.any({ s => s.unit == unit && s.url == "saved.js" })
+    assert p.runtimes[0].coverage_hits[first + 1] == 0
+    assert p.evaluate("saved()")? == "41"
+    }
 }
 
 test "Fetch retirement settles a terminal proxy wait once in its owning window" {

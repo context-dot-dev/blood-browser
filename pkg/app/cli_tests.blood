@@ -346,14 +346,14 @@ test "Chrome print-to-pdf flags translate to native PDF defaults" {
 
 test "Chrome PDF launches keep the network flags" {
     let job = Job {}
-    set_network(mut job, chrome_network(["--headless", "--proxy-server=http://p.test:80", "--proxy-bypass-list=a.test;b.test", "--user-agent", "X/1", "--lang=id", "--host-resolver-rules=MAP a.test 127.0.0.1", "--ignore-certificate-errors", "--print-to-pdf", "about:blank"])?)
+    set_network(mut job, chrome_network(["--headless", "--proxy-server=http://p.test:80", "--proxy-bypass-list=a.test;b.test", "--user-agent", "X/1", "--lang=id", "--host-resolver-rules=MAP a.test 127.0.0.1", "--ignore-certificate-errors", "--print-to-pdf", "about:blank"])?.0)
     assert job.proxy == "http://p.test:80" && job.no_proxy == ["a.test", "b.test"] && job.user_agent == "X/1"
     assert job.accept_language == "" && job.host_rules == "MAP a.test 127.0.0.1" && job.insecure
     assert net_config(job)?.browser_proxy && !net_config(Job {})?.browser_proxy
     assert (try chrome_network(["--proxy-server=bogus://x", "--print-to-pdf"])).is_err()
-    assert chrome_network(["--no-proxy-server", "--proxy-server=bogus://x", "--print-to-pdf"])?.proxy == ""
-    assert chrome_network(["--window-size", "--proxy-server=bogus://x", "--print-to-pdf", "--", "--proxy-server=bogus://x"])?.proxy == ""
-    assert chrome_network(["--remote-debugging-address=0.0.0.0", "--print-to-pdf"])?.proxy == ""
+    assert chrome_network(["--no-proxy-server", "--proxy-server=bogus://x", "--print-to-pdf"])?.0.proxy == ""
+    assert chrome_network(["--window-size", "--proxy-server=bogus://x", "--print-to-pdf", "--", "--proxy-server=bogus://x"])?.0.proxy == ""
+    assert chrome_network(["--remote-debugging-address=0.0.0.0", "--print-to-pdf"])?.0.proxy == ""
 }
 
 test "Chrome PDF launches take a time budget and a file's path" {
@@ -390,4 +390,64 @@ test "root help decorates only color terminals" {
     assert decorated.contains("\u{1b}[1;38;5;160mSTART HERE\u{1b}[0m")
     assert decorated.contains("\n\u{1b}[38;5;160m    ▀███▀\u{1b}[0m\n\n\u{1b}[1mBLOOD BROWSER\u{1b}[0m\nCapture, inspect and automate web pages.\n")
     assert root_help(true, false) == INTRO && root_help(false, true) == INTRO
+}
+
+test "CLI proxy defaults survive a worker round trip and follow the request scheme" {
+    provide { std.sys.Host } {
+        let b = parse_batch(.Markdown, ["markdown", "http://a.test", "https://b.test"])?
+        page_proxies(mut b, "127.0.0.1:8080", "", "socks5h://localhost:9000", "local.test, .skip.test")
+        let c = net_config(Job.decode(b.job.encode())?)?
+        assert proxy_name(c,false) == "http://127.0.0.1" && proxy_name(c,true) == "socks5h://localhost"
+        assert c.no_proxy == ["local.test", ".skip.test"] && !c.browser_proxy
+        let single = parse_batch(.Screenshot, ["screenshot", "a.test"])?
+        page_proxies(mut single, "", "http://localhost:8080", "", "")
+        let route = net_config(single.job)?
+        assert route.proxy_to(false).is_none() && proxy_name(route,true) == "http://localhost"
+    }
+}
+
+test "explicit CLI routes and bypass lists take priority over environment defaults" {
+    provide { std.sys.Host } {
+        let b = parse_batch(.Text, ["text", "--proxy", "http://localhost:3128", "a.test"])?
+        page_proxies(mut b, "bad://invalid", "", "", "*")
+        assert b.job.proxy == "http://localhost:3128" && b.job.no_proxy.is_empty()
+        let limited = parse_batch(.Text, ["text", "--block-private-networks", "--no-proxy", "b.test", "a.test"])?
+        page_proxies(mut limited, "", "", "http://localhost:8080", "*")
+        let c = net_config(limited.job)?
+        assert c.no_proxy == ["b.test"] && !c.allow_private && !c.allow_file
+    }
+}
+
+test "CLI environment errors stay on their own route and out of diagnostics" {
+    provide { std.sys.Host } {
+        let b = parse_batch(.Text, ["text", "http://a.test"])?
+        page_proxies(mut b, "localhost:3128", "invalid://private-marker", "", "")
+        let c = net_config(Job.decode(b.job.encode())?)?
+        assert c.proxy_to(false).get()?.port == 3128
+        let failed = c.proxy_to(true).get()?
+        assert failed.invalid && failed.host.is_empty() && failed.user.is_empty() && failed.password.is_empty()
+    }
+}
+
+test "Chrome PDF proxy switches distinguish direct from absent" {
+    let (_, specified_by_agent, _) = chrome_network(["--user-agent", "--no-proxy-server", "--print-to-pdf"])?
+    assert !specified_by_agent
+    for option in ["--no-proxy-server", "--proxy-server=direct://", "--proxy-server=localhost:8080"] {
+        let (_, specified, bypass) = chrome_network([option.clone(), "--proxy-bypass-list=*", "--print-to-pdf"])?
+        assert specified && bypass
+    }
+}
+
+test "Chrome PDF remembers the source of its bypass rules across the worker pipe" {
+    provide { std.sys.Host } {
+        for explicit in [false, true] {
+            let b = parse_batch(.Pdf, ["pdf", "https://sub.example.test"])?
+            b.bypass_set = explicit
+            set_network(mut b.job, CdpPageConfig { no_proxy: if explicit { "*.example.test" } else { "" } })
+            page_proxies(mut b, "", "", "socks5://localhost:1080", "example.test:443")
+            let c = net_config(Job.decode(b.job.encode())?)?
+            assert !c.browser_proxy && c.browser_patterns_only == explicit && c.implicit_loopback == !explicit
+            if explicit { assert c.no_proxy == ["*.example.test"] } else { assert c.no_proxy == ["example.test:443"] }
+        }
+    }
 }

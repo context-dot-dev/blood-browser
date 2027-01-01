@@ -189,6 +189,84 @@ test "input: drag data store permits writes at dragstart and reads on drop" {
     assert p.evaluate("log")? == "\"start:payload:end\""
     }
 }
+/// One drag of `#x` onto `#y`: by `Page.drag`, by the steps of a mouse, or by a client that carries on with it. One of
+/// the last two can be given up over `#y`, or let go over nothing. What each event found in `dropEffect` and
+/// `effectAllowed`, and what the drop carried.
+priv fn drag_effects(mut p: Page, by: str, allowed: str, over: str, end: str) -> str needs { jsjit.RunGenerated } fails { LoadError, ScriptError } {
+    let _ = p.evaluate("log={};allowed='$allowed';over='$over'")?
+    if by == "script" { p.drag("#x", "#y")? } else {
+        let x = p.find("#x")?
+        let y = p.find("#y")?
+        let to = Pointer { at: base.Point { x: 240.0, y: 30.0 }, buttons: 1, count: 1 }
+        p.host.tools.hold_drags = by == "client"
+        let .Some(heap) = p.open_heap(0) else { assert false; return "" }
+        user_down(mut p.runtimes[heap.ix], x, Pointer { at: base.Point { x: 20.0, y: 30.0 }, ..to })
+        user_move(mut p.runtimes[heap.ix], x, Pointer { at: base.Point { x: 60.0, y: 30.0 }, ..to })
+        if by == "client" {
+            for kind in ["dragEnter", "dragOver"] { user_drag(mut p.runtimes[heap.ix], y, kind, to) }
+            if end != "" { user_drag(mut p.runtimes[heap.ix], y, end, to) }
+        } else { for _i in 0..2 { user_move(mut p.runtimes[heap.ix], y, to) } }
+        if end == "away" {
+            let out = Pointer { at: base.Point { x: 500.0, y: 300.0 }, ..to }
+            user_move(mut p.runtimes[heap.ix], base.NO_NODE, out)
+            user_up(mut p.runtimes[heap.ix], base.NO_NODE, Pointer { buttons: 0, ..out })
+        } else { user_up(mut p.runtimes[heap.ix], y, Pointer { buttons: 0, ..to }) }
+        p.close_heap(heap)
+    }
+    p.evaluate("kinds.filter(k=>log[k]).map(k=>k+' '+[...log[k]].join('|')).join(', ')")?
+}
+
+/// Each event of a drag starts with its own `dropEffect`, whatever the handlers before it wrote. Returns what didn't.
+priv fn drag_effects_wrong(by: str) -> str needs { jsjit.RunGenerated } fails { std.sys.IoError, LoadError, ScriptError } {
+    let p = input_page("<div id=x draggable=true>source</div><div id=y style='position:absolute;left:200px;top:10px;width:90px;height:40px'>target</div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var log,allowed,over,kinds=['dragstart x','drag x','dragleave x','dragenter y','dragover y','dragleave y','drop y','dragend x'];
+    for(const k of kinds){
+      const [kind,id]=k.split(' ');
+      document.getElementById(id).addEventListener(kind,e=>{
+        const d=e.dataTransfer;
+        (log[k]??=new Set).add(d.dropEffect+'/'+d.effectAllowed+(kind=='drop'?'='+d.getData('text'):''));
+        if(kind=='dragstart'){
+          if(allowed=='cancel')return e.preventDefault();
+          d.setData('text','payload');
+          d.effectAllowed=allowed;
+        }else d.effectAllowed='link';
+        if(kind=='dragover'){
+          if(over!='reject')e.preventDefault();
+          if(over&&over!='reject')d.dropEffect=over;
+        }else d.dropEffect='link';
+      });
+    }
+    """)?
+    // A client's drag goes to the target at once.
+    let client = by == "client"
+    let end = if client { "drop" } else { "" }
+    let wrong = ""
+    // The target's own choice, or what the source allows when it makes none.
+    for (allowed, over, first, last) in [("copy", "copy", "copy", "copy"), ("copy", "", "copy", "copy"), ("link", "", "link", "link"), ("move", "", "move", "move")
+        ("copyLink", "", "copy", "copy"), ("copyMove", "", "move", "move"), ("linkMove", "", "move", "move"), ("all", "", "copy", "copy")
+        ("uninitialized", "", "copy", "copy"), ("all", "move", "copy", "move"), ("copyMove", "copy", "move", "copy")] {
+        let leave = if client { "" } else { "dragleave x none/$allowed, " }
+        wrong.push(drag_differs(drag_effects(mut p, by, allowed, over, end)?, "\"dragstart x none/uninitialized, drag x none/$allowed, ${leave}dragenter y $first/$allowed, dragover y $first/$allowed, drop y $last/$allowed=payload, dragend x $last/$allowed\""))
+    }
+    // No drop: the target doesn't take it, takes it with no effect, or with one that the source doesn't allow.
+    for (allowed, over, first) in [("copy", "reject", "copy"), ("all", "none", "copy"), ("copy", "move", "copy"), ("copy", "link", "copy"), ("none", "", "none")] {
+        let leave = if client { "" } else { "dragleave x none/$allowed, " }
+        wrong.push(drag_differs(drag_effects(mut p, by, allowed, over, end)?, "\"dragstart x none/uninitialized, drag x none/$allowed, ${leave}dragenter y $first/$allowed, dragover y $first/$allowed, dragleave y none/$allowed, dragend x none/$allowed\""))
+    }
+    if by == "mouse" { wrong.push(drag_differs(drag_effects(mut p, by, "copy", "", "away")?, "\"dragstart x none/uninitialized, drag x none/copy, dragleave x none/copy, dragenter y copy/copy, dragover y copy/copy, dragleave y none/copy, dragend x none/copy\"")) }
+    if client { wrong.push(drag_differs(drag_effects(mut p, by, "copy", "", "dragCancel")?, "\"dragstart x none/uninitialized, drag x none/copy, dragenter y copy/copy, dragover y copy/copy, dragend x none/copy\"")) }
+    wrong.push(drag_differs(drag_effects(mut p, by, "cancel", "", "")?, "\"dragstart x none/uninitialized\""))
+    wrong
+}
+
+priv fn drag_differs(seen: str, want: str) -> str { if seen == want { "" } else { "\n  $seen\n  not $want" } }
+
+test "input: dropEffect of each event in a scripted drag" { provide { jsjit.RunGenerated.Off } { assert drag_effects_wrong("script")? == "" } }
+test "input: dropEffect of each event in a mouse drag" { provide { jsjit.RunGenerated.Off } { assert drag_effects_wrong("mouse")? == "" } }
+test "input: dropEffect of each event in a drag a client carries on with" { provide { jsjit.RunGenerated.Off } { assert drag_effects_wrong("client")? == "" } }
+
 test "input: wheel may be canceled, passive listeners cannot cancel" {
     provide { jsjit.RunGenerated.Off } {
     let p = input_page("<div id=x>top</div><div style='height:2000px'></div>")?

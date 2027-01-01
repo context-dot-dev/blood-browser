@@ -66,6 +66,56 @@ test "mixed content: opaque embedded clients keep HTTPS without inheriting CORS 
     }
 }
 
+/// The addresses that a page asks for, in order.
+priv fn addresses_asked(markup: str, page: str, scripts: bool = false) -> Vec<str> fails { std.sys.IoError } {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.o.scripts = scripts
+    h.io.tap.mode = .Hold
+    h.set_content(markup, page)
+    let film = h.doc.find(h.doc.root, base.atom.VIDEO)
+    if film.is_some() { media_request(mut h, film) }
+    let out: Vec<str> = []
+    for r in h.io.tap.held { out.push(r.1.url.clone()) }
+    out
+}
+
+test "mixed content: a picture or film on a named host is asked for over HTTPS" {
+    for markup in ["<img src='http://cdn.test/a'>", "<img crossorigin src='http://cdn.test/a'>", "<input type=image src='http://cdn.test:80/a'>"
+        "<svg><image href='http://cdn.test/a'/></svg>", "<video poster='http://cdn.test/a'></video>", "<video src='http://cdn.test/a'></video>"
+        "<video><source src='http://cdn.test/a'></video>", "<iframe srcdoc=\"<img src='http://cdn.test/a'>\"></iframe>"
+        "<link rel=preload as=image href='http://cdn.test/a'><img src='http://cdn.test/a'>"] {
+        assert addresses_asked(markup, "https://a.test/")? == ["https://cdn.test/a"]
+        assert addresses_asked(markup, "http://a.test/")? == ["http://cdn.test/a"]
+    }
+    assert addresses_asked("<img src='http://cdn.test:8080/a?b=http://c.test/'>", "https://a.test/")? == ["https://cdn.test:8080/a?b=http://c.test/"]
+    // The look-ahead past a blocking script asks for the same address as the element.
+    let ahead = addresses_asked("<script src='https://a.test/x.js'></script><img src='http://cdn.test/a'>", "https://a.test/", true)?
+    assert ahead == ["https://a.test/x.js", "https://cdn.test/a"]
+}
+
+test "mixed content: a style sheet's picture is asked for over HTTPS" {
+    let h = Host.offline()?
+    defer h.close()
+    h.set_content("<p>text</p>", "https://a.test/")
+    h.io.tap.mode = .Hold
+    let _ = h.want_image("http://cdn.test/a")
+    assert h.io.tap.held.len() == 1
+    assert h.io.tap.held[0].1.url == "https://cdn.test/a"
+}
+
+test "mixed content: IP addresses, image sets, scripts, styles and frames are not upgraded" {
+    for url in ["http://192.168.1.5/a", "http://[2001:db8::1]/a", "http://localhost/a", "http://127.0.0.1:8080/a"] {
+        let asked = addresses_asked("<img src='$url'>", "https://a.test/")?
+        assert asked.len() == 1 && asked[0] == url
+    }
+    for markup in ["<img srcset='http://cdn.test/a 1x'>", "<img src='http://cdn.test/a' srcset=''>", "<picture><img src='http://cdn.test/a'></picture>"
+        "<script src='http://cdn.test/a'></script>", "<link rel=stylesheet href='http://cdn.test/a'>", "<iframe src='http://cdn.test/a'></iframe>"] {
+        assert addresses_asked(markup, "https://a.test/", true)? == ["http://cdn.test/a"]
+    }
+}
+
 test "mixed content: a blank popup inherits its opener for form actions" {
     provide { jsjit.RunGenerated.Off } {
     let p = input_page("<p>opener</p>")?
@@ -115,4 +165,49 @@ test "mixed content: HTTP parent navigating an HTTPS frame does not inherit HTTP
     assert h.io.tap.held.len() == 1
     assert !h.io.tap.held[0].1.chain.secure_context
     assert h.io.tap.held[0].1.dest == .Frame
+}
+
+test "mixed content: plain and responsive uses have independent slots in either order" {
+    let a = "<img src='http://cdn.test/a'>"
+    let b = "<img srcset='http://cdn.test/a 1x'>"
+    assert addresses_asked("$a$b", "https://a.test/")? == ["https://cdn.test/a", "http://cdn.test/a"]
+    assert addresses_asked("$b$a", "https://a.test/")? == ["http://cdn.test/a", "https://cdn.test/a"]
+}
+
+test "mixed content: upgraded slots retain the selected URL but not its network origin" {
+    let h = Host.offline()?
+    defer h.close()
+    h.set_content("<p>x", "https://a.test/")
+    h.io.tap.mode = .Hold
+    let url = "http://a.test/high.png"
+    let high = h.want_image(url)
+    assert h.images[high].url == url && h.images[high].upgraded == "https://a.test/high.png"
+    assert h.io.tap.held[0].1.url == h.images[high].upgraded
+    h.view.ready_images.insert(high)
+    let img = h.doc.create_element("img")
+    h.doc.set_attr(img,base.atom.SRCSET,"https://a.test/low.png 1x, http://a.test/high.png 2x")
+    assert !image_available(h,img,url)
+    assert source_of(h,img) is .Some(s) && s.0 == "https://a.test/low.png"
+    // A different document using the same store can request HTTP.
+    h.doc.url = "http://a.test/"
+    let plain = h.want_image(url)
+    assert plain != high && h.images[plain].upgraded.is_empty()
+    assert h.io.tap.held.len() == 2 && h.io.tap.held[1].1.url == url
+}
+
+test "mixed content: a frame decodes its own slot after its secure parent paints" {
+    let h = Host.offline()?
+    defer h.close()
+    h.set_content("<p>x", "http://127.0.0.1/")
+    h.io.tap.mode = .Hold
+    let url = "http://cdn.test/a"
+    let slot = h.want_image(url)
+    h.images[slot].state = .Done
+    let plain = h.pictures.add(url, .Pixels(raster.Bitmap.new(2, 1)))
+    let upgraded = h.pictures.add("$url upgraded", .Broken)
+    h.pictures.prefer_upgraded = true
+    assert h.pictures.find(url) == .Some(upgraded)
+    assert decoded_image(h, slot)
+    h.pictures.prefer_upgraded = false
+    assert h.pictures.find(url) == .Some(plain)
 }

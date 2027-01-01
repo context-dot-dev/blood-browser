@@ -207,6 +207,64 @@ priv fn replay_lifecycle(mut c: Cdp, mut p: web.Page, seen: Steps) -> Vec<str> n
     names
 }
 
+test "Page.stopLoading stops the committed document without cancelling API requests" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "about:blank" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let url = "http://127.0.0.1:8080/stream"
+    let _ = navigate(mut c, mut p, 0, url, "", 0, 0)?
+    let .Some(nav) = c.nav else { assert false }
+    let id = nav.req
+    nav_head(mut c, mut p, net.Head { url, status: 200, status_text: "OK", protocol: "http/1.1", redirected: false,
+        headers: [net.Header { name: "content-type", value: "text/html" }] })
+    assert c.nav.is_none() && p.host.loads.get_view(id).is_some()
+    let api = id + 100
+    p.host.loads.insert(api, web.Pending { doc: p.top, what: .Bound { api: 0, token: 1 } })
+    p.host.active += 1
+    provide { std.tasks.PoolTasks } {
+        let _ = page_domain(mut c, mut p, 0, 1, "Page.stopLoading", .Null)?
+        assert p.host.view.stopped && p.host.loads.get_view(id).is_none()
+        assert p.host.loads.get_view(api).is_some() && p.host.active == 1
+        // Repeated stops and already queued document bytes cannot revive the load.
+        let _ = page_domain(mut c, mut p, 0, 2, "Page.stopLoading", .Null)?
+    }
+    p.host.on_event(.Data { id: net.ReqId { raw: id }, bytes: std.bytes.of_str("<p>too late</p>") })
+    assert !p.html().contains("too late")
+    assert p.host.loads.get_view(api).is_some() && p.host.active == 1
+    }
+}
+
+test "a stop after DOMContentLoaded settles idle deadlines and permits a fresh document.open" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let _ = p.set_content("<p>old</p>", "about:blank")
+    c.frames[0].seen = Steps { commit:true, dom:true }
+    c.frames[0].loading = true
+    p.host.view.stopped = true
+    p.host.quiet_since = 0
+    p.host.quiet_two_since = 0
+    let before = std.perf.now_ns()
+    assert next_look(c,p) < before + 100_000_000
+    sync_phases(mut c,mut p)
+    assert !c.frames[0].loading && !c.frames[0].seen.load
+    assert c.frames[0].seen.almost && c.frames[0].seen.idle
+    assert next_look(c,p) > before + 1_000_000_000
+    let _ = p.evaluate("document.open();document.write('<p>new</p>');document.close();1")?
+    assert !p.host.view.stopped
+    sync_phases(mut c,mut p)
+    assert c.frames[0].opens == 1
+    }
+}
+
 test "Page.setLifecycleEventsEnabled replays networkAlmostIdle independently of networkIdle" {
     provide { jsjit.RunGenerated.Off } {
     let c = Cdp {
@@ -251,5 +309,55 @@ test "a navigation that fails takes the old page away, and one that is aborted d
         assert c.frames[0].url == web.REFUSED_URL && c.frames[0].loader == "second"
         assert c.unreached == "https://new.test/a" && frame_json(c, p, 0).contains("\"unreachableUrl\":\"https://new.test/a\"")
     }
+    }
+}
+
+test "window.stop looks past intercepted events but bounds its poll work" {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let io = net.Handle.make(commands.sink(), std.sync.Channel.unbounded<net.Event>(), net.Boot.disabled(0.0, [0u8; 32]))
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.io.tap.mode = .Watch
+    let tx = p.host.io.rx.sink()
+    defer tx.release()
+    let other = net.ReqId { raw: 12 }
+    let nav = net.ReqId { raw: 13 }
+    p.host.io.tap.gate.armed.insert(other.raw, true)
+    let head = net.Head { status: 200, status_text: "OK", url: "http://127.0.0.1/next", redirected: false, headers: [], protocol: "http/1.1" }
+    let _ = tx.send(.Head { id: other, head: head.clone() })
+    let _ = tx.send(.Head { id: nav, head: head.clone() })
+    collect_before_stop(mut p.host)
+    assert p.host.io.tap.gate.paused.contains(other.raw)
+    assert p.host.backlog.len() == 1 && p.host.backlog[0] is .Head { id, .. } && id == nav
+    p.host.backlog.clear()
+    for _ in 0..33 { let _ = tx.send(.Data { id: other, bytes: [1] }) }
+    collect_before_stop(mut p.host)
+    assert p.host.io.rx.len() == 1 && p.host.backlog.is_empty()
+}
+
+test "a queued frame head is committed once without losing its body or unrelated events" {
+    provide { jsjit.RunGenerated.Off } {
+        let c = download_target()
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<iframe srcdoc='old'></iframe>", "https://example.test/")
+        p.wait(.Load, 2000)?
+        assert p.host.documents() == 2
+        let id = net.ReqId { raw: 44 }
+        let other = net.ReqId { raw: 45 }
+        let head = net.Head { status: 200, status_text: "OK", url: "https://example.test/next", redirected: false,
+            headers: [net.Header { name: "content-type", value: "text/html" }], protocol: "http/1.1" }
+        c.frames.push(FrameRec { doc: 1, id: "child", parent: 0, loader: "old", pending_loader: "new", pending_request: id.raw })
+        p.host.backlog.push(.Head { id: other, head: head.clone() })
+        p.host.backlog.push(.Head { id, head: head.clone() })
+        p.host.backlog.push(.Data { id, bytes: [65] })
+        p.host.backlog.push(.Done { id, bytes: [] })
+        finish_frame_request(mut c, mut p, id, .Some(head))
+        assert c.frames[1].loader == "new"
+        assert p.host.backlog.len() == 3
+        assert p.host.backlog[0] is .Head { id: seen, .. } && seen == other
+        assert p.host.backlog[1] is .Data { id: seen, bytes } && seen == id && bytes == [65]
+        assert p.host.backlog[2] is .Done { id: seen, .. } && seen == id
     }
 }

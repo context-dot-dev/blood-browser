@@ -93,6 +93,11 @@ def check_cli(tmp):
         listed = cli("text", "data:text/plain,1", "--urls-file", "-", stdin=b"\xef\xbb\xbfdata:text/plain,2\r\n# no\r\n\r\n data:text/plain,3 \r\n")
         assert [json.loads(row)["content"] for row in listed.splitlines()] == ["1", "2", "3"]
         assert urllib.parse.urlsplit(rows[1]["url"])._replace(path="", query="", fragment="").geturl() == "https://example.test" and "Batch" in rows[1]["content"]
+        # A passive snapshot at the script cutoff still reaches the parent.
+        pages = cli("text", "-j1", "--timeout", "300", "data:text/html,<p>A<script>for(;;);</script>", "data:text/html,<p>B")
+        first, second = map(json.loads, pages.splitlines())
+        assert first["request_id"] == "1" and first["content"] == "A" and "page did not settle" in first["notes"]
+        assert second["request_id"] == "2" and second["content"] == "B"
         return
     jar = tmp/"jar"
     jar.write_text('{"saved":"1"}')
@@ -413,7 +418,11 @@ def isolation():
             if self.path == "/redirect":
                 self.send_header("Location", "file:///etc/hosts")
             self.end_headers()
-            if self.path == "/style":
+            if self.path == "/stall":
+                self.wfile.write(b"<p>partial</p>")
+                self.wfile.flush()
+                time.sleep(0.7)
+            elif self.path == "/style":
                 self.wfile.write(b".private { display:none }")
             else:
                 self.wfile.write(b"<p>" + self.headers.get("Cookie", "empty").encode() + b"</p>")
@@ -426,6 +435,11 @@ def isolation():
             with tempfile.TemporaryDirectory() as work:
                 jar = Path(work)/"cookies.json"
                 local = url + "/cli"
+                # Headers and an open parser are not a completed load.
+                pages = cli("text", "-j1", "--timeout", "300", local+"/stall", "data:text/html,<p>B", expect=5)
+                first, second = map(json.loads, pages.splitlines())
+                assert first["request_id"] == "1" and first["error"]["code"] == "timeout" and "content" not in first
+                assert second["request_id"] == "2" and second["content"] == "B"
                 urls = f"{local}/set\n{local}/read\n".encode()
                 cli("text", "-j", "1", "--cookie-jar", jar, "--urls-file", "-", "-o", Path(work)/"page-{n}", stdin=urls)
                 assert (Path(work)/"page-2").read_text().strip() == "marker=yes"
