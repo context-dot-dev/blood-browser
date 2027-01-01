@@ -102,15 +102,6 @@ priv fn entry_guards() -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails {
     if bad == 0 { 0 } else { 1 }
 }
 
-/// Number of successful guarded transfers *from* this function. The
-/// tests below must exercise generated-to-generated calls, not just
-/// equivalent results from the interpreter or the ordinary call stub.
-priv fn transfers(rt:js.Runtime, n:u32) -> u64 {
-    let count = 0u64
-    for pc in rt.funcs[n].start..rt.funcs[n].end { count += js.call_feedback(rt,pc)>>32 }
-    count
-}
-
 priv fn direct_guards() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
     let host = web.Host.offline()?
     let rt = js.Runtime.with_host(move host)
@@ -129,7 +120,7 @@ priv fn direct_guards() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fail
         let callee = rt.heap[plus.ix()+2].to_u32()
         let args = [plus,js.Value.int(7)]
         for _ in 0..300 { if rt.call_open(run,js.UNDEFINED,args)? != js.Value.int(11) { return false } }
-        let start = transfers(rt,caller)
+        let start = js.direct_transfers(rt)
         std.sys.Stdio.write_out("guarded calls: $start\n")?
         if start == 0 { return false }
         let credit = js.TW_FUNCTIONS+callee.to_u64()*js.TF_WORDS+js.TF_ENTRIES
@@ -137,18 +128,18 @@ priv fn direct_guards() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fail
         let calls = rt.tier[0][js.TW_CALLS]
         let _ = rt.call_open(run,js.UNDEFINED,args)?
         if rt.call_open(run,js.UNDEFINED,[more,js.Value.int(7)])? != js.Value.int(38) ||
-            transfers(rt,caller) != start+2 { return false }
+            js.direct_transfers(rt) != start+2 { return false }
         if rt.tier[0][credit] != credits+4 || rt.tier[0][js.TW_CALLS] != calls+2 { return false }
         // Exactly enough fuel for the opening tick and a poll at CALL.
         rt.fuel = 5
         let _ = rt.call_open(run,js.UNDEFINED,args)?
-        if transfers(rt,caller) != start+2 { return false }
+        if js.direct_transfers(rt) != start+2 { return false }
         let limit = rt.max_stack
         rt.max_stack = rt.top + 4 + rt.funcs[caller].regs + rt.funcs[callee].regs - 1
         rt.refuel()
         let exhausted = (try rt.call_open(run,js.UNDEFINED,args)).is_err()
         rt.max_stack = limit
-        if !exhausted || transfers(rt,caller) != start+2 || !rt.frames.is_empty() { return false }
+        if !exhausted || js.direct_transfers(rt) != start+2 || !rt.frames.is_empty() { return false }
         // Enter the caller with exactly the last frame available under
         // recursion_guard. The compiled call must find no spare record.
         let pad = js.Frame {
@@ -165,25 +156,26 @@ priv fn direct_guards() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fail
         rt.recursion_guard = false
         rt.frames.truncate(0)
         rt.top = root
-        if !deep || transfers(rt,caller) != start+2 { return false }
+        if !deep || js.direct_transfers(rt) != start+2 { return false }
         rt.host.tools.recording_coverage = true
         rt.host.tools.coverage_epoch = 71
         let _ = rt.call_open(run,js.UNDEFINED,args)?
-        if transfers(rt,caller) != start+2 || rt.coverage_hits[callee] != 71 { return false }
+        if js.direct_transfers(rt) != start+2 || rt.coverage_hits[callee] != 71 { return false }
         rt.host.tools.recording_coverage = false
         let issued = rt.tier[0][js.TW_COMPILED]
         jsjit.RunGenerated.reset()
         for _ in 0..10 { if rt.call_open(run,js.UNDEFINED,args)? != js.Value.int(11) { return false } }
-        if transfers(rt,caller) <= start+2 || rt.tier[0][js.TW_COMPILED] <= issued { return false }
+        if js.direct_transfers(rt) <= start+2 || rt.tier[0][js.TW_COMPILED] <= issued { return false }
         let _ = rt.create_realm()?
         rt.realm = 1
         let foreign = rt.eval_script("function other(x){return x+100} other", "other.js")?
+        for _ in 0..100 { let _ = rt.call_open(foreign,js.UNDEFINED,[js.Value.int(7)])? }
         rt.realm = 0
         if rt.call_open(run,js.UNDEFINED,[foreign,js.Value.int(7)])? != js.Value.int(108) || rt.realm != 0 { return false }
-        let last = transfers(rt,caller)
+        let last = js.direct_transfers(rt)
         for _ in 0..200 { if rt.call_open(run,js.UNDEFINED,args)? != js.Value.int(11) { return false } }
-        std.sys.Stdio.write_out("direct calls before target change: $last, after: ${transfers(rt,caller)}\n")?
-        if last != transfers(rt,caller) { return false }
+        std.sys.Stdio.write_out("direct calls before target change: $last, after: ${js.direct_transfers(rt)}\n")?
+        if last != js.direct_transfers(rt) { return false }
         // Recycling a unit must forget feedback as well as native PCs.
         js.forget_tier(mut rt)
         for pc in rt.funcs[caller].start..rt.funcs[caller].end {
@@ -238,7 +230,7 @@ priv fn direct_lifetime() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fa
         let child = rt.heap[callee.ix()+2].to_u32()
         let first = rt.heap[fresh.ix()+2].to_u32()
         for _ in 0..300 { if rt.call_open(run,js.UNDEFINED,[js.Value.int(4)])? != js.Value.int(5) { return false } }
-        if transfers(rt,caller) == 0 { return false }
+        if js.direct_transfers(rt) == 0 { return false }
 
         // Fill the provider with unused padding, not the current runtime's
         // tables. Compiling fresh will reset it with both activations live.
@@ -248,23 +240,23 @@ priv fn direct_lifetime() -> bool needs { jsjit.RunGenerated, std.sys.Stdio } fa
             if jsjit.RunGenerated.publish(fill,false) == 0 { break }
         }
         let generation = jsjit.RunGenerated.generation()
-        let prior = transfers(rt,caller)
+        let prior = js.direct_transfers(rt)
         rt.refuel()
         if rt.call_open(run,js.UNDEFINED,[js.Value.int(92)])? != js.Value.int(36) ||
             generation == jsjit.RunGenerated.generation() { return false }
         std.sys.Stdio.write_out("reset with live frames: ${prior}\n")?
         for _ in 0..10 { let _ = rt.call_open(run,js.UNDEFINED,[js.Value.int(4)])? }
-        if transfers(rt,caller) == 0 { return false }
+        if js.direct_transfers(rt) == 0 { return false }
 
         // The child's native asks for a collection or turns on coverage.
         // Consume pending fuel in the outer script, never in the helper.
         let gc = rt.gc_count
-        let before = transfers(rt,caller)
+        let before = js.direct_transfers(rt)
         let v = rt.eval_script("run(93)+run(4)","gc.js")?
-        if v != js.Value.int(12) || rt.gc_count <= gc || transfers(rt,caller) <= before { return false }
-        let seen = transfers(rt,caller)
+        if v != js.Value.int(12) || rt.gc_count <= gc || js.direct_transfers(rt) <= before { return false }
+        let seen = js.direct_transfers(rt)
         let w = rt.eval_script("run(94)+run(4)","coverage.js")?
-        if w != js.Value.int(12) || transfers(rt,caller) != seen+1 || rt.coverage_hits[child] != 79 { return false }
+        if w != js.Value.int(12) || js.direct_transfers(rt) != seen+1 || rt.coverage_hits[child] != 79 { return false }
         rt.host.tools.recording_coverage = false
         std.sys.Stdio.write_out("live GC and coverage\n")?
 

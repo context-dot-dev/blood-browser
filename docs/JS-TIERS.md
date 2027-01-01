@@ -156,10 +156,10 @@ control row; decoded instructions (three words each: word and a, b and
 c, opcode and next PC); compile time of the running trial, when profiling.
 The control row has the control words, then from word 44 four counters per
 function (native work, avoided boundary credits, side exit costs,
-trials and a settled bit), then eight descriptor words per function (start/regs,
+trials, a settled bit and a request to extend call sites), then eight descriptor words per function (start/regs,
 first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
 object header, flags: 2 for a constructor that is not derived), call feedback growing backwards
-from word 35's origin, then a native address per bytecode position.
+from word 35's origin, a direct-transfer counter, then a native address per bytecode position.
 The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 
 | Word | Meaning |
@@ -274,23 +274,43 @@ The runtime emits and publishes code in Blood without an external tool.
 ### Direct script transfers
 
 The interpreter samples script callees during warmup, by bytecode PC.
-Feedback is a hint, not a proof or a complete census. The low word at
-`control[control[35] - 1 - pc]` holds a Func number plus one or a veto
-(multiple targets, bound, native, other realm or construction). Arity and
-construction are fixed by the instruction/site. Native-only paths need
-not collect feedback on every call: a blind site learns at its first
-native exit, and a generic transfer compiled before any observations can
-seed its slot for a later compilation. The high word counts successful
-direct transfers, modulo 2^32, for diagnosis. Space doubles up to one
-word per compilable PC (at most 8 MiB). Like targets, it moves only
-between entries. No heap object is retained.
+Feedback is a hint, not a proof or a complete census. One word at
+`control[control[35] - 2 - pc]` holds three 19-bit Func numbers plus one
+(zero means absent), in observation order. The sign bit is a sticky
+veto; the other high bits can distinguish native, bound, foreign and
+construct observations. The counter at `control[35] - 1` counts all
+successful direct transfers, not individual arms. Space doubles up to
+one word per compilable PC (at most 8 MiB), and moves only between
+entries. Arity and construction are fixed by the instruction/site. No
+heap object is retained.
 
-For an observed monomorphic ordinary call, direct_calls.blood emits guards
-and the specific frame stores before the usual transfer. A changed callee
-or a sloppy receiver requiring boxing permanently marks the site generic.
-Every guard failure still has the actual callee and receiver for the
-ordinary template. A transient lack of code, stack, frames or fuel does
-not change the site's identity. The direct arm compares the live class
+The first script can seed the site during interpreter warmup, before
+the callee has machine code. A blind site learns at its first native
+exit, and a generic call compiled before any observations can seed its
+slot for later compilation. The extra slots are for published links:
+a cold script that cannot answer in generated code takes the ordinary
+path without using up an additional arm. The fourth distinct eligible
+target permanently vetoes all three. No target is evicted or reordered.
+
+The emitted code compares the site word to zero once. If positive, it
+checks the actual closure and tries the Func numbers in order. A match
+takes one independent sequence of guards and frame stores. Lack of
+target, fuel or room takes the ordinary template with the original
+callee and receiver, not the next arm. A non-script or a sloppy receiver
+requiring boxing vetoes the site. On a new script identity the shared
+EXTEND_SITE routine records a linkable target and sets carry clear only
+for a new admission. It restores the stack before the actual call.
+
+On admission the caller sets bit 33 of its trials word. Continue with
+the generic template, without forcing a side exit. At its next eligible
+heat check the caller can be republished for all its new targets at
+once. This does not reset its cost window or erase a retirement. The
+request is not a target or return address. The original code remains
+immutable and every continuation still resolves its PC in the current
+table. In particular, a caller can be live below a recursive invocation
+which recompiles it.
+
+The direct arm compares the live class
 and Func number, not closure identity. Realm and bytecode layout belong
 to that Func. It reads the actual environment, never a captured constant.
 It checks the entire callee range and spare frame, then installs the same
