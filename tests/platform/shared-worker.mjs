@@ -135,6 +135,11 @@ try {
     // Quotes double in each JSON envelope. The packed batch fits the
     // sender queue but the framed batch can exceed the front's 16 MiB
     // allowance. Every accepted post must yield a reply or messageerror.
+    // Delay acknowledgements. Don't require a particular number of
+    // failures: the receiver may drain sooner on a slow test runner.
+    const busy = send('Runtime.evaluate', {
+      expression: '(() => { const end = Date.now() + 1500; while (Date.now() < end) {} })()'
+    }, sessionId);
     const accounted = await evaluate(`new Promise(resolve => {
       const port = pressurePort;
       let delivered = 0, failed = 0;
@@ -144,6 +149,7 @@ try {
       const data = '"'.repeat(32744);
       for (let i = 0; i < 128; i++) port.postMessage(data);
     })`);
+    await busy;
     assert.equal(accounted[0] + accounted[1], 128);
     // Departure runs before the client scheduler is reset. A disconnect
     // must not cancel the message already on its way to the host.
