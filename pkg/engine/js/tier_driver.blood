@@ -122,9 +122,9 @@ pub fn init_tier(mut rt:Runtime) {
 /// their beginnings are control words for that.
 priv fn tier_room(mut rt:Runtime,n:u32) {
     let old = rt.tier[ROW_CONTROL][TW_FUNCS]
-    if n >= old || site_words(rt.tier[ROW_CONTROL]) < std.num.min(rt.code.len(),SITE_LIMIT) {
-        let count = if n >= old { std.num.max(std.num.max(old*2,256),n.to_u64()+1) } else { old }
-        grow_sites(mut rt,count,rt.code.len())
+    if n >= old {
+        let count = std.num.max(std.num.max(old*2,256),n.to_u64()+1)
+        grow_sites(mut rt,count,0)
     }
     let end = rt.tier[ROW_CONTROL][TW_TARGETS_AT]+rt.code.len()
     while rt.tier[ROW_CONTROL].len() < end { rt.tier[ROW_CONTROL].push(0) }
@@ -276,9 +276,16 @@ pub fn forget_tier(mut rt:Runtime) {
     if rt.tier.is_empty() { return }
     // Before recycling any function or bytecode numbers, invalidate
     // both compiled callers and observations that could name them.
-    let at = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
-    for i in at-1-site_words(rt.tier[ROW_CONTROL])..at-1 { rt.tier[ROW_CONTROL][i] = 0 }
     forget_addresses(mut rt)
+    rt.tier[ROW_CALLS] = []
+    let row = Vec.filled<u64>(TW_FUNCTIONS+1,0)
+    std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,TW_FUNCTIONS)
+    row[TW_FUNCS] = 0
+    row[TW_TARGETS] = 0
+    row[TW_FUNCS_AT] = TW_FUNCTIONS
+    row[TW_TARGETS_AT] = TW_FUNCTIONS+1
+    row[TW_FUNCTIONS] = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-1]
+    rt.tier[ROW_CONTROL] = move row
 }
 
 /// Arena reset alone changes no bytecode or function identity.
@@ -346,6 +353,23 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
         return
     }
     let start = rt.tier[ROW_CONTROL][TW_COMPILE_NS]
+    // Reserve stable displacements before lowering even a blind call.
+    let pc = f.start
+    while pc < f.end {
+        let ins = rt.code[pc]
+        let op = ins&127
+        if op == CALL || op == BARE_CALL || op == INVOKE { let _ = reserve_call(mut rt,pc) }
+        // As in baseline_compile, not the data behind a switch.
+        if op == RARE && (ins>>8)&255 == SWITCH {
+            if ins&128 != 0 && f.end-pc < 4 { break }
+            let d = decode_base(rt,pc)
+            let end = d.next.to_u64()+2*(d.c.to_u64()+1)
+            if end > f.end { break }
+            pc = end.to_u32()
+            continue
+        }
+        pc += if ins&128 == 0 { 1 } else { 4 }
+    }
     let (plan,p) = publish_function(mut rt,f,trace,n)
     let elapsed = rt.tier[ROW_CONTROL][TW_COMPILE_NS]-start
     if plan.instructions == 0 {
@@ -657,7 +681,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                 }
             } else {
                 // Judging can retire this function and drop the operands.
-                let step = if reason == PAD_REASON { .None } else { .Some(step_at(rt.tier[ROW_DECODED+func.to_u64()],at,fi,base,misses <= window>>2)) }
+                let step:Option<Step> = if reason == PAD_REASON { .None } else { .Some(step_at(rt.tier[ROW_DECODED+func.to_u64()],at,fi,base,misses <= window>>2)) }
                 // Judge new code promptly. Once it pays, average over a
                 // longer run so a burst of misses need not sink it.
                 if (misses >> left.settled) >= window { judge_trial(mut rt,func,false) }
@@ -837,7 +861,8 @@ priv fn now_known(mut rt:Runtime,n:u32,pc:u32,q:u8) needs { jsjit.RunGenerated }
     // First native target at a blind call. Don't charge every later
     // native exit for gathering feedback that cannot change the plan.
     let origin = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
-    rt.tier[ROW_CONTROL][origin-2-pc.to_u64()] |= SEEN_NATIVE
+    let slot = find_call(rt,pc)
+    if slot != NIL { rt.tier[ROW_CONTROL][origin-2-slot.to_u64()] |= SEEN_NATIVE }
     if !has_place(q) { return }
     let counter = TW_FUNCTIONS+n.to_u64()*TF_WORDS
     let trials = (rt.tier[ROW_CONTROL][counter+TF_TRIALS] & (TF_SETTLED-1))+1

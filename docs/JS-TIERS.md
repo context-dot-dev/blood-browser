@@ -152,7 +152,7 @@ remaining fuel below. Debt goes in as zero and is preserved on exit.
 No slice borrow survives a poll, callback, exception or collection.
 
 Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
-control row, a reserved row, trial times (profiling only), common routines
+control row, the call-slot index, trial times (profiling only), common routines
 and built-ins. From row 5 on, only published functions have operand data:
 first PC then three words per position (instruction and a, b and c, opcode
 and next PC). Retirement drops that row; a reset drops them all.
@@ -332,13 +332,14 @@ The runtime emits and publishes code in Blood without an external tool.
 
 The interpreter samples script callees during warmup, by bytecode PC.
 Feedback is a hint, not a proof or a complete census. One word at
-`control[control[35] - 2 - pc]` holds three 19-bit Func numbers plus one
+`control[control[35] - 2 - slot]` holds three 19-bit Func numbers plus one
 (zero means absent), in observation order. The sign bit is a sticky
 veto; the other high bits can distinguish native, bound, foreign and
 construct observations. The counter at `control[35] - 1` counts all
-successful direct transfers, not individual arms. Space doubles up to
-one word per compilable PC (at most 8 MiB), and moves only between
-entries. Arity and construction are fixed by the instruction/site. No
+successful direct transfers, not individual arms. An observed call or a call in a function being
+compiled gets a stable slot. The PC index can rehash without changing
+the displacement embedded in any caller. Both tables grow geometrically
+between entries. Only forget_tier releases slots for reuse. Arity and construction are fixed by the instruction/site. No
 heap object is retained.
 
 The first script can seed the site during interpreter warmup, before

@@ -1,6 +1,6 @@
 namespace js
 
-/// One word per bytecode PC, counting back from the target table.
+/// One word per observed or compiled call site, counting back from the target table.
 /// Three 19-bit fields in observation order (Func + 1; zero is empty).
 /// The sign bit is a sticky veto. No closure or machine address here.
 /// Arity and call/construct mode are fixed by the bytecode and site.
@@ -42,15 +42,60 @@ priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64) {
     rt.tier[ROW_CONTROL] = move row
 }
 
+// The index can move. Slots cannot: compiled callers address them
+// relative to TW_TARGETS_AT, even after the control row grows.
+// Word zero counts assigned slots. The remaining power-of-two table
+// stores (slot + 1, PC); a zero word ends a linear probe.
+priv const ROW_CALLS:u64 = 1
+
+@overflow(wrap)
+priv fn probe_call(index:[u64],pc:u32) -> u64 {
+    let mask = index.len()-2
+    let at = ((pc.to_u64()*2654435761)>>12)&mask
+    while index[at+1] != 0 && index[at+1].to_u32() != pc { at = (at+1)&mask }
+    at+1
+}
+
+priv fn find_call(rt:Runtime,pc:u32) -> u32 {
+    if rt.tier.is_empty() || rt.tier[ROW_CALLS].is_empty() { return NIL }
+    let at = probe_call(rt.tier[ROW_CALLS],pc)
+    let id = (rt.tier[ROW_CALLS][at]>>32).to_u32()
+    if id == 0 { return NIL }
+    id-1
+}
+
+priv fn reserve_call(mut rt:Runtime,pc:u32) -> u32 {
+    if rt.tier[ROW_CALLS].is_empty() { rt.tier[ROW_CALLS] = Vec.filled(129,0) }
+    let at = probe_call(rt.tier[ROW_CALLS],pc)
+    let id = rt.tier[ROW_CALLS][at]>>32
+    if id != 0 { return id.to_u32()-1 }
+    let count = rt.tier[ROW_CALLS][0]
+    if count*2 >= rt.tier[ROW_CALLS].len()-1 {
+        let bigger = Vec.filled<u64>((rt.tier[ROW_CALLS].len()-1)*2+1,0)
+        for i in 1..rt.tier[ROW_CALLS].len() {
+            let item = rt.tier[ROW_CALLS][i]
+            if item == 0 { continue }
+            let pos = probe_call(bigger,item.to_u32())
+            bigger[pos] = item
+        }
+        rt.tier[ROW_CALLS] = move bigger
+        at = probe_call(rt.tier[ROW_CALLS],pc)
+    }
+    if count >= site_words(rt.tier[ROW_CONTROL]) {
+        let funcs = rt.tier[ROW_CONTROL][TW_FUNCS]
+        grow_sites(mut rt,funcs,count+1)
+    }
+    rt.tier[ROW_CALLS][0] = count+1
+    rt.tier[ROW_CALLS][at] = ((count+1)<<32)|pc.to_u64()
+    count.to_u32()
+}
+
 @inline(never)
 priv fn observe_call(mut rt:Runtime, pc:u32, f:Value, construct:bool) {
     if pc >= SITE_LIMIT { return }
     if rt.tier.is_empty() { init_tier(mut rt) }
-    if pc >= site_words(rt.tier[ROW_CONTROL]) {
-        let count = rt.tier[ROW_CONTROL][TW_FUNCS]
-        grow_sites(mut rt,count,rt.code.len())
-    }
-    let ix = rt.tier[ROW_CONTROL][TW_TARGETS_AT]-2-pc.to_u64()
+    let slot = reserve_call(mut rt,pc)
+    let ix = rt.tier[ROW_CONTROL][TW_TARGETS_AT]-2-slot.to_u64()
     let old = rt.tier[ROW_CONTROL][ix]
     if old & SITE_STOP != 0 { return }
     let bits = if construct { SEEN_NEW } else { 0u64 }
@@ -81,8 +126,9 @@ priv fn observe_call(mut rt:Runtime, pc:u32, f:Value, construct:bool) {
 }
 
 pub fn call_feedback(rt:Runtime,pc:u32) -> u64 {
-    if rt.tier.is_empty() || pc >= site_words(rt.tier[ROW_CONTROL]) { return 0 }
-    rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-2-pc.to_u64()]
+    let slot = find_call(rt,pc)
+    if slot == NIL { return 0 }
+    rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-2-slot.to_u64()]
 }
 
 /// Diagnostics: the last word before the targets is the total number
@@ -142,8 +188,10 @@ fn Lower.extend_site(mut c:Lower) {
 /// for subsequent targets rather than testing forever. As with all
 /// guesses a changed target will fail the guard. Keep RAX and RSI.
 @overflow(wrap)
-fn Lower.learn_target(mut c:Lower) {
-    let disp = 0u32-(c.pc+2)*8
+fn Lower.learn_target(mut c:Lower,rt:Runtime) {
+    let slot = find_call(rt,c.pc)
+    if slot == NIL { return }
+    let disp = 0u32-(slot+2)*8
     let done = c.m.label()
     let site = jsjit.indexed(R9,R10,disp)
     c.m.load(true,R10,control(TW_TARGETS_AT.to_u32()))
@@ -176,7 +224,9 @@ fn Lower.learn_target(mut c:Lower) {
 /// Every run-time miss preserves RAX and RSI for generic transfer.
 @overflow(wrap)
 fn Lower.direct_call_site(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:u32,argc:u32,parameter:u32,seen:u64,this:u32) -> bool {
-    let disp = 0u32-(c.pc+2)*8
+    let slot = find_call(rt,c.pc)
+    if slot == NIL { return false }
+    let disp = 0u32-(slot+2)*8
     if seen & SITE_STOP != 0 || caller.regs >= 0x1000000 ||
         window+2+argc > caller.regs || d.a >= caller.regs { return false }
     let count = 0u32
@@ -195,7 +245,7 @@ fn Lower.direct_call_site(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window
     let generic = c.m.label()
     let different = c.m.label()
     let site = jsjit.indexed(R9,R10,disp)
-    // The target table and feedback grow together. tier_room has
+    // The target table is still indexed by absolute PC. tier_room has
     // reserved every word through f.end before this caller can run.
     // As with generic calls, publication/retirement cannot happen
     // inside one machine entry. Always look up the live address.
