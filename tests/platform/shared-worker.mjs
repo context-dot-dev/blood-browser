@@ -15,6 +15,11 @@ async function site() {
         first ??= port;
         port.onmessage = m => {
           if (m.data === 'departed') first.postMessage('departed');
+          else if (m.data === 'reply-burst') {
+            const data = 'x'.repeat(3 * 1024 * 1024);
+            try { for (let i = 0; i < 3; i++) port.postMessage(data); }
+            catch (err) { port.postMessage(err.name); }
+          } else if (typeof m.data === 'string') port.postMessage('received');
           else port.postMessage([id, m.data]);
         };
         port.postMessage(id);
@@ -99,6 +104,47 @@ try {
     await send('Target.closeTarget', { targetId: targets.get(third) });
     await until(m => m.method === 'Target.detachedFromTarget' && m.params.sessionId === third, 'host closed');
     assert.deepEqual(await connect(await tab(origin), '/pool.js'), expected(1));
+    // Each packed value fits the 4 MiB codec. Two fit in the 8 MiB
+    // outbound queue, but the third cannot be silently accepted.
+    const pressure = await tab(origin);
+    const burst = `const data = 'x'.repeat(3 * 1024 * 1024);
+      for (let i = 0; i < 3; i++) port.postMessage(data);`;
+    const evaluate = async expression => (await send('Runtime.evaluate', {
+      expression, awaitPromise: true, returnByValue: true
+    }, pressure)).result.value;
+    // Before election the sender has already returned. Expect two echoes
+    // plus one asynchronous failure on the originating port.
+    const pending = await evaluate(`new Promise(resolve => {
+      const port = window.pressurePort = new SharedWorker('/shared.js').port;
+      let delivered = 0, failed = 0;
+      const check = () => { if (delivered + failed === 3) resolve([delivered, failed]); };
+      port.onmessageerror = () => { failed++; check(); };
+      port.onmessage = e => { if (e.data === 'received') { delivered++; check(); } };
+      ${burst}
+    })`);
+    assert.deepEqual(pending, [2, 1]);
+    // After election both ends can reject synchronously.
+    assert.equal(await evaluate(`(() => {
+      const port = pressurePort;
+      try { ${burst} } catch (e) { return e.name; }
+    })()`), 'QuotaExceededError');
+    assert.equal(await evaluate(`new Promise(resolve => {
+      pressurePort.onmessage = e => { if (e.data.length < 100 && e.data !== 'received') resolve(e.data); };
+      pressurePort.postMessage('reply-burst');
+    })`), 'QuotaExceededError');
+    // Quotes double in each JSON envelope. The packed batch fits the
+    // sender queue but the framed batch can exceed the front's 16 MiB
+    // allowance. Every accepted post must yield a reply or messageerror.
+    const accounted = await evaluate(`new Promise(resolve => {
+      const port = pressurePort;
+      let delivered = 0, failed = 0;
+      const check = () => { if (delivered + failed === 128) resolve([delivered, failed]); };
+      port.onmessageerror = () => { failed++; check(); };
+      port.onmessage = e => { if (e.data === 'received') { delivered++; check(); } };
+      const data = '"'.repeat(32744);
+      for (let i = 0; i < 128; i++) port.postMessage(data);
+    })`);
+    assert.equal(accounted[0] + accounted[1], 128);
     // Departure runs before the client scheduler is reset. A disconnect
     // must not cancel the message already on its way to the host.
     await send('Runtime.evaluate', { expression: `
