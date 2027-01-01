@@ -1,7 +1,7 @@
 # The interpreter loop
 
 `hot_run` in `pkg/engine/js/hot.blood` executes the frequent instructions; `interpret_all` in `interpreter.blood`, the
-one loop there was before, knows every instruction and every case, and executes what `hot_run` hands back. `dispatch`
+one loop there was before, knows every instruction and every case, and executes what `hot_run` hands back. `interpret`
 starts an activation in the first and goes on in the second. The second executes the handed-back instruction
 without first retrying it in the fast loop.
 
@@ -84,6 +84,10 @@ with three quarters of the usual stack.
 
 `delete` is in shape.blood: the second object that loses the same property of the same shape shares a shape with the
 ones after it (`shape_without`). Each had a shape and table of its own, and those are never freed.
+
+With the baseline compiler enabled, calls, returns and back edges ask
+`heat_event` and `tier_check` whether to return to the driver. When disabled
+these checks are constant false. See [the tier contract](JS-TIERS.md).
 
 ## Making things
 
