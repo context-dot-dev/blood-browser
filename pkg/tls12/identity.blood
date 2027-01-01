@@ -1,0 +1,83 @@
+namespace tls12
+
+pub fn Client.clear_identity(mut cl: Client) {
+    cl.pem.zeroize()
+    cl.chain.clear()
+    cl.auth_host = ""
+    cl.scheme = 0
+    cl.forget_sessions()
+}
+
+pub fn Client.set_identity(mut cl: Client, host: str, cert: [u8], move pem: Vec<u8>) -> bool {
+    cl.clear_identity()
+    cl.pem = std.bytes.Bytes.from_vec(move pem)
+    let id = tls.ServerIdentity.from_pem(cert, cl.pem.view_of(), []) ?? { cl.pem.zeroize(); return false }
+    defer id.wipe()
+    let n: u64 = 8
+    for der in id.chain { n += 5 + der.len() }
+    if n > 16384 || host.is_empty() || cl.options.insecure { cl.pem.zeroize(); return false }
+    cl.auth_host = own(host)
+    cl.chain = id.chain.clone()
+    cl.scheme = id.key.scheme().code()
+    true
+}
+
+priv fn length24(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(0)
+    out.push_u16_be(n.to_u16())
+}
+
+priv fn eligible(c: Conn, cl: Client) -> bool {
+    !c.insecure && cl.scheme != 0 && c.host == cl.auth_host
+}
+
+priv fn send_chain(mut c: Conn, cl: Client, mut wire: std.bytes.Bytes) {
+    let n: u64 = 0
+    let overhead: u64 = if c.v13 { 5 } else { 3 }
+    for der in cl.chain { n += overhead + der.len() }
+    let cert = std.bytes.Bytes.with_capacity(n + 8)
+    cert.push_byte(HS_CERTIFICATE)
+    length24(mut cert, n + if c.v13 { 4 } else { 3 })
+    if c.v13 { cert.push_byte(0) }
+    length24(mut cert, n)
+    for der in cl.chain {
+        length24(mut cert, der.len())
+        cert.push_bytes(der)
+        if c.v13 { cert.push_u16_be(0) }
+    }
+    push_message(mut c, cert.view_of(), mut wire)
+    absorb(mut c.transcript, cert.view_of())
+    if !c.v13 { c.raw.push_bytes(cert.view_of()) }
+}
+
+priv fn send_identity(mut c: Conn, cl: Client, mut wire: std.bytes.Bytes) fails { Error } {
+    send_chain(mut c, cl, mut wire)
+    let input = std.bytes.Bytes.with_capacity(160)
+    for _ in 0..64 { input.push_byte(0x20) }
+    input.push_str("TLS 1.3, client CertificateVerify")
+    input.push_byte(0)
+    let sum: [u8; 48] = [0; 48]
+    let size = digest(c.transcript, mut sum)
+    input.push_bytes(sum[0..size])
+    sign_identity(mut c, cl, input.view_of(), mut wire)?
+}
+
+priv fn sign_identity(mut c: Conn, cl: Client, input: [u8], mut wire: std.bytes.Bytes) fails { Error } {
+    let key = tls.ServerKey.from_pem(cl.pem.view_of()) ?? fail broken(AL_INTERNAL, "Invalid client key.")
+    defer key.wipe()
+    let sig = key.sign(input) ?? fail broken(AL_INTERNAL, "Client signature failed.")
+    send_verify(mut c, cl, sig, mut wire)
+}
+
+priv fn send_verify(mut c: Conn, cl: Client, sig: [u8], mut wire: std.bytes.Bytes) {
+    let verify = std.bytes.Bytes.with_capacity(sig.len + 8)
+    verify.push_byte(HS_CERTIFICATE_VERIFY)
+    length24(mut verify, sig.len + 4)
+    verify.push_u16_be(cl.scheme)
+    verify.push_u16_be(sig.len.to_u16())
+    verify.push_bytes(sig)
+    push_message(mut c, verify.view_of(), mut wire)
+    absorb(mut c.transcript, verify.view_of())
+}
+
+pub fn Client.has_identity(cl: Client) -> bool { cl.scheme != 0 }
