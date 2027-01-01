@@ -159,6 +159,20 @@ t('Page.close bounds a slow pagehide handler', async ({ cdp, base, ok }) => {
 });
 t('a page stuck in a loop can be closed', async ({ cdp, eq }) => { const p = await cdp.page(); p.send('Runtime.evaluate', { expression: 'for(;;);' }).catch(() => {}); await sleep(50); eq((await cdp.send('Target.closeTarget', { targetId: p.targetId })).success, true); });
 t('evaluate with a timeout stops a loop', async ({ cdp, ok, eq }) => { const p = await cdp.page(); const r = await p.send('Runtime.evaluate', { expression: 'for(;;);', timeout: 100 }).catch(e => e); ok(r instanceof Error || r.exceptionDetails); eq((await p.send('Runtime.evaluate', { expression: '7' })).result.value, 7); });
+const LOOPS = {
+  'an evaluation': p => p.send('Runtime.evaluate', { expression: 'for(;;);' }),
+  'one that catches errors': p => p.send('Runtime.evaluate', { expression: 'for(;;) { try { for(;;); } catch {} }' }),
+  'nested counting loops': p => p.send('Runtime.evaluate', { expression: 'let n = 0; for (let i = 0; i < 1e9; i++) for (let j = 0; j < 1e9; j++) n = (n + j) | 0; n' }),
+  'a timer': p => p.send('Runtime.evaluate', { expression: 'setTimeout(() => { for(;;); }); 1' }),
+  'promise jobs': p => p.send('Runtime.evaluate', { expression: '(function again() { Promise.resolve().then(again) })(); 1' }),
+};
+const quick = (ask, ms = 5000) => Promise.race([ask, sleep(ms).then(() => { throw Error('no answer'); })]);
+for (const [what, run] of Object.entries(LOOPS)) {
+  t(`Runtime.terminateExecution ends ${what}`, async ({ cdp, eq }) => { const p = await cdp.page(); await p.send('Runtime.evaluate', { expression: 'window.kept = 7' }); run(p).catch(() => {}); await sleep(50); await quick(p.send('Runtime.terminateExecution')); eq((await quick(p.send('Runtime.evaluate', { expression: 'kept' }))).result.value, 7); });
+  t(`Page.navigate ends ${what}`, async ({ cdp, base, eq }) => { const p = await cdp.page(); run(p).catch(() => {}); await sleep(50); eq((await quick(p.send('Page.navigate', { url: base + '/' }))).errorText, undefined); eq((await quick(p.send('Runtime.evaluate', { expression: '7' }))).result.value, 7); });
+}
+t('a terminated evaluation fails', async ({ cdp, eq }) => { const p = await cdp.page(); const r = p.send('Runtime.evaluate', { expression: 'for(;;);' }).catch(e => e); p.send('Runtime.terminateExecution'); eq(/terminated/.test((await quick(r)).message), true); });
+t('other commands leave a long script alone', async ({ cdp, base, eq }) => { const p = await cdp.page(base + '/'); const other = await cdp.page(); while ((await p.send('Runtime.evaluate', { expression: 'location.pathname + document.readyState' })).result.value !== '/complete') await sleep(20); const r = p.send('Runtime.evaluate', { expression: 'const end = Date.now() + 1200; while (Date.now() < end); 7' }); await sleep(50); p.send('Page.navigate', { url: base + '/#there' }); p.send('Runtime.evaluate', { expression: '"Runtime.terminateExecution"' }); other.send('Runtime.terminateExecution'); eq((await r).result.value, 7); });
 t('a crashed page says so', async ({ cdp, ok, eq }) => { const p = await cdp.page(); await p.send('Inspector.enable'); p.send('Page.crash').catch(() => {}); ok(await p.wait('Inspector.targetCrashed')); eq((await cdp.send('Browser.getVersion')).protocolVersion, '1.3'); });
 t('a client that leaves takes nothing with it', async ({ cdp, eq }) => { const c = await Cdp.open(cdp.url); const p = await c.page(); c.ws.terminate(); await sleep(50); eq((await cdp.send('Target.getTargets')).targetInfos.some(x => x.targetId === p.targetId), true); await cdp.send('Target.closeTarget', { targetId: p.targetId }); });
 t('a context disposed with its client', async ({ cdp, eq }) => { const c = await Cdp.open(cdp.url); const { browserContextId } = await c.send('Target.createBrowserContext', { disposeOnDetach: true }); const { targetId } = await c.send('Target.createTarget', { url: 'about:blank', browserContextId }); c.ws.terminate(); await sleep(300); eq((await cdp.send('Target.getTargets')).targetInfos.some(x => x.targetId === targetId), false); });

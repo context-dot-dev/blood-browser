@@ -202,7 +202,21 @@ pub fn Runtime.construct(mut rt: Runtime, f: Value, args: [Value]) -> Value need
 pub fn Runtime.set_deadline(mut rt: Runtime, deadline_ns: u64) {
     rt.deadline_ns = deadline_ns
     rt.terminated = false
+    rt.stopped = false
+    rt.stop_look = 0
     rt.fuel = 0
+}
+
+/// How long a script runs before the page looks for commands that end it, and how often it looks from then on.
+priv const STOP_FIRST_NS: u64 = 500_000_000
+priv const STOP_EVERY_NS: u64 = 50_000_000
+
+/// Whether a client wants the running script to end. Called at clock reads, so almost always this only compares.
+priv fn asked_to_stop(mut rt: Runtime, t: u64) -> bool {
+    if t < rt.stop_look { return false }
+    let first = rt.stop_look == 0
+    rt.stop_look = t + (if first { STOP_FIRST_NS } else { STOP_EVERY_NS })
+    !first && web.stop_waits(mut rt.host)
 }
 
 pub fn Runtime.set_heap_limit(mut rt: Runtime, bytes: u64) {
@@ -225,10 +239,12 @@ pub fn Runtime.poll(mut rt: Runtime, force_clock: bool = false) needs { jsjit.Ru
     let heavy = rt.unweighed == 0 || made.wrapping_sub(rt.weighed) >= WEIGH_STEP
     // The time limit is seconds and a poll covers microseconds; reading the clock at each was 1% of a page's CPU. Weighing
     // starts the count again, so it has to look at the clock too, or a script that allocates fast enough would never end.
-    if rt.terminated || (rt.deadline_ns != 0 && (force_clock || heavy || rt.unweighed & 15 == 0) && std.perf.now_ns() >= rt.deadline_ns) {
-        rt.terminated = true
-        fail rt.range_error("Script execution timed out")
+    if !rt.terminated && (rt.deadline_ns != 0 || rt.host.tools.on) && (force_clock || heavy || rt.unweighed & 15 == 0) {
+        let t = std.perf.now_ns()
+        if rt.deadline_ns != 0 && t >= rt.deadline_ns { rt.terminated = true }
+        else if rt.host.tools.on && asked_to_stop(mut rt, t) { rt.terminated = true; rt.stopped = true }
     }
+    if rt.terminated { fail rt.range_error(if rt.stopped { "Execution was terminated" } else { "Script execution timed out" }) }
     if heavy {
         rt.weighed = made
         weigh(mut rt)?

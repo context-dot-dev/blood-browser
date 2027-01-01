@@ -153,6 +153,8 @@ pub linear struct Tools {
     pub downloads: Vec<(str, str, Option<Vec<u8>>)> = []
     /// What came from the front process and hasn't been handled.
     pub wire: Vec<Vec<u8>> = []
+    /// Of the commands being handled, a later one ends a script that keeps them waiting (`stops_script`).
+    pub stop_queued: bool = false
     /// The controller waits, not the engine (`Page.pump_ready`), and until when it may.
     priv outside: bool = false
     priv wake: u64 = 0
@@ -227,6 +229,9 @@ pub fn ToolWriter.send(w: ToolWriter, move bytes: Vec<u8>) -> bool {
     if w.queued.with({ a => a.swap(1, .Relaxed) }) == 0 { start_relay(w.relay) }
     w.sink.send(move bytes).is_ok()
 }
+
+/// Have the reader thread take the wire over, without sending anything.
+priv fn ToolWriter.hand_over(w: ToolWriter) { if w.queued.with({ a => a.swap(1, .Relaxed) }) == 0 { start_relay(w.relay) } }
 
 pub fn ToolWriter.used(w: ToolWriter) -> bool { w.queued.with({ a => a.load(.Relaxed) }) != 0 }
 
@@ -304,7 +309,9 @@ pub fn Page.close_heap(mut p: Page, h: Heap) needs { jsjit.RunGenerated } {
     p.runtimes[h.ix].no_gc -= 1
     p.runtimes[h.ix].tidy()
     p.runtimes[h.ix].realm = 0
+    let _ = end_stopped(mut p.runtimes[h.ix], 0)
     tools_jobs(mut p.runtimes[h.ix])
+    let _ = end_stopped(mut p.runtimes[h.ix], 0)
     after_task(mut p.runtimes[h.ix])
     p.runtimes[h.ix].safepoint()
     return_peers(mut p, h.realm)
@@ -503,7 +510,7 @@ pub fn Page.unroot(mut p: Page, doc: u32, r: js.Root) {
 
 /// Run promise jobs, and report what nobody caught.
 priv fn tools_jobs(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
-    every_job(mut rt) catch { js.Throw { v } => report_event_error(mut rt, v) }
+    every_job(mut rt) catch { js.Throw { v } => { if !rt.stopped { report_event_error(mut rt, v) } } }
     event_rejections(mut rt)
 }
 
@@ -815,6 +822,68 @@ priv fn dialog_answer(mut h: Host, mut d: Dialog, f: [u8]) -> bool {
     }
     let sid = if v.get_view("sessionId") is .Some(s) { ",\"sessionId\":${quoted(s.as_str() ?? "")}" } else { "" }
     h.tools.tell(session, "{\"id\":$id,\"result\":{}$sid}")
+    true
+}
+
+/// Cheap, for every command. Clients write the method before the parameters.
+pub fn may_stop(f: [u8]) -> bool {
+    if f.len() < 5 || f[0] != 1 { return false }
+    let head = std.num.min(f.len(), 400)
+    std.bytes.find(f, 5, head, b"Runtime.terminateExecution") < head || std.bytes.find(f, 5, head, b"Page.navigate\"") < head
+}
+
+/// Whether the frame `f` is a command that in Chrome ends the script its window is running:
+/// `Runtime.terminateExecution`, or a navigation of the whole window to another document.
+pub fn Host.stops_script(h: Host, f: [u8]) -> bool {
+    if !may_stop(f) { return false }
+    let window = h.window_of(h.at)
+    let session = std.bytes.load_u32_le(f, 1)
+    if !h.tools.sessions.any({ s => s.window == window && s.ix == session }) { return false }
+    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return false }
+    let method = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method == "Runtime.terminateExecution" { return true }
+    if method != "Page.navigate" { return false }
+    let .Some(params) = v.get_view("params") else { return false }
+    let frame = if params.get_view("frameId") is .Some(x) { x.as_str() ?? "" } else { "" }
+    if frame != "" && frame != (h.tools.names.lookup(window) ?? "") { return false }
+    let text = if params.get_view("url") is .Some(x) { x.as_str() ?? "" } else { "" }
+    let url = std.url.parse(text) catch { std.Malformed { .. } => return false }
+    if url.text.starts_with("javascript:") { return false }
+    // Going to a fragment keeps the document, and its scripts.
+    let doc = h.window_doc(window)
+    if doc == NO_SLOT { return false }
+    let here = frame_tree(h, doc).url
+    let mark = url.text.find("#") ?? return true
+    url.text[..mark] != here[..here.find("#") ?? here.len()]
+}
+
+/// Whether any of these frames is such a command.
+pub fn Host.stop_among(h: Host, frames: [Vec<u8>]) -> bool {
+    for f in frames { if h.stops_script(f) { return true } }
+    false
+}
+
+/// Take in what came while a script runs, and say whether a command waits for it to end. Nothing else is
+/// done with it here: commands and network events keep their order, and have their turn after the script.
+pub fn stop_waits(mut h: Host) -> bool {
+    if h.tools.stop_queued { return true }
+    if h.tools.out is .Some(s) { s.tx.hand_over() } else { return false }
+    for _ in 0..h.io.rx.len() {
+        match move h.io.next(0) {
+            .Some(.WsMessage { id, bytes, .. }) if id == net.WIRE => h.tools.wire.push(move bytes)
+            .Some(e) => h.backlog.push(move e)
+            .None => {}
+        }
+    }
+    h.stop_among(h.tools.wire)
+}
+
+/// Forget that a client stopped a script, and the jobs it left: they may be what ran forever.
+pub fn end_stopped(mut rt: js.Runtime, deadline: u64) -> bool {
+    if !rt.stopped { return false }
+    rt.jobs.clear()
+    rt.next_job = 0
+    rt.set_deadline(deadline)
     true
 }
 
