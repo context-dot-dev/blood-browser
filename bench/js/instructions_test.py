@@ -1,4 +1,5 @@
 """Run with python3 bench/js/instructions_test.py. Stand in for Linux perf."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -34,6 +35,27 @@ case "$*" in *--json*) echo "{\\"data\\":$answer}";; *) echo "$answer";; esac
         self.assertEqual(run('good', 'good').returncode, 0)
         self.assertNotEqual(run('failed', 'failed').returncode, 0)
         self.assertNotEqual(run('good', 'different').returncode, 0)
+
+    def test_node(self):
+        tiergap = self.directory/'tiergap'
+        tiergap.mkdir()
+        for name in ['instructions.mjs', 'kernels.js']:
+            (tiergap/name).write_bytes((ROOT/'tiergap'/name).read_bytes())
+        fixtures = self.directory/'fixtures'
+        fixtures.mkdir()
+        for name in ['richards', 'deltablue', 'react', 'react-dom']:
+            (fixtures/(name+'.js')).touch()
+
+        def run(second):
+            engines = self.directory/'engines.json'
+            engines.write_text(json.dumps([dict(label='a', executablePath='good'),
+                                           dict(label='b', executablePath=second)]))
+            return self.invoke(['node', tiergap/'instructions.mjs', '--engines', engines])
+        self.assertEqual(run('good').returncode, 0)
+        failed = run('failed')
+        self.assertNotIn('agree', failed.stdout)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotEqual(run('different').returncode, 0)
 
 
 if __name__ == "__main__":
