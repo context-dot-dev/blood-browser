@@ -336,15 +336,22 @@ priv service Replies {
 /// Whether the reader thread has the wire, and every answer goes through the writer.
 priv fn relayed(p: web.Page) -> bool { p.host.tools.out is .Some(s) && s.tx.used() }
 
-// Limit even a single socket read containing many commands. Keep a
-// cursor into the original batch: no copying large payloads, and frames
-// read during a synchronous dialog cannot overtake the batch's tail.
+// Limit even a single socket read containing many commands. Keep
+// all pending frames on the same FIFO that a modal wait inspects.
 priv const COMMAND_BURST:u64 = 4
 
 priv fn poll_commands(mut line:Line, rest:std.sync.Channel<Vec<u8>>, mut page:web.Page) needs { Replies } {
-    if !page.host.tools.wire.is_empty() { return }
-    if relayed(page) { page.poll_relay() }
-    else { Replies.poll(mut line, rest, mut page.host.tools.wire) }
+    if relayed(page) {
+        page.host.collect_controls()
+        // The relay can already have read several controls. Include
+        // the ready prefix, stopping at an earlier network event. Do
+        // not let a sender extend this snapshot while we collect it.
+        let ready = page.host.io.rx.len()
+        for _i in 0..ready {
+            if !page.host.backlog.is_empty() { break }
+            page.poll_relay()
+        }
+    } else if page.host.tools.wire.is_empty() { Replies.poll(mut line, rest, mut page.host.tools.wire) }
 }
 
 /// Give the page one turn, waiting until `by` for something to do. This thread waits for the client's
@@ -445,8 +452,6 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
     let drawn = std.perf.now_ns()
     let ticket: u64 = 0
     let damaged = false
-    let frames:Vec<Vec<u8>> = []
-    let cursor:u64 = 0
     let served:u64 = 0
     while !quit && !tabs.is_empty() {
         let look = std.u64.MAX
@@ -494,16 +499,14 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             })
         }
         if new_windows(mut tabs, mut page) { continue }
-        if cursor == frames.len() {
-            frames.clear()
-            cursor = 0
-            poll_commands(mut line,rest,mut page)
-        }
-        let buffered = cursor < frames.len() || !page.host.tools.wire.is_empty()
-        // A close/retirement barrier must not start more script.
+        poll_commands(mut line,rest,mut page)
+        let buffered = !page.host.tools.wire.is_empty()
+        // The socket read can include the *whole* end of an assignment.
+        // Don't yield even if ordinary commands precede the barrier.
         if buffered && served >= COMMAND_BURST {
-            let head = if cursor < frames.len() { frames[cursor].view_of() } else { page.host.tools.wire[0].view_of() }
-            if head.is_empty() || head[0] == FRAME_RETIRE { served = 0 }
+            for i in page.host.tools.wire_head..page.host.tools.wire.len() {
+                if web.wire_barrier(page.host.tools.wire[i]) { served = 0; break }
+            }
         }
         if !buffered || served >= COMMAND_BURST {
             // What came up for a window already looked at can't wait for the next event.
@@ -529,31 +532,27 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             }
         }
         // A script that just ran may have opened one, and commands for it wait here.
-        if (cursor < frames.len() || !page.host.tools.wire.is_empty()) && new_windows(mut tabs, mut page) { continue }
-        if cursor == frames.len() {
-            frames = std.mem.take(mut page.host.tools.wire)
-            cursor = 0
-        }
-        let end = std.num.min(frames.len(),cursor + COMMAND_BURST - served)
-        for i in cursor..end {
-            cursor += 1
+        if !page.host.tools.wire.is_empty() && new_windows(mut tabs, mut page) { continue }
+        while served < COMMAND_BURST && !page.host.tools.wire.is_empty() {
+            let frame = page.host.tools.take_command()
             served += 1
-            if frames[i].is_empty() { quit = true; break }
-            if frames[i][0] == FRAME_RETIRE {
-                if frames[i].len() == 13 && i + 1 == frames.len() { ticket = std.bytes.load_u64_le(frames[i], 5) }
+            if frame.is_empty() { quit = true; break }
+            if frame[0] == FRAME_RETIRE {
+                if frame.len() == 13 && page.host.tools.wire.is_empty() { ticket = std.bytes.load_u64_le(frame, 5) }
                 quit = true
                 break
             }
-            let t = tab_for(tabs, frames[i])
+            let t = tab_for(tabs, frame)
             if t >= tabs.len() { continue }
             // During this pass a popup may have started a navigation.
             // A command for its opener also drains the shared tap; don't
             // let it steal Start or Head using the previous pass's list.
             if t == 0 && tabs.len() > 1 { other_requests(mut tabs) }
             use_tab(mut tabs[t], mut page)
-            wire_frame(mut tabs[t], mut page, frames[i])
+            wire_frame(mut tabs[t], mut page, frame)
             // Clients send a row of settings at once. Answer them in one write.
-            if i + 1 < end && brief_command(frames[i + 1]) && tabs[t].tx.len() < 16384 { continue }
+            if served < COMMAND_BURST && !page.host.tools.wire.is_empty() &&
+                brief_command(page.host.tools.wire[page.host.tools.wire_head]) && tabs[t].tx.len() < 16384 { continue }
             send_reply(mut tabs[t], page.host.tools)
         }
     }
