@@ -63,3 +63,72 @@ test "setTimeout and setInterval convert delays using WebIDL long semantics" {
     assert out == want
     }
 }
+
+/// When `step` ran while 20 ms of page time passed. It is told to stop after eleven times.
+priv fn timer_steps(run: str) -> str needs { jsjit.RunGenerated } fails { std.sys.IoError, LoadError, ScriptError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><iframe id=f></iframe>", "https://example.test/")
+    p.wait(.Load, 2000)?
+    let _ = p.pause_time()
+    let _ = p.evaluate("var at = [], f = frames[0], start = performance.now(), step = () => at.push(Math.round(performance.now() - start)) < 11; $run; 1")?
+    if !p.step_time(20_000_000) { return "time stood still" }
+    p.evaluate("at.join()")?
+}
+
+test "timers that start each other wait 4 ms from the seventh on" {
+    provide { jsjit.RunGenerated.Off } {
+    let clamped = "\"0,0,0,0,0,0,4,8,12,16,20\""
+    for run in ["(function go() { setTimeout(() => { if (step()) go() }, 0) })()",
+                "(function go() { setTimeout(() => { if (step()) go() }) })()",
+                "var go = () => { if (step()) setTimeout('go()', 0) }; setTimeout('go()', 0)",
+                // The jobs of a timer's task belong to it.
+                "(function go() { setTimeout(() => Promise.resolve().then(() => 0).then(() => { if (step()) go() }), 0) })()",
+                "(async () => { do { await new Promise(r => setTimeout(r, 0)) } while (step()) })()",
+                "(function go() { setTimeout(() => { document.open(); document.close(); if (step()) go() }, 0) })()",
+                // Other timers and errors don't break the chain.
+                "(function go() { setTimeout(() => { const more = step(); setTimeout(() => {}, 9); if (more) go(); throw 1 }, 0) })()"] {
+        let got = timer_steps(run)?
+        if got != clamped { let _ = dbg((base.own(run), got.clone())) }
+        assert got == clamped
+    }
+    // A longer delay stays as it is.
+    assert timer_steps("(function go(n) { setTimeout(() => { if (step()) go(n + 1) }, n < 7 ? 0 : 5) })(0)")? == "\"0,0,0,0,0,0,4,9,14,19\""
+    }
+}
+
+test "an interval counts its own runs as nested timers" {
+    provide { jsjit.RunGenerated.Off } {
+    assert timer_steps("var h = setInterval(() => { if (!step()) clearInterval(h) }, 1)")? == "\"1,2,3,4,5,6,10,14,18\""
+    assert timer_steps("var h = setInterval(() => { if (!step()) clearInterval(h) }, 5)")? == "\"5,10,15,20\""
+    // A timer that it starts goes on from its depth.
+    assert timer_steps("var n = 0, go = () => { setTimeout(() => { if (step()) go() }, 0) }, h = setInterval(() => { step(); if (++n == 4) { clearInterval(h); go() } }, 1)")? == "\"1,2,3,4,4,4,8,12,16,20\""
+    }
+}
+
+test "other tasks and other windows start the nesting of timers again" {
+    provide { jsjit.RunGenerated.Off } {
+    let free = "\"0,0,0,0,0,0,0,0,0,0,0\""
+    assert timer_steps("var c = new MessageChannel(), go = () => { setTimeout(() => c.port2.postMessage(0), 0) }; c.port1.onmessage = () => { if (step()) go() }; go()")? == free
+    // Each window has its own depth, whoever calls it.
+    assert timer_steps("var n = 0; (function go() { (n++ % 2 ? f : window).setTimeout(() => { if (step()) go() }, 0) })()")? == free
+    // Timers that are only set one after the other don't nest.
+    assert timer_steps("for (let i = 0; i < 11; i++) setTimeout(step, 0)")? == free
+    }
+}
+
+test "nested timers of a worker wait too" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://example.test/")
+    let _ = p.evaluate("""
+        var took = 0, code = 'let n = 0; const t = performance.now(); (function go() { setTimeout(() => { if (++n < 46) go(); else postMessage(performance.now() - t) }, 0) })()';
+        new Worker(URL.createObjectURL(new Blob([code], {type: 'text/javascript'}))).onmessage = e => took = e.data;
+        1
+        """)?
+    p.wait(.Function("took"), 5000)?
+    // Forty of them waited.
+    assert p.evaluate("took >= 155")? == "true"
+    }
+}

@@ -1,7 +1,21 @@
 /// The JS function and arguments of a timer stay rooted across tasks.
 namespace web
 
-pub struct Timer { pub cause: Cause = Cause {}, pub ours: bool = false, pub timeout: u64 = std.u64.MAX, pub fn_root: js.Root, pub args: Vec<js.Root>, pub repeat: bool, pub kind: Callback }
+pub struct Timer { pub cause: Cause = Cause {}, pub ours: bool = false, pub timeout: u64 = std.u64.MAX, pub fn_root: js.Root, pub args: Vec<js.Root>, pub repeat: bool, pub kind: Callback, pub nesting: u32 = 0 }
+
+/// A timer that a timer nested deeper than this starts waits at least 4 ms, as the HTML standard asks.
+priv const TIMER_NESTING: u32 = 5
+priv const NESTED_TIMER_MS: u32 = 4
+
+/// How deep a timer is that one of that depth starts. Beyond the limit it makes no difference.
+priv fn deeper(nesting: u32) -> u32 { std.num.min(nesting, TIMER_NESTING) + 1 }
+
+/// An interval whose run is this deep asks for its next one from there.
+priv fn nested_interval(h: Host, handle: u32, interval: u64) -> u64 {
+    let .Some(t) = h.view.scripts.callbacks.get_view(handle) else { return interval }
+    if t.nesting > TIMER_NESTING { std.num.max(interval, NESTED_TIMER_MS.to_u64() * 1_000_000) } else { interval }
+}
+
 priv fn install_loop(mut rt: js.Runtime, doc: js.Value) needs { jsjit.RunGenerated } {
     let m = rt.add_mod(js.NativeMod.LoopCall)
     let g = rt.global()
@@ -51,6 +65,8 @@ priv fn loop_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value needs {
         let ms = rt.to_int32(rt.arg(a, 1))?
         if ms > 0 { ms.to_u32() } else { 0 }
     } else { 0 }
+    let nesting = rt.host.view.scripts.nesting
+    if nesting > TIMER_NESTING { delay = std.num.max(delay, NESTED_TIMER_MS) }
     let args: Vec<js.Root> = []
     if kind is .Timer && a.argc > 2 {
         for i in 2..a.argc { args.push(rt.root(rt.arg(a, i))) }
@@ -60,7 +76,7 @@ priv fn loop_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value needs {
     let handle = rt.host.scheduler.next
     let repeat = id == 2
     let ours = rt.host.tools.asked || rt.host.scheduler.client_callback || rt.realm != 0
-    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, ours, fn_root, args, repeat, kind })
+    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, ours, fn_root, args, repeat, kind, nesting: deeper(nesting) })
     rt.host.schedule(kind, handle, delay, repeat)
     js.Value.num(handle.to_f64())
 }
@@ -91,7 +107,13 @@ priv fn timer_call(mut rt: js.Runtime, kind: Callback, handle: u32, stamp: f64) 
     let f = rt.rooted(t.fn_root)
     let args: Vec<js.Value> = []
     for arg in t.args { args.push(rt.rooted(arg)) }
+    let nesting = t.nesting
     if !t.repeat { release_timer(mut rt, handle) }
+    else if rt.host.view.scripts.callbacks.index_of_opt(handle) is .Some(i) {
+        rt.host.view.scripts.callbacks.with_value_mut(i, { mut timer => timer.nesting = deeper(nesting) })
+    }
+    // The jobs of this task count as well, so `dispatch` ends it.
+    rt.host.view.scripts.nesting = nesting
     // While a client keeps scripts off or CSP sandboxes scripts, page timers do not run.
     // Callbacks scheduled by a client evaluation or isolated world still run.
     if (rt.host.tools.scripts_off || rt.host.view.sandbox_scripts) && !ours && (!rt.worlds || !rt.is_callable(f) || js.target_realm(mut rt, f)? == 0) { return }

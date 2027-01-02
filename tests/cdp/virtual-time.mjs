@@ -50,10 +50,16 @@ await withPage('data:text/html,<p>ready', async ({ page, log, sessionId, send })
   await advance(1000);
   assert.deepEqual(await read(), [1300, 1300, [300], 3, 1]);
 
-  await evaluate('function again() { setTimeout(again, 0) } again()');
+  // Nested timers wait 4 ms after a while, so they can't hold the time up.
+  await evaluate('var runs = 0, chain = setTimeout(function again() { runs++; chain = setTimeout(again, 0) }, 0)');
+  await advance(20);
+  assert.equal(await evaluate('clearTimeout(chain), runs'), 11);
+  assert.deepEqual(await read(), [1320, 1320, [300], 3, 1]);
+
+  await evaluate('var pipe = new MessageChannel(); pipe.port1.onmessage = () => pipe.port2.postMessage(0); pipe.port2.postMessage(0)');
   await assert.rejects(policy({ policy: 'advance', budget: 1 }), /before the budget expired/);
-  assert.equal(expired().length, 3);
-  assert.equal(await evaluate('Date.now()-start'), 1300);
+  assert.equal(expired().length, 4);
+  assert.equal(await evaluate('Date.now()-start'), 1320);
 });
 console.log('bounded virtual time OK');
 
