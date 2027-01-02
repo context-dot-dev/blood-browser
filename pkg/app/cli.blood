@@ -139,6 +139,7 @@ priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
     flag(mut s, "console", "Print the page's console and uncaught errors on stderr; with --json, also add them to the result")
     flag(mut s, "json", "JSON envelope with data, content or base64")
     flag(mut s, "timings", "Include stage timings in JSON")
+    option(mut s, "trace-out", "", "Write page lifecycle timings as Chrome Trace Event JSON")
     cli.with_after_help(move s, EXIT_HELP)
 }
 
@@ -209,6 +210,7 @@ priv struct Batch {
     job: Job
     urls: Vec<str>
     output: str
+    trace_out: str = ""
     synced: bool
     jar: str = ""
     /// `--fail`: an HTTP error page is a failure.
@@ -281,9 +283,15 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.S
         r.job.format = .Jpeg
     }
     if urls.len() > 1 && output != "-" && !output.contains("{n}") { fail bad("use {n} in --output for multiple URLs") }
+    let trace_out = value(m, "trace-out", "")
+    if has(m, "trace-out") {
+        if trace_out == "" || trace_out == "-" { fail bad("use a file path for --trace-out") }
+        if urls.len() > 1 && !trace_out.contains("{n}") { fail bad("use {n} in --trace-out for multiple URLs") }
+    }
     let width = number(m, "concurrency", 4, 1, 64)?
     let json = r.json || r.job.timings || (urls.len() > 1 && output == "-")
-    Batch { job: move r.job, urls, output, proxy_set: has(m, "proxy"), bypass_set: has(m, "no-proxy"), synced: has(m, "sync"), fail_http: has(m, "fail"), json, width }
+    if !trace_out.is_empty() { r.job.timings = true }
+    Batch { job: move r.job, urls, output, trace_out, proxy_set: has(m, "proxy"), bypass_set: has(m, "no-proxy"), synced: has(m, "sync"), fail_http: has(m, "fail"), json, width }
 }
 
 priv fn page_exit(kind: FailKind) -> u8 {
@@ -331,6 +339,10 @@ priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.o
         if o.notes.contains(web.MEMORY_NOTE) { std.sys.Stdio.eprintln("blood-browser: page $n: ${web.MEMORY_NOTE}") }
     }
     if b.job.console { print_console(o, n) }
+    if !b.trace_out.is_empty() {
+        let trace_path = b.trace_out.replace("{n}", "$n")
+        write_output_file(trace_path, std.bytes.of_str(trace_events_json(o)), b.synced)?
+    }
     if code != 0 {
         std.sys.Stdio.eprintln("blood-browser: page $n: ${fail_code(o.fail)}: ${o.message}${address_note(asked)}")
         if !b.json { return code }
@@ -343,22 +355,26 @@ priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.o
         std.sys.Stdio.write_out(data)?
     } else {
         let path = b.output.replace("{n}", "$n")
-        // Only a missing entry is safe to treat like a new regular file.
-        // On any other lookup error, don't risk renaming over a link or device.
-        match try std.sys.Fs.lstat(path) {
-            .Err(e) => if !(e.kind is .NotFound) { fail e }
-            .Ok(st) => if st.kind is .Symlink | .Other {
-                write_through(path, data, b.synced)?
-                return code
-            }
-        }
-        // Keep private staging, permission preservation and atomic publication.
-        // Generated files need not stall on two disk flushes unless requested.
-        std.os.replace_file(path, data, if b.synced { .Synced } else { .RenameOnly }) catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path)
-        }
+        write_output_file(path, data, b.synced)?
     }
     code
+}
+
+priv fn write_output_file(path: str, data: [u8], synced: bool) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    // Only a missing entry is safe to treat like a new regular file.
+    // On any other lookup error, don't risk renaming over a link or device.
+    match try std.sys.Fs.lstat(path) {
+        .Err(e) => if !(e.kind is .NotFound) { fail e }
+        .Ok(st) => if st.kind is .Symlink | .Other {
+            write_through(path, data, synced)?
+            return
+        }
+    }
+    // Keep private staging, permission preservation and atomic publication.
+    // Generated files need not stall on two disk flushes unless requested.
+    std.os.replace_file(path, data, if synced { .Synced } else { .RenameOnly }) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+    }
 }
 
 /// Whether the end of the page is missing from the result. Text, Markdown and the like are read from the document,
