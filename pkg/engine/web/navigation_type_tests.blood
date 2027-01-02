@@ -1,0 +1,125 @@
+namespace web
+
+/// How the current document says it was reached: in its navigation entry, in `performance.navigation`, and in what
+/// each of them gives to JSON.
+priv fn reached_types(mut p: Page) -> str needs { jsjit.RunGenerated } fails { ScriptError } {
+    p.evaluate("""
+        (() => {
+          const e = performance.getEntriesByType('navigation')[0], n = performance.navigation;
+          return [e.type, e.toJSON().type, n.type, n.toJSON().type, performance.toJSON().navigation.type].join(' ');
+        })()
+        """)?
+}
+
+priv const REACHED_ANEW: str = "\"navigate navigate 0 0 0\""
+priv const REACHED_RELOAD: str = "\"reload reload 1 1 1\""
+priv const REACHED_HISTORY: str = "\"back_forward back_forward 2 2 2\""
+
+priv fn reached_page() -> Page needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    let _ = p.set_content("<p>start", "https://events.test/reload")
+    move p
+}
+
+test "navigation timing: the type is that of the navigation which brought the document" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = reached_page()?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    assert p.evaluate("performance.navigation.type")? == "0"
+    for (script, url, want) in [
+        ("location.href = '/reload?a'", "https://events.test/reload?a", REACHED_ANEW)
+        ("location.reload()", "https://events.test/reload?a", REACHED_RELOAD)
+        ("history.go(0)", "https://events.test/reload?a", REACHED_RELOAD)
+        ("location.href = location.href", "https://events.test/reload?a", REACHED_ANEW)
+        ("navigation.reload()", "https://events.test/reload?a", REACHED_RELOAD)
+        ("location.replace('/reload?b')", "https://events.test/reload?b", REACHED_ANEW)
+    ] {
+        let _ = p.evaluate("$script; 1")?
+        answer_reload(mut p, "<p>page", url)
+        p.wait(.Load, 2000)?
+        assert reached_types(mut p)? == want
+    }
+    }
+}
+
+test "navigation timing: back and forward are back_forward, and a link from there is navigate again" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = reached_page()?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("location.href = '/reload?next'; 1")?
+    answer_reload(mut p, "<p>next", "https://events.test/reload?next")
+    p.wait(.Load, 2000)?
+    assert reached_types(mut p)? == REACHED_ANEW
+    take_steps(mut p, -1)
+    answer_reload(mut p, "<a id=k href='/reload?link'>link</a>")
+    p.wait(.Load, 2000)?
+    assert reached_types(mut p)? == REACHED_HISTORY
+    // Steps within the document and opening it again don't bring another one.
+    let _ = p.evaluate("history.pushState(1, '', '#x'); location.hash = 'y'; 1")?
+    take_steps(mut p, -1)
+    assert reached_types(mut p)? == REACHED_HISTORY
+    take_steps(mut p, -1)
+    take_steps(mut p, 2)
+    assert p.evaluate("document.open(); document.write('<a id=k href=\"/reload?link\">link</a>'); document.close(); performance.navigation.type")? == "2"
+    let _ = p.evaluate("k.click(); 1")?
+    answer_reload(mut p, "<p>link", "https://events.test/reload?link")
+    p.wait(.Load, 2000)?
+    assert reached_types(mut p)? == REACHED_ANEW
+    }
+}
+
+test "navigation timing: a reload that is redirected is still a reload" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = reached_page()?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("location.reload(); 1")?
+    answer_reload(mut p, "<p>elsewhere", "https://other.test/landed")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("location.href")? == "\"https://other.test/landed\""
+    assert reached_types(mut p)? == REACHED_RELOAD
+    }
+}
+
+test "navigation timing: a frame has a type of its own" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe id=f src='about:blank'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let types = "[f.contentWindow.performance.navigation.type, performance.navigation.type].join()"
+    assert p.evaluate(types)? == "\"0,0\""
+    let _ = p.evaluate("f.contentDocument.old = 1; f.contentWindow.location.reload(); 1")?
+    p.wait(.Function("!f.contentDocument.old"), 1000)?
+    assert p.evaluate(types)? == "\"1,0\""
+    let _ = p.evaluate("f.srcdoc = '<p id=one>'; 1")?
+    p.wait(.Function("!!f.contentDocument.querySelector('#one')"), 1000)?
+    assert p.evaluate(types)? == "\"0,0\""
+    p.wait(.Delay(20), 1000)?
+    let _ = p.evaluate("f.removeAttribute('srcdoc'); f.src = 'about:blank'; 1")?
+    p.wait(.Delay(30), 1000)?
+    assert p.evaluate("f.contentDocument.URL")? == "\"about:blank\""
+    assert p.evaluate(types)? == "\"0,0\""
+    let _ = p.evaluate("history.back(); 1")?
+    p.wait(.Function("!!f.contentDocument.querySelector('#one')"), 1000)?
+    assert p.evaluate(types)? == "\"2,0\""
+    }
+}
+
+test "navigation timing: a page from the page cache keeps the type it had" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = reached_page()?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("location.reload(); 1")?
+    answer_reload(mut p, "<p>app")
+    p.wait(.Load, 2000)?
+    assert p.park_history("one", "https://events.test/other")
+    let _ = p.host.set_content("<p>other", "https://events.test/other")
+    assert p.evaluate("performance.navigation.type")? == "0"
+    take_steps(mut p, -1)
+    assert p.restore_history("two", false)
+    assert reached_types(mut p)? == REACHED_RELOAD
+    }
+}

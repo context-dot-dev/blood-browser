@@ -361,3 +361,69 @@ test "a queued frame head is committed once without losing its body or unrelated
         assert p.host.backlog[2] is .Done { id: seen, .. } && seen == id
     }
 }
+
+/// Answer the navigation under way with a page, and say how that page thinks it was reached.
+priv fn reached_by(mut c: Cdp, mut p: web.Page) -> str needs { jsjit.RunGenerated } fails { web.ScriptError } {
+    let .Some(nav) = c.nav.clone() else { return "no navigation" }
+    let id = net.ReqId { raw: nav.req }
+    nav_head(mut c, mut p, net.Head { url: nav.url.clone(), status: 200, status_text: "OK", protocol: "http/1.1", redirected: false,
+        headers: [net.Header { name: "content-type", value: "text/html" }] })
+    p.host.on_event(.Done { id, bytes: std.bytes.of_str("<p>page</p>") })
+    p.evaluate("performance.getEntriesByType('navigation')[0].type + ' ' + performance.navigation.type")?
+}
+
+test "navigation timing tells a client's reload and journey through the history from Page.navigate" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = download_target()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (method, params, want) in [
+            ("Page.navigate", "{\"frameId\":\"target\",\"url\":\"https://example.test/one\"}", "\"navigate 0\"")
+            ("Page.reload", "{}", "\"reload 1\"")
+            ("Page.navigate", "{\"frameId\":\"target\",\"url\":\"https://example.test/two\"}", "\"navigate 0\"")
+            ("Page.navigateToHistoryEntry", "{\"entryId\":0}", "\"back_forward 2\"")
+            ("Page.navigateToHistoryEntry", "{\"entryId\":1}", "\"back_forward 2\"")
+            ("Page.navigate", "{\"frameId\":\"target\",\"url\":\"https://example.test/three\"}", "\"navigate 0\"")
+        ] {
+            let v = std.json.Value.parse(params)?
+            let _ = page_command(mut c, mut p, 1, 1, method, v)?
+            assert reached_by(mut c, mut p)? == want
+        }
+    }
+    }
+}
+
+test "navigation timing: after a reload that came to nothing, WebDriver, BiDi and the tools navigate anew" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = download_target()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let start = std.json.Value.parse("{\"frameId\":\"target\",\"url\":\"https://example.test/start\"}")?
+        let _ = page_command(mut c, mut p, 1, 1, "Page.navigate", start)?
+        assert reached_by(mut c, mut p)? == "\"navigate 0\""
+        let _ = page_command(mut c, mut p, 1, 1, "Page.reload", .Null)?
+        assert reached_by(mut c, mut p)? == "\"reload 1\""
+        for client in ["webdriver", "bidi", "tools"] {
+            let (before, _) = p.host.page_history(0)
+            let _ = page_command(mut c, mut p, 1, 1, "Page.reload", .Null)?
+            nav_head(mut c, mut p, net.Head { url: c.frames[0].url.clone(), status: 204, status_text: "No Content", protocol: "http/1.1", redirected: false, headers: [] })
+            assert c.nav.is_none()
+            let v = std.json.Value.parse("{\"context\":\"target\",\"url\":\"https://example.test/$client\"}")?
+            if client == "webdriver" { let _ = control_command(mut c, mut p, "POST url", v, std.u64.MAX)? }
+            else if client == "bidi" { let _ = bidi_page(mut c, mut p, "browsingContext.navigate", v)? }
+            else {
+                c.tools.name = "goto"
+                c.tools.message = v.clone()
+                assert tool_step(mut c, mut p)?.is_none()
+            }
+            assert reached_by(mut c, mut p)? == "\"navigate 0\""
+            let (after, _) = p.host.page_history(0)
+            assert after.len() == before.len() + 1
+        }
+    }
+    }
+}
