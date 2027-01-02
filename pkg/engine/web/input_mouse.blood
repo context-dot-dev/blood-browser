@@ -129,6 +129,7 @@ priv fn click_disabled(d: dom.Document, n: base.NodeId) -> bool {
 priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, bool, bool) needs { jsjit.RunGenerated } {
     rt.host.events.input.pointer_focus = true
     rt.host.events.input.down = true
+    rt.host.view.clicked = node
     let disabled = click_disabled(rt.host.doc, node)
     if !disabled { html_flag(mut rt.host.doc, node, dom.F_ACTIVE, true) }
     let compat = mouse_notify(mut rt, node, "pointerdown", 0, base.NO_NODE)
@@ -266,8 +267,11 @@ priv fn wheel_to(mut h: Host, box: Scroller, end: base.Point) -> bool {
     true
 }
 
-/// Scroll the nearest thing around `n` that can move by `delta`, the viewport last. False when nothing does.
-priv fn wheel_scroll(mut h: Host, n: base.NodeId, delta: base.Point) -> bool {
+/// How far a page key goes, with `tall` pixels in sight: keep one eighth in sight, as on Linux Chromium.
+priv fn page_step(tall: f32) -> f32 { std.f32.max(1.0, (tall * 0.875).floor()) }
+
+/// Scroll the nearest thing around `n` that can move by `delta` and `pages`, the viewport last. False when nothing does.
+priv fn wheel_scroll(mut h: Host, n: base.NodeId, delta: base.Point, pages: f32 = 0.0, by: bool = true) -> bool {
     h.ensure_layout()
     let at = n
     while at.is_some() {
@@ -276,12 +280,15 @@ priv fn wheel_scroll(mut h: Host, n: base.NodeId, delta: base.Point) -> bool {
             let style = h.view.tree.boxes[b].style
             let s: view css.ComputedStyle = h.view.styles.pool[style]
             let old = scroll_offset(h, .Box(at))
+            let (_, port) = size_of(h, .Box(at))
+            let down = delta.y + pages * page_step(port.h)
             let x = if s.overflow_x is .Auto | .Scroll { old.x + delta.x } else { old.x }
-            let y = if s.overflow_y is .Auto | .Scroll { old.y + delta.y } else { old.y }
-            let end = snapped_end(mut h, .Box(at), base.Point { x, y }, true)
+            let y = if s.overflow_y is .Auto | .Scroll { old.y + down } else { old.y }
+            let end = snapped_end(mut h, .Box(at), base.Point { x, y }, by)
             if wheel_to(mut h, .Box(at), end) { return true }
         }
-        at = h.doc.at(at).parent
+        let slot = slot_of(h, at)
+        at = if slot.is_some() { slot } else { flat_parent(h.doc, at) }
     }
     // The viewport takes both overflow axes from one source. Borrow body
     // only when the root has visible overflow on both axes; otherwise the
@@ -298,8 +305,54 @@ priv fn wheel_scroll(mut h: Host, n: base.NodeId, delta: base.Point) -> bool {
     let oy = if take_body { h.view.styles.pool[body_style].overflow_y } else { ry }
     let pos = h.view.scroll
     let x = if ox is .Hidden | .Clip { pos.x } else { pos.x + delta.x }
-    let y = if oy is .Hidden | .Clip { pos.y } else { pos.y + delta.y }
-    wheel_to(mut h, .Viewport, base.Point { x, y })
+    let (_, port) = size_of(h, .Viewport)
+    let down = delta.y + pages * page_step(port.h)
+    let y = if oy is .Hidden | .Clip { pos.y } else { pos.y + down }
+    let end = snapped_end(mut h, .Viewport, base.Point { x, y }, by)
+    wheel_to(mut h, .Viewport, end)
+}
+
+/// Whether the control `n` does something of its own with a key that scrolls elsewhere.
+priv fn keeps_key(d: dom.Document, n: base.NodeId, tag: str, typ: str, key: str) -> bool {
+    if tag is "button" | "summary" { return key == " " }
+    if tag is "video" | "audio" { return has_html(d, n, "controls") }
+    if tag != "input" { return false }
+    match typ {
+        "range" => key != " "
+        "radio" => key == " " || key.starts_with("Arrow") && radio_group(d, n).len() > 1
+        "checkbox" | "button" | "submit" | "reset" | "image" | "file" | "color" => key == " "
+        "text" | "search" | "url" | "email" | "tel" | "password" => !(key is "PageUp" | "PageDown")
+        _ => true
+    }
+}
+
+/// Scroll as a key does, from what is focused or else from the last press. False when it isn't such a key.
+priv fn key_scroll(mut h: Host, k: KeyStroke) -> bool {
+    if k.alt || k.meta || k.ctrl && !(k.key is "Home" | "End") || k.shift && k.key != " " { return false }
+    let delta = base.Point { x: 0.0, y: 0.0 }
+    let pages: f32 = 0.0
+    match k.key {
+        "ArrowUp" => { delta.y = -40.0 }
+        "ArrowDown" => { delta.y = 40.0 }
+        "ArrowLeft" => { delta.x = -40.0 }
+        "ArrowRight" => { delta.x = 40.0 }
+        // Further than anything goes: a scroll stays inside the content.
+        "Home" => { delta.y = -1.0e9 }
+        "End" => { delta.y = 1.0e9 }
+        "PageUp" => { pages = -1.0 }
+        "PageDown" => { pages = 1.0 }
+        " " => {
+            // It scrolls as text that nobody takes, not as the key.
+            if k.character == 0 { return false }
+            pages = if k.shift { -1.0 } else { 1.0 }
+        }
+        _ => return false
+    }
+    let from = input_focused(h)
+    if from.is_none() { from = h.view.clicked }
+    if from.is_none() || from.ix >= h.doc.nodes.len() || !connected(h.doc, from) { from = h.doc.root }
+    let _ = wheel_scroll(mut h, from, delta, pages, k.key != "Home" && k.key != "End")
+    true
 }
 
 /// A wheel turn over a frame that had no more to scroll: the pages around it go on.
