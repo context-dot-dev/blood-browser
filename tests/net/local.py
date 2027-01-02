@@ -373,6 +373,7 @@ def main():
         path = root / 'file test.txt'
         path.write_text('local')
         ok = 'http/1.1 200 Hello'
+        check('system DNS helper', ['__system_dns', '127.0.0.1'], '127.0.0.1')
         check('file,data', [path.as_uri(), 'data:,hi', 'data:;base64,SGVsbG8='], ['file 200 local', 'data 200 hi', 'data 200 Hello'])
         check('read', str(path), 'local', action='read')
         check('profile', 'profile', 'index', action='profile', profile=root)
