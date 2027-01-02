@@ -206,6 +206,7 @@ priv struct Front {
     peers: Vec<Peer> = []
     sessions: Vec<Sess> = []
     by_sid: Map<str, u32>
+    by_target: Map<str, u32> = Map.new()
     contexts: Vec<Context> = []
     workers: Vec<WorkerRec> = []
     targets: Vec<Target> = []
@@ -531,9 +532,26 @@ priv fn read_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
     if f.cfg.tool_policy.enabled && f.peers[i].pipe { mcp_pipe(mut f,i); return }
     if f.peers[i].pipe { read_pipe(mut f, i); return }
     if !f.peers[i].ws { http_peer(mut f, i) }
-    while f.peers[i].fd >= 0 && f.peers[i].ws && !f.peers[i].closing {
-        match move ws_read(mut f.peers[i].rx, mut f.peers[i].parts) {
-            .More => return
+    if f.peers[i].fd < 0 || !f.peers[i].ws || f.peers[i].closing { return }
+    let pos: u64 = 0
+    let batch: Vec<WsStep> = []
+    loop {
+        let step = ws_read_at(f.peers[i].rx.view_of(), mut pos, mut f.peers[i].parts)
+        match move step {
+            .More => break
+            .Close => { batch.push(.Close); break }
+            .Bad => { batch.push(.Bad); break }
+            other => batch.push(move other)
+        }
+    }
+    if pos > 0 {
+        let was = f.peers[i].rx.len()
+        if pos == was && was > 1_048_576 { f.peers[i].rx = std.bytes.Bytes.new() }
+        else { f.peers[i].rx.consume(pos) }
+    }
+    for step in move batch {
+        if f.peers[i].fd < 0 || !f.peers[i].ws || f.peers[i].closing { break }
+        match move step {
             .Message(body) => if f.peers[i].bidi { bidi_message(mut f, i, body) } else { client_message(mut f, i, move body) }
             .Ping(body) => { ws_push(mut f.peers[i].tx, WS_PONG, body); flush_peer(mut f, i) }
             .Close => {
@@ -542,6 +560,7 @@ priv fn read_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
                 flush_peer(mut f, i)
             }
             .Bad => f.peers[i].closing = true
+            .More => {}
         }
     }
 }
@@ -630,7 +649,7 @@ priv fn flush_page(mut f: Front, t: u64) needs { std.sys.Poll, Sys } {
         f.targets[t].sent += n.to_u64()
     }
     if all > 0 {
-        f.targets[t].tx.clear()
+        if all > 1_048_576 { f.targets[t].tx = std.bytes.Bytes.new() } else { f.targets[t].tx.clear() }
         f.targets[t].sent = 0
         watch_page(mut f, t, false)
     }
@@ -724,7 +743,11 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
         }
     }
     // Closing a peer may have replaced the buffer.
-    if at != 0 && at <= f.targets[t].rx.len() { f.targets[t].rx.consume(at) }
+    if at != 0 && at <= f.targets[t].rx.len() {
+        let was = f.targets[t].rx.len()
+        if at == was && was > 1_048_576 { f.targets[t].rx = std.bytes.Bytes.new() }
+        else { f.targets[t].rx.consume(at) }
+    }
     if gone {
         f.targets[t].discard = true
         if f.targets[t].install.is_some() { install_finish(mut f,t,[]); return }
@@ -906,7 +929,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
         if !hide && !cfg.tool_policy.enabled { env.push(e.clone()) }
     }
     let f = Front {
-        cfg: move cfg, poller: std.sys.Poll.open()?, port, browser_id: uuid(), by_sid: Map.new(), env
+        cfg: move cfg, poller: std.sys.Poll.open()?, port, browser_id: uuid(), by_sid: Map.new(), by_target: Map.new(), env
         scratch: std.bytes.Bytes.zeroed(262_144)
     }
     defer {

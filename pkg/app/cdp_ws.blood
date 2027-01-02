@@ -24,36 +24,55 @@ pub fn ws_accept(key: str) -> str {
     std.enc.base64_str(h, .Standard)
 }
 
-/// Take the next message off the front of `rx`.
-pub fn ws_read(mut rx: std.bytes.Bytes, mut parts: WsParts) -> WsStep {
+/// Unmask `src` with 4-byte `mask` into a fresh `Vec<u8>`, 8 bytes at a time.
+priv fn ws_unmask(src: [u8], mask: [u8; 4]) -> Vec<u8> {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let m32: u64 = mask[0].to_u64() | (mask[1].to_u64() << 8) | (mask[2].to_u64() << 16) | (mask[3].to_u64() << 24)
+    let m64: u64 = m32 | (m32 << 32)
+    let i: u64 = 0
+    while i + 8 <= n {
+        out.push_u64_le(std.bytes.load_u64_le(src, i) ^ m64)
+        i += 8
+    }
+    while i < n {
+        out.push_byte(src[i] ^ mask[i & 3])
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Take the next message starting at `pos` in `rx`, advancing `pos` past consumed frames.
+pub fn ws_read_at(rx: [u8], mut pos: u64, mut parts: WsParts) -> WsStep {
     loop {
-        if rx.len() < 2 { return .More }
-        let head = rx.view_range(0, std.num.min(rx.len(), 14))
-        let fin = head[0] & 0x80 != 0
-        let op = head[0] & 15
-        let n = (head[1] & 0x7F).to_u64()
+        let rem = rx.len() - pos
+        if rem < 2 { return .More }
+        let b0 = rx[pos]
+        let b1 = rx[pos + 1]
+        let fin = b0 & 0x80 != 0
+        let op = b0 & 15
+        let n = (b1 & 0x7F).to_u64()
         // Clients must mask, and no extension that uses the reserved bits was agreed.
-        if head[1] & 0x80 == 0 || head[0] & 0x70 != 0 { return .Bad }
+        if b1 & 0x80 == 0 || b0 & 0x70 != 0 { return .Bad }
         let at: u64 = 2
         if n >= 126 {
             let wide: u64 = if n == 126 { 2 } else { 8 }
-            if head.len() < 2 + wide { return .More }
+            if rem < 2 + wide { return .More }
             n = 0
             for i in 0..wide {
                 if n > WS_MAX { return .Bad }
-                n = (n << 8) | head[2 + i].to_u64()
+                n = (n << 8) | rx[pos + 2 + i].to_u64()
             }
             at += wide
         }
         if op >= 8 && (n > 125 || !fin) { return .Bad }
         if n > WS_MAX || parts.body.len() + n > WS_MAX { return .Bad }
-        if rx.len() < at + 4 + n { return .More }
-        let mask: [u8; 4] = [head[at], head[at + 1], head[at + 2], head[at + 3]]
+        if rem < at + 4 + n { return .More }
+        let mask: [u8; 4] = [rx[pos + at], rx[pos + at + 1], rx[pos + at + 2], rx[pos + at + 3]]
         at += 4
-        let out: Vec<u8> = Vec.with_capacity(n)
-        let src = rx.view_range(at, at + n)
-        for i in 0..n { out.push(src[i] ^ mask[i & 3]) }
-        rx.consume(at + n)
+        let start = pos + at
+        let out = ws_unmask(rx[start..start + n], mask)
+        pos = start + n
         match op {
             0 | 1 | 2 => {
                 // A continuation needs a start, and a start must not interrupt a message.
@@ -71,12 +90,21 @@ pub fn ws_read(mut rx: std.bytes.Bytes, mut parts: WsParts) -> WsStep {
     }
 }
 
+/// Take the next message off the front of `rx`.
+pub fn ws_read(mut rx: std.bytes.Bytes, mut parts: WsParts) -> WsStep {
+    let pos: u64 = 0
+    let step = ws_read_at(rx.view_of(), mut pos, mut parts)
+    if pos > 0 { rx.consume(pos) }
+    step
+}
+
 pub const WS_TEXT: u8 = 1
 pub const WS_CLOSE: u8 = 8
 pub const WS_PONG: u8 = 10
 
 pub fn ws_push(mut tx: std.bytes.Bytes, op: u8, body: [u8]) {
     let n = body.len()
+    tx.reserve(n + 10)
     tx.push_byte(0x80 | op)
     if n < 126 { tx.push_byte(n.to_u8()) } else if n < 65_536 {
         tx.push_byte(126)
