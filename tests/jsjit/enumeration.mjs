@@ -91,6 +91,33 @@ function captured(){
   return sum;
 }
 
+// The projection must not share arrays with its caller, invoke
+// accessors, or apply a shape learned from an ordinary object to a proxy.
+function projections() {
+  const x={a:1,b:2,[Symbol('s')]:3};
+  let reads=0, traps=0, sum=0;
+  Object.defineProperty(x,'secret',{get(){reads++;}});
+  function consume(o) {
+    const keys=Object.keys(o);
+    const names=Object.getOwnPropertyNames(o);
+    const symbols=Object.getOwnPropertySymbols(o);
+    const s=keys.join()+':'+names.join()+':'+symbols.map(String).join();
+    keys.splice(0,1); names[0]='changed'; symbols.length=0;
+    return s;
+  }
+  for(let i=0;i<800;i++){
+    if(i===400)x[1]=5;
+    sum+=consume(x).length;
+  }
+  const proxy=new Proxy(x,{ownKeys(t){traps++;return Reflect.ownKeys(t).reverse();}});
+  const s=consume(proxy);
+  const old=Object.keys;
+  try {
+    Object.keys=()=>['replacement'];
+    return [sum,reads,traps,s,consume(x)];
+  } finally { Object.keys=old; }
+}
+
 let expected;
 for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 poison=1'],['profile','heat=2 exit=0 poison=1']]){
   const browser=await chromium.launch({executablePath:resolve(process.argv[2]),
@@ -102,6 +129,7 @@ for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 p
     const stats=()=>cdp.send('Blood.getJitStats');
     const before=await stats();
     assert.deepEqual(await page.evaluate(exercise),exercise());
+    assert.deepEqual(await page.evaluate(projections),projections());
     assert.equal(await page.evaluate(captured),captured());
     const got=await page.evaluate(fuzz);
     if(mode==='0')expected=got;
