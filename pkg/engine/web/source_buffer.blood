@@ -1,0 +1,144 @@
+namespace web
+
+pub fn SourceBuffer_mode(rt: js.Runtime, this: Handle) -> AppendMode { if mse_slot(rt, this, SB_SEQUENCE) == js.TRUE { .Sequence } else { .Segments } }
+pub fn SourceBuffer_updating(rt: js.Runtime, this: Handle) -> bool { mse_slot(rt, this, SB_UPDATING) == js.TRUE }
+pub fn SourceBuffer_timestamp_offset(rt: js.Runtime, this: Handle) -> f64 { mse_slot(rt, this, SB_OFFSET).as_num() }
+pub fn SourceBuffer_append_window_start(rt: js.Runtime, this: Handle) -> f64 { mse_slot(rt, this, SB_START).as_num() }
+pub fn SourceBuffer_append_window_end(rt: js.Runtime, this: Handle) -> f64 { mse_slot(rt, this, SB_END).as_num() }
+
+priv fn buffer_owner(mut rt: js.Runtime, h: Handle, idle: bool) -> Handle needs { jsjit.RunGenerated } fails { js.Throw } {
+    let owner = mse_slot(rt, h, SB_OWNER)
+    if owner == js.NULL || idle && SourceBuffer_updating(rt, h) { fail html_error(mut rt, "InvalidStateError") }
+    value_handle(rt, owner)
+}
+pub fn SourceBuffer_buffered(mut rt: js.Runtime, this: Handle) -> Handle needs { jsjit.RunGenerated } fails { js.Throw } {
+    let _ = buffer_owner(mut rt, this, false)?
+    add_time_ranges(mut rt, TimeRanges {})
+}
+priv fn buffer_reopen(mut rt: js.Runtime, h: Handle) needs { jsjit.RunGenerated } {
+    if MediaSource_ready_state(rt, h) is .Ended {
+        mse_set(mut rt, h, MS_STATE, MS_OPEN)
+        let source = wrap_event_target(mut rt, h)
+        mse_event(mut rt, source, "sourceopen")
+    }
+}
+pub fn SourceBuffer_set_mode(mut rt: js.Runtime, this: Handle, value: AppendMode) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let h = buffer_owner(mut rt, this, true)?
+    if mse_slot(rt, this, SB_GENERATED) == js.TRUE && value is .Segments {
+        fail rt.type_error("This byte stream requires sequence mode")
+    }
+    buffer_reopen(mut rt, h)
+    mse_set(mut rt, this, SB_SEQUENCE, js.Value.bool(value is .Sequence))
+}
+pub fn SourceBuffer_set_timestamp_offset(mut rt: js.Runtime, this: Handle, value: f64) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let h = buffer_owner(mut rt, this, true)?
+    buffer_reopen(mut rt, h)
+    mse_set(mut rt, this, SB_OFFSET, js.Value.double(value))
+}
+pub fn SourceBuffer_set_append_window_start(mut rt: js.Runtime, this: Handle, value: f64) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let _ = buffer_owner(mut rt, this, true)?
+    if value < 0.0 || value >= SourceBuffer_append_window_end(rt, this) { fail rt.type_error("Invalid append window start") }
+    mse_set(mut rt, this, SB_START, js.Value.double(value))
+}
+pub fn SourceBuffer_set_append_window_end(mut rt: js.Runtime, this: Handle, value: f64) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let _ = buffer_owner(mut rt, this, true)?
+    if value.is_nan() || value <= SourceBuffer_append_window_start(rt, this) { fail rt.type_error("Invalid append window end") }
+    mse_set(mut rt, this, SB_END, js.Value.double(value))
+}
+pub fn SourceBuffer_change_type(mut rt: js.Runtime, this: Handle, t: str) needs { jsjit.RunGenerated } fails { js.Throw } {
+    if t.is_empty() { fail rt.type_error("Empty source buffer type") }
+    let h = buffer_owner(mut rt, this, true)?
+    if !MediaSource_is_type_supported(t) { fail html_error(mut rt, "NotSupportedError") }
+    buffer_reopen(mut rt, h)
+    let kind = mime_essence(t)
+    let generated = kind is "audio/aac" | "audio/mpeg"
+    mse_set(mut rt, this, SB_GENERATED, js.Value.bool(generated))
+    mse_set(mut rt, this, SB_WEBM, js.Value.bool(kind is "audio/webm" | "video/webm"))
+    mse_set(mut rt, this, SB_PREFIX_COUNT, js.Value.raw(0))
+    mse_set(mut rt, this, SB_INITIALIZED, js.FALSE)
+    if generated { mse_set(mut rt, this, SB_SEQUENCE, js.TRUE) }
+}
+
+priv fn buffer_begin(mut rt: js.Runtime, h: Handle, removing: bool, invalid: bool) needs { jsjit.RunGenerated } {
+    let serial = mse_slot(rt, h, SB_SERIAL).ix().wrapping_add(1)
+    mse_set(mut rt, h, SB_SERIAL, js.Value.raw(serial.to_u64()))
+    mse_set(mut rt, h, SB_UPDATING, js.TRUE)
+    mse_set(mut rt, h, SB_REMOVING, js.Value.bool(removing))
+    let item = wrap_event_target(mut rt, h)
+    mse_event(mut rt, item, "updatestart")
+    win_job(mut rt, 38, [item, js.Value.raw(serial.to_u64()), if invalid { js.TRUE } else { js.FALSE }], 0)
+}
+
+/// Inspect at most one WebM signature or ISO box header across appends. A
+/// partial header is valid input. We do not demux tracks or retain payloads.
+priv fn invalid_prefix(mut rt: js.Runtime, h: Handle, span: (u32, u64, u64)) -> bool {
+    if mse_slot(rt, h, SB_GENERATED) == js.TRUE { return false }
+    let need: u32 = if mse_slot(rt, h, SB_WEBM) == js.TRUE { 4 } else { 8 }
+    let count = mse_slot(rt, h, SB_PREFIX_COUNT).ix()
+    if count >= need { return false }
+    let n = std.num.min((need - count).to_u64(), span.2).to_u32()
+    for i in 0u32..n {
+        let byte = rt.buffers[span.0][span.1 + i.to_u64()]
+        mse_set(mut rt, h, SB_PREFIX + count + i, js.Value.raw(byte.to_u64()))
+    }
+    mse_set(mut rt, h, SB_PREFIX_COUNT, js.Value.raw((count + n).to_u64()))
+    if count + n < need { return false }
+    let prefix: Vec<u8> = []
+    for i in 0u32..need { prefix.push(mse_slot(rt, h, SB_PREFIX + i).ix().to_u8()) }
+    if need == 4 { return prefix[..4] != b"\x1a\x45\xdf\xa3" }
+    let size = std.bytes.load_u32_be(prefix, 0)
+    size > 1 && size < 8 || prefix[4..8] == b"moof" || prefix[4..8] == b"mdat" || prefix[4..8] == b"\x00\x00\x00\x00"
+}
+pub fn SourceBuffer_append_buffer(mut rt: js.Runtime, this: Handle, data: js.Value) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let .Some(span) = rt.buffer_span(data) else { fail rt.type_error("Expected a BufferSource") }
+    let h = buffer_owner(mut rt, this, true)?
+    let i = mse_slot(rt, h, MS_ELEMENT).ix()
+    if rt.host.html_api.media[i].network == 3 { fail html_error(mut rt, "InvalidStateError") }
+    buffer_reopen(mut rt, h)
+    let invalid = invalid_prefix(mut rt, this, span)
+    buffer_begin(mut rt, this, false, invalid)
+}
+
+pub fn SourceBuffer_remove(mut rt: js.Runtime, this: Handle, start: f64, end: f64) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let h = buffer_owner(mut rt, this, true)?
+    let duration = MediaSource_duration(rt, h)
+    if duration.is_nan() || start < 0.0 || start > duration || end.is_nan() || end <= start {
+        fail rt.type_error("Invalid removal range")
+    }
+    buffer_reopen(mut rt, h)
+    buffer_begin(mut rt, this, true, false)
+}
+
+pub fn SourceBuffer_abort(mut rt: js.Runtime, this: Handle) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let h = buffer_owner(mut rt, this, false)?
+    mse_require_open(mut rt, h, false)?
+    if SourceBuffer_updating(rt, this) && mse_slot(rt, this, SB_REMOVING) == js.TRUE {
+        fail html_error(mut rt, "InvalidStateError")
+    }
+    let item = wrap_event_target(mut rt, this)
+    mse_cancel(mut rt, item)
+    // Reset incomplete parser input, retaining a recognized initialization
+    // header. A change of byte stream type resets both.
+    if mse_slot(rt, this, SB_INITIALIZED) != js.TRUE { mse_set(mut rt, this, SB_PREFIX_COUNT, js.Value.raw(0)) }
+    mse_set(mut rt, this, SB_START, js.Value.double(0.0))
+    mse_set(mut rt, this, SB_END, js.Value.double(std.f64.INFINITY))
+}
+
+priv fn mse_complete(mut rt: js.Runtime, job: js.Value) needs { jsjit.RunGenerated } {
+    let item = rt.hidden(job, 2)
+    let h = value_handle(rt, item)
+    // An abort can be followed by another append before this task runs.
+    if !SourceBuffer_updating(rt, h) || mse_slot(rt, h, SB_SERIAL).ix() != rt.hidden(job, 3).ix() { return }
+    mse_set(mut rt, h, SB_UPDATING, js.FALSE)
+    let invalid = rt.hidden(job, 4) == js.TRUE
+    if !invalid && mse_slot(rt, h, SB_REMOVING) != js.TRUE {
+        let need: u32 = if mse_slot(rt, h, SB_WEBM) == js.TRUE { 4 } else { 8 }
+        if mse_slot(rt, h, SB_PREFIX_COUNT).ix() >= need { mse_set(mut rt, h, SB_INITIALIZED, js.TRUE) }
+    }
+    mse_event(mut rt, item, if invalid { "error" } else { "update" })
+    mse_event(mut rt, item, "updateend")
+    if invalid {
+        let source = value_handle(rt, mse_slot(rt, h, SB_OWNER))
+        mse_end(mut rt, source, true)
+    }
+}

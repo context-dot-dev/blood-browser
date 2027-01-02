@@ -14,7 +14,7 @@ BUFFERS = {'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Int8Array', 'Int16Ar
 VIEWS = BUFFERS - {'ArrayBuffer', 'SharedArrayBuffer'}
 BUILTIN_TYPEDEFS = {
     'ArrayBufferView': Type('buffer', 'ArrayBufferView'), 'BufferSource': Type('buffer', 'BufferSource'),
-    'AllowSharedBufferSource': Type('buffer', 'BufferSource'),
+    'AllowSharedBufferSource': Type('buffer', 'BufferSource', ext={'AllowShared': True}),
     'WindowProxy': Type('name', 'Window'), 'DOMTimeStamp': Type('prim', 'unsigned long long'),
     'Function': Type('callback', 'Function'), 'VoidFunction': Type('callback', 'VoidFunction'),
 }
@@ -101,6 +101,11 @@ def scan_hand(paths):
     return fns, structs, idents
 
 
+# Append new modules without renumbering existing dispatch and arena tables.
+# Direct EventTarget children in these modules use the parent check in bind_convert.
+EXTENSIONS = ('mediasource',)
+
+
 class Model:
     def __init__(self, idl_dir):
         self.ifaces, self.mixins, self.dicts, self.enums, self.typedefs = {}, {}, {}, {}, dict(BUILTIN_TYPEDEFS)
@@ -129,6 +134,7 @@ class Model:
                     if d.name in table:
                         self.errors.append('%s: %s is defined twice' % (d.file, d.name))
                     table[d.name] = d.type if d.kind == 'typedef' else d
+        self.areas.sort(key=lambda a: a in EXTENSIONS)
         for d in partials:
             table = {'interface': self.ifaces, 'mixin': self.mixins, 'dictionary': self.dicts, 'namespace': self.namespaces}[d.kind]
             if d.name in table:
@@ -160,7 +166,8 @@ class Model:
         """Classes in preorder, so "is a Node" is one range check."""
         kids = {}
         for i in self.ifaces.values():
-            kids.setdefault(i.parent, []).append(i)
+            parent = None if i.parent == 'EventTarget' and i.area in EXTENSIONS else i.parent
+            kids.setdefault(parent, []).append(i)
         self.order = []
 
         def walk(i):
@@ -169,7 +176,7 @@ class Model:
             for k in sorted(kids.get(i.name, []), key=lambda k: k.name):
                 walk(k)
             i.last = len(self.order)
-        for r in sorted(kids.get(None, []), key=lambda k: k.name):
+        for r in sorted(kids.get(None, []), key=lambda k: (k.area in EXTENSIONS, k.name)):
             walk(r)
 
     def ancestors(self, i):

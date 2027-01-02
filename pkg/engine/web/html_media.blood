@@ -35,22 +35,58 @@ pub fn HTMLMediaElement_ended() -> bool { false }
 pub fn HTMLMediaElement_paused() -> bool { true }
 pub fn HTMLMediaElement_duration(mut rt: js.Runtime, this: base.NodeId) -> f64 {
     let i = media_ix(mut rt.host, this)
+    let source = rt.host.html_api.media[i].provider
+    if source.is_object() {
+        return MediaSource_duration(rt, value_handle(rt, source))
+    }
     rt.host.html_api.media[i].duration
 }
 pub fn HTMLMediaElement_pause() {}
 pub fn HTMLMediaElement_play(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } { fail html_error(mut rt, "NotSupportedError") }
 pub fn HTMLMediaElement_load(mut rt: js.Runtime, this: base.NodeId) {
     HTMLMediaElement_set_current_time(mut rt, this, 0.0)
-    media_request(mut rt.host, this)
+    if !mse_select(mut rt, this) { media_request(mut rt.host, this) }
 }
 pub fn HTMLVideoElement_video_width() -> u32 { 0 }
 pub fn HTMLVideoElement_video_height() -> u32 { 0 }
 pub fn HTMLMediaElement_buffered(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
 pub fn HTMLMediaElement_played(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
-pub fn HTMLMediaElement_seekable(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
-pub fn TimeRanges_length() -> u32 { 0 }
-pub fn TimeRanges_start(mut rt: js.Runtime, i: u32) -> f64 needs { jsjit.RunGenerated } fails { js.Throw } { let _ = i; fail html_error(mut rt, "IndexSizeError") }
-pub fn TimeRanges_end(mut rt: js.Runtime, i: u32) -> f64 needs { jsjit.RunGenerated } fails { js.Throw } { let _ = i; fail html_error(mut rt, "IndexSizeError") }
+/// With no decoded frames, seekable can only contain a single interval.
+/// Capture both endpoints on the returned wrapper so earlier reads stay stable.
+priv const RANGE_START: u32 = 0x03000002
+priv const RANGE_END: u32 = 0x03000003
+pub fn HTMLMediaElement_seekable(mut rt: js.Runtime, this: base.NodeId) -> Handle needs { jsjit.RunGenerated } {
+    let i = media_ix(mut rt.host, this)
+    let range = add_time_ranges(mut rt, TimeRanges {})
+    let source = rt.host.html_api.media[i].provider
+    if source.is_object() {
+        let h = value_handle(rt, source)
+        let duration = MediaSource_duration(rt, h)
+        let live = duration == std.f64.INFINITY
+        let start = if live { mse_slot(rt, h, MS_LIVE_START).as_num() } else { 0.0 }
+        let end = if live { mse_slot(rt, h, MS_LIVE_END).as_num() } else { duration }
+        if end > start {
+            let o = wrap_time_ranges(mut rt, range)
+            web.bind.put_memo(mut rt, o, RANGE_START, js.Value.double(start))
+            web.bind.put_memo(mut rt, o, RANGE_END, js.Value.double(end))
+        }
+    }
+    range
+}
+priv fn range_endpoint(rt: js.Runtime, h: Handle, key: u32) -> js.Value {
+    web.bind.memo_of(rt, js.Value.object(rt.host.slots.time_ranges.obj[h.ix]), key)
+}
+pub fn TimeRanges_length(rt: js.Runtime, this: Handle) -> u32 {
+    if range_endpoint(rt, this, RANGE_START).is_empty() { 0 } else { 1 }
+}
+pub fn TimeRanges_start(mut rt: js.Runtime, this: Handle, i: u32) -> f64 needs { jsjit.RunGenerated } fails { js.Throw } {
+    if i >= TimeRanges_length(rt, this) { fail html_error(mut rt, "IndexSizeError") }
+    range_endpoint(rt, this, RANGE_START).as_num()
+}
+pub fn TimeRanges_end(mut rt: js.Runtime, this: Handle, i: u32) -> f64 needs { jsjit.RunGenerated } fails { js.Throw } {
+    if i >= TimeRanges_length(rt, this) { fail html_error(mut rt, "IndexSizeError") }
+    range_endpoint(rt, this, RANGE_END).as_num()
+}
 
 pub struct HtmlMedia {
     pub volume: f64 = 1.0
@@ -59,9 +95,13 @@ pub struct HtmlMedia {
     pub rate: f64 = 1.0
     pub default_rate: f64 = 1.0
     pub time: f64 = 0.0
-    pub source: Option<js.Root> = .None
-    pub tracks: Option<js.Root> = .None
-    pub track: Option<js.Root> = .None
+    /// Traced with the owning node in dom_weak.blood. A listener can
+    /// reference the element again, so none of these are permanent roots.
+    pub source: js.Value = js.NULL
+    pub tracks: js.Value = js.NULL
+    /// A track element owns a TextTrack here. Audio and video use this
+    /// slot for their attachment, independently of the srcObject property.
+    pub provider: js.Value = js.NULL
     pub node: base.NodeId = base.NO_NODE
     pub candidates: Vec<(base.NodeId, str)> = []
     pub candidate: base.NodeId = base.NO_NODE
@@ -136,17 +176,19 @@ pub fn HTMLMediaElement_set_preserves_pitch(mut rt: js.Runtime, this: base.NodeI
     rt.host.html_api.media[i].pitch = value
 }
 
-pub fn HTMLMediaElement_src_object(mut rt: js.Runtime, this: base.NodeId) -> js.Value {
+pub fn HTMLMediaElement_src_object(mut rt: js.Runtime, this: base.NodeId) -> js.Value needs { jsjit.RunGenerated } {
     let i = media_ix(mut rt.host, this)
-    if rt.host.html_api.media[i].source is .Some(root) { rt.rooted(root) } else { js.NULL }
+    let source = rt.host.html_api.media[i].source
+    if !rt.worlds || source == js.NULL { return source }
+    let provider = unwrap(rt, source)
+    wrap(mut rt, provider)
 }
 pub fn HTMLMediaElement_set_src_object(mut rt: js.Runtime, this: base.NodeId, value: js.Value) needs { jsjit.RunGenerated } fails { js.Throw } {
     let r = unwrap(rt, value)
-    if !value.is_nullish() && r.cls != CLS_BLOB && r.cls != CLS_FILE { fail rt.type_error("Unsupported media provider") }
+    if !value.is_nullish() && r.cls != CLS_BLOB && r.cls != CLS_FILE && r.cls != CLS_MEDIA_SOURCE { fail rt.type_error("Unsupported media provider") }
     let i = media_ix(mut rt.host, this)
-    if rt.host.html_api.media[i].source is .Some(root) { rt.unroot(root) }
-    let source: Option<js.Root> = if value.is_nullish() { .None } else { .Some(rt.root(value)) }
-    rt.host.html_api.media[i].source = source
+    rt.host.html_api.media[i].source = if value.is_nullish() { js.NULL } else { value }
+    let _ = mse_select(mut rt, this)
 }
 pub fn HTMLMediaElement_get_start_date(mut rt: js.Runtime) -> js.Value {
     let v = rt.new_object_with(rt.proto(js.P_DATE), js.CLASS_DATE, 1)
@@ -181,20 +223,20 @@ pub fn TextTrackList.trace(list: TextTrackList, mut m: Trace) { for v in list.ex
 pub fn HTMLTrackElement_ready_state() -> u16 { 0 }
 pub fn HTMLTrackElement_track(mut rt: js.Runtime, this: base.NodeId) -> Handle needs { jsjit.RunGenerated } {
     let i = media_ix(mut rt.host, this)
-    if rt.host.html_api.media[i].track is .Some(r) { return Handle { ix: unwrap(rt, rt.rooted(r)).ix } }
+    let cached = rt.host.html_api.media[i].provider
+    if cached.is_object() { return value_handle(rt, cached) }
     let h = add_text_track(mut rt, TextTrack { owner: this })
     let v = wrap_text_track(mut rt, h)
-    let root = rt.root(v)
-    rt.host.html_api.media[i].track = .Some(root)
+    rt.host.html_api.media[i].provider = v
     h
 }
 pub fn HTMLMediaElement_text_tracks(mut rt: js.Runtime, this: base.NodeId) -> Handle needs { jsjit.RunGenerated } {
     let i = media_ix(mut rt.host, this)
-    if rt.host.html_api.media[i].tracks is .Some(r) { return Handle { ix: unwrap(rt, rt.rooted(r)).ix } }
+    let cached = rt.host.html_api.media[i].tracks
+    if cached.is_object() { return value_handle(rt, cached) }
     let h = add_text_track_list(mut rt, TextTrackList { owner: this })
     let v = wrap_text_track_list(mut rt, h)
-    let root = rt.root(v)
-    rt.host.html_api.media[i].tracks = .Some(root)
+    rt.host.html_api.media[i].tracks = v
     h
 }
 pub fn HTMLMediaElement_add_text_track(mut rt: js.Runtime, this: base.NodeId, kind: TextTrackKind, label: str, language: str) -> Handle needs { jsjit.RunGenerated } {

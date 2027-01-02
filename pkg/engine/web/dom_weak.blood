@@ -75,7 +75,15 @@ priv fn pin_held(mut a: Alive, rt: js.Runtime) {
     for r in h.view.scripts.resources { a.pin(d, r.0) }
     for x in h.view.undecided { a.pin(d, x.0) }
     for s in h.view.scripts.items { a.pin(d, s.node) }
-    h.html_api.media_ix.entries.for_each { key, _ => if (key >> 32).to_u32() == h.at { a.pin(d, base.NodeId { ix: key.to_u32() }) } }
+    // A reachable MediaSource keeps its player alive. A cycle containing
+    // only a detached player, its buffers and their listeners can disappear.
+    h.html_api.media_ix.entries.for_each { key, i => if (key >> 32).to_u32() == h.at {
+        let media: view HtmlMedia = h.html_api.media[i]
+        if media.provider.is_object() {
+            if rt.reached(media.provider.ix()) { a.pin(d, media.node) }
+        } else if media.network == 2 { a.pin(d, media.node) }
+    } }
+    for e in h.view.scripts.media_events { a.pin(d, e.2) }
     for w in h.html_api.decodes { if w.doc == h.at { a.pin(d, w.owner) } }
     // So do reactions and records on their way.
     for n in h.dom.custom.queue { a.pin(d, n) }
@@ -150,11 +158,35 @@ priv fn Alive.revive(mut a: Alive, mut rt: js.Runtime) -> bool {
         if rt.reached(o) { continue }
         if a.lives(rt.host.doc, base.NodeId { ix: x.1 }) { rt.mark_cell(o); new = true } else { a.left.push(x) }
     }
+    // Follow the reverse edge only from live trees. Marking these values
+    // can reach listeners on other detached nodes, so run another round.
+    let held: Vec<js.Value> = []
+    rt.host.html_api.media_ix.entries.for_each { key, i => if (key >> 32).to_u32() == rt.host.at {
+        let media: view HtmlMedia = rt.host.html_api.media[i]
+        if a.lives(rt.host.doc, media.node) {
+            for v in [media.source, media.provider, media.tracks] {
+                if v.is_object() && !rt.reached(v.ix()) { held.push(v) }
+            }
+        }
+    } }
+    for v in held { rt.mark(v); new = true }
     new
 }
 
 /// Forget the wrappers that weren't reached, before their cells are given back.
-pub fn drop_wrappers(mut rt: js.Runtime) {
+pub fn drop_wrappers(mut rt: js.Runtime, mut a: Alive) {
+    // Jobs use stable media indices. Invalidate the old generation before
+    // releasing values whose JS cells can be reused in this collection.
+    let gone: Vec<u64> = []
+    for key in rt.host.html_api.media_ix.keys_view() {
+        if (key >> 32).to_u32() == rt.host.at && !a.lives(rt.host.doc, base.NodeId { ix: key.to_u32() }) { gone.push(key) }
+    }
+    for key in gone {
+        if rt.host.html_api.media_ix.remove(key) is .Some(i) {
+            let generation = rt.host.html_api.media[i].generation + 1
+            rt.host.html_api.media[i] = HtmlMedia { generation }
+        }
+    }
     for i in 0..rt.host.bindings.nodes.len() {
         let o = rt.host.bindings.nodes[i]
         if o != NO_OBJ && !rt.reached(o) { rt.host.bindings.nodes[i] = NO_OBJ }

@@ -261,7 +261,7 @@ class Parser:
             ext = self.ext()
             req = self.take('required')
             t = self.type()
-            for k in ('Clamp', 'EnforceRange', 'LegacyNullToEmptyString', 'AllowShared'):
+            for k in ('Clamp', 'EnforceRange', 'LegacyNullToEmptyString', 'AllowShared', 'AllowResizable'):
                 if k in ext:
                     t.ext[k] = ext[k]
             name = self.ident()

@@ -184,7 +184,10 @@ class Gen:
             elif k == 'promise':
                 return 'rt.promise_of(%s)?' % v
             elif k == 'buffer':
-                return B + 'to_buffer%s(mut rt, %s, %s)?' % ('_or_null' if t.nullable else '', v, q(n))
+                flags = ''
+                if 'AllowShared' in t.ext or 'AllowResizable' in t.ext:
+                    flags = ', %s, %s' % (str('AllowShared' in t.ext).lower(), str('AllowResizable' in t.ext).lower())
+                return B + 'to_buffer%s(mut rt, %s, %s%s)?' % ('_or_null' if t.nullable else '', v, q(n), flags)
             else:
                 raise BadFn('no conversion for ' + n)
             return B + '%s%s(mut rt, %s)?' % (f, '_or_null' if t.nullable else '', v)

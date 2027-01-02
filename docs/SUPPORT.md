@@ -24,11 +24,12 @@ The website's landing page is built from the two lists below, so keep each item 
 - **All of WebDriver.** Some of the standard's own tests that Chrome passes still fail here.
 - **Live service tests.** Hosted model providers and paid search APIs were tested with local responses only.
 - **All of DevTools.** Traces contain fewer events than Chrome’s, and JavaScript coverage works by function, not by block.
-- **Audio and video.** Media is neither fetched nor decoded; pages show their player and its cover.
+- **Audio and video.** Pages can show their player and cover, but media is not decoded or played.
 - **Stealth.** Pages that block automated browsers will block this one.
 - **An audit.** Blood is pre-alpha and its TLS code hasn't been audited, so don't rely on it for secrets.
 - **Long WebGL draws.** The software renderer limits each draw to **1.2 seconds** while a context has used less than **2.4 seconds** drawing time, then to **350 ms**, plus an instruction budget, to prevent a page from monopolizing the process. A time-truncated draw reports `OUT_OF_MEMORY` and emits one console warning per context because its framebuffer may contain partial geometry; instruction-budget exhaustion also reports `OUT_OF_MEMORY` but does not claim that a time limit caused it.
 
 ## Details
 
-- **Audio and video.** `canPlayType` answers as Chrome does, so that pages show their player and its cover instead of an "unsupported" message. The element then stays without data, and `play()` is rejected.
+- **Audio and video.** `canPlayType` helps pages choose a player. An explicit `load()` can read PCM WAV metadata. Streaming elements stay at `HAVE_NOTHING` and `play()` is rejected.
+- **Media Source Extensions.** A window can attach a `MediaSource` through `srcObject` or a blob URL created in that document. Replacing the source closes it. Revoking a URL prevents further use of that URL and leaves an existing attachment open. `isTypeSupported` accepts specific MP4 and WebM codec combinations and raw AAC or MPEG audio. Like `canPlayType`, it excludes MPEG-TS. Each source allows 16 buffers. `appendBuffer` checks the input and inspects up to eight initial bytes for basic WebM or MP4 header errors. It queues update or error events and discards the payload. No tracks or frames are decoded, so `activeSourceBuffers` and `buffered` stay empty. Duration and live ranges affect `seekable`. Worker attachment and `ManagedMediaSource` are unavailable.
