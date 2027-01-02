@@ -5,6 +5,20 @@ import {resolve} from 'node:path';
 const {chromium} = createRequire(new URL('../cdp/package.json', import.meta.url))('playwright-core');
 const required = process.argv.includes('--require-native');
 
+function forwardEmpty() {
+  let total=0, reads=0;
+  function size(){return this.n+arguments.length;}
+  const self={n:7};
+  for(let i=0;i<800;i++){
+    const a=[2];
+    total+=a.push.apply(a,i%5?[]:[1]);
+    total+=size.apply(self,i%3?[]:{get length(){reads++;return 1;},0:1});
+  }
+  const frozen=Object.freeze([]);
+  try { frozen.push.apply(frozen,[]); } catch(e) { if(e instanceof TypeError)total++; }
+  return [total,reads];
+}
+
 function foldText() {
   let coerced=0, sum=0;
   const obj={toString(){coerced++;return 'x';}};
@@ -73,6 +87,7 @@ for (const [mode, knobs] of [['0',''], ['baseline',''], ['baseline','heat=1 exit
     const before = await stats();
     assert.deepEqual(await page.evaluate(exercise), exercise());
     assert.deepEqual(await page.evaluate(foldText),foldText());
+    assert.deepEqual(await page.evaluate(forwardEmpty),forwardEmpty());
     const after = await stats();
     if (mode === 'profile' && (required || after.baselineEntries)) {
       const pads = after.baselineNativePads - before.baselineNativePads;
