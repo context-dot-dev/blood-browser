@@ -28,24 +28,51 @@ priv fn Kernel.cdf(k: Kernel, x: f32) -> f32 {
     k.sum[i] + (k.sum[i + 1] - k.sum[i]) * (a - i.to_f32())
 }
 
+@inline
+priv fn near_pt(p: base.Point, x: f32, y: f32) -> bool {
+    (p.x - x).abs() <= 0.002 && (p.y - y).abs() <= 0.002
+}
+
 /// Recognize Path.round_rect by geometry, not a hint that path edits could invalidate.
 priv fn corners(p: Path) -> Option<(base.Rect, Radii)> {
     if p.pts.len() != 17 || p.verbs.len() != 10 { return .None }
+    if !(p.verbs[0] is .Move) || !(p.verbs[1] is .Line) || !(p.verbs[2] is .Cubic)
+        || !(p.verbs[3] is .Line) || !(p.verbs[4] is .Cubic)
+        || !(p.verbs[5] is .Line) || !(p.verbs[6] is .Cubic)
+        || !(p.verbs[7] is .Line) || !(p.verbs[8] is .Cubic)
+        || !(p.verbs[9] is .Close) { return .None }
     let q = p.pts.view_of()
     let r = base.Rect { x: q[12].x, y: q[0].y, w: q[4].x - q[12].x, h: q[8].y - q[0].y }
+    if r.is_empty() || !finite2(r.x, r.y) || !finite2(r.w, r.h) { return .None }
     let rs = Radii {
         tl: base.Size { w: q[0].x - r.x, h: q[13].y - r.y }
         tr: base.Size { w: r.right() - q[1].x, h: q[4].y - r.y }
         br: base.Size { w: r.right() - q[8].x, h: r.bottom() - q[5].y }
         bl: base.Size { w: q[9].x - r.x, h: r.bottom() - q[12].y }
     }
-    let check = Path.new()
-    check.round_rect(r, rs)
-    if check.pts.len() != 17 { return .None }
-    for i in 0..10 { if p.verbs[i] != check.verbs[i] { return .None } }
-    for i in 0..17 {
-        let d = check.pts[i]
-        if !((q[i].x - d.x).abs() <= 0.002 && (q[i].y - d.y).abs() <= 0.002) { return .None }
+    let a = radius(rs.tl, 1.0)
+    let b = radius(rs.tr, 1.0)
+    let c = radius(rs.br, 1.0)
+    let d = radius(rs.bl, 1.0)
+    let k = max32(1.0, max32(max32(a.w + b.w, c.w + d.w) / r.w, max32(a.h + d.h, b.h + c.h) / r.h))
+    a = radius(a, 1.0 / k)
+    b = radius(b, 1.0 / k)
+    c = radius(c, 1.0 / k)
+    d = radius(d, 1.0 / k)
+    let l = r.x
+    let t = r.y
+    let x = r.right()
+    let y = r.bottom()
+    let f = 1.0 - KAPPA
+    if !near_pt(q[0], l + a.w, t) || !near_pt(q[1], x - b.w, t)
+        || !near_pt(q[2], x - f * b.w, t) || !near_pt(q[3], x, t + f * b.h) || !near_pt(q[4], x, t + b.h)
+        || !near_pt(q[5], x, y - c.h)
+        || !near_pt(q[6], x, y - f * c.h) || !near_pt(q[7], x - f * c.w, y) || !near_pt(q[8], x - c.w, y)
+        || !near_pt(q[9], l + d.w, y)
+        || !near_pt(q[10], l + f * d.w, y) || !near_pt(q[11], l, y - f * d.h) || !near_pt(q[12], l, y - d.h)
+        || !near_pt(q[13], l, t + a.h)
+        || !near_pt(q[14], l, t + f * a.h) || !near_pt(q[15], l + f * a.w, t) || !near_pt(q[16], l + a.w, t) {
+        return .None
     }
     .Some((r, rs))
 }
@@ -54,6 +81,11 @@ priv fn corners(p: Path) -> Option<(base.Rect, Radii)> {
 /// Each thin horizontal slice removes an interval from the square corner.
 /// Split at source pixel boundaries for small sigmas.
 priv fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size, stride: i32) {
+    let sparse: Vec<f32> = []
+    wedge_into(k, mut row, origin, y, x0, y0, sx, sy, rad, stride, mut sparse)
+}
+
+priv fn wedge_into(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size, stride: i32, mut sparse: Vec<f32>) {
     let w = rad.w * sx
     let h = rad.h * sy
     if w == 0.0 || h == 0.0 { return }
@@ -67,7 +99,11 @@ priv fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, 
     let b = imin(end, to_px(max32(x0, x0 + w).ceil()) + k.r)
     if a >= b { return }
     let step = max32(0.25, (hi - lo) / 32.0)
-    let sparse: Vec<f32> = if stride > 1 { Vec.filled(((b - a - 1) / stride + 2).to_u64(), 0.0) } else { [] }
+    let need = if stride > 1 { ((b - a - 1) / stride + 2).to_u64() } else { 0 }
+    if stride > 1 {
+        sparse.clear()
+        for _ in 0..need { sparse.push(0.0) }
+    }
     let from = lo
     for _ in 0..34 {
         if from >= hi { break }
@@ -77,15 +113,24 @@ priv fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, 
         let edge = x0 + w * (1.0 - max32(0.0, 1.0 - v * v).sqrt())
         let l = min32(edge, x0)
         let r = max32(edge, x0)
+        if r <= l { from = to; continue }
         if stride > 1 {
-            for i in 0..sparse.len() {
+            for i in 0..need {
                 let x = (a + i.to_i32() * stride).to_f32()
                 sparse[i] += weight * (k.cdf(r - x) - k.cdf(l - x))
             }
         } else {
-            for i in 0..(b - a).to_u32() {
-                let x = a + i.to_i32()
-                row[(x - origin).to_u64()] -= weight * (k.cdf(r - x.to_f32()) - k.cdf(l - x.to_f32()))
+            // Restrict to columns where cdf(r - x) - cdf(l - x) can be nonzero.
+            let xlo = imax(a, to_px(l.floor()) - k.r - 1)
+            let xhi = imin(b, to_px(r.ceil()) + k.r + 1)
+            if xlo < xhi {
+                let x = xlo
+                let at = (x - origin).to_u64()
+                while x < xhi {
+                    row[at] -= weight * (k.cdf(r - x.to_f32()) - k.cdf(l - x.to_f32()))
+                    x += 1
+                    at += 1
+                }
             }
         }
         from = to
@@ -115,6 +160,117 @@ priv fn corner_area(k: Kernel, wx0: i32, wy0: i32, wx1: i32, wy1: i32, x0: f32, 
     if x <= 0 || y <= 0 { 0 } else { x.to_u64() * y.to_u64() }
 }
 
+/// Precomputed horizontal profiles for one rounded corner across all rows.
+/// Each slice's 1D horizontal Gaussian integral is computed once, then
+/// accumulated onto each affected row with 8-wide SIMD.
+priv struct CornerSlices {
+    active: bool = false
+    fallback: bool = false
+    y_lo: i32 = 0
+    y_hi: i32 = 0
+    a: i32 = 0
+    pw: u64 = 0
+    n_slices: u64 = 0
+    sy0: Vec<f32> = []
+    sy1: Vec<f32> = []
+    buf: Vec<f32> = []
+}
+
+priv fn build_corner(k: Kernel, x0_clip: i32, x1_clip: i32, y0_clip: i32, y1_clip: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size) -> CornerSlices {
+    let w = rad.w * sx
+    let h = rad.h * sy
+    if w == 0.0 || h == 0.0 { return CornerSlices {} }
+    let reach = k.r.to_f32()
+    let y_min = min32(y0, y0 + h)
+    let y_max = max32(y0, y0 + h)
+    let clo = max32(y0_clip.to_f32() - reach, y_min)
+    let chi = min32((y1_clip - 1).to_f32() + reach + 1.0, y_max)
+    if chi <= clo { return CornerSlices {} }
+    let a = imax(x0_clip, to_px(min32(x0, x0 + w).floor()) - k.r)
+    let b = imin(x1_clip, to_px(max32(x0, x0 + w).ceil()) + k.r)
+    if a >= b { return CornerSlices {} }
+    let y_lo = imax(y0_clip, to_px(clo.floor()) - k.r - 1)
+    let y_hi = imin(y1_clip, to_px(chi.ceil()) + k.r + 1)
+    if y_lo >= y_hi { return CornerSlices {} }
+    let span = min32(chi - clo, 2.0 * reach + 1.0)
+    let step = max32(0.25, span / 32.0)
+    let est = ((chi - clo) / step).ceil().to_u64()
+    let pw = ((b - a).to_u64() + 7) & ~7
+    if est == 0 || std.num.max(est,34) * pw > 32768 {
+        return CornerSlices { active: true, fallback: true, y_lo, y_hi }
+    }
+    let sy0: Vec<f32> = Vec.with_capacity(est + 1)
+    let sy1: Vec<f32> = Vec.with_capacity(est + 1)
+    let buf: Vec<f32> = Vec.filled(std.num.max(est + 1,34) * pw, 0.0)
+    let from = clo
+    let s: u64 = 0
+    for _ in 0..std.num.max(est + 1,34) {
+        if from >= chi { break }
+        let to = min32(chi, from + step)
+        let v = 1.0 - ((from + to) * 0.5 - y0) / h
+        let edge = x0 + w * (1.0 - max32(0.0, 1.0 - v * v).sqrt())
+        let l = min32(edge, x0)
+        let r = max32(edge, x0)
+        if r > l {
+            let xlo = imax(a, to_px(l.floor()) - k.r - 1)
+            let xhi = imin(b, to_px(r.ceil()) + k.r + 1)
+            if xlo < xhi {
+                sy0.push(from)
+                sy1.push(to)
+                let base = s * pw
+                let x = xlo
+                let at = base + (x - a).to_u64()
+                while x < xhi {
+                    buf[at] = k.cdf(r - x.to_f32()) - k.cdf(l - x.to_f32())
+                    x += 1
+                    at += 1
+                }
+                s += 1
+            }
+        }
+        from = to
+    }
+    if from < chi { return CornerSlices { active: true, fallback: true, y_lo, y_hi } }
+    if s == 0 { return CornerSlices {} }
+    CornerSlices { active: true, fallback: false, y_lo, y_hi, a, pw, n_slices: s, sy0: move sy0, sy1: move sy1, buf: move buf }
+}
+
+priv fn apply_corner(cs: CornerSlices, k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size, stride: i32, mut sparse: Vec<f32>) {
+    if !cs.active || y < cs.y_lo || y >= cs.y_hi { return }
+    // A clipped integration interval changes the slice step and sample
+    // positions. Reuse profiles only for whole corners at unit stride.
+    let end_y = y0 + rad.h * sy
+    let reach_y = k.r.to_f32()
+    if cs.fallback || stride > 1 || y.to_f32() - reach_y > min32(y0, end_y)
+        || y.to_f32() + reach_y + 1.0 < max32(y0, end_y) {
+        wedge_into(k, mut row, origin, y, x0, y0, sx, sy, rad, stride, mut sparse)
+        return
+    }
+    let fy = y.to_f32()
+    let reach = k.r.to_f32()
+    let lo_y = fy - reach
+    let hi_y = fy + reach + 1.0
+    let off = (cs.a - origin).to_u64()
+    let pw = cs.pw
+    for s in 0..cs.n_slices {
+        let s1 = cs.sy1[s]
+        if s1 <= lo_y { continue }
+        let s0 = cs.sy0[s]
+        if s0 >= hi_y { break }
+        let wt = 255.0 * (k.cdf(s1 - fy) - k.cdf(s0 - fy))
+        if wt == 0.0 { continue }
+        let ws = std.simd.f32x8.splat(wt)
+        let base = s * pw
+        let j: u64 = 0
+        while j + 8 <= pw {
+            let rv = std.simd.f32x8.load_slice(row, off + j)
+            let hv = std.simd.f32x8.load_slice(cs.buf, base + j)
+            std.simd.f32x8.store_slice(rv - ws * hv, mut row, off + j)
+            j += 8
+        }
+    }
+}
+
 priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) -> bool {
     let m = c.m
     let rs = Radii.default()
@@ -141,12 +297,19 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
     c.work += area * std.num.max(CORNER_WORK / stride.to_u64(), CORNER_WORK / 4)
     if c.work > c.most { return true }
     let n = (x1 - x0).to_u64()
-    let cols: Vec<f32> = Vec.with_capacity(n)
+    let npad = (n + 7) & ~7
+    let cols: Vec<f32> = Vec.filled(npad, 0.0)
     for i in 0..n {
         let x = (x0 + i.to_i32()).to_f32()
-        cols.push(255.0 * (k.cdf(b.x1 - x) - k.cdf(b.x0 - x)))
+        cols[i] = 255.0 * (k.cdf(b.x1 - x) - k.cdf(b.x0 - x))
     }
-    let row: Vec<f32> = Vec.filled(n, 0.0)
+    let row: Vec<f32> = Vec.filled(npad + 8, 0.0)
+    let sparse: Vec<f32> = []
+    let has_corners = area > 0
+    let c_tl = if has_corners { build_corner(k, x0, x1, y0, y1, a.x, a.y, m.a, m.d, rs.tl) } else { CornerSlices {} }
+    let c_tr = if has_corners { build_corner(k, x0, x1, y0, y1, z.x, a.y, -m.a, m.d, rs.tr) } else { CornerSlices {} }
+    let c_bl = if has_corners { build_corner(k, x0, x1, y0, y1, a.x, z.y, m.a, -m.d, rs.bl) } else { CornerSlices {} }
+    let c_br = if has_corners { build_corner(k, x0, x1, y0, y1, z.x, z.y, -m.a, -m.d, rs.br) } else { CornerSlices {} }
     let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
     let none = no_image()
     c.touch(x0, y0, x1, y1)
@@ -156,11 +319,18 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
         let y = y0 + j.to_i32()
         let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
         if v < 0.001 { continue }
-        for i in 0..n { row[i] = cols[i] * v }
-        wedge(k, mut row, x0, y, a.x, a.y, m.a, m.d, rs.tl, stride)
-        wedge(k, mut row, x0, y, z.x, a.y, -m.a, m.d, rs.tr, stride)
-        wedge(k, mut row, x0, y, a.x, z.y, m.a, -m.d, rs.bl, stride)
-        wedge(k, mut row, x0, y, z.x, z.y, -m.a, -m.d, rs.br, stride)
+        let vv = std.simd.f32x8.splat(v)
+        let i: u64 = 0
+        while i + 8 <= npad {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(cols, i) * vv, mut row, i)
+            i += 8
+        }
+        if has_corners {
+            apply_corner(c_tl, k, mut row, x0, y, a.x, a.y, m.a, m.d, rs.tl, stride, mut sparse)
+            apply_corner(c_tr, k, mut row, x0, y, z.x, a.y, -m.a, m.d, rs.tr, stride, mut sparse)
+            apply_corner(c_bl, k, mut row, x0, y, a.x, z.y, m.a, -m.d, rs.bl, stride, mut sparse)
+            apply_corner(c_br, k, mut row, x0, y, z.x, z.y, -m.a, -m.d, rs.br, stride, mut sparse)
+        }
         for i in 0..n { c.scan.cov[i] = (row[i] + 0.5).to_u8() }
         c.scan.runs.clear()
         c.scan.runs.push(Run { x0: 0, x1: n.to_u32(), v: FROM_COV })
