@@ -171,6 +171,22 @@ for (const [what, run] of Object.entries(LOOPS)) {
   t(`Runtime.terminateExecution ends ${what}`, async ({ cdp, eq }) => { const p = await cdp.page(); await p.send('Runtime.evaluate', { expression: 'window.kept = 7' }); run(p).catch(() => {}); await sleep(50); await quick(p.send('Runtime.terminateExecution')); eq((await quick(p.send('Runtime.evaluate', { expression: 'kept' }))).result.value, 7); });
   t(`Page.navigate ends ${what}`, async ({ cdp, base, eq }) => { const p = await cdp.page(); run(p).catch(() => {}); await sleep(50); eq((await quick(p.send('Page.navigate', { url: base + '/' }))).errorText, undefined); eq((await quick(p.send('Runtime.evaluate', { expression: '7' }))).result.value, 7); });
 }
+for (const [what, method] of [['long params', 'Page.navigate'], ['an escaped method', 'Runtime.terminateExecution']]) {
+  t(`a stop command with ${what} unblocks the next command`, async ({ cdp, base, eq }) => {
+    const p = await cdp.page();
+    const loop = p.send('Runtime.evaluate', { expression: 'for(;;);' }).catch(e => e);
+    await sleep(50);
+    const id = ++cdp.id;
+    const params = method === 'Page.navigate' ? { url: base + '/?' + 'x'.repeat(800) } : {};
+    const reply = cdp.waitAny(m => m.id === id);
+    cdp.raw(JSON.stringify({ id, sessionId: p.sessionId, params, method }).replace('Runtime.', 'R\\u0075ntime.'));
+    const next = p.send('Runtime.evaluate', { expression: '6 * 7' });
+    const [error, ack, answer] = await quick(Promise.all([loop, reply, next]));
+    eq(/terminated/.test(error.message), true);
+    eq(ack.error, undefined);
+    eq(answer.result.value, 42);
+  });
+}
 t('a terminated evaluation fails', async ({ cdp, eq }) => { const p = await cdp.page(); const r = p.send('Runtime.evaluate', { expression: 'for(;;);' }).catch(e => e); p.send('Runtime.terminateExecution'); eq(/terminated/.test((await quick(r)).message), true); });
 t('other commands leave a long script alone', async ({ cdp, base, eq }) => { const p = await cdp.page(base + '/'); const other = await cdp.page(); while ((await p.send('Runtime.evaluate', { expression: 'location.pathname + document.readyState' })).result.value !== '/complete') await sleep(20); const r = p.send('Runtime.evaluate', { expression: 'const end = Date.now() + 1200; while (Date.now() < end); 7' }); await sleep(50); p.send('Page.navigate', { url: base + '/#there' }); p.send('Runtime.evaluate', { expression: '"Runtime.terminateExecution"' }); other.send('Runtime.terminateExecution'); eq((await r).result.value, 7); });
 t('a crashed page says so', async ({ cdp, ok, eq }) => { const p = await cdp.page(); await p.send('Inspector.enable'); p.send('Page.crash').catch(() => {}); ok(await p.wait('Inspector.targetCrashed')); eq((await cdp.send('Browser.getVersion')).protocolVersion, '1.3'); });
