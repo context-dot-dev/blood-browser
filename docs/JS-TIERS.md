@@ -141,6 +141,9 @@ Each low-fuel sample with a script frame earns eight words, banked up
 to 4,096. Charge the price before a compile attempt. Leave existing
 code in place for an unaffordable refresh. Deferring initial admission
 rechecks after 64 more events; statistics reads don't replenish credit.
+After a chunk, direct-arm refreshes also need evidence from the running
+code since the previous refresh, at least 36 units per priced word. The
+request stays pending and the old target remains valid until then.
 Like heat, the two saturating counts and sample count live on Func,
 not in a second table of identities. Credit and warmup stay with the
 heap, not the current realm.
