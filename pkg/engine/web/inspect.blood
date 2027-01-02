@@ -823,7 +823,7 @@ pub fn Tools.take_command(mut t:Tools) -> Vec<u8> {
 /// Take the pending suffix only once the wait can acknowledge commands.
 /// The ordinary handler writes deferred frames to the now-empty FIFO.
 /// Pop in arrival order, then put any unexamined tail after those frames.
-priv fn modal_pending(mut t:Tools) -> Vec<Vec<u8>> {
+pub fn modal_pending(mut t:Tools) -> Vec<Vec<u8>> {
     let frames = std.mem.take(mut t.wire)
     frames.drop_front(t.wire_head)
     t.wire_head = 0
@@ -831,29 +831,38 @@ priv fn modal_pending(mut t:Tools) -> Vec<Vec<u8>> {
     move frames
 }
 
-priv fn modal_next(mut h:Host, mut pending:Vec<Vec<u8>>) -> Option<net.Event> {
+/// A synchronous network wait must also stop at tap notes, so
+/// preserve its single receive and original timeout.
+pub fn modal_next(mut h:Host, mut pending:Vec<Vec<u8>>, timeout:Option<u64> = .None) -> Option<net.Event> {
     if move pending.try_pop() is .Some(bytes) {
         return .Some(.WsMessage { id:net.WIRE, text:false, bytes:move bytes })
     }
+    if timeout is .Some(ns) { return h.io.next(ns) }
     h.io.next_until(now() + 3_600_000_000_000)
 }
 
-priv fn modal_done(mut t:Tools, move pending:Vec<Vec<u8>>) {
+pub fn modal_done(mut t:Tools, move pending:Vec<Vec<u8>>) {
     while move pending.try_pop() is .Some(bytes) { t.wire.push(move bytes) }
 }
 
 pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog {
     let d = Dialog { kind: base.own(kind), message: base.own(message), fallback: base.own(fallback) }
     let window = h.window_of(h.at)
-    // A resumed script may ask again before the page loop consumes the close.
     h.collect_controls()
-    for i in h.tools.wire_head..h.tools.wire.len() {
-        if closes_dialog_window(h, window, h.tools.wire[i]) { return d }
+    // Only a subscribed window can decide without running the guest
+    // handshake. The first applicable frame wins; leave the answer in
+    // place for the ordinary handler, including its acknowledgement.
+    let early = !h.tools.sessions.any({ s => s.page && s.window == window })
+    if !early {
+        for i in h.tools.wire_head..h.tools.wire.len() {
+            let f = h.tools.wire[i]
+            if closes_dialog_window(h, window, f) { return d }
+            if dialog_command(h, f).is_some() { break }
+        }
     }
     let name = if h.view.context == NO_SLOT { "" } else { h.tools.frame_names.lookup(h.view.context) ?? "" }
     let opening = "{\"url\":${quoted(h.doc.url)},\"frameId\":${quoted(name)},\"message\":${quoted(message)},\"type\":\"$kind\",\"hasBrowserHandler\":false,\"defaultPrompt\":${quoted(fallback)}}"
     // The script that opened a popup can call it before any client has heard of the window.
-    let early = !h.tools.sessions.any({ s => s.page && s.window == window })
     if early && !announce_window(mut h, window) { return d }
     if !early { tell_all(h.tools, window, "Page.javascriptDialogOpening", opening) }
     let answered = false
@@ -891,15 +900,22 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
     d
 }
 
-/// Whether the frame `f` answers the open dialog. Its command gets its reply here.
-priv fn dialog_answer(mut h: Host, mut d: Dialog, f: [u8]) -> bool {
-    if f.len() < 5 || f[0] != 1 { return false }
-    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return false }
+/// Shared, read-only recognition for both the close lookahead and delivery.
+priv fn dialog_command(h: Host, f: [u8]) -> Option<std.json.Value> {
+    if f.len() < 5 || f[0] != 1 { return .None }
+    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return .None }
     let method = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
-    if method != "Page.handleJavaScriptDialog" { return false }
+    if method != "Page.handleJavaScriptDialog" { return .None }
     let window = h.window_of(h.at)
     let session = std.bytes.load_u32_le(f, 1)
-    if !h.tools.sessions.any({ s => s.window == window && s.ix == session }) { return false }
+    if !h.tools.sessions.any({ s => s.window == window && s.ix == session }) { return .None }
+    .Some(move v)
+}
+
+/// Whether the frame `f` answers the open dialog. Its command gets its reply here.
+priv fn dialog_answer(mut h: Host, mut d: Dialog, f: [u8]) -> bool {
+    let .Some(v) = move dialog_command(h, f) else { return false }
+    let session = std.bytes.load_u32_le(f, 1)
     let id = if v.get_view("id") is .Some(m) { m.as_i64() ?? 0 } else { 0 }
     d.text = ""
     if v.get_view("params") is .Some(p) {
@@ -985,9 +1001,8 @@ priv fn announce_window(mut h: Host, window: u32) -> bool {
 /// asked to hold it the front process says so at once.
 priv fn hold_window(mut h: Host, window: u32) {
     h.collect_controls()
-    for i in h.tools.wire_head..h.tools.wire.len() {
-        if wire_end(h.tools.wire[i]) { return }
-    }
+    // A pending release or setup command must not be skipped just
+    // because a retirement marker follows it. Consume in wire order.
     if !announce_window(mut h, window) { return }
     let pending = modal_pending(mut h.tools)
     let preloads: u64 = 0

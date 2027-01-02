@@ -1,7 +1,9 @@
 """One write to the private page socket, without timing the front's batching.
 python3 tests/cdp/buffered-control.py /path/to/blood-browser
 """
+import http.server
 import json
+import threading
 import socket
 import struct
 import subprocess
@@ -31,7 +33,7 @@ class BufferedControl(unittest.TestCase):
         self.addCleanup(worker.kill)
         self.reader = self.socket.makefile('rb')
         self.addCleanup(self.reader.close)
-        self.socket.sendall(frame(2, 0, dict(op='open', id='abc', context='test',
+        self.socket.sendall(frame(2, 0, dict(op='open', id='abcdef', context='test',
                                             url='about:blank', config={})) +
                             frame(2, 1, dict(op='attach', win=0, sid='ab')))
 
@@ -193,6 +195,103 @@ class BufferedControl(unittest.TestCase):
         self.socket.sendall(command(2, "window.ran=0; window.t=setTimeout(()=>ran=confirm('queued'),0); 0") +
                             b''.join(command(i, '0') for i in range(3, 6)) +
                             command(6, 'clearTimeout(t);ran' if cancel else 'ran') + tail)
+
+    def dialog_unload(self, sequence, expected):
+        self.enable()
+        start = "addEventListener('pagehide',()=>window.left=true);"
+        calls = ','.join("confirm('q')" for _ in expected)
+        buf = command(2, start + '[' + calls + ']')
+        for i, op in enumerate(sequence, 3):
+            if op == 'U':
+                buf += frame(2, 0, dict(op='unload'))
+            else:
+                buf += frame(1, 1, dict(id=i, method='Page.handleJavaScriptDialog',
+                                        params=dict(accept=op == 'A')))
+        self.socket.sendall(buf + command(9, 'window.left || false'))
+        replies = {}
+        while 9 not in replies:
+            r = self.read()
+            if 'id' in r:
+                self.assertNotIn(r['id'], replies)
+                replies[r['id']] = r
+        self.assertEqual(replies[2]['result']['result']['value'], expected)
+        self.assertIs(replies[9]['result']['result']['value'], True)
+        for i, op in enumerate(sequence, 3):
+            if op != 'U':
+                if i-3 < sequence.index('U'):
+                    self.assertEqual(replies[i]['result'], {})
+                else:
+                    self.assertIn('No dialog is showing', replies[i]['error']['message'])
+
+    def test_answer_before_unload(self):
+        self.dialog_unload('AU', [True])
+
+    def test_unload_before_answer(self):
+        self.dialog_unload('UA', [False])
+
+    def test_two_answers_before_unload(self):
+        self.dialog_unload('ADU', [True, False, False])
+
+    def test_answer_before_retire_reaches_ready(self):
+        self.enable()
+        ticket = struct.pack('<Q', 918)
+        self.socket.sendall(command(2, "confirm('last')") +
+                            frame(1, 1, dict(id=3, method='Page.handleJavaScriptDialog',
+                                             params=dict(accept=True))) +
+                            frame(0xf1, 0, ticket))
+        results = self.replies(2)
+        self.assertEqual(list(results), [3, 2])
+        self.assertIs(results[2]['result']['value'], True)
+        self.assertEqual(self.read(), dict(ready=ticket))
+
+    def test_dont_batch_an_answer_across_tabs(self):
+        self.enable()
+        self.socket.sendall(command(2, "var a=document.createElement('a');a.target='p';"
+                                       "a.href='about:blank';document.body.append(a);a.click();0"))
+        while self.read().get('op') != 'window':
+            pass
+        self.socket.sendall(self.attach + command(4, '42') +
+                            self.guest(5, 'Network.enable') + self.release + command(6, '0'))
+        self.assertEqual(list(self.replies(6)), [4, 5, 6])
+
+    def test_enable_in_expression_does_not_batch_previous_reply(self):
+        self.enable()
+        self.socket.sendall(command(2, '42') + command(3, "confirm('x')//.enable") +
+                            frame(1, 1, dict(id=4, method='Page.handleJavaScriptDialog',
+                                             params=dict(accept=False))))
+        self.assertEqual(list(self.replies(3)), [2, 4, 3])
+
+    def test_buffered_disable_releases_synchronous_xhr(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(.02,))
+            thread.start()
+            try:
+                self.enable()
+                url = 'http://127.0.0.1:%d/' % server.server_port
+                self.socket.sendall(frame(1, 1, dict(id=2, method='Page.navigate', params=dict(url=url))))
+                while self.read().get('method') != 'Page.loadEventFired':
+                    pass
+                self.socket.sendall(frame(1, 1, dict(id=3, method='Fetch.enable', params={})))
+                self.replies(3)
+                self.socket.sendall(command(4, "var x=new XMLHttpRequest();"
+                                            "x.open('GET','/ok',false);x.send();x.responseText") +
+                                    frame(1, 1, dict(id=5, method='Fetch.disable')))
+                replies = self.replies(4)
+                self.assertEqual(list(replies), [5, 4])
+                self.assertEqual(replies[4]['result']['value'], 'ok')
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_retire_behind_fifth_command(self):
         ticket = struct.pack('<Q', 917)

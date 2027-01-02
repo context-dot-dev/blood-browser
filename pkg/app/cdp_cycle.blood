@@ -59,9 +59,20 @@ priv fn begun_command(rest: std.sync.Channel<Vec<u8>>) -> Vec<u8> { match move r
 /// command is already complete. The cap covers all refills together.
 priv const REFILL_NS:u64 = 1_000_000
 
-/// `rest` holds at most one incomplete command, including across a switch
-/// to the reader thread. An empty frame means the front has gone away.
+/// Hand off an incomplete command, or the complete end marker when the
+/// page thread already read it. An earlier command may still start the
+/// relay (e.g. by opening a dialog). In that case the reader must report
+/// the ticket without waiting for a second copy from the front.
 priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) needs { Sys, std.sys.Poll } {
+    defer {
+        if !wire.is_empty() {
+            let last = wire[wire.len()-1]
+            if last.len() == 13 && last[0] == FRAME_RETIRE {
+                let marker = turn_marker(std.bytes.load_u64_le(last,5),FRAME_RETIRE)
+                let _ = rest.send(marker.into_vec())
+            }
+        }
+    }
     let until:u64 = 0
     let progress = false
     let begun = std.bytes.Bytes.from_vec(begun_command(rest))
@@ -168,11 +179,17 @@ priv fn network_thread(starts: std.sync.Channel<NetworkTurn>, boots: std.sync.Ch
 /// the retirement barrier instead of saving them for the next client.
 priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { Sys } {
     if !begun.is_empty() {
-        // A ticket comes in one piece, so this is a command.
+        // The only complete frame handed off by line_read is a ticket.
+        // It is already in the controller FIFO: don't enqueue it twice.
+        if begun.len() == 17 && std.bytes.load_u32_le(begun,0) == 13 && begun[4] == FRAME_RETIRE {
+            return std.bytes.load_u64_le(begun,9)
+        }
         let first = finish_command(begun)
         let gone = first.is_none()
+        let end = first is .Some(f) && f.len() == 13 && f[0] == FRAME_RETIRE
+        let ticket = if end && first is .Some(f) { std.bytes.load_u64_le(f,5) } else { 0 }
         let _ = to.send(.WsMessage { id: net.WIRE, text: false, bytes: first ?? [] })
-        if gone { return 0 }
+        if gone || end { return ticket }
     }
     let buf = std.bytes.Bytes.zeroed(16384)
     let at: u64 = 0
@@ -229,7 +246,7 @@ priv linear struct Crew {
     stopped: std.sync.Channel<bool>
     sinks: std.sync.Channel<std.sync.Sink<net.Event>>
     read: std.sync.Channel<u64>
-    /// At most one entry: the beginning of a command (`line_read`).
+    /// At most one entry: a command prefix or an already-read ticket.
     rest: std.sync.Channel<Vec<u8>>
     out: std.sync.Channel<Vec<u8>>
 }
@@ -313,7 +330,13 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     }
     direct = !relayed
     if !live || ticket == 0 { return 0 }
-    if relayed && (q.read.recv() ?? 0) != ticket || !(q.stopped.recv() ?? false) { return 0 }
+    if relayed {
+        if (q.read.recv() ?? 0) != ticket { return 0 }
+    } else {
+        let marker = turn_marker(ticket,FRAME_RETIRE)
+        if begun_command(q.rest).view_of() != marker.view_of() { return 0 }
+    }
+    if !(q.stopped.recv() ?? false) { return 0 }
     ticket
 }
 
