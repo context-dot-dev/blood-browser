@@ -1,8 +1,9 @@
 # A baseline for register bytecode
 
 Linux x86-64 experiment, **opt-in**. Run the browser with
-`BLOOD_JS_JIT=baseline` (0 for interpreter). This replaces the numeric packet worker, which
-remains automatic when the variable is unset. With the default setting
+`BLOOD_JS_JIT=baseline` (0 for interpreter). Normally this replaces the numeric packet worker, which
+remains automatic when the variable is unset. Long initial warm-ups can
+use the worker until the compiler is ready (see below). With the default setting
 the new compiler does not publish code or map its arena. Use Blood.getJitStats: baselineAttempts, baselineCalls and
 baselineCompileNs are cumulative; enabled refers to the old worker.
 Do not enable on untrusted pages without independent validation of the
@@ -22,6 +23,7 @@ emitter, guards and lifetime protocol.
     python3 bench/js/exits.py /tmp/jsbench
     python3 bench/js/abi/templates.py
     node tests/jsjit/boundary.mjs BIN --require-native
+    node tests/jsjit/transitions.mjs BIN --require-native
     node bench/js/tiergap/instructions.mjs --engines engines.json --kernels bench/js/boundary-kernels.js --jobs 1
 
 The file evaluates to a repeatable zero-argument function. Setup, three
@@ -101,8 +103,29 @@ handler search. Coverage recording uses ordinary dispatch. Resumable
 functions stay interpreted, and an activation in another realm does too.
 Merely having other realms or a CDP session is not a veto.
 
+For a requested warm-up longer than an entire VM fuel quantum, the
+browser also offers the numeric worker under the same platform, worker
+capacity and process permission checks as usual. This is a choice at job
+creation; the port is not disconnected under live bytecode. Before the
+first baseline launcher, when that port is available, cold continuations
+can run the fast loop under the actual Interpreted permission. Host
+entries start normally; a handoff above the floor can go straight to
+the slow loop. The slow loop has an independent, statically provided
+EntryMeter. On an exhausted-fuel handoff (one tick left) it attributes
+a quantum to the live function. On reaching the threshold, yield EMPTY
+at the original PC before the polling instruction. The outer driver
+still checks the real activation, coverage, realm and publication.
+Throws return the actual exception. No second stack of continuations.
+
+This is sampled heat, not exact per-function tracing. A callback wholly
+inside the unmetered interval can miss a sample. The permission is
+restored on return to the owner, not inside the interpreter-only
+subtree. Once a launcher exists use the regular entry/backedge events
+so active compiled callees can run. Default heat uses that path from
+the start. Neither off mode has a dynamic meter or an enabled check.
+
 Policy is in jsjit.Tuning, which BLOOD_JS_TIER overrides for experiments
-("heat=64 exit=448 saves=48 window=1024 trials=2 cooldown=65536"). A function compiles
+("heat=64 exit=448 saves=48 window=1024 trials=2 cooldown=65536"). Normally a function compiles
 after `heat` calls and backedges in the interpreter, including OSR at a loop
 latch, when its inline caches are warm. Every side exit is charged to it in
 machine instructions: `exit` when the driver runs the operation and goes back
@@ -113,6 +136,10 @@ the driver boundaries it avoided, at 700 each. Credit an inline built-in
 once. A script call linked directly to its callee avoids the trip into
 the interpreter and the trip back; credit the callee twice. Public call
 counts still count transfers, not credits. These are estimates, not clocks.
+With exit=0, never judge or retire on cost. Still count completed and
+handed-off exits in the existing misses word (one or three units) for
+lookup training. Use the usual short learning sample and refresh it
+periodically. Otherwise a free exit would stay in training forever.
 At the quarter-window mark, if exits already cost over four times what
 the function saved, skip the immediate retries and cool down. Otherwise
 keep the evidence and judge normally. After the first profitable
@@ -272,7 +299,7 @@ The return stub and feedback word layout are unchanged.
 
 After the inline forms, a known same-realm native can use a separate
 continuation. No NEW, forwarding (call/apply), self-hosted promotion,
-projected node operation or unrepresentable window. CALL and BARE_CALL
+projected getter or unrepresentable window. CALL and BARE_CALL
 have a byte-sized argument count; INVOKE uses its normal scratch window
 and zero or one argument. At execution the lookup must succeed and the
 object tag, heap range, native class and full descriptor must match.
@@ -282,6 +309,21 @@ through the launcher with reason 0x81 (charged as exit 1), the call PC
 and remaining fuel. Word 12 now contains four bytes (relative window,
 relative destination, argument count, quick number) and the next PC in
 its high half. It never contains a callable pointer for the pad.
+
+A method projection uses quick byte 255: read the actual method's
+projection from the checked callee, try node_call with its normal
+resource and realm guards, and use native_window on refusal. Intrinsic
+predicates are marked at binding installation, not at a use of the name.
+Conversions that might call user code go through WebIDL. An observed
+or custom-element attribute mutation also stays on the ordinary path.
+
+For primitive Number and String identities and Number of one through
+nine flat Latin decimal digits the checked window can finish directly.
+Bounds cover the whole byte span. Other inputs (including minus signs,
+non-ASCII, whitespace and coercions) retain the original pad. A success
+charges the inline tick and credit and jumps past the packet; failure
+takes only the packet tick. Likewise a fused inline boolean charges on
+its taken edge, never at the pad. Neither path decrements twice.
 
 RET is the transfer to permanent code. Only after the poison frame, if
 present, and owner gate have unwound and the slice borrow has ended can
