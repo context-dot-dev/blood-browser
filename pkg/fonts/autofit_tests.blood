@@ -31,3 +31,166 @@ test "letters are fitted as FreeType's light autofitter does" {
     assert fitted_letter(h,13) == [0,250,250,0,0,576,576,314,314,576,576,0]
     assert fitted_letter(h,18) == [0,364,364,0,0,832,832,456,456,832,832,0]
 }
+
+/// What `claim_glyphs` must give: every character of every range looked up, one by one.
+priv fn claimed_one_by_one(d: [u8], f: Font) -> Fitter {
+    let out = new_fitter()
+    let list = fit_scripts()
+    out.scripts.insert(0, 255)
+    let most: u32 = 0
+    for i in 0..list.len() {
+        let count: u32 = 0
+        for r in list[i].ranges {
+            for ch in r.0..r.1 + 1 {
+                let g = glyph_for(d, f, ch)
+                if g == 0 || out.scripts.contains(g) { continue }
+                let mark = false
+                for m in list[i].marks { if ch >= m.0 && ch <= m.1 { mark = true } }
+                out.scripts.insert(g, i.to_u8() | (if mark { 128 } else { 0 }))
+                count += 1
+            }
+        }
+        if count > most { most = count; out.main = i.to_u8() }
+    }
+    let others: u32 = 0
+    for ch in 0x530u32..0x2FFF {
+        let g = glyph_for(d, f, ch)
+        if g != 0 && !out.scripts.contains(g) { out.scripts.insert(g, 255); others += 1 }
+    }
+    if others > most { out.main = 255 }
+    out
+}
+
+/// The main script, and how many glyphs have a script, when they are the same as one by one.
+priv fn claimed(d: [u8], f: Font) -> Option<(u8, u32)> {
+    let want = claimed_one_by_one(d, f)
+    let got = new_fitter()
+    claim_glyphs(d, f, mut got)
+    if got.main != want.main { return .None }
+    let count: u32 = 0
+    for g in 0..f.n_glyphs {
+        let a = got.scripts.lookup(g) ?? 77
+        if a != (want.scripts.lookup(g) ?? 77) { return .None }
+        if a != 77 && g != 0 { count += 1 }
+    }
+    .Some((got.main, count))
+}
+
+/// Characters of the scripts that are looked up in a font.
+priv fn looked_up(d: [u8], f: Font) -> u32 {
+    let runs = cmap_runs(d, f)
+    let n: u32 = 0
+    for s in fit_scripts() { for r in s.ranges { for p in runs_within(runs, r.0, r.1) { n += p.1 - p.0 + 1 } } }
+    for p in runs_within(runs, 0x530, 0x2FFE) { n += p.1 - p.0 + 1 }
+    n
+}
+
+priv fn push16(mut b: Vec<u8>, x: u32) { b.push(((x >> 8) & 255).to_u8()); b.push((x & 255).to_u8()) }
+priv fn push32(mut b: Vec<u8>, x: u32) { push16(mut b, x >> 16); push16(mut b, x & 0xFFFF) }
+
+/// A format 4 map at offset 4: first character, last one, and the first one's glyph. Glyph 9999 stands for an
+/// array in which every third character has no glyph.
+priv fn segments4(segs: Vec<(u32, u32, u32)>) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0, 0]
+    let n = segs.len().to_u32()
+    for x in [4u32, 0, 0, n * 2, 0, 0, 0] { push16(mut b, x) }
+    for s in segs { push16(mut b, s.1) }
+    push16(mut b, 0)
+    for s in segs { push16(mut b, s.0) }
+    for s in segs { push16(mut b, if s.2 == 9999 { 0 } else { (s.2 + 0x10000 - s.0) & 0xFFFF }) }
+    for i in 0..n { push16(mut b, if segs[i].2 == 9999 { (n - i) * 2 } else { 0 }) }
+    for i in 0u32..64 { push16(mut b, if i % 3 == 0 { 0 } else { i }) }
+    b
+}
+
+/// A format 12 or 13 map at offset 4, with the same segments.
+priv fn segments12(fmt: u32, segs: Vec<(u32, u32, u32)>) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0, 0]
+    push32(mut b, fmt << 16)
+    push32(mut b, 0)
+    push32(mut b, 0)
+    push32(mut b, segs.len().to_u32())
+    for s in segs { push32(mut b, s.0); push32(mut b, s.1); push32(mut b, s.2) }
+    b
+}
+
+priv fn mapped(fmt: u32) -> Font { Font { ok: true, n_glyphs: 300, cmap_at: 4, cmap_fmt: fmt } }
+
+test "glyphs get the scripts that a lookup of every character gives them" {
+    for b in [fix(FIX_SIMPLE), fix(FIX_KERNED), fix(FIX_CFF), fix(FIX_SCRIPTS), fix(FIX_SYLLABLES), fix(FIX_SOUTHEAST), fix(FIX_BOUNDARY), fix(LAST_RESORT)] {
+        let f = open_font(b, 0)
+        assert f.ok
+        assert claimed(b, f).is_some()
+        // One by one it is 15,190 lookups.
+        assert looked_up(b, f) < 1500
+    }
+}
+
+test "segments of a character map may cross the borders of a script and share glyphs" {
+    // Across Hebrew and Arabic, across the last character looked at, and the closing segment.
+    let crossing: Vec<(u32, u32, u32)> = [(0x10,0x30,1), (0x5F0,0x610,50), (0x2FF0,0x3005,100), (0xFFFF,0xFFFF,0)]
+    // Latin, Greek and Cyrillic letters with the same glyphs: Cyrillic is asked first.
+    let shared: Vec<(u32, u32, u32)> = [(0x41,0x5A,10), (0x391,0x3A9,10), (0x410,0x42F,10)]
+    // Glyph 0 in the middle of a segment, and no glyph for some characters.
+    let holes: Vec<(u32, u32, u32)> = [(0x41,0x5A,9999), (0x400,0x420,0xFFF0), (0x430,0x440,9999)]
+    // More Devanagari than anything else.
+    let others: Vec<(u32, u32, u32)> = [(0x41,0x45,1), (0x900,0x97F,20)]
+    for segs in [crossing.clone(), shared.clone(), holes, others.clone()] {
+        assert claimed(segments4(segs), mapped(4)).is_some()
+        assert claimed(segments12(12, segs), mapped(12)).is_some()
+        assert claimed(segments12(13, segs), mapped(13)).is_some()
+    }
+    // From crossing: 17 Latin, 16 Hebrew and 17 Arabic, 15 up to U+2FFE.
+    assert claimed(segments4(crossing), mapped(4)) == .Some((0, 65))
+    assert looked_up(segments4(crossing), mapped(4)) == 17 + 33 * 2 + 15
+    assert claimed(segments4(shared), mapped(4)) == .Some((1, 32))
+    assert claimed(segments4(others), mapped(4)) == .Some((255, 133))
+}
+
+test "odd character maps give the same scripts too" {
+    // Overlapping, empty, with equal ends, out of order.
+    let overlap: Vec<(u32, u32, u32)> = [(0x41,0x50,1), (0x48,0x5A,40), (0x400,0x420,70), (0x410,0x420,120), (0x440,0x430,150), (0x435,0x450,160)]
+    let mixed: Vec<(u32, u32, u32)> = [(0x400,0x450,1), (0x41,0x5A,100), (0x600,0x640,150), (0x5D0,0x5EA,220)]
+    for segs in [overlap, mixed.clone()] {
+        assert claimed(segments4(segs), mapped(4)).is_some()
+        assert claimed(segments12(12, segs), mapped(12)).is_some()
+        assert claimed(segments12(13, segs), mapped(13)).is_some()
+    }
+    // More groups promised than the file has, and a group up to the last number there is.
+    let short = segments12(12, mixed)
+    short[19] = 200
+    assert claimed(short, mapped(12)).is_some()
+    assert claimed(segments12(13, [(0x41,0x5A,3), (0x500,0xFFFF_FFFF,7)]), mapped(13)).is_some()
+    // A symbol map, maps without segments, and no map.
+    let symbol = mapped(4)
+    symbol.symbol = true
+    assert claimed(segments4([(0xF020,0xF07E,1)]), symbol) == .Some((4, 95))
+    let bytes: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u32..256 { bytes.push(i.to_u8()) }
+    assert claimed(bytes, mapped(0)).is_some()
+    let trimmed: Vec<u8> = [0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 4, 0, 0, 32]
+    for i in 1u32..33 { push16(mut trimmed, i) }
+    assert claimed(trimmed, mapped(6)) == .Some((1, 32))
+    let none = mapped(0)
+    none.cmap_at = 0
+    assert claimed(bytes, none) == .Some((255, 0))
+    assert looked_up(bytes, none) == 0
+}
+
+test "random character maps give the same scripts" {
+    let state: u64 = 1333
+    for round in 0u32..40 {
+        let segs: Vec<(u32, u32, u32)> = []
+        let at: u32 = 0
+        for _ in 0..font_random(mut state) % 14 {
+            let first = at + (font_random(mut state) % 1500).to_u32()
+            let last = first + (font_random(mut state) % 200).to_u32()
+            segs.push((first, last, (font_random(mut state) % 250).to_u32()))
+            // Every fourth map goes back now and then.
+            at = if round % 4 == 3 && last > 700 { last - 700 } else { last + 1 }
+        }
+        assert claimed(segments4(segs), mapped(4)).is_some()
+        assert claimed(segments12(12, segs), mapped(12)).is_some()
+        assert claimed(segments12(13, segs), mapped(13)).is_some()
+    }
+}
