@@ -349,12 +349,15 @@ priv fn poll_commands(mut line:Line, rest:std.sync.Channel<Vec<u8>>, mut page:we
 
 /// Give the page one turn, waiting until `by` for something to do. This thread waits for the client's
 /// commands and the network at once, so neither costs a second thread's wake-up.
-priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web.Page, by: u64) needs { jsjit.RunGenerated, Replies } {
+priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web.Page, by: u64, mut served:u64) needs { jsjit.RunGenerated, Replies } {
     while !relayed(page) {
         // A draw, publication of events or an I/O wake can itself have
         // taken time. Recheck before selecting the next runnable task.
-        Replies.poll(mut line, rest, mut page.host.tools.wire)
-        if !page.host.tools.wire.is_empty() { return }
+        if served < COMMAND_BURST {
+            Replies.poll(mut line, rest, mut page.host.tools.wire)
+            if !page.host.tools.wire.is_empty() { return }
+        }
+        served = 0
         let wake = page.pump_ready(by)
         if relayed(page) { return }
         if wake == 0 { Replies.poll(mut line, rest, mut page.host.tools.wire); return }
@@ -363,8 +366,11 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
         Replies.wait(mut line, rest, page.host.io, std.num.min(wake, page.host.io.due()), mut page.host.tools.wire)
         if !page.host.tools.wire.is_empty() || std.perf.now_ns() >= by { return }
     }
-    page.poll_relay()
-    if page.host.tools.wire.is_empty() { let _ = page.pump(by) }
+    if served < COMMAND_BURST { page.poll_relay() }
+    if page.host.tools.wire.is_empty() {
+        served = 0
+        let _ = page.pump(by)
+    }
 }
 
 priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, move jit: Option<jsjit.Port>) -> (u64, bool) needs { jsjit.RunGenerated, std.tasks.Tasks, Replies } {
@@ -488,15 +494,18 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             })
         }
         if new_windows(mut tabs, mut page) { continue }
-        if cursor == frames.len() { poll_commands(mut line,rest,mut page) }
+        if cursor == frames.len() {
+            frames.clear()
+            cursor = 0
+            poll_commands(mut line,rest,mut page)
+        }
         let buffered = cursor < frames.len() || !page.host.tools.wire.is_empty()
+        // A close/retirement barrier must not start more script.
+        if buffered && served >= COMMAND_BURST {
+            let head = if cursor < frames.len() { frames[cursor].view_of() } else { page.host.tools.wire[0].view_of() }
+            if head.is_empty() || head[0] == FRAME_RETIRE { served = 0 }
+        }
         if !buffered || served >= COMMAND_BURST {
-            if buffered {
-                // A close/retirement barrier must not start more script.
-                let head = if cursor < frames.len() { frames[cursor].view_of() } else { page.host.tools.wire[0].view_of() }
-                if head.is_empty() || head[0] == FRAME_RETIRE { served = 0; continue }
-            }
-            served = 0
             // What came up for a window already looked at can't wait for the next event.
             let idle = page.host.tools.events.is_empty() && (page.host.tops.is_empty() || page.host.io.tap.notes.is_empty())
             page.host.enter(page.top)
@@ -513,9 +522,10 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             }
             if buffered {
                 // Give ready work one opportunity, never sleep with a command waiting.
+                served = 0
                 let _ = page.pump_ready(std.perf.now_ns() + 1_000_000)
             } else {
-                take_turn(mut line, rest, mut page, if idle { look } else { std.perf.now_ns() + 1_000_000 })
+                take_turn(mut line, rest, mut page, if idle { look } else { std.perf.now_ns() + 1_000_000 }, mut served)
             }
         }
         // A script that just ran may have opened one, and commands for it wait here.

@@ -227,7 +227,10 @@ priv fn run_script(mut p: Page, ix: u32) needs { jsjit.RunGenerated } {
 }
 
 /// Parser blockers and deferred scripts wait for styles; async scripts do not.
-priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
+/// The controller must see a boundary between independently queued
+/// callbacks. Parser continuations and the synchronous events of one
+/// script/load stay together. Other callers can still drain in one scan.
+priv fn script_tasks(mut p: Page, one:bool = false) -> bool needs { jsjit.RunGenerated } {
     if p.host.unsettled { p.host.bound.clear() }
     if !p.host.bound.is_empty() && pump_network(mut p) { return true }
     if !p.host.o.scripts { return false }
@@ -235,22 +238,29 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     if changed { tell_leaving(mut p) }
     if run_travels(mut p) { changed = true }
     let back = p.host.at
+    defer { p.host.enter(back) }
     let doc: u32 = 0
     // A load listener can remove and reinsert its own frame indefinitely.
     // Yield to the page deadline even when sweeping keeps the live count low.
     let stop = p.host.documents().saturating_add(MAX_FRAME_DEPTH)
     while doc < p.host.documents() && doc < stop {
+        if one && changed { return true }
         if p.host.documents() >= p.host.sweep_at { sweep_documents(mut p) }
         p.host.enter(doc)
         doc += 1
         if p.host.view.retired || p.host.view.phase is .Failed | .Requested | .Empty { continue }
         if run_script_urls(mut p) { changed = true }
+        if one && changed { return true }
         if due_scripts(mut p) { changed = true }
+        if one && changed { return true }
         if !p.host.unsettled && p.host.view.scripts.realm != NO_SLOT && resource_ready(p.host) {
             let _ = dispatch(mut p, .HtmlResources)
             changed = true
         }
-        let media_events = std.mem.take(mut p.host.view.scripts.media_events)
+        if one && changed { return true }
+        let media_events:Vec<(u32,u64,base.NodeId,str)> = if one && p.host.view.scripts.media_events.len() > 1 {
+            [p.host.view.scripts.media_events.remove(0) catch { NotFound {} => return true }]
+        } else { std.mem.take(mut p.host.view.scripts.media_events) }
         let opened = p.host.view.scripts.opens
         for (ix, generation, n, kind) in media_events {
             if p.host.view.scripts.opens != opened { break }
@@ -259,7 +269,10 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
             fire(mut p, kind, n)
             changed = true
         }
-        let finished = std.mem.take(mut p.host.view.scripts.resources)
+        if one && (changed || !p.host.view.scripts.media_events.is_empty()) { return true }
+        let finished:Vec<(base.NodeId,bool)> = if one && p.host.view.scripts.resources.len() > 1 {
+            [p.host.view.scripts.resources.remove(0) catch { NotFound {} => return true }]
+        } else { std.mem.take(mut p.host.view.scripts.resources) }
         let before = p.host.view.scripts.opens
         for r in finished {
             // A listener opened the document again: the others are for nodes that are gone.
@@ -267,6 +280,7 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
             fire(mut p, if r.1 { "load" } else { "error" }, r.0)
             changed = true
         }
+        if one && changed { return true }
         while p.host.view.scripts.blocking != NO_SLOT && !blocked(p.host) {
             let ix = p.host.view.scripts.blocking
             if !runnable(mut p.host.view.scripts, ix) { break }
@@ -280,6 +294,7 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
                 p.host.parse_more()
                 let _ = due_scripts(mut p)
             }
+            if one { return true }
             changed = true
         }
         let opens = p.host.view.scripts.opens
@@ -296,6 +311,7 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
                     p.host.view.scripts.again.push(i.to_u32())
                 }
                 p.host.view.scripts.items[i].importing = false
+                if one { return true }
             }
             let order = p.host.view.scripts.items[i].order
             if p.host.view.scripts.items[i].ran || !(order is .Async | .Ordered) { continue }
@@ -305,6 +321,7 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
                 continue
             }
             run_script(mut p, i.to_u32())
+            if one { return true }
             changed = true
         }
         if p.host.view.scripts.opens != opens { continue }
@@ -321,6 +338,7 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
                 if !runnable(mut p.host.view.scripts, ix) { break }
                 p.host.view.scripts.next += 1
                 run_script(mut p, ix)
+                if one { return true }
                 changed = true
             }
             if p.host.view.scripts.opens != opens { changed = true; continue }
@@ -338,6 +356,7 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
                 if p.host.view.scripts.opens != opens { changed = true; continue }
                 p.host.platform.realm.timing.content_end = elapsed_ms(p.host)
                 maybe_complete(mut p.host)
+                if one { return true }
                 changed = true
             }
         }
@@ -394,6 +413,5 @@ priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
             changed = true
         }
     }
-    p.host.enter(back)
     changed
 }
