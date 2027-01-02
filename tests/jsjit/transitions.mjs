@@ -23,6 +23,29 @@ function conversions() {
   }
   return [calls, errors, seen];
 }
+// Repeat a deletion across objects with the same layout. Exercise inline
+// and spilled tails, their boundary, and ordinary expandos on DOM wrappers.
+function deletions() {
+  function drop(o,k) { 'use strict'; return delete o[k]; }
+  const names = ['a','b','c','d','e','f','g',Symbol('last')];
+  let total = 0;
+  for (let i=0;i<1200;i++) {
+    const o = i%2 ? {} : document.createElement('span');
+    const n = i%3 ? names.length : 3;
+    for (let j=0;j<n;j++) o[names[j]]=i+j;
+    const pos = (i>>1)%n;
+    if (!drop(o,names[pos])) throw Error('delete');
+    for (let j=0;j<n;j++) {
+      if (j===pos) {
+        if (Object.hasOwn(o,names[j])) throw Error('still present');
+      } else {
+        if (o[names[j]]!==i+j) throw Error('wrong slot');
+        total+=o[names[j]];
+      }
+    }
+  }
+  return total;
+}
 function keys() {
   let total=0, writes=0, reads=0;
   const proto = {set flag(v){ writes++; }, get flag(){reads++; return 71;}};
@@ -70,7 +93,7 @@ function mutate() {
   observer.disconnect();
   return [calls,records.length,records[1].oldValue];
 }
-let ref;
+let ref, removed;
 for (const mode of ['0','baseline','profile']) {
   const env = {...process.env,BLOOD_JS_JIT:mode,BLOOD_JS_TIER:'heat=4 exit=0 poison=1'};
   const browser=await chromium.launch({executablePath:binary,env});
@@ -79,6 +102,9 @@ for (const mode of ['0','baseline','profile']) {
     await page.goto('data:text/html,<body>');
     assert.deepEqual(await page.evaluate(conversions),conversions());
     assert.deepEqual(await page.evaluate(keys),keys());
+    const sum=await page.evaluate(deletions);
+    if (mode==='0') removed=sum;
+    assert.equal(sum,removed);
     const result=await page.evaluate(dom);
     assert.deepEqual(await page.evaluate(mutate),[1,2,"42"]);
     if (mode==='0') ref=result;
