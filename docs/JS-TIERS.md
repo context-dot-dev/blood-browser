@@ -159,8 +159,9 @@ Like heat, the two saturating counts and sample count live on Func,
 not in a second table of identities. Credit and warmup stay with the
 heap, not the current realm.
 
-Publication charges the size of the function's machine code to allocation
-debt and growth once. It is not live JS heap. Once per chunk of published
+Sealed code counts towards the process RSS limit, not JS allocation
+debt: a sweep cannot free it. Request an RSS check at the next poll
+after the first publication and each chunk boundary. Once per chunk of published
 function bytes, after dropping the temporary plan, ask the allocator to
 return unused pages. This does not reset or unmap generated code.
 
