@@ -118,6 +118,30 @@ function mutate() {
   observer.disconnect();
   return [calls,records.length,records[1].oldValue];
 }
+// Function constructs sloppy code even in this module. Keep references
+// past return, including duplicate names, absent actuals and severed maps.
+function mappedArguments() {
+  const make = Function('x', 'x', 'y', `
+    return [arguments, () => [x,y], (v) => { x=v; y=v+1; }, arguments.callee];
+  `);
+  const zero = Function('return arguments');
+  let sum = 0;
+  for (let i=0;i<800;i++) {
+    const [args, read, change, fn] = i%5 ? make(i,2,3,4) : make(i);
+    if (fn!==make || args.callee!==fn || args[0]!==i) throw Error('callee or duplicate');
+    args[1]=7;
+    sum += read()[0] || 0;
+    change(10);
+    sum += (args[1] || 0) + (args[2] || 0) + (args[3] || 0);
+    delete args[1];
+    Object.defineProperty(args,2,{value:12,writable:false});
+    change(20);
+    if (args[1]!==undefined || args[2]!==12) throw Error('severed mapping');
+    const a=zero(i,1,2);
+    sum += a[0]+a[2]+a.length+args.length;
+  }
+  return sum;
+}
 let ref, removed;
 for (const mode of ['0','baseline','profile']) {
   const env = {...process.env,BLOOD_JS_JIT:mode,BLOOD_JS_TIER:'heat=4 exit=0 poison=1'};
@@ -125,6 +149,7 @@ for (const mode of ['0','baseline','profile']) {
   try {
     const page=await browser.newPage();
     await page.goto('data:text/html,<body>');
+    assert.equal(await page.evaluate(mappedArguments),mappedArguments());
     assert.deepEqual(await page.evaluate(conversions),conversions());
     assert.deepEqual(await page.evaluate(keys),keys());
     assert.deepEqual(await page.evaluate(dictionaryNames),dictionaryNames());
