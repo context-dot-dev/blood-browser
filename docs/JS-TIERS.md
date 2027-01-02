@@ -66,11 +66,15 @@ Ordinary script calls use the VM stack. Native-to-script reentry also
 leaves machine frames behind, sometimes both the driver and the full
 interpreter. The configured call-depth limit alone cannot bound this:
 inlining and the type of side exit affect the size of those frames.
-On the baseline path, run_frames checks the current thread's stack
-position against its pthread bounds before dispatch. It raises a
-RangeError if the bounds are unknown or less than 2 MiB remains for
-unwinding, handlers and nested parser or layout work. Only the bounds
-are cached, not a stack pointer. This is separate from arena ownership.
+On the baseline path, each caller of run_frames (execute, the direct
+native-to-script entry and a generator resume) checks the current
+thread's stack position against its pthread bounds before dispatch. It
+raises a RangeError if the bounds are unknown or less than 2 MiB remains
+for unwinding, handlers and nested parser or layout work. A resume asks
+before it marks the generator running, so a refused generator is still
+suspended and continues when it is asked again with more room. Only the
+bounds are cached, not a stack pointer. This is separate from arena
+ownership.
 
 ## Lifetime
 
