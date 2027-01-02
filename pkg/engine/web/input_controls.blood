@@ -76,10 +76,75 @@ priv fn input_upload(mut rt: js.Runtime, n: base.NodeId, move uploads: Vec<Uploa
     true
 }
 
-/// Default action of an uncancelled navigation key in a single select.
+/// Whether the keys pass over this option. The styles must be up to date.
+priv fn option_passed(rt: js.Runtime, opt: base.NodeId) -> bool {
+    let slot = rt.host.view.styles.of_node.get(opt.ix.to_u64()) ?? css.NO_STYLE
+    let hidden = slot < rt.host.view.styles.pool.len() && rt.host.view.styles.pool[slot].display is .None
+    hidden || has_html(rt.host.doc,opt,"hidden") || option_disabled(rt.host.doc,opt)
+}
+
+/// What the option shows, without leading space and case-folded, to compare typed letters with.
+priv fn typed_label(d: dom.Document, opt: base.NodeId) -> str {
+    let label = HTMLOptionElement_label(d,opt)
+    if label.is_empty() { label = HTMLOptionElement_text(d,opt) }
+    let from: u64 = 0
+    while from < label.len() && js.num.is_space(std.text.decode_char(label,from).c) {
+        from += 1
+        while from < label.len() && !label.is_char_boundary(from) { from += 1 }
+    }
+    unorm.case_fold(label[from..])
+}
+
+/// A letter typed at a select: the next option that begins with what was typed.
+/// One letter, also repeated, goes on from the current option. A longer prefix may keep it.
+priv fn select_type(mut rt: js.Runtime, node: base.NodeId, typed: u32) needs { jsjit.RunGenerated } {
+    let moves = rt.host.html_api.focus_moves
+    if now() > rt.host.events.input.ahead_until || rt.host.events.input.ahead_node != node || rt.host.events.input.ahead_focus != moves {
+        rt.host.events.input.ahead_text = ""
+        rt.host.events.input.ahead_node = node
+        rt.host.events.input.ahead_focus = moves
+    }
+    rt.host.events.input.ahead_text.push_scalar(typed)
+    rt.host.events.input.ahead_until = deadline_in(TYPE_AHEAD_MS.to_u64())
+    let prefix = rt.host.events.input.ahead_text.clone()
+    let same = true
+    for c in prefix.chars() {
+        let code = 0u32 + c
+        if code != typed { same = false; break }
+    }
+    if same {
+        prefix = ""
+        prefix.push_scalar(typed)
+    }
+    let want = unorm.case_fold(prefix)
+    let items = select_items(rt.host.doc,node)
+    let current = HTMLSelectElement_selected_index(rt.host.doc,node).to_i64()
+    let at: u64 = if current < 0 { 0 } else { current.to_u64() }
+    // Even with no selection Chrome starts cycling after index zero.
+    if same { at += 1 }
+    for _ in 0..items.len() {
+        let opt = items[at % items.len()]
+        at += 1
+        // Unlike arrows, typeahead includes hidden options.
+        if option_disabled(rt.host.doc,opt) || !typed_label(rt.host.doc,opt).starts_with(want) { continue }
+        let chosen = selected_items(rt.host.doc,node)
+        let changed = chosen.len() != 1 || chosen[0] != opt
+        if changed { select_only(mut rt.host.doc,node,opt) }
+        // Listboxes fire change even on a repeated match, but not input.
+        let size = web.bind.integer(ha(rt.host.doc, node, "size")) ?? 0
+        if size > 1 || size <= 0 && has_html(rt.host.doc, node, "multiple") {
+            let _ = fire_event(mut rt, node_target(rt.host.doc, node), "change", true, false, false)
+        } else if changed { input_changed(mut rt,node) }
+        return
+    }
+}
+
+/// Default action of an uncancelled key in a select: a letter, or a navigation key in a single select.
 /// Move by option identity, not value (several options may share one).
 priv fn select_key(mut rt: js.Runtime, node: base.NodeId, k: KeyStroke) needs { jsjit.RunGenerated } {
-    if k.alt || k.ctrl || k.meta || k.shift || has_html(rt.host.doc,node,"multiple") || control_disabled(rt.host.doc,node) { return }
+    if k.alt || k.ctrl || k.meta || control_disabled(rt.host.doc,node) { return }
+    if k.character >= ' ' && k.character != 127 { select_type(mut rt,node,k.character); return }
+    if k.shift || has_html(rt.host.doc,node,"multiple") { return }
     let forward = match k.key {
         "ArrowDown" | "ArrowRight" | "Home" => true
         "ArrowUp" | "ArrowLeft" | "End" => false
@@ -95,9 +160,7 @@ priv fn select_key(mut rt: js.Runtime, node: base.NodeId, k: KeyStroke) needs { 
     rt.host.ensure_style()
     while at >= 0 && at < count {
         let opt = items[at.to_u64()]
-        let slot = rt.host.view.styles.of_node.get(opt.ix.to_u64()) ?? css.NO_STYLE
-        let hidden = slot < rt.host.view.styles.pool.len() && rt.host.view.styles.pool[slot].display is .None
-        if !hidden && !has_html(rt.host.doc,opt,"hidden") && !option_disabled(rt.host.doc,opt) {
+        if !option_passed(rt,opt) {
             if at != current {
                 select_only(mut rt.host.doc,node,opt)
                 input_changed(mut rt,node)
