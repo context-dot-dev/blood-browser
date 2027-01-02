@@ -14,3 +14,76 @@ test "finished pages are printed in order before giving up on new workers" {
         assert batch_step(mut p, 2) is .Wait
     }
 }
+
+test "termination signals map to conventional 128 + signo exit codes" {
+    assert signal_exit(.Hup) == 129
+    assert signal_exit(.Int) == 130
+    assert signal_exit(.Term) == 143
+    assert signal_exit(.Quit) == 131
+    assert signal_exit(.Usr1) == (128 + std.os.SIGUSR1).to_u8()
+    assert signal_exit(.Usr2) == (128 + std.os.SIGUSR2).to_u8()
+}
+
+test "peer_closed detects EOF without consuming queued bytes" {
+    provide { std.os.Libc, Sys } {
+        let (a, b) = std.os.unix_pair()?
+        let fd_a = std.os.into_raw(move a)
+        let fd_b = std.os.into_raw(move b)
+        assert !peer_closed(fd_a)
+        let _ = try Sys.send(fd_b, b"hi", MSG_NOSIGNAL)
+        assert !peer_closed(fd_a)
+        // Verify MSG_PEEK left the queued bytes intact.
+        let buf: [u8; 2] = [0; 2]
+        let n = try Sys.read(fd_a, mut buf)
+        assert n is .Ok(2) && buf[0] == 'h' && buf[1] == 'i'
+        let _ = Sys.close(fd_b)
+        assert peer_closed(fd_a)
+        let _ = Sys.close(fd_a)
+    }
+}
+
+test "watch_parent_fd triggers on_close on peer EOF and exits cleanly on wake" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Sys } {
+        // Case 1: peer closes while job is running -> on_close fires.
+        let (parent, worker) = std.os.unix_pair()?
+        let p_fd = std.os.into_raw(move parent)
+        let w_fd = std.os.into_raw(move worker)
+        let (wr, ww) = std.os.unix_pair()?
+        let wake_r = std.os.into_raw(move wr)
+        let wake_w = std.os.into_raw(move ww)
+        let fired: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        let fired_tx = fired.sink()
+        scope {
+            let t = fork { watch_parent_fd(w_fd, wake_r, { => let _ = fired_tx.send(true) }) }
+            let _ = Sys.close(p_fd)
+            std.tasks.Task.join_ok(move t)
+        }
+        let _ = Sys.close(wake_w)
+        let _ = Sys.close(wake_r)
+        let _ = Sys.close(w_fd)
+        fired_tx.release()
+        assert fired.try_recv() is .Ok(true)
+        fired.release()
+
+        // Case 2: normal job finish closes wake_w -> watcher exits without firing on_close.
+        let (parent2, worker2) = std.os.unix_pair()?
+        let p2_fd = std.os.into_raw(move parent2)
+        let w2_fd = std.os.into_raw(move worker2)
+        let (wr2, ww2) = std.os.unix_pair()?
+        let wake_r2 = std.os.into_raw(move wr2)
+        let wake_w2 = std.os.into_raw(move ww2)
+        let fired2: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        let fired2_tx = fired2.sink()
+        scope {
+            let t = fork { watch_parent_fd(w2_fd, wake_r2, { => let _ = fired2_tx.send(true) }) }
+            let _ = Sys.close(wake_w2)
+            std.tasks.Task.join_ok(move t)
+        }
+        let _ = Sys.close(wake_r2)
+        let _ = Sys.close(p2_fd)
+        let _ = Sys.close(w2_fd)
+        fired2_tx.release()
+        assert fired2.try_recv() is .Err(_)
+        fired2.release()
+    }
+}

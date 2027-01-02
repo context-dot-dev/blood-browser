@@ -21,6 +21,9 @@ pub struct Showing {
     pub url: str
     /// The document that showed it last, `NO_SLOT` when that's gone.
     doc: u32
+    /// The same in all entries of one document: `pushState` and fragments pass it on, and loading the page
+    /// again keeps it.
+    share: u64 = 0
     state: WireGraph = WireGraph {}
     has_state: bool = false
     /// The text of a `srcdoc` document.
@@ -118,6 +121,23 @@ priv fn form_identity(d: dom.Document, n: base.NodeId, ordinal: u32) -> str {
     "[$ordinal]"
 }
 
+/// How many inputs and textareas the tree under `root` has: the walk for them ends behind the last. Where there are more
+/// than an entry can keep the walk ends by itself, so they aren't counted: the answer is that there is no end to them.
+priv fn form_controls(d: dom.Document, root: base.NodeId) -> u64 {
+    let found: u64 = 0
+    let seen: u64 = 0
+    let n = d.next_form_part(0)
+    while n.is_some() {
+        if d.is_element(n, base.atom.INPUT) || d.is_element(n, base.atom.TEXTAREA) {
+            seen += 1
+            if seen > MAX_FORM_STATE { return std.u64.MAX }
+            if d.root_of(n) == root { found += 1 }
+        }
+        n = d.next_form_part(n.ix + 1)
+    }
+    found
+}
+
 priv fn save_form_state(mut h: Host) {
     if h.view.opaque_origin || !(h.doc.url.starts_with("https://") || h.doc.url.starts_with("http://")) { return }
     let context = context_of(h, h.at)
@@ -128,9 +148,11 @@ priv fn save_form_state(mut h: Host) {
         let root = h.doc.root
         let ordinal: u32 = 0
         let bytes: u64 = 0
-        let at = h.doc.next_in(root, root)
-        while at.is_some() {
-            let control = html_tag(h.doc, at) is "input" | "textarea"
+        let left = form_controls(h.doc, root)
+        let at = if left > 0 { h.doc.next_in(root, root) } else { base.NO_NODE }
+        while at.is_some() && left > 0 {
+            let control = h.doc.is_element(at, base.atom.INPUT) || h.doc.is_element(at, base.atom.TEXTAREA)
+            if control { left -= 1 }
             if control && form_restorable(h.doc, at) {
                 let tag = html_tag(h.doc, at)
                 let value = if tag == "textarea" { history_textarea_value(h, at) } else { history_input_value(h, at) }
@@ -239,6 +261,21 @@ pub fn Journal.push_entry(mut j: Journal, move e: Showing) {
     j.at = j.steps.len()
 }
 
+/// A `share` that no entry has.
+priv fn Journal.fresh_share(j: Journal) -> u64 {
+    let most: u64 = 0
+    for e in j.first { most = std.num.max(most, e.share) }
+    for e in j.steps { most = std.num.max(most, e.share) }
+    most + 1
+}
+
+/// The document of the current entry was loaded again: it shows the other entries that share it, too.
+priv fn Journal.rejoin(mut j: Journal, context: u32) {
+    let (share, doc) = if j.entry(context, j.at) is .Some(e) { (e.share, e.doc) } else { return }
+    for x in mut j.first { if x.context == context && x.share == share && x.doc != doc { x.doc = doc; x.cached = "" } }
+    for x in mut j.steps { if x.context == context && x.share == share && x.doc != doc { x.doc = doc; x.cached = "" } }
+}
+
 priv fn context_of(h: Host, doc: u32) -> u32 {
     let c = frame_view(h, doc).context
     if c == NO_SLOT { doc } else { c }
@@ -259,7 +296,8 @@ priv fn journal_begin(mut h: Host, doc: u32, url: str, text: Option<str>) {
     let context = context_of(h, doc)
     let j = take_journal(mut h, doc)
     j.first.retain { x => x.context != context }
-    j.first.push(Showing { context, url: base.own(url), doc, text: text.clone() })
+    let share = j.fresh_share()
+    j.first.push(Showing { context, url: base.own(url), doc, share, text: text.clone() })
     put_journal(mut h, doc, move j)
 }
 
@@ -278,11 +316,13 @@ priv fn journal_arrive(mut h: Host, doc: u32, how: Arrival, from: str, blank: bo
         if how is .Traverse { h.view_at(doc) { v => { v.form_restore = form.clone(); v.form_restore_url = e.url.clone() } } }
         let manual = e.manual
         h.view_at(doc) { v => v.manual_scroll = manual }
-        if how is .Reload { let to = e.scroll; h.view_at(doc) { v => v.scroll_due = .Some(to) } }
+        let to = e.scroll
+        h.view_at(doc) { v => v.scroll_due = .Some(to) }
         j.set_entry(move now)
         h.came.insert(context, Came { how, from: .None })
     } else {
-        let e = Showing { context, url: base.own(url), doc, text: text.clone() }
+        let share = j.fresh_share()
+        let e = Showing { context, url: base.own(url), doc, share, text: text.clone() }
         if move (std.mem.take(mut h.carry)) is .Some(c) && c.0 == context { e.kept = .Some(move c.1) }
         let instead = old.is_none() || blank || how is .Replace | .Reload | .Traverse || (how is .Auto && from == url)
         let before: Option<Showing> = if !blank && old is .Some(x) && same_origin_url(x.url, url) { .Some(x.clone()) } else { .None }
@@ -307,8 +347,20 @@ priv fn journal_address(mut h: Host, doc: u32, url: str) {
         }
         h.view_at(doc) { v => { v.scroll_due = .None; v.scroll_pending = .None } }
         now.url = base.own(url)
+        // A redirect leads to another document than the one the entry shared.
+        now.share = j.fresh_share()
         j.set_entry(move now)
     }
+    put_journal(mut h, doc, move j)
+}
+
+/// A download or an unsupported response cannot host the other entries.
+priv fn journal_accepted(mut h: Host) {
+    if !h.o.scripts || h.view.sandbox_scripts { return }
+    let doc = h.at
+    let context = context_of(h, doc)
+    let j = take_journal(mut h, doc)
+    if j.entry(context, j.at) is .Some(e) && e.doc == doc { j.rejoin(context) }
     put_journal(mut h, doc, move j)
 }
 
@@ -319,7 +371,11 @@ priv fn journal_write(mut h: Host, url: str, state: Option<WireGraph>, replace: 
     let e = Showing { context, url: base.own(url), doc, manual: h.view.manual_scroll }
     if state is .Some(g) { e.has_state = true; e.state = g.clone() }
     let j = take_journal(mut h, doc)
-    if j.entry(context, j.at).is_none() { j.first.push(Showing { context, url: h.doc.url.clone(), doc }) }
+    if j.entry(context, j.at).is_none() {
+        let share = j.fresh_share()
+        j.first.push(Showing { context, url: h.doc.url.clone(), doc, share })
+    }
+    if j.entry(context, j.at) is .Some(old) { e.share = old.share }
     if replace { j.set_entry(move e) } else { j.push_entry(move e) }
     put_journal(mut h, doc, move j)
 }
@@ -387,10 +443,10 @@ priv fn has_place(h: Host, context: u32, window: u32) -> bool {
     d < h.documents() && !frame_view(h, d).retired
 }
 
-pub fn Page.make_journeys(mut p: Page) { let _ = run_travels(mut p) }
+pub fn Page.make_journeys(mut p: Page) needs { jsjit.RunGenerated } { let _ = run_travels(mut p) }
 
 /// Make the journeys that scripts and clients asked for. True when there were any.
-priv fn run_travels(mut p: Page) -> bool {
+priv fn run_travels(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     if p.host.travels.is_empty() { return false }
     let all = std.mem.take(mut p.host.travels)
     for t in all { journey(mut p, t.0, t.1, t.2) }
@@ -404,7 +460,7 @@ priv fn may_send(h: Host, by: u32, context: u32, window: u32) -> bool {
     is_under(h, frame_current(h, context), by)
 }
 
-priv fn journey(mut p: Page, window: u32, delta: i64, by: u32) {
+priv fn journey(mut p: Page, window: u32, delta: i64, by: u32) needs { jsjit.RunGenerated } {
     let .Some(j) = p.host.journals.lookup(window) else { return }
     // Steps of frames that have gone don't count.
     let to = j.at
@@ -440,7 +496,7 @@ priv fn journey(mut p: Page, window: u32, delta: i64, by: u32) {
 
 /// Before anything moves, the documents that go somewhere hear `navigate`, and the page itself may stay. Their
 /// scroll positions are kept with the entries they leave.
-priv fn ask_pages(mut p: Page, j: Journal, changed: [u32], window: u32, to: u64) -> bool {
+priv fn ask_pages(mut p: Page, j: Journal, changed: [u32], window: u32, to: u64) -> bool needs { jsjit.RunGenerated } {
     let back = p.host.at
     let stay = false
     for c in changed {
@@ -473,7 +529,7 @@ priv fn journal_scroll(mut h: Host) {
     put_journal(mut h, h.at, move j)
 }
 
-/// A page that was loaded again goes back to where it was scrolled, unless it does that by itself.
+/// A page that was loaded again, by a reload or through the history, goes back to where it was scrolled, unless it does that by itself.
 priv fn reload_scroll(mut h: Host) {
     let .Some(to) = std.mem.take(mut h.view.scroll_due) else { return }
     if h.view.manual_scroll || to == h.view.scroll { return }
@@ -491,7 +547,7 @@ priv fn apply_reload_scroll(mut h: Host, to: base.Point) {
 }
 
 /// Show entry `e` where document `doc` is: in that document if it was its, else by loading it again.
-priv fn arrive_at(mut p: Page, doc: u32, e: Showing) {
+priv fn arrive_at(mut p: Page, doc: u32, e: Showing) needs { jsjit.RunGenerated } {
     let back = p.host.at
     p.host.enter(doc)
     if e.doc == doc {
@@ -543,13 +599,14 @@ priv fn resume_journal(mut live: Host, mut frozen: Host, save: bool) {
         here.doc = 0
         here.cached = ""
         j.set_entry(move here)
+        j.rejoin(0)
     }
     frozen.view.arrival = .Auto
     put_journal(mut frozen, 0, move j)
 }
 
 /// The current document goes to another of its entries.
-priv fn traverse_here(mut rt: js.Runtime, url: str, state: Option<WireGraph>) {
+priv fn traverse_here(mut rt: js.Runtime, url: str, state: Option<WireGraph>) needs { jsjit.RunGenerated } {
     rt.host.view.restore = state.clone()
     commit_travel(mut rt, url)
 }
@@ -560,7 +617,7 @@ priv fn drop_state(mut rt: js.Runtime) {
 }
 
 /// `history.state`: read from the data on first use.
-priv fn current_state(mut rt: js.Runtime) -> js.Value {
+priv fn current_state(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } {
     if rt.host.platform.realm.nav.state is .Some(r) { return rt.rooted(r) }
     let v = js.NULL
     if move (std.mem.replace(mut rt.host.view.restore, Option<WireGraph>.None)) is .Some(g) {
@@ -571,7 +628,7 @@ priv fn current_state(mut rt: js.Runtime) -> js.Value {
     v
 }
 
-priv fn fire_popstate(mut rt: js.Runtime) {
+priv fn fire_popstate(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     let state = current_state(mut rt)
     let e = PopStateEvent_new(mut rt, "popstate", PopStateEventInit { state })
     let _ = dispatch_event(mut rt, WINDOW, e, true)

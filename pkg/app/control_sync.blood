@@ -5,11 +5,12 @@
 namespace app
 
 priv fn sync_policy(c: Cdp, mut p: web.Page) {
-    let policy = web.SyncPolicy { id: c.id.clone(), agent: c.agent(), auth: c.fetch.auth, blocked: c.net.blocked.clone(), extra: c.net.extra.clone() }
-    for pat in c.fetch.patterns { policy.patterns.push((pat.url.clone(), pat.kind.clone(), pat.response)) }
+    let policy = web.SyncPolicy { id: c.id.clone(), agent: c.agent(), blocked: c.net.blocked.clone(), extra: c.net.extra.clone() }
     for s in c.sess {
-        if (!s.network && !s.fetch) || s.worker >= c.frames.len() { continue }
-        policy.sessions.push(web.SyncClient { ix: s.ix, sid: s.sid.clone(), doc: if s.worker == 0 { web.NO_SLOT } else { c.frames[s.worker].doc }, fetch: s.fetch, network: s.network, all: s.ix == c.driver.session })
+        if (!s.network && !s.fetch.enabled) || s.worker >= c.frames.len() { continue }
+        let start = policy.patterns.len()
+        for pattern in s.fetch.patterns { policy.patterns.push(pattern.clone()) }
+        policy.sessions.push(web.SyncClient { ix: s.ix, sid: s.sid.clone(), doc: if s.worker == 0 { web.NO_SLOT } else { c.frames[s.worker].doc }, fetch: s.fetch.enabled, auth: s.fetch.auth, start, end: policy.patterns.len(), network: s.network, all: s.ix == c.driver.session })
     }
     p.host.tools.sync_net.windows.insert(c.window, move policy)
 }
@@ -45,31 +46,49 @@ priv fn sync_controller(h: web.Host, raw: u64) -> Option<Cdp> {
     for v in s.sessions {
         let network = v.network && (v.all || if worker_net || worker { v.doc == h.at } else { v.doc == web.NO_SLOT })
         let fetch = v.fetch && (if worker_fetch { v.doc == h.at } else { v.doc == web.NO_SLOT })
-        if network || fetch { c.sess.push(PageSess { ix: v.ix, sid: v.sid.clone(), network, fetch }) }
+        if network || fetch { c.sess.push(PageSess { ix: v.ix, sid: v.sid.clone(), network, fetch: if fetch { web.FetchPolicy { enabled:true, auth:v.auth, patterns:std.slice.to_vec(s.patterns[v.start..v.end]) } } else { web.FetchPolicy {} } }) }
     }
-    c.fetch.auth = s.auth
     // Disjoint from normal interception handles and IO streams.
     c.fetch.next = (1u64 << 62) | ((raw & 0x0000_FFFF_FFFF_FFFF) << 12)
     c.next_stream = c.fetch.next
-    for pat in s.patterns { c.fetch.patterns.push(FetchPattern { url: pat.0.clone(), kind: pat.1.clone(), response: pat.2 }) }
     .Some(move c)
 }
 
-priv fn sync_decision(mut c: Cdp, mut p: web.Page, f: [u8]) -> bool {
-    if f.len() < 5 || f[0] != FRAME_CDP { return false }
+// A second synchronous request can start before the owning controller
+// drains the wire. Its policy also includes sessions outside this frame.
+priv fn sync_disable(mut c: Cdp, mut p: web.Page, session: u32, detach: bool) {
+    disable_fetch(mut c, mut p, session)
+    let i = p.host.tools.sync_net.windows.index_of_opt(c.window) ?? return
+    p.host.tools.sync_net.windows.with_value_mut(i, { mut policy =>
+        for k in 0..policy.sessions.len() {
+            if policy.sessions[k].ix != session { continue }
+            if detach { let _ = try policy.sessions.remove(k) }
+            else { policy.sessions[k].fetch = false }
+            break
+        }
+    })
+}
+
+priv fn sync_decision(mut c: Cdp, mut p: web.Page, mut f: [u8]) -> bool {
+    if f.len() < 5 || (f[0] != FRAME_CDP && f[0] != FRAME_CTL) { return false }
     let session = std.bytes.load_u32_le(f, 1)
     let invited = false
-    for s in c.sess { if s.ix == session && s.fetch { invited = true } }
+    for s in c.sess { if s.ix == session && s.fetch.enabled { invited = true } }
     if !invited { return false }
     let v = std.json.decode_value_bytes(f[5..], 64) ?? return false
+    if f[0] == FRAME_CTL {
+        if j_str(v, "op") == "detach" { sync_disable(mut c, mut p, session, true) }
+        return false
+    }
     let cmd = j_at(v, "id").as_i64() ?? 0
     let method = j_str(v, "method")
     let params = j_at(v, "params")
     if method == "Fetch.disable" {
-        // Release this blocked call now. Replay the command on the
-        // owning controller to change policy and send the sole reply.
-        disable_interception(mut c, mut p)
-        c.fetch.patterns.clear()
+        // The next listener may wait for this reply before continuing.
+        // Let the owning controller apply the policy without replying again.
+        sync_disable(mut c, mut p, session, false)
+        c.answer(session, cmd, .Ok("{}"))
+        f[0] = web.FRAME_QUEUED
         return false
     }
     let stream = method is "IO.read" | "IO.close"
@@ -88,7 +107,8 @@ priv fn sync_decision(mut c: Cdp, mut p: web.Page, f: [u8]) -> bool {
     true
 }
 
-priv fn sync_network(mut h: web.Host, raw: u64, until: u64) {
+/// The body of `RunGenerated.sync_network` in a page.
+priv fn sync_network(mut h: web.Host, raw: u64, until: u64) needs { jsjit.RunGenerated } {
     if !h.io.tap.notes.any({ n => n is .Start { id, .. } && id.raw == raw }) { return }
     let .Some(c) = sync_controller(h, raw) else { return }
     // Borrow the live Host for the network-only commands. No heap is
@@ -104,7 +124,7 @@ priv fn sync_network(mut h: web.Host, raw: u64, until: u64) {
     p.close()
 }
 
-priv fn drive_sync(mut c: Cdp, mut p: web.Page, raw: u64, until: u64) {
+priv fn drive_sync(mut c: Cdp, mut p: web.Page, raw: u64, until: u64) needs { jsjit.RunGenerated } {
     let deferred: Vec<net.TapNote> = []
     let finished: Vec<net.TapNote> = []
     let probes: Set<u64> = Set.new()
@@ -130,7 +150,7 @@ priv fn drive_sync(mut c: Cdp, mut p: web.Page, raw: u64, until: u64) {
         match move e {
             .WsMessage { id, text, bytes } if id == net.WIRE => {
                 if bytes.is_empty() { p.host.tools.wire.push(move bytes); break }
-                if !sync_decision(mut c, mut p, bytes) { p.host.tools.wire.push(move bytes) }
+                if !sync_decision(mut c, mut p, mut bytes) { p.host.tools.wire.push(move bytes) }
             }
             other => p.host.backlog.push(move other)
         }

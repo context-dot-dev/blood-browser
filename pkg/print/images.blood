@@ -15,28 +15,59 @@ priv fn jpeg_channels(b: [u8]) -> u8 {
     }
     0
 }
+priv fn all_opaque(px: [u8], bytes: u64) -> bool {
+    let i: u64 = 0
+    while i + 32 <= bytes {
+        if (std.simd.u8x32.load(px, i) == 255u8).bitmask() & 0x88888888 != 0x88888888 { return false }
+        i += 32
+    }
+    while i < bytes { if px[i + 3] != 255 { return false }; i += 4 }
+    true
+}
+@overflow(wrap)
 priv fn pixels(mut w: Writer, bm: raster.Bitmap) -> u64 {
     let count = bm.w.to_u64()*bm.h.to_u64()
-    if count == 0 || count > 67_108_864 || count*4 > bm.px.len() { return 0 }
-    let rgb_data: Vec<u8> = Vec.with_capacity(count*3)
-    let alpha: Vec<u8> = []
+    let bytes = count*4
+    if count == 0 || count > 67_108_864 || bytes > bm.px.len() { return 0 }
+    let src = bm.px.view_of()
+    let rgb_data = Vec.zeroed_u8(count*3)
+    let dst = rgb_data.view_of_mut()
+    let common = "/Type /XObject /Subtype /Image /Width ${bm.w} /Height ${bm.h} /BitsPerComponent 8"
+    if all_opaque(src, bytes) {
+        let rgb = std.simd.u8x16.from_array([0,1,2,4,5,6,8,9,10,12,13,14,0,0,0,0])
+        let i: u64 = 0
+        let at: u64 = 0
+        while i + 24 <= bytes {
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i), rgb), mut dst, at)
+            i += 16
+            at += 12
+        }
+        while i < bytes {
+            dst[at] = src[i]; dst[at + 1] = src[i + 1]; dst[at + 2] = src[i + 2]
+            i += 4; at += 3
+        }
+        return stream(mut w,"$common /ColorSpace /DeviceRGB ",rgb_data)
+    }
+    let alpha = Vec.zeroed_u8(count)
+    let adst = alpha.view_of_mut()
     for i in 0..count {
-        let a = bm.px[i*4+3]
-        if a < 255 && alpha.is_empty() { alpha = Vec.filled(i,255) }
-        if a < 255 || !alpha.is_empty() { alpha.push(a) }
-        for j in 0..3 {
-            let v = bm.px[i*4+j]
-            if a == 255 || a == 0 { rgb_data.push(v) }
-            else { rgb_data.push(std.num.min(255u32,(v.to_u32()*255+a.to_u32()/2)/a.to_u32()).to_u8()) }
+        let s = i * 4
+        let d = i * 3
+        let a = src[s + 3]
+        adst[i] = a
+        if a == 255 || a == 0 {
+            dst[d] = src[s]; dst[d + 1] = src[s + 1]; dst[d + 2] = src[s + 2]
+        } else {
+            let au = a.to_u32()
+            let inv = ((255u32 << 16) + au - 1) / au
+            for j in 0u64..3 {
+                let t = (src[s + j].to_u32() * inv + 32768) >> 16
+                dst[d + j] = if t > 255 { 255 } else { t.to_u8() }
+            }
         }
     }
-    let common = "/Type /XObject /Subtype /Image /Width ${bm.w} /Height ${bm.h} /BitsPerComponent 8"
-    let mask = ""
-    if !alpha.is_empty() {
-        let id = stream(mut w,"$common /ColorSpace /DeviceGray",alpha)
-        mask = "/SMask $id 0 R"
-    }
-    stream(mut w,"$common /ColorSpace /DeviceRGB $mask",rgb_data)
+    let id = stream(mut w,"$common /ColorSpace /DeviceGray",alpha)
+    stream(mut w,"$common /ColorSpace /DeviceRGB /SMask $id 0 R",rgb_data)
 }
 priv fn image_object(mut w: Writer, pic: paint.Picture) -> u64 {
     match pic {

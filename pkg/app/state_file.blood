@@ -1,0 +1,151 @@
+/// `run --storage-state-in FILE` and `--storage-state-out FILE`: cookies and local storage in the JSON form of
+/// Playwright's `storageState`. Messages name a cookie or an origin by its position, never by what it holds.
+namespace app
+
+priv const STATE_MAX:u64 = 16777216
+
+priv fn state_item(list:std.json.Value,i:u64) -> std.json.Value { if list.at_view(i) is .Some(x) { x.to_owned() } else { .Null } }
+priv fn state_named(v:std.json.Value) -> bool { j_at(v,"name").as_str().is_some() && j_at(v,"value").as_str().is_some() }
+
+priv fn state_cookie(v:std.json.Value) -> net.Cookie fails { CdpError } {
+    if !state_named(v) { fail cdp_params("Invalid cookie fields") }
+    // cookie_of defaults missing CDP fields. A malformed saved field must not
+    // silently become a different expiry, scope or flag (including JSON null).
+    for key in ["secure","httpOnly","_crHasCrossSiteAncestor"] {
+        if v.get_view(key) is .Some(x) && !x.is_bool() { fail cdp_params("Invalid cookie fields") }
+    }
+    for key in ["domain","url","partitionKey"] {
+        if v.get_view(key) is .Some(x) && (x.as_str() ?? "") == "" { fail cdp_params("Invalid cookie fields") }
+    }
+    if v.get_view("path") is .Some(path) && !(path.as_str() ?? "").starts_with("/") { fail cdp_params("Invalid cookie path") }
+    if v.get_view("sameSite").is_some() && !(j_str(v,"sameSite") is "Strict" | "Lax" | "None") { fail cdp_params("Invalid sameSite") }
+    if v.get_view("sourceScheme").is_some() && !(j_str(v,"sourceScheme") is "Secure" | "NonSecure" | "Unset") { fail cdp_params("Invalid sourceScheme") }
+    if v.get_view("expires").is_some() {
+        let expiry = j_num(v,"expires",std.f64.NAN)
+        if !expiry.is_finite() || (expiry < 0.0 && expiry != -1.0) || expiry >= 9223372036854775808.0 { fail cdp_params("Invalid cookie expiry") }
+    }
+    // DevTools writes the partition as an object, Playwright as a site and a flag of its own.
+    let plain = std.json.object()
+    for k in j_keys(v) { if k != "partitionKey" { plain.push(k,j_at(v,k)) } }
+    let c = cookie_of(std.json.ObjectBuilder.finish(move plain))?
+    if j_has(v,"partitionKey") {
+        c.partition = net.cookie_site(j_str(v,"partitionKey"))
+        if c.partition == "" || !c.secure { fail cdp_params("Invalid cookie partition key") }
+        c.cross_site_ancestor = j_bool(v,"_crHasCrossSiteAncestor",false)
+    }
+    c
+}
+
+priv fn state_cookie_json(c:net.Cookie) -> str {
+    let domain = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+    let expires = if c.expires is .Some(t) { t } else { -1 }
+    let same = if c.same_site == "" { "Lax" } else { c.same_site.clone() }
+    let part = if c.partition == "" { "" } else { ",\"partitionKey\":${q(c.partition)},\"_crHasCrossSiteAncestor\":${c.cross_site_ancestor}" }
+    "{\"name\":${q(c.name)},\"value\":${q(c.value)},\"domain\":${q(domain)},\"path\":${q(c.path)},\"expires\":$expires,\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"sameSite\":${q(same)}$part}"
+}
+
+/// Put a saved state into a context that has no page yet. A file that is only partly right is refused as a whole.
+priv fn state_load(mut context:Context,bytes:[u8],now:i64) fails { ApiError } {
+    let v = std.json.decode_value_bytes(bytes,32) ?? fail bad("--storage-state-in: not JSON")
+    let list = j_at(v,"cookies")
+    let origins = j_at(v,"origins")
+    if !v.is_object() || !(list.is_array() || list.is_null()) || !(origins.is_array() || origins.is_null()) {
+        fail bad("--storage-state-in: expected an object with the arrays cookies and origins")
+    }
+    let cookies:Vec<net.Cookie> = []
+    for i in 0..list.len() {
+        let c = state_cookie(state_item(list,i)) catch { _ => fail bad("--storage-state-in: cookies[$i] is not a valid cookie") }
+        if !(c.expires is .Some(t) && t <= now) { cookies.push(c) }
+    }
+    let stores:Vec<(str,Map<str,str>)> = []
+    for i in 0..origins.len() {
+        let one = state_item(origins,i)
+        let origin = j_str(one,"origin")
+        let entries = j_at(one,"localStorage")
+        if origin_of(origin) != origin || origin == "://" || !(entries.is_array() || entries.is_null()) {
+            fail bad("--storage-state-in: origins[$i] needs an exact origin and a localStorage array")
+        }
+        let items:Map<str,str> = Map.new()
+        for k in 0..entries.len() {
+            let entry = state_item(entries,k)
+            if !state_named(entry) { fail bad("--storage-state-in: origins[$i].localStorage[$k] needs a name and a value") }
+            items.insert(j_str(entry,"name"),j_str(entry,"value"))
+        }
+        stores.push((origin,items))
+    }
+    context.cookies = cookies_json(cookies)
+    for (origin,items) in stores { context.storage.insert(origin.clone(),items.clone()) }
+}
+
+priv fn state_read(mut context:Context,file:str) needs { std.sys.Host } fails { ApiError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,STATE_MAX) ?? fail bad("--storage-state-in: expected a regular file under 16 MiB, not a symlink")
+    state_load(mut context,bytes.view_of(),std.sys.Clock.wall().ns/1000000000)?
+}
+
+priv fn state_secret(text:str,masks:Vec<str>) -> bool { tool_mask(text,masks) != text }
+
+/// The state as JSON, and how many entries were left out because a granted secret was recognized in them. A later run
+/// with this file has used no secret, so its script could read them.
+priv fn state_text(context:Context,masks:Vec<str>,now:i64) -> (str,u64) {
+    let left:u64 = 0
+    let cookies:Vec<str> = []
+    for c in cookies_of(std.json.Value.parse(context.cookies) ?? .Null) {
+        if c.expires is .Some(t) && t <= now { continue }
+        // The pair is checked whole: a value with "=" in it is split between name and value.
+        if state_secret("${c.name}=${c.value}",masks) || state_secret(c.domain,masks) || state_secret(c.path,masks) { left += 1; continue }
+        cookies.push(state_cookie_json(c))
+    }
+    let origins:Vec<str> = []
+    context.storage.for_each { origin,items =>
+        let entries:Vec<str> = []
+        items.for_each { name,value =>
+            if state_secret(origin,masks) || state_secret(name,masks) || state_secret(value,masks) { left += 1 }
+            else { entries.push("{\"name\":${q(name)},\"value\":${q(value)}}") }
+        }
+        if !entries.is_empty() { origins.push("{\"origin\":${q(origin)},\"localStorage\":[${std.text.join(entries,",")}]}") }
+    }
+    ("{\"cookies\":[${std.text.join(cookies,",")}],\"origins\":[${std.text.join(origins,",")}]}",left)
+}
+
+/// Replace the file in one step with one that only its owner can read, whatever mode the old one had. Without text,
+/// only find out whether that will work: a sign-in can't always be repeated.
+priv fn state_write(file:str,text:Option<str>) needs { std.sys.Fs } fails { ApiError } {
+    if (try std.sys.Fs.lstat(file)) is .Ok(st) && !(st.kind is .File) { fail bad("--storage-state-out: expected a regular file or a new name, not a symlink, directory or pipe") }
+    let out = std.sys.AtomicFile.create(file,384) ?? fail bad("--storage-state-out: cannot write in that directory")
+    let .Some(data) = text else { std.sys.AtomicFile.abort(move out); return }
+    if (try out.write_all(data)).is_err() { std.sys.AtomicFile.abort(move out); fail bad("--storage-state-out: could not be written") }
+    std.sys.AtomicFile.commit(move out) catch { _ => fail bad("--storage-state-out: could not be written") }
+}
+
+/// A page tells the front about cookies and storage when it settles. Have every tab do that before the state is read.
+priv fn state_settle(mut f:Front,signals:std.sys.SignalWatcher,ctx:str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    for t in 0..f.targets.len() {
+        if !f.targets[t].live || f.targets[t].background || f.targets[t].ctx != ctx { continue }
+        let seq = 1000000+t
+        f.local_call = seq
+        f.local_target = f.targets[t].id.clone()
+        f.local_result = .None
+        to_page(mut f,t,FRAME_TOOL,f.targets[t].win,"{\"seq\":$seq,\"name\":\"wait\",\"timeout\":5000,\"args\":{\"ms\":0}}")
+        let until = web.deadline_in(6000)
+        while f.local_result.is_none() && f.targets[t].live {
+            if std.perf.now_ns() >= until { fail bad("--storage-state-out: a tab stopped responding, nothing was written") }
+            if !agent_poll(mut f,signals,50_000_000)? { fail bad("Cancelled") }
+        }
+        f.local_call = 0
+        f.local_result = .None
+    }
+}
+
+priv fn state_save(mut f:Front,a:Agent,signals:std.sys.SignalWatcher,file:str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    state_settle(mut f,signals,a.browser.context)?
+    let at = find_context(f,a.browser.context) ?? fail bad("--storage-state-out: the browser is gone, nothing was written")
+    let masks = a.hidden.clone()
+    masks.append_cloned(a.browser.masks)
+    let (text,left) = state_text(f.contexts[at],masks,std.sys.Clock.wall().ns/1000000000)
+    if text.len() > STATE_MAX { fail bad("--storage-state-out: over 16 MiB, nothing was written") }
+    state_write(file,.Some(text))?
+    if left > 0 {
+        let message = "--storage-state-out: left out $left entries that hold a granted secret"
+        std.sys.Stdio.eprintln(if a.trace { "{\"event\":\"warning\",\"message\":${q(message)}}" } else { message })
+    }
+}

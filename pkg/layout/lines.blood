@@ -34,6 +34,7 @@ pub struct Piece {
     pub item: u32
     pub kind: IK
     /// Atoms: margin box above and below the baseline, and its place against `ib`.
+    /// Out-of-flow boxes: `asc` is their place on the line, for a block how much of the line comes before it.
     pub asc: f32
     pub desc: f32
     pub shift: f32
@@ -126,14 +127,28 @@ priv fn Ctx.atom(mut c: Ctx, b: u32, k: Cont) -> f32 {
     if vertical { c.t.boxes[b].h + m.t + m.b } else { w + m.l + m.r }
 }
 
-/// A single, left-aligned text item which fits has no open inlines,
-/// justification or break decisions. Keep the segment accumulation order
-/// from place_line (the whole run can round differently).
+/// One left-aligned text run can sit inside any number of inline boxes
+/// without changing how it fits or where it sits. Keep their fragments
+/// but skip building the placement stack and pieces for a single strut.
 priv fn plain_line(mut c:Ctx,mut f:Bfc,mut k:Cont,q:Ifc) -> bool {
-    if f.standard || f.remaining != NONE || q.head != NONE || q.to - q.from != 1 || q.bidi || !f.floats.is_empty() || !f.pend.is_empty() { return false }
-    let it = c.items[q.from]
-    // Equal styles count as one, whatever numbers the cascade gave them.
+    if f.standard || f.remaining != NONE || q.head != NONE || q.bidi || !f.floats.is_empty() || !f.pend.is_empty() { return false }
+    let depth = (q.to - q.from) / 2
     let own = c.st(k.b).text
+    if depth > 0 {
+        if q.has_boxes || q.plain || c.quirky_lines || c.ts[own].balance || c.ts[own].pretty { return false }
+        for j in 0..depth {
+            let open = c.items[q.from + j]
+            let close = c.items[q.to - 1 - j]
+            if !(open.k is .Open) || !(close.k is .Close) || open.box != close.box || open.tx != own { return false }
+            let l = c.st(open.box)
+            if !(l.valign is .Baseline) || !(l.position is .Static) || l.pct_edges || !(l.bidi is .Normal) { return false }
+            let zero = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 }
+            if l.padding_px != zero || l.margins_px != zero || l.border != [0.0;4] { return false }
+        }
+    }
+    if q.to - q.from != 2 * depth + 1 { return false }
+    let it = c.items[q.from + depth]
+    // Equal styles count as one, whatever numbers the cascade gave them.
     if !(it.k is .Text) || it.tx != own && !same_metrics(c.ts[it.tx],c.ts[own]) || it.s0 == it.s1 || it.fallback_up > 0.0 || it.fallback_down > 0.0 { return false }
     let t = c.ts[it.tx]
     if t.rtl || t.mark_over + t.mark_under > 0.0 || !(t.mode is .HorizontalTb) || !(t.ws is .Normal | .NoWrap) ||
@@ -151,6 +166,10 @@ priv fn plain_line(mut c:Ctx,mut f:Bfc,mut k:Cont,q:Ifc) -> bool {
         width += seg.w
     }
     if !ink || !(width > 0.0 && width <= available + EPS) { return false }
+    // With closing edges the line builder rounds the pen advance up
+    // to the layout grid, but the text itself keeps its actual width.
+    let advance = if depth == 0 { width } else { up64(width) }
+    if advance > available + EPS { return false }
     let leading = leaded(t)
     let height = leading.0 + leading.1
     if !(height > 0.0) { return false }
@@ -159,11 +178,18 @@ priv fn plain_line(mut c:Ctx,mut f:Bfc,mut k:Cont,q:Ifc) -> bool {
     let first = c.t.frags.len().to_u32()
     let x = k.x
     let y = f.y
+    for j in 0..depth {
+        let b = c.items[q.from+j].box
+        c.edges(b,k.w)
+        c.t.frags.push(Frag { box:b,x,y:y+leading.0-t.ascent,w:advance,h:t.ascent+t.descent,run:NONE,
+            ascent:t.ascent,text_from:0,text_to:0,starts:true,ends:true })
+        c.cuts.push(Cut { run:NONE,g0:0,g1:0 })
+    }
     c.t.frags.push(Frag { box:it.box,x,y:y+leading.0-t.ascent,w:width,h:t.ascent+t.descent,run:NONE,
         ascent:t.ascent,text_from:it.from,text_to:last.to,starts:true,ends:true })
     c.cuts.push(Cut { run:it.run,g0:0,g1:last.g })
     c.t.boxes[k.b].lines_from = c.t.lines.len().to_u32()
-    c.t.lines.push(Line { x,y,w:width,h:height,baseline:leading.0,from:first,to:first+1 })
+    c.t.lines.push(Line { x,y,w:advance,h:height,baseline:leading.0,from:first,to:first+depth+1 })
     c.t.boxes[k.b].lines_to = c.t.lines.len().to_u32()
     f.y = y + height
     true
@@ -310,7 +336,9 @@ priv fn lay_lines(mut c: Ctx, mut f: Bfc, mut k: Cont) {
     // A BFC retains earlier floats even below their bottoms (negative
     // margins can bring later text back up). Only a float that may reach
     // this paragraph prevents trials at the full containing width.
-    let clear = f.pend.is_empty() && (f.floats.is_empty() || f.clear_to(.Both) <= f.y + f.sum())
+    let probe = f.y + f.sum()
+    if balance || c.ts[rtx].pretty { f.least = fmin(f.least,probe) }
+    let clear = f.pend.is_empty() && (f.floats.is_empty() || f.clear_to(.Both) <= probe)
     let pretty = if (q.head == NONE && c.ts[rtx].pretty || balance) && clear {
         pretty_breaks(c,k,q,indent,clamp,balance)
     } else { Pretty {} }
@@ -1401,7 +1429,8 @@ priv fn Ctx.reorder(mut c: Ctx, q: Ifc, width: f32) {
                     x += pc.after
                 }
             }
-            .Oof => { c.pieces[o].asc = x }
+            // What a block comes after doesn't depend on the visual order.
+            .Oof => { if c.st(c.items[pc.item].box).was_inline { c.pieces[o].asc = x } }
             _ => {}
         }
         let ib = pc.ib

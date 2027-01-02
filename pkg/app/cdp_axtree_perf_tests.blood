@@ -1,0 +1,182 @@
+namespace app
+
+priv fn assert_shown_lines_match(h: web.Host, mut idx: web.LineIndex) -> u32 {
+    let checked: u32 = 0
+    for i in 0..h.doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        if !(h.doc.at(n).kind is .Text) { continue }
+        let want = web.shown_lines(h, n)
+        let got = web.shown_lines_indexed(h, n, mut idx)
+        assert got.len() == want.len()
+        for j in 0..want.len() {
+            assert got[j] == want[j]
+        }
+        checked += 1
+    }
+    checked
+}
+
+priv fn assert_ax_static_text_matches_unindexed(h: web.Host, m: AxMaker) -> u32 {
+    let checked: u32 = 0
+    for i in 0..m.items.len() {
+        let x: view AxItem = m.items[i]
+        if x.role != "StaticText" || x.node.is_none() { continue }
+        if !(h.doc.at(x.node).kind is .Text) { continue }
+        let want_lines = web.shown_lines(h, x.node)
+        if want_lines.is_empty() && ax_in_canvas(h.doc, x.node) {
+            assert x.name == web.collapse(h.doc.at(x.node).text)
+            assert x.kids.is_empty()
+            checked += 1
+            continue
+        }
+        assert x.name == std.text.join(want_lines, "")
+        assert x.kids.len() == want_lines.len()
+        for j in 0..want_lines.len() {
+            let kid: view AxItem = m.items[x.kids[j]]
+            assert kid.role == "InlineTextBox" && kid.name == want_lines[j]
+        }
+        checked += 1
+    }
+    checked
+}
+
+test "shown_lines_indexed matches shown_lines across wrapped paragraphs, pre blocks, bidi and trailing spaces" {
+    provide { jsjit.RunGenerated.Off } {
+    let html = "<!doctype html><style>p{width:180px;font-size:14px}.pre{white-space:pre}.wrap{white-space:pre-wrap}.pline{white-space:pre-line}</style>"
+    // Wrapped multi-line paragraph with many spans, trailing spaces at wraps and at end of block, and empty trailing span.
+    html.push("<p id=p1>")
+    for i in 0u32..40 {
+        html.push("<span>word$i</span> ")
+    }
+    html.push("<span>final </span><span></span></p>")
+    // Space-only text nodes between spans and trailing space at end of block.
+    html.push("<p id=p2>")
+    for i in 0u32..30 {
+        html.push("<span>alpha$i</span>")
+        html.push(" ")
+    }
+    html.push("<span>end</span>   </p>")
+    // Syntax-highlighted multi-line <pre><code> exceeding small-owner threshold.
+    html.push("<pre id=code><code>")
+    for i in 0u32..120 {
+        html.push("<span class=t>tok$i</span>")
+        if i % 8 == 7 { html.push("\n") } else { html.push(" ") }
+    }
+    html.push("</code></pre>")
+    // Single-line white-space: pre with many spans and trailing spaces + empty span (exercises last_line_max_text_from).
+    html.push("<div class=pre id=one>")
+    for i in 0u32..80 {
+        html.push("<span>s$i</span> ")
+    }
+    html.push("<span>tail</span> <span></span></div>")
+    // pre-wrap and pre-line blocks with explicit breaks and wrapping.
+    html.push("<div class=wrap id=pw>")
+    for i in 0u32..30 { html.push("<span>pw$i line</span>\n") }
+    html.push("</div><div class=pline id=pl>")
+    for i in 0u32..30 { html.push("<span>pl$i   text</span>\n") }
+    html.push("</div>")
+    // Bidi text (Arabic & Hebrew mixed with Latin) wrapped across multiple lines.
+    html.push("<p id=bidi dir=auto>")
+    for i in 0u32..25 {
+        html.push("<span>hello $i </span><span dir=rtl>مرحبا שלום $i</span> ")
+    }
+    html.push("<span>done</span></p>")
+
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false, width: 240.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content(html, "https://ax.test/")
+    p.host.ensure_layout()
+
+    let idx = web.LineIndex.new()
+    let first_pass = assert_shown_lines_match(p.host, mut idx)
+    assert first_pass > 400
+    // Second pass reuses already-indexed owners in reverse order to test MRU + owners map hits.
+    let n_count = p.host.doc.nodes.len()
+    let j = n_count
+    while j > 0 {
+        j -= 1
+        let n = base.NodeId { ix: j.to_u32() }
+        if !(p.host.doc.at(n).kind is .Text) { continue }
+        let want = web.shown_lines(p.host, n)
+        let got = web.shown_lines_indexed(p.host, n, mut idx)
+        assert got.len() == want.len()
+        for k in 0..want.len() { assert got[k] == want[k] }
+    }
+
+    let m = ax_make(p.host, Map.new())
+    assert assert_ax_static_text_matches_unindexed(p.host, m) > 300
+    }
+}
+
+test "shown_lines_indexed invalidates cleanly after DOM mutation and relayout" {
+    provide { jsjit.RunGenerated.Off } {
+    let html = "<!doctype html><pre id=box>"
+    for i in 0u32..50 { html.push("<span>a$i</span> ") }
+    html.push("</pre>")
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false, width: 400.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content(html, "https://ax.test/")
+    p.host.ensure_layout()
+
+    let idx = web.LineIndex.new()
+    assert assert_shown_lines_match(p.host, mut idx) >= 100
+
+    let _ = p.evaluate("const b = document.getElementById('box'); b.firstChild.textContent = 'updated-token'; b.appendChild(document.createTextNode(' extra'));")?
+    p.host.ensure_layout()
+    assert assert_shown_lines_match(p.host, mut idx) >= 101
+    }
+}
+
+test "ax_make indexed path matches unindexed shown_lines on links, pseudo-elements, aria, canvas and svg" {
+    provide { jsjit.RunGenerated.Off } {
+    let html = """
+        <!doctype html>
+        <style>.gen::before{content:"[pre] "}.gen::after{content:" [post]"}.hid{display:none}</style>
+        <main>
+          <h1 class=gen><span>Main</span> <span>Heading</span></h1>
+          <p>
+    """
+    for i in 0u32..120 {
+        html.push("<a href=\"#link$i\"><span>Link</span> <span>$i</span></a> ")
+    }
+    html.push("""
+          </p>
+          <button><span>Save</span> <span>Draft</span></button>
+          <div role=none><span>dropped role</span></div>
+          <div role=none aria-label="kept by global aria"><span>kept</span></div>
+          <div class=hid>hidden text</div>
+          <canvas width=10 height=10>fallback canvas text</canvas>
+          <svg width=40 height=20><title>chart</title><text x=0 y=12>svg label</text></svg>
+        </main>
+    """)
+
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false, width: 600.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content(html, "https://ax.test/")
+    p.host.ensure_layout()
+
+    let idx = web.LineIndex.new()
+    assert assert_shown_lines_match(p.host, mut idx) > 300
+
+    let m = ax_make(p.host, Map.new())
+    assert assert_ax_static_text_matches_unindexed(p.host, m) > 200
+
+    let link_count: u32 = 0
+    let saw_heading = false
+    let saw_button = false
+    let saw_kept = false
+    let saw_canvas_text = false
+    for i in 0..m.items.len() {
+        let x: view AxItem = m.items[i]
+        if x.ignored != "" { continue }
+        if x.role == "link" {
+            assert x.name == "Link $link_count"
+            link_count += 1
+        } else if x.role == "heading" && x.name == "[pre] Main Heading [post]" { saw_heading = true }
+        else if x.role == "button" && x.name == "Save Draft" { saw_button = true }
+        else if x.name == "kept by global aria" { saw_kept = true }
+        else if x.role == "StaticText" && x.name == "fallback canvas text" { saw_canvas_text = true }
+    }
+    assert link_count == 120 && saw_heading && saw_button && saw_kept && saw_canvas_text
+    }
+}

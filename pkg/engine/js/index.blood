@@ -50,14 +50,15 @@ priv fn index_fast(mut rt: Runtime, obj: Value, key: Value) -> Value {
             return if p.flags & ACCESSOR == 0 { rt.val(rt.slot_at(at, shape, p.slot)) } else { EMPTY }
         }
         at = rt.shapes[shape].proto
-        if at == 0 { return UNDEFINED }
+        // A document may have an element of that name.
+        if at == 0 { return if rt.kind_of(o) == CLASS_HOST { EMPTY } else { UNDEFINED } }
     }
     EMPTY
 }
 
 /// False when the general rules are needed; nothing has changed then.
 @inline(never)
-priv fn set_index_fast(mut rt: Runtime, obj: Value, key: Value, v: Value) -> bool {
+priv fn set_index_fast(mut rt: Runtime, obj: Value, key: Value, v: Value) -> bool needs { jsjit.RunGenerated } {
     if !obj.is_object() { return false }
     let o = obj.ix()
     let class = rt.kind_of(o)
@@ -78,13 +79,35 @@ priv fn set_index_fast(mut rt: Runtime, obj: Value, key: Value, v: Value) -> boo
         rt.push_elem(o, i, v)
         return true
     }
-    if class != CLASS_OBJECT || !key.is_string() || rt.heap[key.ix()] & HF_ATOM == 0 { return false }
+    // Ordinary host wrappers have ordinary expandos too. Exotic hosts,
+    // conversions and lazy properties still go through [[Set]].
+    if class != CLASS_OBJECT && class != CLASS_HOST { return false }
+    if !key.is_string() || rt.heap[key.ix()] & HF_ATOM == 0 || rt.heap[o] & HF_LAZY != 0 { return false }
+    let k = Key { bits: key.bits }
     let shape = rt.shape_of(o)
-    let pos = rt.find_prop(shape, Key { bits: key.bits })
-    if pos == NIL { return false }
-    let p = rt.prop_at(shape, pos)
-    if p.flags & (ACCESSOR | WRITABLE) != WRITABLE { return false }
-    rt.set_val(rt.slot_at(o, shape, p.slot), v)
+    let pos = rt.find_prop(shape, k)
+    if pos != NIL {
+        let p = rt.prop_at(shape, pos)
+        if p.flags & (ACCESSOR | WRITABLE) != WRITABLE { return false }
+        rt.set_val(rt.slot_at(o, shape, p.slot), v)
+        return true
+    }
+    // A missing own key can be added only if nothing on the chain
+    // intercepts or forbids the write. No script runs during this walk.
+    if rt.shapes[shape].flags & SF_NO_EXTEND != 0 { return false }
+    let at = rt.shapes[shape].proto
+    while at != 0 {
+        let kind = rt.kind_of(at)
+        if (kind != CLASS_OBJECT && kind != CLASS_HOST) || rt.heap[at] & HF_LAZY != 0 { return false }
+        let parent = rt.shape_of(at)
+        let i = rt.find_prop(parent, k)
+        if i != NIL {
+            if rt.prop_at(parent, i).flags & (ACCESSOR | WRITABLE) != WRITABLE { return false }
+            break
+        }
+        at = rt.shapes[parent].proto
+    }
+    rt.add_prop(o, k, PLAIN, v)
     true
 }
 

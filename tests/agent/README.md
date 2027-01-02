@@ -13,7 +13,8 @@ The six suites share nothing and run side by side, in about 20 seconds.
 
 - `memory.py`: long chats and a simulated provider context refusal on each wire, including a check that /clear drops the summary.
 - `scripts.py`: a real local form and screenshot, JSON output, JS errors,
-  a runaway script and denied file, Node and path access.
+  a runaway script and denied file, Node and path access. A sign-in carried
+  from run to run with `--storage-state-in` and `--storage-state-out`.
 - `prompt.py`: a real PTY, inline hints, Tab, bracketed paste, idle
   termination, command syntax, preferences, reset, reference conversion,
   save/load and replay visit counts.

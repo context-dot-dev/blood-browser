@@ -21,6 +21,21 @@ export function errors({site,add,api,cli,serviceURL}) {
     assert(request_id);
     assert.deepEqual([r.status,await r.json()],[status,{error:{code,message},request_id}]);
   });
+  // One page is rendered in the command's own process, several in others that are stopped at the deadline.
+  for (const count of [1,2]) add('exit/console/'+count,async()=>{
+    const page = 'data:text/html,'+encodeURIComponent('<script>console.warn("a\\nb");null.x</script>');
+    const c = await cli(['text','--console','--json','--timeout','700','--wait-function','false',...Array(count).fill(page)]);
+    assert.equal(c.code,5);
+    const rows = c.stdout.toString().trim().split('\n').map(s=>JSON.parse(s));
+    assert.equal(rows.length,count);
+    for (const row of rows) {
+      assert.equal(row.error.code,'timeout');
+      assert.deepEqual(row.console.map(l=>l.level),['warn','error']);
+      assert.equal(row.console[0].text,'a\nb');
+      assert(row.console[1].text.startsWith('Uncaught TypeError: '));
+    }
+    assert(c.stderr.includes('page '+count+': console warn: a\\nb ('),c.stderr);
+  });
   const ranges = {width:[1,16384],height:[1,16384],timeout_ms:[1,3600000],quality:[1,100],delay_ms:[0,600000]};
   function failure(id,op,body,status,code,message) {
     add('errors/'+id,()=>api(op,body,(out,r)=>{
@@ -86,17 +101,38 @@ export function errors({site,add,api,cli,serviceURL}) {
   ]) failure('credentials/'+name,'text',{url:plain+'/',proxy:urls[name].replace(/:[^:]*@/,':bad@'),insecure:true},502,'proxy_failed',msg);
   failure('connect','text',{url:secure('good'),proxy:urls.http502},502,'proxy_failed','the proxy refused the connection: 502 Bad Gateway');
 
+  add('exit/http-status',async()=>{
+    const page = plain+'/x/status/503';
+    const usual = await cli(['text',page]), strict = await cli(['text','--fail',page]), json = await cli(['text','--fail','--json',page]);
+    assert.deepEqual([usual.code,usual.stderr,usual.stdout.toString().trim()],[0,'blood-browser: page 1: the site answered 503\n','Status 503']);
+    assert.deepEqual([strict.code,strict.stdout.length],[4,0]);
+    assert(strict.stderr.startsWith('blood-browser: page 1: http_status: the site answered 503'),strict.stderr);
+    const {error} = JSON.parse(json.stdout);
+    assert.deepEqual([json.code,error.code,error.message],[4,'http_status','the site answered 503']);
+  });
   for (const [id,args,status,message] of [
     ['usage',['text'],2,'"url" or "html" is needed (see --help)'],
     ['cookie-file',['text','--html',html,'--cookie-file','missing'],3,'I/O error: No such file or directory missing'],
     ['urls-file',['text','--urls-file','missing'],3,'I/O error: No such file or directory missing'],
-    ['load',['text',plain+'/x/raw/garbage'],4,'page 1: protocol_error: the server did not answer with HTTP'],
+    ['load',['text',plain+'/x/raw/garbage'],4,`page 1: protocol_error: the server did not answer with HTTP (${plain}/x/raw/garbage)`],
     ['timeout',['text','--delay-ms','5000','--timeout','150','--html',html],5,'page 1: timeout: gave up waiting for the requested delay'],
     ['selector',['text','--selector','#lost','--html',html],6,'page 1: no_such_element: nothing matches #lost'],
-    ['download',['html',attachment],6,'page 1: unsupported: a download, not a page'],
+    ['download',['html',attachment],6,`page 1: unsupported: a download, not a page (${attachment})`],
     ['script',['eval','--script','throw "offline"','--html',html],6,'page 1: script_error: offline']
   ]) add('exit/'+id,async()=>{
     const c = await cli(args);
     assert.deepEqual([c.code,c.stderr,c.stdout.toString()],[status,'blood-browser: '+message+'\n','']);
+  });
+  // Every line of a batch names its address, without the login that was in it.
+  add('exit/batch-context',async()=>{
+    const broken = plain+'/x/raw/garbage';
+    const c = await cli(['text','data:text/plain,North',broken.replace('//','//ada:hidden@')]);
+    assert.equal(c.code,4,c.stderr);
+    assert.equal(c.stderr,`blood-browser: page 2: protocol_error: the server did not answer with HTTP (${broken})\n`);
+    const [good,failed] = c.stdout.toString().trim().split('\n').map(line=>JSON.parse(line));
+    assert.deepEqual([good.content,good.request_id,good.requested_url],['North','1','data:text/plain,North']);
+    assert.deepEqual([failed.error,failed.request_id,failed.requested_url,failed.url],
+      [{code:'protocol_error',message:'the server did not answer with HTTP'},'2',broken,broken]);
+    assert(!('status' in failed));
   });
 }

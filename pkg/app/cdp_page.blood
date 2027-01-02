@@ -41,7 +41,7 @@ priv struct PageSess {
     /// First epoch of this session's current Profiler interval, or 0 if stopped.
     precise_since: u64 = 0
     log: bool = false
-    fetch: bool = false
+    fetch: web.FetchPolicy = web.FetchPolicy {}
 }
 
 priv struct Preload { id: u64, source: str, world: str, inherit: bool = false }
@@ -101,6 +101,8 @@ pub struct Cdp {
     touched: bool = false
     /// `Page.close` was answered; the page goes after its handlers.
     closing: bool = false
+    /// It heard that it goes. The front closes it when what it sent on the way out is done, or at this time.
+    leave_by: u64 = 0
     first_url: str = ""
     told_url: str = ""
     told_title: str = ""
@@ -111,6 +113,8 @@ pub struct Cdp {
     transparent: bool = false
     /// The request a form or link makes, while `navigate` starts it.
     form: Option<net.Request> = .None
+    /// Why the page's own script or refresh goes elsewhere, while `navigate` starts it.
+    requested: str = ""
     bindings: Vec<BindingRec> = []
     target_insecure: bool = false
     parkable: bool = false
@@ -161,7 +165,7 @@ priv fn listens(s: PageSess, w: Who) -> bool {
         .Page => s.page
         .FileChooser => s.page && (s.observe_choosers || s.intercept_choosers)
         .Dom => s.dom, .Lifecycle => s.lifecycle, .Runtime => s.runtime
-        .Network => s.network, .Log => s.log, .Fetch => s.fetch
+        .Network => s.network, .Log => s.log, .Fetch => s.fetch.enabled
     }
 }
 
@@ -176,9 +180,7 @@ pub fn Cdp.emit_in(mut c: Cdp, frame: u32, w: Who, method: str, params: str) {
     let home = c.home_of(frame)
     let apart = home != 0 && c.frames[home].remote
     // Until a client has attached to a frame's target, the page's sessions hear of its traffic.
-    if home != 0 && c.frames[home].remote && (w is .Fetch && !c.sess.any({ s => s.worker == home && s.fetch }) || w is .Network && !c.sess.any({ s => s.worker == home && s.network })) { home = 0 }
-    // A request somebody intercepts must reach whoever can let it go.
-    if home != 0 && w is .Fetch && !c.sess.any({ s => s.worker == home && s.fetch }) { home = 0 }
+    if apart && w is .Network && !c.sess.any({ s => s.worker == home && s.network }) { home = 0 }
     // The driver's private subscription spans the entire page, including its
     // worker targets. Worker creation carries owner and type separately.
     if home != 0 && c.frames[home].worker != 0 && c.driver.session != 0 && method != "Runtime.executionContextCreated" && w is .Runtime | .Network {
@@ -236,17 +238,39 @@ priv fn sync_info(mut c: Cdp, mut p: web.Page) {
     c.tell_front("{\"op\":\"info\",\"url\":${q(c.told_url)},\"title\":${q(title)}}")
 }
 
+priv fn stopping_frame(f: FrameRec, h: web.Host) -> bool {
+    f.live && f.pending_request != 0 && f.pending_from_page && h.stop_requested(f.doc)
+}
+
+priv fn stopping_navigation(c: Cdp, h: web.Host) -> bool {
+    if h.view.stop_requested && c.nav is .Some(nav) && nav.from_page { return true }
+    for i in 1..c.frames.len() { if stopping_frame(c.frames[i], h) { return true } }
+    false
+}
+
+/// A response may have arrived while a script was running. A response
+/// pause can consume an event without returning one. Bound polls, not
+/// just delivered events, so unrelated traffic cannot delay stop forever.
+priv fn collect_before_stop(mut h: web.Host) {
+    for _ in 0..32 {
+        if h.backlog.len() >= 32 { break }
+        if move h.io.next(0) is .Some(event) { h.backlog.push(move event) }
+        else if h.io.rx.len() == 0 { break }
+    }
+}
+
 /// Tell clients everything that changed.
-priv fn settle(mut c: Cdp, mut p: web.Page) { settle_until(mut c, mut p, true) }
+priv fn settle(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } { settle_until(mut c, mut p, true) }
 
 /// With `leave` off, what scripts asked for that ends the document waits: the answer to the command
 /// that ran them comes first.
-priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) {
+priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) needs { jsjit.RunGenerated } {
     p.host.enter(p.top)
     for _round in 0..64 {
         sync_frames(mut c, mut p)
         sync_workers(mut c, mut p, false)
         sync_addresses(c, mut p)
+        if stopping_navigation(c, p.host) { collect_before_stop(mut p.host) }
         net_notes(mut c, mut p)
         sync_frames(mut c, mut p)
         channel_events(mut c, mut p)
@@ -280,13 +304,13 @@ priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) {
 priv const FAST_FRAME_NS: u64 = 1_000_000
 
 priv fn page_options_of(c: CdpPageConfig) -> web.PageOptions {
-    let o = web.PageOptions { memory_limit: c.memory_limit, native_depth: NATIVE_DEPTH, standalone:c.standalone, width: c.width.to_f32(), height: c.height.to_f32(), scripts: true, visuals: true, styles: true }
+    let o = web.PageOptions { settle_ms: c.settle_ms, memory_limit: c.memory_limit, native_depth: NATIVE_DEPTH, standalone:c.standalone, width: c.width.to_f32(), height: c.height.to_f32(), scripts: true, visuals: true, styles: true }
     if c.fast_frames { o.frame_ns = FAST_FRAME_NS }
     o
 }
 
 /// Run a page for the front process at descriptor 0 until it goes away.
-pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
+pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
     let code = page_with_seed(mut seed)
     seed.close()
     code
@@ -311,7 +335,7 @@ priv fn relayed(p: web.Page) -> bool { p.host.tools.out is .Some(s) && s.tx.used
 
 /// Give the page one turn, waiting until `by` for something to do. This thread waits for the client's
 /// commands and the network at once, so neither costs a second thread's wake-up.
-priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web.Page, by: u64) needs { Replies } {
+priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web.Page, by: u64) needs { jsjit.RunGenerated, Replies } {
     while !relayed(page) {
         let wake = page.pump_ready(by)
         if relayed(page) { return }
@@ -324,7 +348,7 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
     let _ = page.pump(by)
 }
 
-priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, move jit: Option<jsjit.Port>) -> (u64, bool) needs { std.tasks.Tasks, Replies } {
+priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, move jit: Option<jsjit.Port>) -> (u64, bool) needs { jsjit.RunGenerated, std.tasks.Tasks, Replies } {
     if j_str(open,"op") == "install" {
         if move jit is .Some(port) { port.close() }
         let handle = move io
@@ -341,13 +365,15 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
     page.host.attach_jit(move jit)
     page.prepare_navigation(window)
     page.lend_sheet(mut window)
+    set_identity(mut page, config)
     page.host.tools.connect(out.share(), .Some(web.Relay.new(sinks.sink(), move events)))
-    page.sync_hook = .Some(web.SyncHook { run: sync_network })
+    page.sync_hook = true
     page.host.platform.pause_workers = true
     page.host.platform.model_context = config.model_context
     load_grants(mut page, open)
     // Navigation itself is driven by what the tap sees, whether or not a client watches the network.
     page.host.io.tap.mode = .Watch
+    page.host.io.tap.strict_interception = config.strict_interception
     let c = Cdp {
         id: j_str(open, "id"), ctx: j_str(open, "context"), config: config.clone(), objects: Map.new(), functions: Map.new()
         net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }, trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: seed, first_url: j_str(open, "url")
@@ -387,7 +413,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
         page.initial_blank_since(at)
         c.told_url = "about:blank"
     }
-    c.committed(page, 0)
+    c.committed(mut page, 0)
     let tabs: Vec<Cdp> = [move c]
     let quit = false
     // A screen shows a new document at its next frame, not in the middle of
@@ -412,7 +438,16 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             if tabs[k].tools.seq != 0 { tool_turn(mut tabs[k],mut page) }
             if tabs[k].closing {
                 tabs[k].closing = false
-                if tabs[k].leaving(mut page, page.top) { tabs[k].tell_front("{\"op\":\"close\"}") }
+                if tabs[k].leaving(mut page, page.top) {
+                    // Arm the front only after beforeunload agrees, before pagehide can block.
+                    tabs[k].tell_front("{\"op\":\"leaving\"}")
+                    send_reply(mut tabs[k], page.host.tools)
+                    leave_page(mut tabs[k], mut page)
+                }
+            }
+            if tabs[k].leave_by != 0 && (page.host.network.persistent.is_empty() || std.perf.now_ns() >= tabs[k].leave_by) {
+                tabs[k].leave_by = 0
+                tabs[k].tell_front("{\"op\":\"close\"}")
             }
             let gone = page.host.window_doc(tabs[k].window) == web.NO_SLOT && !tabs[k].early
             if gone { tabs[k].tell_front("{\"op\":\"close\"}") }
@@ -539,7 +574,7 @@ priv fn tab_for(tabs: Vec<Cdp>, f: [u8]) -> u64 {
     let op = j_str(v, "op")
     // Worker/frame removal can precede the front's detach message.
     if op == "detach" { return tabs.find_index({ c => has_session(c, n) || c.trace.on && c.trace.session == n }) ?? tabs.len() }
-    if op is "cookies" | "storage_change" { return 0 }
+    if op is "cookies" | "database" | "storage_change" | "broadcast" { return 0 }
     let win = if op == "attach" { j_num(v, "win", 0.0).to_u32() } else { n }
     tabs.find_index({ c => c.win == win }) ?? tabs.len()
 }
@@ -568,7 +603,8 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
         let known = std.mem.take(mut p.host.tops[i].id)
         p.host.tops[i].told = true
         let doc = if p.host.tops[i].doc == web.NO_SLOT { context } else { p.host.tops[i].doc }
-        let by = tabs.find_index({ c => c.window == p.host.tops[i].opener }) ?? 0
+        let source = p.host.tops[i].client_opener
+        let by = tabs.find_index({ c => c.window == source }) ?? 0
         let win = p.host.tops[i].number
         if known == "" {
             p.host.tools.windows += 1
@@ -592,8 +628,11 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
         // The target exists for interception, but its first URL isn't
         // committed. Don't report a transient about:blank as ready.
         let pending = p.host.view.refresh.is_some() || p.host.tops[i].submission.is_some()
-        if known == "" { c.tell_front("{\"op\":\"window\",\"id\":\"${c.id}\",\"opener\":\"${tabs[by].id}\",\"pending\":$pending}") }
-        c.committed(p, 0)
+        if known == "" {
+            let opener = if source == web.NO_SLOT { "" } else { tabs[by].id.clone() }
+            c.tell_front("{\"op\":\"window\",\"id\":\"${c.id}\",\"opener\":\"$opener\",\"pending\":$pending}")
+        }
+        c.committed(mut p, 0)
         if pending || known != "" { c.opening = true; c.frames[0].url = "" }
         if known != "" { c.early = true; c.lands = p.host.tops[i].landed }
         join_window(mut tabs,mut c)
@@ -603,7 +642,7 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
     any
 }
 
-priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks } {
+priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { jsjit.RunGenerated, std.tasks.Tasks } {
     if f.len() < 5 { return }
     let session = f[1].to_u32() | (f[2].to_u32() << 8) | (f[3].to_u32() << 16) | (f[4].to_u32() << 24)
     let v = std.json.decode_value_bytes(f[5..], 512) catch { std.json.Bad { .. } => { c.damaged = true; return } }
@@ -614,7 +653,8 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks
         c.whole = false
         return
     }
-    if f[0] == FRAME_CTL { front_says(mut c, mut p, session, v); return }
+    // wire_commands stripped only the four-byte length prefix.
+    if f[0] == FRAME_CTL { front_says(mut c, mut p, session, v, f.len() + 4); return }
     let id = if v.get_view("id") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
     let method = j_str(v, "method")
     p.host.enter(p.top)
@@ -664,7 +704,18 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks
     }
 }
 
-priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) {
+/// Run the page's `pagehide` handlers and share what they stored. Beacons get a moment to go out.
+priv fn leave_page(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
+    if c.leave_by != 0 { return }
+    p.depart()
+    share_page_storage(mut c, mut p)
+    runtime_events(mut c, mut p)
+    publish_storage(mut c, mut p)
+    publish_databases(mut c, mut p)
+    c.leave_by = std.perf.now_ns() + LEAVE_NS / 2
+}
+
+priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value, frame_size: u64 = 0) needs { jsjit.RunGenerated } {
     match j_str(v, "op") {
         "desktop" => apply_desktop(mut c,mut p,v)
         "inspectorInfo" => p.inspector_info(j_str(v,"url"),j_str(v,"title"))
@@ -691,6 +742,7 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value)
         "detach" => {
             if p.host.observe && p.host.changes.owner == session { p.host.end_observation(); p.host.changes = web.ChangeLog {} }
             if c.saved_checkpoint is .Some(saved) && saved.owner == session { clear_checkpoint(mut c, mut p) }
+            disable_fetch(mut c, mut p, session)
             c.sess.retain { s => s.ix != session }
             forget_objects(mut c, mut p, { r => r.session == session }, .AllTargets)
             c.waits.retain { w =>
@@ -706,9 +758,15 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value)
             p.host.platform.observe_storage = c.sess.any({ s => s.storage })
             c.cover.debug.retain { s => s != session }
             c.cover.css.retain { s => s != session }
+            let was = p.host.out_of_sight()
+            if p.host.tools.sessions.any({ s => s.ix == session && s.window == c.window && s.keep_visible }) {
+                p.host.tools.emulate_focus(c.window, session, false)
+            }
             p.host.tools.sessions.retain { s => s.ix != session }
+            tell_visibility(mut p, was)
             net_modes(mut c, mut p)
         }
+        "unload" => leave_page(mut c, mut p)
         "close_window" => { c.early = false; p.close_window(c.window) }
         "worker_run" => if c.frame_of(j_str(v, "id")) is .Some(f) { let _ = p.host.resume_worker(c.frames[f].worker) }
         "worker_close" => if c.frame_of(j_str(v, "id")) is .Some(f) { let _ = p.host.stop_worker(c.frames[f].worker) }
@@ -720,19 +778,52 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value)
             if url != "" && url != "about:blank" { let _ = try navigate(mut c, mut p, 0, url, "", 0, 0) }
         }
         "cookies" => {
-            p.load_cookies(cookies_of(j_at(v, "list")))
+            // The pump may have run a writer before settle. Replay only the
+            // unacknowledged batches over each snapshot, so unrelated peer
+            // transitions reach cookieStore even if the final jar omits them.
+            share_page_storage(mut c,mut p)
+            if j_bool(v,"ack",false) && !p.host.tools.pending_cookie_batches.is_empty() {
+                let _ = try p.host.tools.pending_cookie_batches.remove(0)
+            }
+            let list = cookies_of(j_at(v,"list"))
+            let unix = j_num(v,"unix",0.0).to_i64()
+            for batch in p.host.tools.pending_cookie_batches {
+                let changes = std.json.decode<Vec<net.Cookie>>(batch) ?? return
+                list = net.merge_cookie_changes(move list,changes,unix)
+            }
+            p.load_cookies(move list)
         }
         "database" => {
-            // Local connections restored from this delivery share a starting
-            // point. It is not a continuation of any earlier local writer.
-            p.host.tools.database_revision += 1
-            let item = database_image(v)
-            item.chain = p.host.tools.database_revision
-            item.revision = item.chain
-            let _ = web.replace_image(mut p.host.tools.databases, move item)
+            web.receive_database(mut p.host, database_image(v), j_str(v, "parent"))
         }
         "permissions" => load_grants(mut p, v)
-        "storage_change" => p.host.receive_storage_change(j_str(v,"origin"),storage_change_value(j_at(v,"key")),storage_change_value(j_at(v,"old")),storage_change_value(j_at(v,"value")),j_str(v,"url"),j_bool(v,"notify",true))
+        "storage_change" => {
+            let origin = j_str(v,"origin")
+            let key = storage_change_value(j_at(v,"key"))
+            let notify = j_bool(v,"notify",true)
+            // The pump can run a timer and receive its predecessor's echo
+            // before settle publishes the timer's writes. Count those too.
+            if !notify {
+                if !p.host.tools.storage_changes.is_empty() || !p.host.tools.storage_overflow.is_empty() {
+                    publish_storage(mut c,mut p)
+                }
+                if !current_storage_echo(mut p.host.tools,origin,key.clone()) {
+                    // A queued peer insert can have landed locally between our
+                    // clear and its echo. Keep only post-clear local keys.
+                    if key.is_none() && p.host.tools.storage_echo_clears.lookup(origin).is_none() {
+                        let items = p.host.local_storage(origin)
+                        items.retain { item => p.host.tools.storage_echo_keys.lookup((origin.clone(),item.0.clone())).is_some() }
+                        p.host.set_local_storage(origin,items)
+                    }
+                    return
+                }
+            }
+            p.host.receive_storage_change(origin,move key,storage_change_value(j_at(v,"old")),storage_change_value(j_at(v,"value")),j_str(v,"url"),notify)
+        }
+        "broadcast" => {
+            p.host.receive_broadcast(j_str(v,"origin"),j_str(v,"name"),j_str(v,"body"))
+            c.tell_front("{\"op\":\"broadcast_taken\",\"size\":$frame_size}")
+        }
         _ => {}
     }
 }

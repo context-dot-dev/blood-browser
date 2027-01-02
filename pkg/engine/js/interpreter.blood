@@ -1,19 +1,24 @@
 namespace js
 
 /// Script completion, not a stringified result. A thrown JS value is the payload of Throw.
-pub fn Runtime.eval_script(mut rt: Runtime, source: str, name: str) -> Value fails { Throw } {
+pub fn Runtime.eval_script(mut rt: Runtime, source: str, name: str) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     eval_source(mut rt, source, name, false)?
 }
 
-pub fn Runtime.eval_external(mut rt: Runtime, source: str, name: str) -> Value fails { Throw } {
+pub fn Runtime.eval_external(mut rt: Runtime, source: str, name: str) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     eval_source(mut rt, source, name, true)?
 }
 
-priv fn eval_source(mut rt: Runtime, source: str, name: str, external: bool) -> Value fails { Throw } {
+/// CDP supplies a parenthesized expression, not a persistent function object.
+pub fn Runtime.eval_call_expression(mut rt: Runtime, source: str, name: str) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    eval_source(mut rt, source, name, false, true)?
+}
+
+priv fn eval_source(mut rt: Runtime, source: str, name: str, external: bool, call_expression: bool = false) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    rt.unparsed = false
     rt.poll()?
     if source.len() > rt.heap_limit {
-        rt.terminated = true
-        fail rt.range_error("JavaScript source exceeds heap limit")
+        fail rt.stop_for_memory("JavaScript source exceeds heap limit")
     }
     let tree = parse_web(mut rt.host, source, external, false) catch {
         js.ast.SyntaxError { message, pos } => { fail source_error(mut rt, message, source, name, pos) }
@@ -22,12 +27,15 @@ priv fn eval_source(mut rt: Runtime, source: str, name: str, external: bool) -> 
         let v = immediate_primitive(mut rt, tree, false)?
         if !v.is_empty() { return v }
     }
+    if call_expression && reusable_wrapper(rt, tree) {
+        return run_wrapper(mut rt, move tree, name, false)?
+    }
     rt.eval_program(move tree, name, external && eligible(rt.host, source.len()))?
 }
 
 /// An unnamed primitive expression cannot capture bindings or install a
 /// function. Parse first, and still link any script visible to devtools.
-priv fn immediate_primitive(mut rt: Runtime, tree: js.ast.Program, direct: bool) -> Value fails { Throw } {
+priv fn immediate_primitive(mut rt: Runtime, tree: js.ast.Program, direct: bool) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if tree.list(tree.body).len() != 1 || rt.host.view.debug_evals || rt.host.tools.recording_coverage
         || rt.origin_row != 0 || rt.origin_column != 0 { return EMPTY }
     let stmt = tree.nodes[tree.list(tree.body)[0]]
@@ -60,7 +68,7 @@ priv fn syntax_bytes(tree: view js.ast.Program) -> u64 {
         + tree.scopes.len() * 24 + tree.classes.len() * 44 + tree.members.len() * 16 + tree.spans.len() * 60
 }
 
-pub fn Runtime.eval_program(mut rt: Runtime, move tree: js.ast.Program, name: str, reusable: bool = false) -> Value fails { Throw } {
+pub fn Runtime.eval_program(mut rt: Runtime, move tree: js.ast.Program, name: str, reusable: bool = false) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if tree.is_module {
         return rt.run_module_program(move tree, name, false)?
     }
@@ -87,12 +95,17 @@ pub fn Runtime.eval_program(mut rt: Runtime, move tree: js.ast.Program, name: st
 }
 
 priv fn link_unit(mut rt: Runtime, move tree: js.ast.Program, name0: str) -> u32 {
+    let evaluated = name0 == "<eval>" || name0 == "<Function>"
     let first = rt.funcs.len().to_u32()
     let unit = rt.units.len().to_u32()
+    if evaluated && !evaluated_stays(rt) {
+        first = claim_spare(mut rt, SPARE_FUNCS, tree.funcs.len().to_u32(), first)
+        unit = claim_spare(mut rt, SPARE_UNITS, 1, unit)
+    }
     let given = source_url(tree.text())
     let name: str = if given == "" { name0.clone() } else { given }
     // What `eval` and `Function` make may escape and import later, after the caller is gone.
-    if (name0 == "<eval>" || name0 == "<Function>") && !rt.frames.is_empty() {
+    if evaluated && !rt.frames.is_empty() {
         let caller = rt.funcs[rt.frames[rt.frames.len() - 1].func].unit
         let referrer = rt.modules.referrers.get(caller) ?? caller
         rt.modules.referrers.insert(unit, referrer)
@@ -108,19 +121,24 @@ priv fn link_unit(mut rt: Runtime, move tree: js.ast.Program, name0: str) -> u32
     for i in 0..tree.funcs.len() {
         let f = tree.funcs[i]
         let ctor = i != 0 && !f.is_async && !f.is_generator && (f.kind is .Normal | .ClassConstructor | .DerivedConstructor)
-        rt.funcs.push(Func {
+        let func = Func {
             unit, index: i.to_u32(), start: NIL, end: 0, regs: 0, ctor, strict: f.strict
             kind: f.kind, generator: f.is_generator, async_fn: f.is_async
-        })
+        }
+        let number = first.to_u64() + i
+        if number < rt.funcs.len() { rt.funcs[number] = func } else { rt.funcs.push(func) }
     }
     charge_syntax(mut rt, syntax_bytes(tree))
     let row = rt.origin_row
     let column = rt.origin_column
     rt.origin_row = 0
     rt.origin_column = 0
-    let origin = if name0 == "<eval>" || name0 == "<Function>" { eval_origin(mut rt) } else { "" }
+    let origin = if evaluated { eval_origin(mut rt) } else { "" }
     let actual:Option<str> = if name == name0 { .None } else { .Some(base.own(name0)) }
-    rt.units.push(Unit { realm: rt.realm, tree: move tree, referrer:move actual, name: base.own(name), first, names: move names, keys: move keys, bindings: [], row, column, origin })
+    let life = if evaluated { LIFE_UNUSED } else { LIFE_KEPT }
+    let linked = Unit { realm: rt.realm, tree: move tree, referrer:move actual, name: base.own(name), first, names: move names, keys: move keys, bindings: [], row, column, origin, life }
+    if unit < rt.units.len() { rt.units[unit] = move linked } else { rt.units.push(move linked) }
+    remember_unit(mut rt, unit)
     if rt.units[unit].tree.is_module { link_names(mut rt, unit) }
     first
 }
@@ -183,16 +201,46 @@ priv fn link_names(mut rt: Runtime, unit: u32) {
     for id in ids { if id != NIL { let _ = rt.unit_name(unit, id) } }
 }
 
+@overflow(wrap)
 priv fn closure(mut rt: Runtime, number: u32, env: Value) -> Value {
+    // The same name and shape each time. Shapes stay, and a unit holds on to its names.
+    let at = number.to_u64() * 2
+    // A borrowed generator method can resume bytecode in another realm.
+    // Func.realm is not initialized until compilation; the unit already knows.
+    let known = if at < rt.births.len() && (rt.realms.len() == 1 || rt.units[rt.funcs[number].unit].realm == rt.realm) {
+        rt.births[at]
+    } else { 0 }
+    if known == 0 { known = birth(mut rt, number) }
+    let shape = known.to_u32()
+    let id = (known >> 32).to_u32()
+    let name = if id == 0 { EMPTY_STRING } else { Value.string(id) }
+    // Six hidden slots, no property slots. Every word is written once, the unused ones too: the collector reads them.
+    let o = rt.alloc(8)
+    rt.heap[o] = head(CLASS_FUNCTION, shape, 8) | HF_LAZY
+    rt.heap[o + 1] = 0
+    rt.heap[o + 2] = Value.raw(number.to_u64()).bits
+    rt.heap[o + 3] = env.bits
+    rt.heap[o + 4] = UNDEFINED.bits
+    rt.heap[o + 5] = UNDEFINED.bits
+    rt.heap[o + 6] = name.bits
+    rt.heap[o + 7] = UNDEFINED.bits
+    Value.object(o)
+}
+
+/// Shape of the closures of function `number`, and in the upper half the cell of their name, 0 for none.
+@inline(never)
+priv fn birth(mut rt: Runtime, number: u32) -> u64 {
     let info = rt.funcs[number]
     let id = rt.units[info.unit].tree.funcs[info.index].name
     let name = if id == NIL { EMPTY_STRING } else { rt.unit_name(info.unit, id) }
-    let f = rt.new_object_with(rt.proto(function_proto(rt.units[info.unit].tree.funcs[info.index])), CLASS_FUNCTION, 6)
-    rt.set_hidden(f, 0, Value.raw(number.to_u64()))
-    rt.set_hidden(f, 1, env)
-    rt.set_hidden(f, 4, name)
-    rt.heap[f.ix()] |= HF_LAZY
-    f
+    let proto = rt.proto(function_proto(rt.units[info.unit].tree.funcs[info.index]))
+    let shape = rt.root_shape(proto.ix(), CLASS_FUNCTION, 6, 0)
+    let found = shape.to_u64() | (if name == EMPTY_STRING { 0 } else { name.ix().to_u64() << 32 })
+    if rt.units[info.unit].realm == rt.realm {
+        while rt.births.len() < rt.funcs.len() * 2 { rt.births.push(0) }
+        rt.births[number.to_u64() * 2] = found
+    }
+    found
 }
 
 /// The object that constructor `f` makes for `new target`, with room for the `names` that `f` sets on it.
@@ -203,15 +251,124 @@ priv fn new_instance(mut rt: Runtime, proto: Value, f: Value, names: u32, target
     Value.object(rt.new_cell(shape))
 }
 
+/// Shapes of a function's object literals are fixed when its bytecode is made, so its own realm has to be the
+/// current one, whoever calls it first.
+@cold
+priv fn compile_at_home(mut rt: Runtime, number: u32) needs { jsjit.RunGenerated } fails { Throw } {
+    let realm = rt.realm
+    rt.realm = rt.units[rt.funcs[number].unit].realm
+    defer { rt.realm = realm }
+    compile(mut rt, number)?
+}
+
 /// The argument window belongs to the caller. A JS call pushes only a frame and a
 /// register window; callbacks through native code start another interpreter entry.
-priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u32) fails { Throw } {
+@inline
+priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u32) needs { jsjit.RunGenerated } fails { Throw } {
+    if target.is_undefined() { if push_direct(mut rt, args, argc, dst) { return } }
+    else if target == rt.stack[args] && push_new(mut rt, args, argc, dst) { return }
+    push_any(mut rt, args, argc, target, dst)?
+}
+
+/// `new f(...)` with `f` at register `args` and `argc` arguments from `args` + 2: makes the object and pushes the
+/// frame that fills it, whose result goes to `dst`. No script runs in here, and nothing is collected. False, with
+/// nothing changed, when it takes more: a class with fields or a base, another realm, a function that hasn't run yet
+/// or whose `prototype` was never read, or one that isn't a constructor.
+///
+/// The prototype is read each time. From there to the shape of the object it is the same step as the last time, which
+/// `births` has: the prototype's cell and the shape. The shape holds on to the prototype.
+@inline(never)
+@overflow(wrap)
+priv fn push_new(mut rt: Runtime, args: u32, argc: u32, dst: u32) -> bool {
+    let f = rt.stack[args]
+    if !f.is_object() { return false }
+    let cell = rt.heap[f.ix()]
+    if (cell >> 32).to_u8() != CLASS_FUNCTION || cell & HF_LAZY != 0 { return false }
+    let number = rt.heap[f.ix() + 2].to_u32()
+    let info: view Func = rt.funcs[number]
+    let top = rt.top
+    let end = top + info.regs
+    if info.start == NIL || !info.ctor || info.generator || info.async_fn || info.realm != rt.realm || rt.frames.len() >= 15999 || end.to_u64() > rt.max_stack { return false }
+    let proto = UNDEFINED
+    if info.kind is .ClassConstructor {
+        let fields = Value { bits: rt.heap[f.ix() + 5] }
+        if fields.is_object() && rt.array_len(fields.ix()) != 0 { return false }
+        proto = Value { bits: rt.heap[f.ix() + 4] }
+    } else if info.kind is .Normal {
+        if cell.to_u32() != rt.maker_shape && !learn_maker(mut rt, cell.to_u32()) { return false }
+        proto = Value { bits: rt.heap[(rt.heap[f.ix() + 1] >> 32).to_u32() + rt.maker_slot] }
+    } else { return false }
+    if !proto.is_object() { return false }
+    let at = number.to_u64() * 2 + 1
+    let known = if at < rt.births.len() { rt.births[at] } else { 0 }
+    let shape = known.to_u32()
+    if (known >> 32).to_u32() != proto.ix() || known == 0 {
+        let names = rt.funcs[number].slots.to_u32()
+        shape = rt.root_shape(proto.ix(), CLASS_OBJECT, 0, std.num.max(4, names))
+        while rt.births.len() < rt.funcs.len() * 2 { rt.births.push(0) }
+        rt.births[at] = (proto.ix().to_u64() << 32) | shape.to_u64()
+    }
+    let words = rt.shapes[shape].words.to_u32()
+    let o = rt.alloc(words)
+    let object = rt.heap.items.slice_mut(o.to_u64(), o.to_u64() + words.to_u64())
+    for i in 0u32..words { object[i] = UNDEFINED.bits }
+    object[0] = head(CLASS_OBJECT, shape, words)
+    object[1] = 0
+    let info: view Func = rt.funcs[number]
+    let copied = std.num.min(info.prefix.to_u32(), argc)
+    let start = info.start + copied
+    let first_site = info.first_site
+    let reach = std.num.max(end, top + 256)
+    if reach.to_u64() > rt.stack.len() { rt.reserve_stack(reach) }
+    rt.top = end
+    rt.frames.items.push(Frame {
+        pc: start, base: top, first_site, func: number, dst, argc, args: args + 2
+        handler: rt.handlers.len().to_u32(), flags: FRAME_CONSTRUCT, realm: rt.realm, new_target: f, caller_realm: rt.realm
+    })
+    for i in 0u32..copied { rt.stack[top + 5 + i] = rt.stack[args + 2 + i] }
+    let env = Value { bits: rt.heap[f.ix() + 3] }
+    let regs = rt.stack.items.slice_mut(top.to_u64(), top.to_u64() + 5)
+    regs[0] = UNDEFINED
+    regs[1] = env
+    regs[2] = Value.object(o)
+    regs[3] = f
+    regs[4] = f
+    record_hit(mut rt, number)
+    true
+}
+
+/// Remember where functions of `shape` have their `prototype`. Shapes say where for good, except a dictionary's.
+@inline(never)
+priv fn learn_maker(mut rt: Runtime, shape: u32) -> bool {
+    let pos = rt.find_prop(shape, js.sym.PROTOTYPE)
+    let s = rt.shapes[shape]
+    if pos == NIL || s.flags & SF_DICT != 0 || s.inline_slots != 0 { return false }
+    let p = rt.prop_at(shape, pos)
+    if p.flags & ACCESSOR != 0 { return false }
+    rt.maker_shape = shape
+    rt.maker_slot = p.slot + 1
+    true
+}
+
+/// The shape of an array that has no properties yet.
+@inline
+priv fn plain_array(mut rt: Runtime) -> u32 {
+    if rt.array_realm != rt.realm + 1 {
+        rt.array_shape = rt.root_shape(rt.proto(P_ARRAY).ix(), CLASS_ARRAY, 1, 0)
+        rt.array_realm = rt.realm + 1
+    }
+    rt.array_shape
+}
+
+/// The general case: compiles the function, makes the object of a constructor, binds `this`, starts activations.
+@inline(never)
+priv fn push_any(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.stack[args]
     let caller_realm = rt.realm
     let number = rt.heap[f.ix() + 2].to_u32()
     if rt.funcs[number].start == NIL {
         let started = if rt.host.o.timings { std.perf.now_ns() } else { 0 }
-        compile(mut rt, number)?
+        compile_at_home(mut rt, number)?
         if rt.host.o.timings { rt.host.clock.add("js compile", (std.perf.now_ns() - started) / 1000) }
     }
     let info = rt.funcs[number]
@@ -229,7 +386,10 @@ priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u3
     if kind is .DerivedConstructor { this = EMPTY }
     else if target.is_object() {
         if !info.ctor { fail rt.type_error("Not a constructor") }
-        let p = rt.get(target, js.sym.PROTOTYPE)?
+        let p = if kind is .ClassConstructor && target == f {
+            let h = rt.hidden(f, 2)
+            if h.is_object() { h } else { rt.get(target, js.sym.PROTOTYPE)? }
+        } else { rt.get(target, js.sym.PROTOTYPE)? }
         if !p.is_object() { p = default_prototype(mut rt, target, P_OBJECT)? }
         this = new_instance(mut rt, p, f, info.slots.to_u32(), target)
     } else if kind is .Arrow {
@@ -252,7 +412,7 @@ priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u3
     rt.stack[base + 4] = target
     if kind is .ClassConstructor {
         let fields = rt.hidden(f, 3)
-        init_fields(mut rt, this, fields)?
+        if fields.is_object() && rt.array_len(fields.ix()) != 0 { init_fields(mut rt, this, fields)? }
     }
     let copied = std.num.min(info.prefix.to_u32(), argc)
     for i in 0u32..copied { rt.stack[base + 5 + i] = rt.stack[args + 2 + i] }
@@ -262,17 +422,19 @@ priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u3
     rt.frames.push(Frame {
         pc: info.start + copied, base, first_site: info.first_site, func: number, dst, argc, args: args + 2, handler: rt.handlers.len().to_u32()
         flags: if async { FRAME_RESUMED } else if target.is_object() { FRAME_CONSTRUCT } else { 0 }, realm: rt.realm, new_target: owner
+        caller_realm: if target.is_object() { caller_realm } else { 0 }
     })
-    if target.is_object() { rt.frames[rt.frames.len() - 1].caller_realm = caller_realm }
 }
 
-priv fn execute(mut rt: Runtime, args: u32, argc: u32, target: Value) -> Value fails { Throw } {
+priv fn execute(mut rt: Runtime, args: u32, argc: u32, target: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let depth = rt.frames.len()
     let previous = rt.realm
     defer { rt.realm = previous }
     let handler = rt.handlers.len()
     let top = rt.top
     defer {
+        // A nested script may have failed to parse, but this invocation ran.
+        rt.unparsed = false
         rt.frames.truncate(depth)
         rt.handlers.truncate(handler)
         rt.top = top
@@ -280,10 +442,18 @@ priv fn execute(mut rt: Runtime, args: u32, argc: u32, target: Value) -> Value f
     push_frame(mut rt, args, argc, target, 0)?
     let result = run_frames(mut rt, depth, handler)?
     rt.tick()?
+    // The return tick can refill the fuel that leave emptied for the caller's safepoint.
+    if rt.gc_due || (rt.full_due && rt.entry.level == 0) { rt.fuel = 0 }
     result
 }
 
-priv fn run_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value fails { Throw } {
+priv fn run_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    // One entry from the host or a resumed generator, not each bytecode call.
+    rt.host.scheduler.note_activity()
+    // A redirected native operation acts for its caller. Script (including
+    // callbacks and accessors) acts for the document whose heap runs it.
+    let caller = std.mem.replace(mut rt.host.nav_from, web.NO_SLOT)
+    defer { rt.host.nav_from = caller }
     if rt.no_gc == rt.entry.level { return unwind_frames(mut rt, depth, handler)? }
     let before = enter(mut rt)
     defer { leave(mut rt, before) }
@@ -292,7 +462,7 @@ priv fn run_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value fails { T
     result?
 }
 
-priv fn unwind_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value fails { Throw } {
+priv fn unwind_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     loop {
         let result = try dispatch(mut rt, depth)
         match result {
@@ -316,17 +486,30 @@ priv fn unwind_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value fails 
     UNDEFINED
 }
 
+/// The jump target slot carries the original RET pc through finally blocks.
+/// RESUME already read the saved target. Only compute it for a pending
+/// completion or a validation error, not on ordinary returns.
+@inline
+priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
+    if ins & 127 == RET { pc - (if ins & 128 == 0 { 1 } else { 4 }) } else { target }
+}
+
+/// Every instruction and every case of it. `dispatch` in hot.blood comes here with what its loop leaves.
+///
 /// Register and PC offsets are VM-generated, bounded by the stack and
 /// code buffers; keep indexing checked but don't separately trap on
 /// address arithmetic. JS integer calculations below widen before use.
 @inline(never)
 @overflow(wrap)
-priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
+priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let fi = rt.frames.len() - 1
     let frame = rt.frames[fi]
     let base = frame.base
     let pc = frame.pc
-    loop {
+    // dispatch has already tried the fast loop. Start with one full
+    // instruction; a break from its arm goes to the fast-loop check
+    // below, just like falling through. No first-turn flag on the back edge.
+    loop { loop {
         let ins = rt.code[pc]
         pc += 1
         let op = ins & 127
@@ -342,7 +525,8 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
         let dst = base + a
         // A single opcode match for numeric operands. Keeping this here
         // matters: Blood 0.0.21 emitted calls even with @inline(always).
-        if (op >= BIN && op < UN) || op == JFCMP {
+        // JFCMP comes right before BIN, and the difference wraps for MOV.
+        if op - JFCMP < UN - JFCMP {
             let branch = op == JFCMP
             let k = if branch { ins >> 24 } else { op - BIN }
             let x = rt.stack[if branch { dst } else { base + b }]
@@ -350,7 +534,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                 let equal = if k >= 14 { x.is_null() }
                     else { x.is_nullish() || (x.is_object() && (rt.heap[x.ix()] >> 32).to_u8() == CLASS_HOST_ALL) }
                 if equal == (k & 1 != 0) { pc = b }
-                continue
+                break
             }
             let y = if c < 128 { rt.stack[base + c] }
                 else if c < RHS_CONST { Value.int((c - 128).to_i32()) }
@@ -414,7 +598,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
             }
             if !branch { rt.stack[dst] = result }
             else if result == FALSE { pc = b }
-            continue
+            break
         }
         match op {
             LOOP_LT => {
@@ -447,7 +631,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                 let x = rt.stack[dst]
                 if x.is_int() {
                     let n = x.as_int().to_i64() + (if c == 0 { 1 } else { -1 })
-                    if n.to_i32().to_i64() == n { rt.stack[dst] = Value.int(n.to_i32()); continue }
+                    if n.to_i32().to_i64() == n { rt.stack[dst] = Value.int(n.to_i32()); break }
                 }
                 rt.frames[fi].pc = pc
                 let v = step_slow(mut rt, x, c)?
@@ -533,7 +717,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     let v = Value { bits: rt.heap[at] }
                     if !v.is_empty() {
                         if op == TOP { rt.stack[dst] = v } else { rt.heap[at] = rt.stack[dst].bits }
-                        continue
+                        break
                     }
                 }
                 rt.frames[fi].pc = pc
@@ -550,13 +734,13 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     let heat = kernel_heat(rt, b)
                     if heat == 0 { advance_values(mut rt, frame, b, a, c) }
                     else { set_kernel_heat(mut rt, b, heat - 1) }
-                    continue
+                    break
                 }
                 if (ins >> 8) & 255 == NATIVE_MASK {
                     let heat = kernel_heat(rt, b)
                     if heat == 0 { advance_mask(mut rt, frame, b) }
                     else { set_kernel_heat(mut rt, b, heat - 1) }
-                    continue
+                    break
                 }
                 if (ins >> 8) & 255 == NATIVE_LOOP {
                     let heat = kernel_heat(rt, b)
@@ -567,7 +751,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     else if rt.host.jit is .Some(port) && !jsjit.slot_current(port, kernel_owner(rt, b)) {
                         set_kernel_heat(mut rt, b, 64)
                     }
-                    continue
+                    break
                 }
                 // Fuse ++, backedge, captured bound load and < only
                 // for integers. A miss (including the polling turn)
@@ -585,7 +769,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                             pc = if next < limit.as_int() { b + 5 } else { rt.code[b + 3] }
                         }
                     }
-                    continue
+                    break
                 }
                 // Mirror LOOP_LT without adding a direction check to every ascending step.
                 if (ins >> 8) & 255 == LOOP_GT {
@@ -612,20 +796,11 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                         rt.frames[fi].pc = pc
                         if binary(mut rt, 18, left, right)? == TRUE { pc = b }
                     }
-                    continue
+                    break
                 }
                 if (ins >> 8) & 255 == SWITCH {
-                    let x = rt.stack[dst]
-                    if x.is_double() || x.is_bigint() || (x.is_string() && rt.heap[x.ix()] & HF_ATOM == 0) { pc += (c + 1) * 2; continue }
-                    // Everything else is strictly equal only to itself.
-                    let i = case_hash(x.bits) & c
-                    loop {
-                        let constant = rt.code[pc + i * 2]
-                        if constant == NIL { pc = b; break }
-                        if rt.consts[constant].bits == x.bits { pc = rt.code[pc + i * 2 + 1]; break }
-                        i = (i + 1) & c
-                    }
-                    continue
+                    pc = switch_target(rt, rt.stack[dst], pc, b, c)
+                    break
                 }
                 rt.frames[fi].pc = pc
                 slow_op(mut rt, frame, (ins >> 8) & 255, dst, b, c)?
@@ -633,13 +808,13 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
             UN => {
                 let x = rt.stack[base + b]
                 let v = if c == 2 && x.is_bool() { Value.bool(x == FALSE) } else { quick_unary(rt, c, x) }
-                if !v.is_empty() { rt.stack[dst] = v; continue }
+                if !v.is_empty() { rt.stack[dst] = v; break }
                 rt.frames[fi].pc = pc
                 slow_op(mut rt, frame, op, dst, b, c)?
             }
             AS_NUM | TO_KEY => {
                 let v = rt.stack[base + b]
-                if if op == AS_NUM { v.is_number() } else { v.is_string() && rt.heap[v.ix()] & HF_ATOM != 0 } { rt.stack[dst] = v; continue }
+                if if op == AS_NUM { v.is_number() } else { v.is_string() && rt.heap[v.ix()] & HF_ATOM != 0 } { rt.stack[dst] = v; break }
                 rt.frames[fi].pc = pc
                 slow_op(mut rt, frame, op, dst, b, c)?
             }
@@ -647,7 +822,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                 let v = rt.stack[base + b]
                 if v.is_int() {
                     let n = v.as_int().to_i64() + (if c == 0 { 1 } else { -1 })
-                    if n.to_i32().to_i64() == n { rt.stack[dst] = Value.int(n.to_i32()); continue }
+                    if n.to_i32().to_i64() == n { rt.stack[dst] = Value.int(n.to_i32()); break }
                 }
                 rt.frames[fi].pc = pc
                 slow_op(mut rt, frame, op, dst, b, c)?
@@ -679,7 +854,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     slow_op(mut rt, frame, op, cursor - 1, c, 0)?
                     let v = rt.stack[cursor - 1]
                     if v.is_empty() { pc = b } else { rt.stack[dst] = v }
-                    continue
+                    break
                 }
                 // Snapshot the initial shape. Preserve the last value
                 // of a var or assignment target on the exhaustion edge.
@@ -701,7 +876,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                         rt.stack[base + ((next >> 8) & 255)] = Value { bits: rt.heap[slot] }
                         pc += 1
                     }
-                    continue
+                    break
                 }
                 let done = true
                 while i < s.count {
@@ -734,7 +909,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                                 if !v.is_empty() {
                                     rt.heap[it.ix() + 4] = Value.uint(i.to_u64() + 1).bits
                                     rt.stack[dst] = v
-                                    continue
+                                    break
                                 }
                             }
                         } else if obj.is_object() && (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_TYPED_ARRAY {
@@ -743,7 +918,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                             if !v.is_empty() && !v.is_undefined() {
                                 rt.heap[it.ix() + 4] = Value.uint(index.ix().to_u64() + 1).bits
                                 rt.stack[dst] = v
-                                continue
+                                break
                             }
                         }
                     }
@@ -762,23 +937,23 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                         let at = list + 1 + i
                         let v = Value { bits: rt.heap[at] }
                         if !v.is_empty() {
-                            if op == INDEX { rt.stack[dst] = v; continue }
+                            if op == INDEX { rt.stack[dst] = v; break }
                             if rt.heap[o] & HF_FROZEN_ELEMS == 0 {
                                 rt.heap[at] = rt.stack[dst].bits
-                                continue
+                                break
                             }
                         }
                     }
                 } else if key.is_int() && obj.is_object() && key.as_int() >= 0 && (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_TYPED_ARRAY {
                     if op == INDEX {
                         let v = typed_get_quick(rt, obj.ix(), key.ix())
-                        if !v.is_empty() { rt.stack[dst] = v; continue }
-                    } else if typed_set_quick(mut rt, obj.ix(), key.ix(), rt.stack[dst]) { continue }
+                        if !v.is_empty() { rt.stack[dst] = v; break }
+                    } else if typed_set_quick(mut rt, obj.ix(), key.ix(), rt.stack[dst]) { break }
                 } else if op == INDEX && key.is_int() && key.as_int() >= 0 && obj.is_object() &&
                     (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_HOST &&
                     !rt.worlds && rt.realm == rt.host.bindings.realm {
                     let v = web.fast_host_index(mut rt, obj.ix(), key.ix())
-                    if !v.is_empty() { rt.stack[dst] = v; continue }
+                    if !v.is_empty() { rt.stack[dst] = v; break }
                 }
                 // For-in produces interned keys. Identity suffices on
                 // a hit; other strings and all descriptors use [[Get]].
@@ -795,44 +970,38 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                             }
                             break
                         }
-                        if found { continue }
+                        if found { break }
                     }
                 }
                 if op == INDEX {
                     let v = index_fast(mut rt, obj, key)
-                    if !v.is_empty() { rt.stack[dst] = v; continue }
-                } else if set_index_fast(mut rt, obj, key, rt.stack[dst]) { continue }
+                    if !v.is_empty() { rt.stack[dst] = v; break }
+                } else if set_index_fast(mut rt, obj, key, rt.stack[dst]) { break }
                 rt.frames[fi].pc = pc
                 slow_op(mut rt, frame, op, dst, b, c)?
             }
             GET | PUT => {
                 c += frame.first_site
                 let o = rt.stack[base + b]
-                // The primary own-property cache is the overwhelmingly common
-                // framework-object case. `fill_site` writes a nonzero inline
-                // offset only for an own data property in the receiver (with
-                // bit 4 of `watched` set when read-only), so it cannot be an
-                // accessor/sentinel address. Finish this hit directly instead
-                // of routing through generic slot logic.
-                if o.is_object() && rt.sites[c].inline_offset != 0 &&
-                    rt.sites[c].shapes[0] == rt.heap[o.ix()].to_u32() &&
-                    (op == GET || rt.sites[c].watched & 16 == 0) {
-                    let at = o.ix() + rt.sites[c].inline_offset
-                    if op == GET { rt.stack[dst] = Value { bits: rt.heap[at] } }
-                    else { rt.heap[at] = rt.stack[dst].bits }
-                    continue
+                let s: view Site = rt.sites[c]
+                let at = 0u32
+                let slot = 0u32
+                if o.is_object() && s.inline_offset != 0 && s.shapes[0] == rt.heap[o.ix()].to_u32() &&
+                    (op == GET || s.watched & 16 == 0) {
+                    // Only an inline own data entry can set inline_offset.
+                    slot = o.ix() + s.inline_offset.to_u32()
+                } else if o.is_object() && s.holder != 0 && s.inherited == rt.heap[o.ix()].to_u32() && s.epoch == rt.epoch {
+                    // Don't look up a primary accessor again after checking its shape and epoch.
+                    if s.slot == OWN_ACCESS { at = own_address(rt, o.ix(), s.holder) }
+                    else if s.slot == ACCESS_SLOT { at = s.holder }
+                    else if op == GET { slot = s.holder }
+                } else {
+                    slot = cached_slot(mut rt, c, o, op == GET)
+                    if slot == NIL { at = accessor_address(rt, c, o) }
                 }
-                let slot = if o.is_object() && rt.sites[c].holder != 0 &&
-                    rt.sites[c].inherited == rt.heap[o.ix()].to_u32() && rt.sites[c].epoch == rt.epoch {
-                    if rt.sites[c].slot >= ACCESS_SLOT { NIL } else if op == GET { rt.sites[c].holder } else { 0 }
-                } else { cached_slot(mut rt, c, o, op == GET) }
-                if slot == NIL {
-                    if op == GET && rt.sites[c].key == js.sym.LENGTH {
-                        let n = typed_length_quick(rt, c, o)
-                        if !n.is_empty() { rt.stack[dst] = n; continue }
-                    }
+                if at != 0 {
                     rt.frames[fi].pc = pc
-                    let v = accessor_hit(mut rt, c, o, rt.stack[dst], op == GET, rt.funcs[frame.func].strict)?
+                    let v = accessor_hit(mut rt, c, at, o, rt.stack[dst], op == GET, rt.funcs[frame.func].strict)?
                     if op == GET { rt.stack[dst] = v }
                 } else if slot != 0 {
                     if op == GET { rt.stack[dst] = Value { bits: rt.heap[slot] } } else { rt.heap[slot] = rt.stack[dst].bits }
@@ -840,19 +1009,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     rt.stack[dst] = Value.uint(rt.str_len(o).to_u64())
                 } else {
                     rt.frames[fi].pc = pc
-                    let k = rt.sites[c].key
-                    if op == GET {
-                        let v = rt.get(o, k)?
-                        rt.stack[dst] = v
-                    } else {
-                        let v = rt.stack[dst]
-                        let before = if rt.class_of(o) == CLASS_OBJECT { rt.shape_of(o.ix()) } else { 0 }
-                        assign_property(mut rt, o, k, v, rt.funcs[frame.func].strict)?
-                        if before != 0 && before != rt.shape_of(o.ix()) {
-                            cache_transition(mut rt, c, before, rt.shape_of(o.ix()), k)
-                        }
-                    }
-                    fill_site(mut rt, c, o, op == GET)
+                    property_miss(mut rt, c, o, dst, op == GET, rt.funcs[frame.func].strict)?
                 }
             }
             CALL | NEW | DIRECT | BARE_CALL | INVOKE => {
@@ -882,7 +1039,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     let arg = if c > 0 { rt.stack[base + b + 2] } else { UNDEFINED }
                     let result = direct_eval(mut rt, arg, frame)?
                     rt.stack[dst] = result
-                    continue
+                    break
                 }
                 let target = if op == NEW { f } else { UNDEFINED }
                 let kind = if f.is_object() { (rt.heap[f.ix()] >> 32).to_u8() } else { 0 }
@@ -894,7 +1051,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                         let v = if rt.funcs[n].leaf != 0 {
                             leaf_value(rt.funcs[n].leaf, rt.stack[from..from + c.to_u64()])
                         } else { inline_expr(mut rt, n, f, base + b, c) }
-                        if !v.is_empty() { record_hit(mut rt, n); rt.stack[dst] = v; continue }
+                        if !v.is_empty() { record_hit(mut rt, n); rt.stack[dst] = v; break }
                     }
                     if op == BARE_CALL && c == 1 && rt.funcs[n].reduction != 0 && rt.host.jit.is_some() &&
                         !rt.gc_stress && !rt.gc_due && !rt.full_due && !rt.out_of_memory && !rt.terminated && rt.fuel > 0 &&
@@ -905,12 +1062,12 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                             pay_backedges(mut rt,folded.cost)?
                             jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, folded.turns.to_u64())
                             rt.stack[dst] = folded.answer
-                            continue
+                            break
                         }
                     }
                     if op != NEW && rt.funcs[n].scalar != 0 && rt.units[rt.funcs[n].unit].realm == rt.realm {
                         let v = scalar_call(mut rt, f, n, base + b + 2, c)?
-                        if !v.is_empty() { record_hit(mut rt, n); rt.stack[dst] = v; continue }
+                        if !v.is_empty() { record_hit(mut rt, n); rt.stack[dst] = v; break }
                     }
                     if op != NEW && frame.flags == 0 && rt.handlers.len() == frame.handler &&
                         rt.funcs[frame.func].strict && tail_return(rt.code, pc, a) {
@@ -951,7 +1108,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                             fi += 1
                             base = top
                             pc = frame.pc
-                            continue
+                            break
                         }
                         push_frame(mut rt, args, c, target, dst)?
                         fi += 1
@@ -965,7 +1122,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                         if op == CALL && c == 1 && (q == Q_PROJECT || q == Q_FILTER) &&
                             pc < rt.funcs[frame.func].end && (rt.code[pc]&65535) == FLOW_LINK {
                             let next = transform_chain(mut rt, frame, base+b, a, pc, q)?
-                            if next != 0 { pc = next; continue }
+                            if next != 0 { pc = next; break }
                         }
                         if op == CALL && c == 1 && (q == Q_PROJECT || q == Q_FILTER) &&
                             rt.funcs[frame.func].reduction != 0 {
@@ -980,7 +1137,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                                 rt.stack[sum.dst] = Value.num(sum.value.to_f64())
                                 rt.ret = UNDEFINED
                                 pc = sum.target
-                                continue
+                                break
                             }
                         } else if q == Q_SPLIT && op == CALL && c == 1 {
                             let piece = split_result(mut rt, frame, pc, a, base+b)?
@@ -988,30 +1145,14 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                                 rt.stack[base+rt.code[pc+2]] = piece
                                 rt.ret = UNDEFINED
                                 pc += 5
-                                continue
+                                break
                             }
                         } else if q != 0 {
-                            let v = if (q >= Q_LOWER && q <= Q_STARTS) || q == Q_SLICE { quick_string(mut rt, q, base + b, c)? }
-                                else if q >= Q_SET_ADD && q <= Q_MAP_HAS { quick_table(mut rt, q, base + b, c)? }
-                                else if q == Q_RX_TEST || q == Q_RX_EXEC { quick_rx(mut rt, q, base + b, c)? }
-                                else if q == Q_JOIN { quick_join(mut rt, base + b, c)? }
-                                else if q == Q_REPLACE { quick_replace(mut rt, base + b, c)? }
-                                else if q == Q_JSON_PARSE || q == Q_JSON_STRINGIFY { quick_json(mut rt, q, base + b, c)? }
-                                else { quick_native(mut rt, q, base + b, c) }
-                            if !v.is_empty() { rt.stack[dst] = v; continue }
-                        } else if (rt.heap[f.ix() + 2] & (NATIVE_NODE_METHOD.to_u64() << 36)) != 0 &&
-                            !rt.worlds && rt.realm == rt.host.bindings.realm &&
-                            (rt.heap[f.ix() + 2] >> 40) == rt.realm.to_u64() &&
-                            rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit) &&
-                            rt.fuel > 4 && !rt.terminated && !rt.out_of_memory &&
-                            rt.live_bytes + rt.debt <= rt.heap_limit {
-                            let v = web.node_method(mut rt, rt.stack[base + b + 1], rt.heap[f.ix() + 4].to_u32(), base + b + 2, c)
-                            if !v.is_empty() {
-                                rt.fuel -= 4
-                                rt.ret = UNDEFINED
-                                rt.stack[dst] = v
-                                continue
-                            }
+                            let v = quick_call(mut rt,q,base+b,c)?
+                            if !v.is_empty() { rt.stack[dst] = v; break }
+                        } else if (rt.heap[f.ix() + 2] & (NATIVE_NODE_METHOD.to_u64() << 36)) != 0 {
+                            let v = node_call(mut rt, f, rt.stack[base + b + 1], base + b + 2, c)?
+                            if !v.is_empty() { rt.stack[dst] = v; break }
                         }
                     }
                     if op != NEW && (f == rt.proto(F_FUNCTION_APPLY) || f == rt.proto(F_FUNCTION_CALL)) &&
@@ -1036,22 +1177,35 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
             }
             RET | EXIT | RESUME => {
                 let v = rt.stack[dst]
-                if op == RET && frame.flags == 0 && frame.window == NIL &&
-                    fi > entry && rt.handlers.len() == frame.handler {
-                    rt.top = base
-                    rt.frames.truncate(fi)
-                    rt.stack[frame.dst] = v
-                    fi -= 1
-                    frame = rt.frames[fi]
-                    rt.realm = frame.realm
-                    base = frame.base
-                    pc = frame.pc
-                    continue
+                if op == RET && frame.window == NIL && fi > entry && rt.handlers.len() == frame.handler {
+                    if frame.flags == 0 {
+                        rt.top = base
+                        rt.frames.truncate(fi)
+                        rt.stack[frame.dst] = v
+                        fi -= 1
+                        frame = rt.frames[fi]
+                        rt.realm = frame.realm
+                        base = frame.base
+                        pc = frame.pc
+                        break
+                    }
+                    if frame.flags == FRAME_CONSTRUCT && rt.funcs[frame.func].kind != js.ast.FuncKind.DerivedConstructor {
+                        let ret_val = if v.is_object() { v } else { rt.stack[base + 2] }
+                        rt.top = base
+                        rt.frames.truncate(fi)
+                        rt.stack[frame.dst] = ret_val
+                        fi -= 1
+                        frame = rt.frames[fi]
+                        rt.realm = frame.realm
+                        base = frame.base
+                        pc = frame.pc
+                        break
+                    }
                 }
                 let mode = if op == RESUME { rt.stack[dst + 1] } else if op == EXIT { NULL } else { TRUE }
                 if mode == FALSE { fail Throw { v } }
-                if mode.is_undefined() { rt.stack[base] = v; continue }
-                if op == RESUME && mode.is_null() {
+                if mode.is_undefined() { rt.stack[base] = v; break }
+                if op == RESUME {
                     b = rt.stack[dst + 2].ix()
                     c = rt.stack[dst + 3].ix()
                 }
@@ -1064,7 +1218,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     if !h.cleanup { continue }
                     rt.stack[h.dst] = v
                     rt.stack[h.dst + 1] = mode
-                    rt.stack[h.dst + 2] = Value.raw(b.to_u64())
+                    rt.stack[h.dst + 2] = Value.raw(completion_target(ins, pc, b).to_u64())
                     rt.stack[h.dst + 3] = Value.raw(c.to_u64())
                     rt.stack[h.dst + 4] = rt.stack[base]
                     rt.stack[base + 1] = h.env
@@ -1072,28 +1226,33 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     diverted = true
                     break
                 }
-                if diverted { continue }
+                if diverted { break }
                 if mode.is_null() {
                     if op == RESUME { rt.stack[base] = rt.stack[dst + 4] }
                     rt.stack[base + 1] = v
                     pc = b
-                    continue
+                    break
                 }
                 if frame.flags & FRAME_CONSTRUCT != 0 && !v.is_object() {
                     // Return validation happens after leaving the constructor realm.
                     let saved = rt.realm
                     rt.realm = frame.caller_realm
                     defer { rt.realm = saved }
-                    let info = rt.funcs[frame.func]
-                    if !v.is_undefined() && rt.units[info.unit].tree.funcs[info.index].kind is .DerivedConstructor {
-                        fail rt.type_error("Derived constructor returned a primitive")
+                    let primitive = !v.is_undefined() && rt.funcs[frame.func].kind is .DerivedConstructor
+                    if !primitive {
+                        v = rt.stack[base + 2]
+                        if v.is_empty() {
+                            let slot = shared_this_slot(mut rt, frame)
+                            if slot != 0 { v = rt.val(slot) }
+                        }
                     }
-                    v = rt.stack[base + 2]
-                    if v.is_empty() {
-                        let slot = shared_this_slot(mut rt, frame)
-                        if slot != 0 { v = rt.val(slot) }
+                    // Only a derived constructor starts with an empty this.
+                    if primitive || v.is_empty() {
+                        rt.frames[fi].pc = completion_target(ins, pc, b)
+                        rt.frames[fi].flags |= FRAME_VALIDATING
+                        if primitive { fail rt.type_error("Derived constructor returned a primitive") }
+                        fail rt.reference_error("super() has not been called")
                     }
-                    if v.is_empty() { fail rt.reference_error("super() has not been called") }
                 }
                 if frame.flags & FRAME_RESUMED != 0 && rt.hidden(frame.new_target, G_ASYNC).is_undefined() {
                     let g = frame.new_target
@@ -1108,6 +1267,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                 rt.top = if frame.window == NIL { base } else { frame.window }
                 rt.frames.truncate(fi)
                 if fi == entry { return v }
+                if frame.flags == FRAME_ACCESSOR { rt.tick()? }
                 rt.stack[frame.dst] = v
                 fi -= 1
                 frame = rt.frames[fi]
@@ -1134,15 +1294,43 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                 slow_op(mut rt, frame, op, dst, b, c)?
             }
         }
+        break
+    }
+        if rt.top - base <= WINDOW && !rt.host.tools.recording_coverage && rt.fuel > 1 {
+            // The usual cases of the frequent instructions: see hot.blood. It hands back what it can't finish.
+            pc = hot_run(mut rt, pc, entry)?
+            if pc == HOT_DONE { return std.mem.replace(mut rt.ret, UNDEFINED) }
+            fi = rt.frames.len() - 1
+            frame = rt.frames[fi]
+            base = frame.base
+        }
     }
     UNDEFINED
 }
 
-priv fn assign_property(mut rt: Runtime, o: Value, k: Key, x: Value, strict: bool) fails { Throw } {
+/// GET or PUT after ruling out both data and accessor hits.
+@inline(never)
+priv fn property_miss(mut rt: Runtime, site: u32, o: Value, dst: u32, get: bool, strict: bool) needs { jsjit.RunGenerated } fails { Throw } {
+    let k = rt.sites[site].key
+    if get {
+        let v = rt.get(o, k)?
+        rt.stack[dst] = v
+    } else {
+        let v = rt.stack[dst]
+        let before = if rt.class_of(o) == CLASS_OBJECT { rt.shape_of(o.ix()) } else { 0 }
+        assign_property(mut rt, o, k, v, strict)?
+        if before != 0 && before != rt.shape_of(o.ix()) {
+            cache_transition(mut rt, site, before, rt.shape_of(o.ix()), k)
+        }
+    }
+    fill_site(mut rt, site, o, get)
+}
+
+priv fn assign_property(mut rt: Runtime, o: Value, k: Key, x: Value, strict: bool) needs { jsjit.RunGenerated } fails { Throw } {
     if strict { rt.set(o, k, x)? } else { let _ = rt.try_set(o, k, x)? }
 }
 
-priv fn slow_op(mut rt: Runtime, frame: Frame, op: u32, dst: u32, b: u32, c: u32) fails { Throw } {
+priv fn slow_op(mut rt: Runtime, frame: Frame, op: u32, dst: u32, b: u32, c: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let base = frame.base
     let env = rt.stack[base + 1]
     let info = rt.funcs[frame.func]
@@ -1236,6 +1424,7 @@ priv fn slow_op(mut rt: Runtime, frame: Frame, op: u32, dst: u32, b: u32, c: u32
         OBJECT => { out = rt.new_object() }
         SPREAD => {
             let v = rt.stack[base + b]
+            if spreads_plainly(rt, v) { spread_plainly(mut rt, x, v)?; return }
             let it = rt.iterate(v)?
             append_rest(mut rt, x, it)?
             return
@@ -1253,7 +1442,9 @@ priv fn slow_op(mut rt: Runtime, frame: Frame, op: u32, dst: u32, b: u32, c: u32
             } else {
                 let key = rt.stack[base + b]
                 let k = rt.to_key(key)?
-                if op == DEFINE { rt.define(x, k, value) }
+                if op == DEFINE {
+                    if !append_plain(mut rt, x, k, value) { rt.define(x, k, value) }
+                }
                 else {
                     let d = Desc {
                         get: if op == ACCESS { value } else { UNDEFINED }
@@ -1529,7 +1720,7 @@ priv fn slow_op(mut rt: Runtime, frame: Frame, op: u32, dst: u32, b: u32, c: u32
 
 // A position is valid only on a directly examined ordinary named
 // property. Never carry it across a with-object or prototype callback.
-priv fn resolve_name(mut rt: Runtime, env: Value, key: Key) -> (Value, u32) fails { Throw } {
+priv fn resolve_name(mut rt: Runtime, env: Value, key: Key) -> (Value, u32) needs { jsjit.RunGenerated } fails { Throw } {
     let e = env
     while e.is_object() {
         let obj = rt.hidden(e, 1)
@@ -1555,25 +1746,54 @@ priv fn resolve_name(mut rt: Runtime, env: Value, key: Key) -> (Value, u32) fail
     (if rt.has(global, key)? { global } else { UNDEFINED }, NIL)
 }
 
-priv fn elements(mut rt: Runtime, list: Value) -> Vec<Value> fails { Throw } {
+priv fn elements(mut rt: Runtime, list: Value) -> Vec<Value> needs { jsjit.RunGenerated } fails { Throw } {
     let n = rt.length_of(list)?
     if n > rt.max_stack { fail rt.range_error("Too many arguments") }
-    let args: Vec<Value> = []
-    for i in 0..n {
+    let args: Vec<Value> = Vec.with_capacity(n)
+    let start: u64 = 0
+    if rt.is_dense(list) {
+        let data = rt.elems(list.ix())
+        while start < n {
+            let item = rt.list_get(data, start.to_u32())
+            if item.is_empty() { break }
+            args.push(item)
+            start += 1
+        }
+    }
+    // A hole may run an inherited getter and invalidate the list.
+    for i in start..n {
         let v = index_fast(mut rt, list, Value.int(i.to_i32()))
         args.push(if v.is_empty() { rt.get(list, Key.index(i.to_u32()))? } else { v })
     }
     move args
 }
 
-priv fn key_omitted(mut rt: Runtime, list: u32, n: u32, k: Key) -> bool fails { Throw } {
+priv fn key_omitted(mut rt: Runtime, list: u32, n: u32, k: Key) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     for i in 0u32..n {
         if rt.to_key(rt.list_get(list, i))? == k { return true }
     }
     false
 }
 
-priv fn copy_properties(mut rt: Runtime, dst: Value, src: Value, omit: Value) fails { Throw } {
+/// An existing transition from a shared shape proves the key absent
+/// and identifies the new slot. Leave replacements and overflow to Define.
+@inline
+priv fn append_plain(mut rt: Runtime, dst: Value, key: Key, value: Value) -> bool {
+    let o = dst.ix()
+    let h = rt.heap[o]
+    if (h >> 32).to_u8() != CLASS_OBJECT || h & (HF_LAZY | HF_NO_EXTEND) != 0 || !key.is_string() { return false }
+    let from = h.to_u32()
+    let s = rt.shapes[from]
+    if s.flags & SF_DICT != 0 || s.hidden != 0 || s.count >= s.inline_slots { return false }
+    let to = find_transition(rt, from, key.bits, PLAIN)
+    if to == 0 { return false }
+    rt.shape_changes(o)
+    rt.set_shape(o, to)
+    rt.set_val(o + 2 + s.count, value)
+    true
+}
+
+priv fn copy_properties(mut rt: Runtime, dst: Value, src: Value, omit: Value) needs { jsjit.RunGenerated } fails { Throw } {
     if src.is_nullish() && omit.is_undefined() { return }
     if omit.is_undefined() && src.is_object() && rt.kind_of(src.ix()) == CLASS_OBJECT && rt.kind_of(dst.ix()) == CLASS_OBJECT {
         let so = src.ix()
@@ -1604,7 +1824,9 @@ priv fn copy_properties(mut rt: Runtime, dst: Value, src: Value, omit: Value) fa
                     for i in 0u32..ss.count {
                         let pr = rt.tables[ss.table].props[i]
                         if pr.flags & ENUMERABLE != 0 {
-                            rt.create(dst, Key { bits: pr.key }, Value { bits: rt.heap[so + 2 + pr.slot] })?
+                            let k = Key { bits: pr.key }
+                            let val = rt.val(so + 2 + pr.slot)
+                            if !append_plain(mut rt, dst, k, val) { rt.create(dst, k, val)? }
                         }
                     }
                     return
@@ -1637,7 +1859,7 @@ priv fn copy_properties(mut rt: Runtime, dst: Value, src: Value, omit: Value) fa
                 if !k.is_string() { continue }
                 if omit_n > 0 && key_omitted(mut rt, omit_list, omit_n, k)? { continue }
                 let val = rt.val(rt.slot_at(at, shape, p.slot))
-                rt.create(dst, k, val)?
+                if !append_plain(mut rt, dst, k, val) { rt.create(dst, k, val)? }
             }
             if has_symbols {
                 for i in 0u32..s.count {
@@ -1669,7 +1891,7 @@ priv fn copy_properties(mut rt: Runtime, dst: Value, src: Value, omit: Value) fa
     }
 }
 
-priv fn enumerate(mut rt: Runtime, src: Value) -> Value fails { Throw } {
+priv fn enumerate(mut rt: Runtime, src: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let result = rt.new_array([])
     if src.is_nullish() { return result }
     let o = rt.to_object(src)?
@@ -1718,4 +1940,47 @@ priv fn tail_return(code: [u32], at: u32, result: u32) -> bool {
         pc = next
     }
     false
+}
+
+/// A built-in with a number (quick.blood) and its window at `window`. EMPTY when the native itself has to run.
+@inline(always)
+priv fn quick_call(mut rt: Runtime, q: u8, window: u32, argc: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if (q >= Q_LOWER && q <= Q_STARTS) || q == Q_SLICE || q == Q_INDEX_OF { quick_string(mut rt, q, window, argc)? }
+    else if q >= Q_SET_ADD && q <= Q_MAP_HAS { quick_table(mut rt, q, window, argc)? }
+    else if q == Q_RX_TEST || q == Q_RX_EXEC { quick_rx(mut rt, q, window, argc)? }
+    else if q == Q_JOIN { quick_join(mut rt, window, argc)? }
+    else if q == Q_REPLACE || q == Q_RX_STRING { quick_replace(mut rt, window, argc)? }
+    else if q == Q_JSON_PARSE || q == Q_JSON_STRINGIFY { quick_json(mut rt, q, window, argc)? }
+    else { quick_native(mut rt, q, window, argc) }
+}
+
+/// A method of a DOM node, without a native frame. EMPTY for the ordinary way.
+@inline(always)
+priv fn node_call(mut rt:Runtime,f:Value,this:Value,args:u32,argc:u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if rt.worlds || rt.realm != rt.host.bindings.realm || (rt.heap[f.ix()+2]>>40) != rt.realm.to_u64() ||
+        rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+        rt.fuel <= 4 || rt.terminated || rt.out_of_memory || rt.live_bytes+rt.debt > rt.heap_limit { return EMPTY }
+    let v = web.node_method(mut rt,this,rt.heap[f.ix()+4].to_u32(),args,argc)
+    if !v.is_empty() {
+        // getAttribute may allocate its result. Do not resume the caller past a limit.
+        rt.fuel -= 4
+        if rt.fuel <= 0 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit { rt.poll()? }
+        rt.ret = UNDEFINED
+    }
+    v
+}
+
+/// The case of a SWITCH whose table begins at `table`, `otherwise` or, when
+/// the hash cannot decide, the comparisons after the table.
+priv fn switch_target(rt:Runtime,x:Value,table:u32,otherwise:u32,mask:u32) -> u32 {
+    if x.is_double() || x.is_bigint() || (x.is_string() && rt.heap[x.ix()] & HF_ATOM == 0) { return table+(mask+1)*2 }
+    // Everything else is strictly equal only to itself.
+    let i = case_hash(x.bits) & mask
+    loop {
+        let constant = rt.code[table+i*2]
+        if constant == NIL { return otherwise }
+        if rt.consts[constant].bits == x.bits { return rt.code[table+i*2+1] }
+        i = (i+1) & mask
+    }
+    otherwise
 }

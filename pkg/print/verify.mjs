@@ -99,6 +99,22 @@ async function checks() {
     await render(file,'--html',small+body);
     assert.deepEqual(tool('pdftotext','-layout',file,'-').split('\f').slice(0,-1).map(s=>s.replace(/\s/g,'')),expected,body);
   }
+  // A one-pixel retreat at a full sheet used to leave a blank slice before Three.
+  for (const keep of ['page-break-after:avoid', 'break-before:avoid-page']) {
+    await render(file,'--margin','0','--paper','letter','--html',`<!doctype html>
+      <style>@page{size:letter;margin:0}body{margin:0}
+      section{min-height:11in;box-sizing:border-box;padding:.5in;${keep}}
+      section:last-child{page-break-before:always}</style>
+      <section>One</section><section>Two</section><section>Three</section>`);
+    const pages = tool('pdftotext','-layout',file,'-').split('\f').slice(0,-1);
+    assert.deepEqual(pages.map(s=>s.trim()),['One','Two','Three'],keep);
+  }
+  // The same after a section of two whole sheets, whose second one has no text.
+  await render(file,'--html',small+'<div style="height:240px;break-after:avoid">A</div><div style="height:120px">B</div><div style="height:120px;break-before:page">C</div>');
+  assert.deepEqual(tool('pdftotext','-layout',file,'-').split('\f').slice(0,-1).map(s=>s.replace(/\s/g,'')),['A','','B','C']);
+  // Even a short final sibling cannot pull an exact mandatory cut back.
+  await render(file,'--html',small+'<div style="height:80px">A</div><div style="height:40px;break-after:avoid">B</div><div style="break-before:page">C</div>');
+  assert.deepEqual(tool('pdftotext','-layout',file,'-').split('\f').slice(0,-1).map(s=>s.replace(/\s/g,'')),['AB','C']);
   const blocks = [70,40,60,55,80,40,70,50].map((h,i) => '<section style="break-inside:avoid;height:'+h+'px">item'+i+'</section>');
   await render(file,'--html',small+'<main style="columns:2;column-gap:4px">'+blocks.join('')+'</main><footer>End</footer>');
   const cols = tool('pdftotext','-layout',file,'-').split('\f');

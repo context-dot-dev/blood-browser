@@ -31,6 +31,22 @@ have a README that says how to run them). [docs/CONFORMANCE.md](docs/CONFORMANCE
 explains the public suites (web-platform-tests, test262, Playwright, Puppeteer,
 Selenium).
 
+### Page state and the compiler's type graph
+
+After `./install.sh toolchain`, with `~/.blood/bin` on PATH, run
+`python3 tools/type_graph_room.py` for the remaining visits on the
+page-state probes. PR checks use `--minimum-only`: one cold check to
+prove at least 200 spare visits, then a binary search only if below
+that floor. Use `--floor N` to change the threshold locally.
+
+Blood 0.0.21 can report `second_class_closure` far from a new field
+when a closure check exceeds 4,096 visits. The script adds distinct
+one-byte types to `Host.view.spec` in a temporary workspace. It measures
+the selected definitions, not every query; still run the cold build.
+Repeated generic arguments in different structs can count separately.
+For common integer indexes see [base/index.blood](pkg/base/index.blood).
+Recheck the probe targets and limit when upgrading Blood.
+
 ## Pull requests
 
 - Keep a pull request to one change, with a test when you can.

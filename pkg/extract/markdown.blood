@@ -18,10 +18,11 @@ priv struct Frame {
     at: u64
     mute: bool
     lines: bool
+    marker_gap: u8 = BR_NONE
 }
 
 @derive(Copy)
-priv struct ListSt { ordered: bool, num: i64, step: i64, mark: u8, width: u32, some: bool = false }
+priv struct ListSt { ordered: bool, num: i64, step: i64, mark: u8, width: u32, some: bool = false, marked: bool = false }
 
 /// A definition list: whether an item is open, and what came last.
 @derive(Copy)
@@ -43,6 +44,8 @@ priv struct Walk {
     images: bool = true
     want_links: bool = true
     prune: bool = false
+    /// The `main_path`, for pruning.
+    keep: Set<u32> = Set.new()
     /// Texts that carry the link of an empty `<a>` with the same name, and those links: `hang_links`.
     hung: Map<u32, u32> = Map.new()
     carried: Set<u32> = Set.new()
@@ -70,6 +73,7 @@ pub fn markdown_at(doc: dom.Document, styles: Option<view css.Styles>, o: Option
     if root != doc.root && excluded(doc, styles, root, k.tags, k.known) { return "" }
     let top = if o.main_only { main_node(doc, styles, root, k.tags, k.known) } else { root }
     k.prune = o.main_only && top != root
+    if k.prune { k.keep = main_path(doc, styles, k.tags, k.known) }
     if o.links { hang_links(mut k, doc, styles) }
     walk(mut k, doc, styles, top)
     let out = std.mem.take(mut k.w.out)
@@ -128,7 +132,7 @@ priv fn walk(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, to
 priv fn enter(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, mut f: Frame) -> bool {
     let n = f.node
     let tag = tag_of(k.tags, doc.nodes[n.ix])
-    if k.prune && noise(doc, n) { return false }
+    if k.prune && noise(doc, n, k.keep) { return false }
     if tag is .Skip { return false }
     if tag is .Script {
         script_math(mut k, doc, n)
@@ -332,6 +336,7 @@ priv fn leave(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, f
         .Heading => {
             // An empty heading leaves nothing behind, not even its marks.
             close_all(mut k.w)
+            if k.w.head == 0 { keep_last_hashes(mut k.w) }
             k.w.flat = .No
             k.w.head = 0
             if k.w.pending == BR_NONE { k.w.mid = true }
@@ -344,6 +349,12 @@ priv fn leave(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, f
         .List => leave_list(mut k)
         .Item | .SubList => {
             if f.act is .SubList { leave_list(mut k) }
+            // Empty items advance the counter without writing a marker.
+            if f.act is .Item && k.w.flat is .No && in_item(k.w) && all_started(k.w) && k.lists.len() > 0 {
+                k.lists[k.lists.len() - 1].marked = true
+            }
+            // An empty item never printed its marker. Undo only the gap it requested.
+            if f.marker_gap != BR_NONE && !all_started(k.w) { k.w.pending = f.marker_gap }
             leave_item(mut k.w)
         }
         .Note => {
@@ -368,7 +379,7 @@ priv fn leave(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, f
         .Cell => {
             // A cell without a word can still say yes or no.
             if k.table.cells.len() > 0 && k.table.cells[k.table.cells.len() - 1].from == k.w.out.len() {
-                let mark = cell_mark(doc, styles, k.tags, f.node)
+                let mark = cell_mark(doc, styles, k.tags, k.known, f.node)
                 if !mark.is_empty() { write_text(mut k.w, mark, false) }
             }
             leave_cell(mut k)
@@ -569,7 +580,12 @@ priv fn enter_item(mut k: Walk, doc: dom.Document, mut f: Frame) {
         if k.w.flat is .Cell { k.w.bullet = if ordered { num + 1 } else { 0 } }
         return
     }
-    if k.w.mid || k.w.pending == BR_NONE { brk(mut k.w, BR_LINE) }
+    // A paragraph can only be interrupted by an ordered marker starting at 1.
+    // Use the number after filtering hidden nodes and applying the item's value.
+    if ordered && num != 1 && in_item(k.w) && !k.lists[k.lists.len() - 1].marked {
+        f.marker_gap = k.w.pending
+        brk(mut k.w, BR_BLANK)
+    } else if k.w.mid || k.w.pending == BR_NONE { brk(mut k.w, BR_LINE) }
     k.w.list_end = std.u64.MAX
     open_box(mut k.w, Pre { kind: .Item, width, mark, ordered, num: num.to_u64() })
 }
@@ -1245,7 +1261,7 @@ priv fn enter_input(mut k: Walk, doc: dom.Document, n: base.NodeId) {
     if !has_decl(kind, "checkbox") || !in_item(k.w) || k.w.boxes[k.w.boxes.len() - 1].started { return }
     let b = k.w.boxes[k.w.boxes.len() - 1]
     if b.kind is .Item && k.w.flat is .No {
-        raw(mut k.w, if checked_input(doc, n) { "[x]" } else { "[ ]" })
+        raw(mut k.w, if doc.input_checked(n) { "[x]" } else { "[ ]" })
         k.w.space = true
         k.w.glue = k.w.out.len()
     }
@@ -1271,12 +1287,6 @@ priv fn put_pre(mut k: Walk, doc: dom.Document, n: base.NodeId, styles: Option<v
     fenced(mut k.w, language(doc, n))
 }
 
-
-priv fn checked_input(d: dom.Document, n: base.NodeId) -> bool {
-    let flags = d.nodes[n.ix].flags
-    if flags & dom.F_CHECKED_DIRTY != 0 { return flags & dom.F_CHECKED != 0 }
-    d.has_attr(n, base.atom.CHECKED)
-}
 
 /// A file that is shown as it is, as Markdown. What is markup itself, such as a feed, is a block of code: Markdown
 /// would read its tags and the pages inside.

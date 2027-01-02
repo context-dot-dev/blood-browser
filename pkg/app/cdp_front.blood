@@ -92,9 +92,13 @@ priv struct Target {
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes
     sent: u64 = 0
+    /// Bytes of `BroadcastChannel` messages that its process has not taken yet.
+    broadcast_due: u64 = 0
     writable: bool = false
     /// Nobody has let it run yet, so new sessions may still hold it.
     fresh: bool = true
+    /// When to close it without the page's word that its `pagehide` handlers ran. 0 while it isn't closing.
+    leave_by: u64 = 0
 }
 
 priv struct CdpConfig {
@@ -138,6 +142,7 @@ priv struct CdpPageConfig {
     history_cache: bool = false
     host_rules: str = ""
     block_requests: Vec<net.RequestBlock> = []
+    strict_interception: bool = false
     /// Frames of another site than the one around them are targets of their own.
     frame_targets: bool = false
     /// Sandboxed frames too: `IsolateSandboxedIframes`.
@@ -160,6 +165,7 @@ priv struct CdpPageConfig {
     allow_origins: Vec<str> = []
     /// Trusted local operator setting, parsed only by `serve --cdp`; never from DevTools.
     memory_limit: u64 = js.PAGE_LIMIT
+    settle_ms: u64 = 5000
 }
 
 priv struct Front {
@@ -581,7 +587,7 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
         f.targets[t].fd = pair.1
         return
     }
-    if may_wait && f.queue.len() < f.spares.len() {
+    if may_wait && f.queue.len() < waitable(f) {
         f.targets[t].waiting = true
         f.queue.push(AwaitPage { t, until: std.perf.now_ns() + 8_000_000 })
         return
@@ -755,6 +761,7 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
     f.targets[t].rx = std.bytes.Bytes.new()
     f.targets[t].tx = std.bytes.Bytes.new()
     f.targets[t].sent = 0
+    f.targets[t].broadcast_due = 0
 }
 
 /// How long a connection may take to say what it wants.
@@ -805,6 +812,7 @@ priv fn front_wait(f: Front) -> Option<u64> {
     for call in f.calls { end = std.num.min(end, call.deadline) }
     for s in f.spares { end = std.num.min(end, s.until) }
     for w in f.queue { end = std.num.min(end, w.until) }
+    for t in f.targets { if t.leave_by != 0 { end = std.num.min(end, t.leave_by) } }
     let wait = std.u64.MAX
     if end != std.u64.MAX {
         let now = std.perf.now_ns()
@@ -820,6 +828,7 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
     let events: Vec<std.sys.PollEvent> = []
     while !f.quit {
         if !f.calls.is_empty() { driver_expire(mut f) }
+        expire_leaving(mut f)
         expire_spares(mut f)
         assign_waiters(mut f)
         reap(mut f)

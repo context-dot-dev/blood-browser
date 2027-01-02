@@ -6,6 +6,7 @@ priv fn event_id(ev: net.Event) -> u64 {
         .UploadReady(id) => id.raw
         .Uploads { id, .. } => id.raw
         .Preflight(_) => 0
+        .FormViolation { id, .. } => id.raw
         .Head { id, .. } => id.raw
         .Data { id, .. } => id.raw
         .Done { id, .. } => id.raw
@@ -30,13 +31,23 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
         if move ev is .WsMessage { bytes, .. } { h.tools.wire.push(move bytes) }
         return
     }
+    // DevTools owns its provisional navigation until commit. It does not
+    // yet have a loader entry. Match the source document's token instead.
+    if ev is .FormViolation { doc: source, page, origin, policy, report, .. } {
+        if source >= h.documents() || page == 0 || frame_view(h, source).form_page != page || frame_view(h, source).retired { return }
+        let back = h.at
+        h.enter(source)
+        csp_breach(mut h, "form-action", policy, origin, report, base.NO_NODE)
+        h.enter(back)
+        return
+    }
     if h.o.trace_turns {
         mark_input(mut h, id, ev)
         if ev is .Head { head, .. } && !head.timing.is_empty() { transport_turn(mut h, id, head) }
     }
     let last = ev is .Done | .Failed | .WsClosed | .Fonts | .Cookies | .CookieList
     let cause = Cause {}
-    let bound: Option<(u32, u32, u32)> = .None
+    let bound: Option<(u32, u32, u32, bool)> = .None
     let doc: u32 = 0
     if h.loads.get_view(id) is .Some(p) {
         doc = p.doc
@@ -47,7 +58,7 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
             h.scheduler.data_activity = now()
             h.scheduler.stir_wall = h.scheduler.data_activity
         }
-        if p.what is .Bound { api, token } { cause = p.cause; bound = .Some((p.doc, api, token)) }
+        if p.what is .Bound { api, token } { cause = p.cause; bound = .Some((p.doc, api, token, p.client_fetch)) }
     } else {
         return
     }
@@ -58,7 +69,7 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
             if h.loads.index_of_opt(id) is .Some(i) { h.loads.with_value_mut(i, { mut r => r.data_start = 0 }) }
         }
         if last { finish_load(mut h, id) }
-        h.bound.push(BoundEvent { cause, doc: b.0, api: b.1, token: b.2, event: move ev })
+        h.bound.push(BoundEvent { cause, client_fetch: b.3, doc: b.0, api: b.1, token: b.2, event: move ev })
         return
     }
     let back = h.at
@@ -102,41 +113,12 @@ priv fn finish_load(mut h: Host, id: u64) -> Option<Pending> {
     move p
 }
 
-/// A response can have several Content-Type fields or one combined
-/// field. Use the last valid MIME type; a quoted parameter can contain a
-/// comma. Consecutive declarations of the same type share their charset.
 priv fn document_mime(head: net.Head) -> (str, str) {
-    let kind = ""
+    let (kind, types) = net.document_type(head.headers, true)
+    if types.is_empty() { return (move kind, charset_of(header(head, "content-type"))) }
     let charset = ""
-    for h in head.headers {
-        if h.name != "content-type" { continue }
-        let raw: view str = h.value
-        let start: u64 = 0
-        let quoted = false
-        let escape = false
-        for i in 0..raw.len()+1 {
-            if i < raw.len() {
-                let b = raw.byte(i)
-                if escape { escape = false; continue }
-                if quoted && b == 92 { escape = true; continue }
-                if b == '"' { quoted = !quoted }
-                if b != ',' || quoted { continue }
-            }
-            let at = start
-            start = i+1
-            let .Some(mime) = net.normalized_mime(raw[at..i]) else { continue }
-            let next = essence(mime)
-            if next == "*/*" { continue }
-            if next != kind { charset = "" }
-            if mime_param(mime, "charset") is .Some(label) { charset = label.clone() }
-            kind = move next
-        }
-    }
-    // Preserve the loader's handling of unsupported or absent types;
-    // a binary response isn't an invitation to parse its bytes as HTML.
-    if kind.is_empty() {
-        let raw: view str = header(head, "content-type")
-        return (essence(raw), charset_of(raw))
+    for mime in types {
+        if mime_param(mime, "charset") is .Some(label) { charset = label.clone() }
     }
     (move kind, move charset)
 }
@@ -149,7 +131,9 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
         if at is .Some(i) { h.loads.with_value_mut(i, { mut p => p.head = .Some(head.clone()) }) }
         return
     }
-    if framing_refused(h, head) is .Some(why) {
+    // Nobody frames a file that is saved, so its server can't object.
+    let file = saves_answer(h, head)
+    if !file && framing_refused(h, head) is .Some(why) {
         refuse_frame(mut h, id, head.url, why)
         return
     }
@@ -157,6 +141,11 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
     if object_refused(mut h, head, kind) {
         refuse_frame(mut h, id, head.url, "Failed to load '${head.url}' as a plugin: the server answered ${head.status.to_u32()}.")
         return
+    }
+    if file && !(h.io.tap.mode is .Off) {
+        // A client saves it, also when the frame or its page goes meanwhile.
+        h.io.tap.mark_file(id, h.at)
+        let _ = finish_load(mut h, id)
     }
     csp_document(mut h, head)
     key_cluster(mut h, head)
@@ -168,8 +157,7 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
     let doc = h.at
     let url = h.doc.url.clone()
     journal_address(mut h, doc, url)
-    let attached = std.text.eq_ignore_ascii_case(header(head, "content-disposition").trim(), "attachment")
-        || lower(header(head, "content-disposition")).starts_with("attachment;")
+    let attached = is_attachment(head)
     if head.navigation_referrer is .Some(value) { h.view.referrer = value.clone() }
     // Local documents keep their creator's policy. A new HTTP response
     // replaces it (even with the default) before declaring a refresh.
@@ -211,6 +199,7 @@ priv fn take_type(mut h: Host, kind: str, charset: str) {
         fail_document(mut h, .Unsupported, "$kind can't be shown as a page")
         return
     }
+    journal_accepted(mut h)
     h.view.shape = if is_feed(kind) { .Text } else { shape }
     h.view.phase = .Loading
     h.doc.content_type = if is_feed(kind) { "text/plain" } else { base.own(kind) }
@@ -432,9 +421,10 @@ priv fn fail_document(mut h: Host, kind: LoadFail, message: str) {
         h.view.error = .Some(LoadError { kind, message: base.own(message) })
         return
     }
+    // Only the top document or a retired frame reaches here. Retirement
+    // has already released the parent's wait for this frame.
     h.view.phase = .Failed
     h.view.error = .Some(LoadError { kind, message: base.own(message) })
-    if h.view.parent != NO_SLOT { left_frame(mut h) }
 }
 
 /// One of the loads that hold back the current document's `load` event ended.
@@ -454,7 +444,11 @@ priv fn document_parsed(mut h: Host) {
 
 /// The delay counts from the end of the load, as in Chrome: nothing of the page is cut off.
 priv fn declare_refresh(mut h: Host, r: Refresh) {
-    let .Some(u) = h.resolve(r.url) else { return }
+    // An omitted target reloads this document, even in the presence of a <base>.
+    let target: Option<str> = if r.url.is_empty() { .Some(h.doc.url.clone()) } else { h.resolve(r.url) }
+    let .Some(u) = target else { return }
+    // A declarative refresh must not navigate to a javascript: URL.
+    if u.starts_with("javascript:") { return }
     let queued = (r.seconds, u.clone(), navigation_source(h))
     if h.view.phase is .Complete { h.view.refresh = .Some(move queued) } else { h.view.declared = .Some(move queued) }
     h.view.arrival = .Replace
@@ -626,25 +620,33 @@ priv fn image_document(mut h: Host, move body: Vec<u8>) {
 /// Stop this document's load blockers, not API requests or other windows.
 /// A stopped subframe releases the parent without firing the child's load.
 /// `stop()`: nothing more is loaded for this document and its frames.
-pub fn Window_stop(mut rt: js.Runtime) {
+pub fn Window_stop(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     stop_navigation(mut rt)
-    let at = rt.host.at
+    rt.host.stop_tree()
+}
+
+/// Stop the active document and descendants, but not sibling windows or API requests.
+pub fn Host.stop_tree(mut h: Host) {
+    let at = h.at
     let docs: Vec<u32> = []
-    for d in 0..rt.host.documents() {
+    for d in 0..h.documents() {
         let up = d
-        for _i in 0..=MAX_FRAME_DEPTH { if up == at { break }; up = frame_parent(rt.host, up) }
+        for _i in 0..=MAX_FRAME_DEPTH { if up == at { break }; up = frame_parent(h, up) }
         if up == at { docs.push(d) }
     }
     for d in docs {
-        rt.host.enter(d)
-        if !rt.host.view.gone && !rt.host.view.retired { stop_document(mut rt.host) }
+        h.enter(d)
+        if !h.view.gone && !h.view.retired { h.stop_document() }
     }
-    rt.host.enter(at)
+    h.enter(at)
 }
 
-priv fn stop_document(mut h: Host) {
+/// Stop the current document's load blockers, preserving API requests and other documents.
+priv fn Host.stop_document(mut h: Host) {
     h.view.refresh = .None
     h.view.declared = .None
+    // Even a complete descendant may be waiting for its next document.
+    h.view.stop_requested = true
     if h.view.phase is .Complete | .Failed | .Empty { return }
     let doc = h.at
     let ids: Vec<u64> = []

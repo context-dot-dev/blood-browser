@@ -21,6 +21,8 @@ pub struct FlexItem {
     pub until:u64 = 0
     pub size:f32 = 0.0
     pub ascent:f32 = 0.0
+    /// Below the last baselines that the items of the line share.
+    pub below:f32 = 0.0
     /// The automatic minimum isn't measured yet: it only matters if the item has to shrink.
     pub late:bool = false
     pub free:bool = false
@@ -196,6 +198,10 @@ priv fn flex_image_height(c:Ctx,b:u32,width:f32,ch:f32) -> f32 {
     } else { return std.f32.NAN }
     within(height,c.height_limits(b,ch))
 }
+
+/// Where the last line of text in `b` stands, NaN without any.
+@inline
+priv fn last_line(c:Ctx,b:u32) -> f32 { c.t.boxes[b].last_baseline + c.t.boxes[b].last_line }
 
 /// The height a picture has by its ratio at border box width `width`; NaN without one.
 priv fn shown_height(c:Ctx,b:u32,width:f32,ch:f32) -> f32 {
@@ -637,6 +643,8 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
         let size:f32 = 0.0
         let ascent:f32 = -std.f32.INFINITY
         let descent:f32 = -std.f32.INFINITY
+        let above:f32 = -std.f32.INFINITY
+        let below:f32 = -std.f32.INFINITY
         for i in from..j {
             let a = c.flex[i]
             if row {
@@ -646,7 +654,13 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
                     let transfer = flex_image_height(c,a.b,a.target,ph)
                     a.cross = if transfer.is_nan() { c.height_at(a.b,a.target,w,ph) } else { transfer }
                 }
-                if a.align is .Baseline | .LastBaseline {
+                if flex_auto(c,a.b,false,flip) || flex_auto(c,a.b,false,!flip) {
+                    // Cross-axis auto margins override baseline alignment.
+                } else if a.align is .LastBaseline && !flip {
+                    let last = or_else(last_line(c,a.b),a.cross)
+                    above = fmax(above,a.start + last)
+                    below = fmax(below,a.end + a.cross - last)
+                } else if a.align is .Baseline | .LastBaseline {
                     a.baseline = or_else(c.t.boxes[a.b].baseline,a.cross)
                     ascent = fmax(ascent,a.start + a.baseline)
                     descent = fmax(descent,a.end + a.cross - a.baseline)
@@ -667,11 +681,12 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
             }
             size = fmax(size,a.cross + a.start + a.end)
         }
-        size = fmax(size,ascent + descent)
+        size = fmax(fmax(size,ascent + descent),above + below)
         if !wrap && !cross.is_nan() { size = cross }
         c.flex[from].size = size
         c.flex[from].until = j
         c.flex[from].ascent = ascent
+        c.flex[from].below = below
         if lines > 0 { used += cg }
         used += size
         lines += 1
@@ -685,6 +700,9 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
     let y0 = c.top_edge(b)
     let baseline = std.f32.NAN
     let aligned = false
+    // The lowest line of flex items speaks for the last baseline: items that share one, or else its last item.
+    let lowest = std.f32.NAN
+    let rank:u8 = 0
     j = start
     while j < end {
         let line = c.flex[j]
@@ -715,6 +733,9 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
             let after = flex_auto(c,x,!row,!flip)
             let delta = if before || after {
                 if before { if after { half(fmax(rem,0.0)) } else { fmax(rem,0.0) } } else { 0.0 }
+            } else if row && a.align is .LastBaseline && !flip {
+                // Together at the end of the line.
+                size - line.below - or_else(last_line(c,x),a.cross) - a.start
             } else if !a.baseline.is_nan() { line.ascent - a.baseline - a.start } else { distribute(fitting(a.align,a.safe,rem),rem,1,cross_reverse).0 }
             let u = if rev { main - pos - a.target } else { pos }
             let v = line_at + a.start + delta
@@ -761,6 +782,15 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
                     aligned = participates
                 }
             }
+            if (if cross_reverse { j == start } else { line.until == end }) {
+                let shares = row && a.align is .LastBaseline && !flip && !before && !after
+                let next:u8 = if shares { 3 } else if !a.baseline.is_nan() && !before && !after { 2 } else if (if main_reverse { i == j } else { i + 1 == line.until }) { 1 } else { 0 }
+                if next > rank {
+                    rank = next
+                    let own = if next == 2 { c.t.boxes[x].baseline } else { last_line(c,x) }
+                    lowest = c.t.boxes[x].y - c.w[x].ry + or_else(own,c.t.boxes[x].h)
+                }
+            }
             pos += a.target + a.after + gap + d.1
             if flex_auto(c,x,row,!rev) { pos += share }
         }
@@ -771,6 +801,7 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
     c.t.boxes[b].baseline = baseline
     // A wrapping inline-block propagates the same baseline as inline-flex.
     c.t.boxes[b].last_baseline = baseline
+    c.t.boxes[b].last_line = if lowest.is_nan() || baseline.is_nan() { 0.0 } else { lowest - baseline }
     let height = if row { cross } else { main }
     if has_oof {
         let at = c.t.boxes[b].first

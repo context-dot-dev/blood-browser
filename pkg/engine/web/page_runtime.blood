@@ -6,7 +6,7 @@ priv fn limit_depth(mut rt: js.Runtime, depth: u32) {
     rt.max_depth = std.num.max(rt.max_depth, depth + 8)
 }
 
-priv fn install_window_core(mut rt: js.Runtime) {
+priv fn install_window_core(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     rt.recursion_guard = true
     limit_depth(mut rt, rt.host.o.native_depth)
     rt.module_loader = .Some(page_module_loader())
@@ -16,7 +16,7 @@ priv fn install_window_core(mut rt: js.Runtime) {
     install_loop(mut rt, doc)
 }
 
-priv fn initialize_realm(mut rt: js.Runtime) {
+priv fn initialize_realm(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if rt.host.tools.zone is .Some(zone) { rt.date_zone = zone.clone() }
     let creating = now()
     if rt.host.bindings.proto.is_empty() { install_window_core(mut rt) }
@@ -53,11 +53,25 @@ priv fn stop_guest(mut h: Host) {
     h.scheduler.micro.retain { m => m.0 != doc }
 }
 
+/// One that throws is reported and doesn't keep those behind it from their turn. Only being stopped ends them all.
+priv fn every_job(mut rt: js.Runtime) needs { jsjit.RunGenerated } fails { js.Throw } {
+    loop {
+        rt.run_jobs() catch {
+            js.Throw { v } => {
+                if rt.terminated { fail js.Throw { v } }
+                report_event_error(mut rt, v)
+                continue
+            }
+        }
+        return
+    }
+}
+
 /// Drain a promise checkpoint and, only for opt-in timings, attribute its inclusive
 /// duration and job kinds. Callers keep their own error policy by catching this.
-pub fn timed_jobs(mut rt: js.Runtime) fails { js.Throw } {
+pub fn timed_jobs(mut rt: js.Runtime) needs { jsjit.RunGenerated } fails { js.Throw } {
     if !(rt.host.o.timings && !rt.count_jobs && rt.next_job < rt.jobs.len()) {
-        rt.run_jobs()?
+        every_job(mut rt)?
         return
     }
     rt.count_jobs = true
@@ -66,7 +80,7 @@ pub fn timed_jobs(mut rt: js.Runtime) fails { js.Throw } {
     let before_assimilate = rt.job_assimilate
     let before_call = rt.job_call
     let began = now()
-    rt.run_jobs()?
+    every_job(mut rt)?
     let spent = now().saturating_sub(began)
     if spent != 0 { rt.host.clock.add("promise jobs", spent / 1000) }
     let then_count = rt.job_then - before_then
@@ -77,7 +91,7 @@ pub fn timed_jobs(mut rt: js.Runtime) fails { js.Throw } {
     if call_count != 0 { rt.host.clock.add("promise call jobs #n", call_count) }
 }
 
-priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
+priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool needs { jsjit.RunGenerated } {
     if fresh && rt.host.o.random_seed.is_empty() {
         // Distinct realms must not all generate the same Math.random()
         // request tokens. Derive a separate seed, never expose io.seed.
@@ -137,12 +151,14 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
     }
     // What a script that took too long failed with.
     let late: Option<js.Value> = .None
+    rt.unparsed = false
     let ok = run_task(mut rt) catch {
         js.Throw { v } => {
+            let unparsed = rt.unparsed
             if rt.terminated { late = .Some(v) }
             let why = rt.format_uncaught(v)
             if !rt.terminated || (now() < cutoff && !capped) {
-                if script { report_script_error(mut rt, v, source_ix) } else { rt.host.note(why) }
+                if script { report_script_error(mut rt, v, source_ix, unparsed) } else { rt.host.note(why) }
             }
             rt.host.result = move why
             false
@@ -198,7 +214,7 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
 
 /// Scripts, modules and timers may be whole programs, and are called so that collections can run
 /// meanwhile. The other tasks hold event objects and nodes in variables between their calls.
-priv fn run_task(mut rt: js.Runtime) -> bool fails { js.Throw } {
+priv fn run_task(mut rt: js.Runtime) -> bool needs { jsjit.RunGenerated } fails { js.Throw } {
     let task = std.mem.replace(mut rt.host.task, Task.None)
     let open = task is .Script(_) | .Callback { kind: .Timer | .Animation | .Idle | .Microtask | .Transfer, .. } | .Evaluate(_) | .Predicate(_)
     if !open { rt.no_gc += 1 }
@@ -207,7 +223,9 @@ priv fn run_task(mut rt: js.Runtime) -> bool fails { js.Throw } {
         .Network(e) => network_event(mut rt, move e)
         .HtmlResources => resource_events(mut rt)
         .Drawings(list) => drawings_loaded(mut rt, list)
+        .Elements => parsed_elements(mut rt)
         .Slots => slots_parsed(mut rt)
+        .Autofocus => flush_autofocus(mut rt)
         .Print => print_events(mut rt)
         .ScriptUrl(url) => script_url(mut rt, url)?
         .Unload { ask } => unload_here(mut rt, ask)
@@ -265,14 +283,14 @@ priv fn run_task(mut rt: js.Runtime) -> bool fails { js.Throw } {
     true
 }
 
-priv fn result_json(mut rt: js.Runtime, v: js.Value) fails { js.Throw } {
+priv fn result_json(mut rt: js.Runtime, v: js.Value) needs { jsjit.RunGenerated } fails { js.Throw } {
     let obj = rt.get_str(rt.global(), "JSON")?
     let f = rt.get_str(obj, "stringify")?
     let s = rt.call(f, obj, [v])?
     rt.host.result = if s.is_string() { rt.to_utf8(s) } else { "null" }
 }
 
-priv fn run_callback(mut rt: js.Runtime, kind: Callback, handle: u32, stamp_ms: f64) fails { js.Throw } {
+priv fn run_callback(mut rt: js.Runtime, kind: Callback, handle: u32, stamp_ms: f64) needs { jsjit.RunGenerated } fails { js.Throw } {
     match kind {
         .Microtask | .Timer | .Animation | .Idle | .Transfer => timer_call(mut rt, kind, handle, stamp_ms)?
 
@@ -282,6 +300,7 @@ priv fn run_callback(mut rt: js.Runtime, kind: Callback, handle: u32, stamp_ms: 
         .Details => notify_details(mut rt, handle)
         .Timed => timed_due(mut rt, handle)
         .ScriptFailure => script_failure(mut rt, handle)
+        .ImportAgain => { for i in std.mem.take(mut rt.host.view.scripts.again) { rt.host.view.scripts.items[i].importing = true } }
 
         .Service => service_run(mut rt,handle)?
         .WebData => {

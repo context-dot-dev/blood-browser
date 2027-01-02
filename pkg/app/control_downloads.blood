@@ -1,6 +1,6 @@
 namespace app
 
-priv struct DriverDownload { guid: str, t: u64, url: str, navigation: str }
+priv struct DriverDownload { guid: str, t: u64, frame: str, url: str, navigation: str }
 
 priv fn download_rules(dir: str) -> str {
     if dir == "" { return "{\"behavior\":\"deny\"}" }
@@ -49,23 +49,30 @@ priv fn driver_download_policy(mut f: Front, d: u64, v: std.json.Value) -> str f
 priv fn driver_download_start(mut f: Front, ctx: u64, v: std.json.Value) needs { std.sys.Host, Sys } {
     let d = f.drivers.find_index({ driver => driver.contexts.contains(f.contexts[ctx].id) }) ?? return
     let frame = j_str(v,"frameId")
-    let t = driver_target(f,d,frame) ?? return
+    // Route subscriptions by the owning tab, but report the source context
+    // even if its frame detaches before the transfer ends.
+    let t = bidi_target(f,d,frame) ?? return
+    if f.targets[t].ctx != f.contexts[ctx].id { return }
     let guid = j_str(v,"guid")
     let url = j_str(v,"url")
-    let navigation = if f.targets[t].navigation == "" { guid.clone() } else { f.targets[t].navigation.clone() }
+    let navigation = if frame == f.targets[t].id && f.targets[t].navigation != "" {
+        f.targets[t].navigation.clone()
+    } else if f.drivers[d].navigating.find_index({ n => n.context == frame }) is .Some(i) {
+        f.drivers[d].navigating[i].loader.clone()
+    } else { guid.clone() }
     let now = std.sys.Clock.wall().ns / 1000000
     let data = "{\"context\":${q(frame)},\"timestamp\":$now,\"navigation\":${q(navigation)},\"url\":${q(url)},\"download\":${q(guid)},\"suggestedFilename\":${q(j_str(v,"name"))}}"
     if f.drivers[d].transfers.len() >= 512 { return }
-    f.drivers[d].transfers.push(DriverDownload { t: t.to_u64(), guid, url, navigation })
+    f.drivers[d].transfers.push(DriverDownload { t: t.to_u64(), frame, guid, url, navigation })
     bidi_emit(mut f,t.to_u64(),"browsingContext.downloadWillBegin",data)
 }
 
-priv fn driver_download_end(mut f: Front, ctx: u64, guid: str, path: str) needs { std.sys.Host, Sys } {
+priv fn driver_download_end(mut f: Front, ctx: u64, guid: str, path: str) needs { std.sys.Clock, std.sys.Poll, Sys } {
     let d = f.drivers.find_index({ driver => driver.contexts.contains(f.contexts[ctx].id) }) ?? return
-    let at = f.drivers[d].transfers.find_index({ download => download.guid == guid }) ?? return
+    let at = f.drivers[d].transfers.find_index({ download => download.guid == guid && f.targets[download.t].ctx == f.contexts[ctx].id }) ?? return
     let item = f.drivers[d].transfers.swap_remove(at) ?? return
     let now = std.sys.Clock.wall().ns / 1000000
     let status = if path == "" { "\"status\":\"canceled\"" } else { "\"status\":\"complete\",\"filepath\":${q(path)}" }
-    let data = "{\"context\":${q(f.targets[item.t].id)},\"timestamp\":$now,\"navigation\":${q(item.navigation)},\"url\":${q(item.url)},\"download\":${q(guid)},$status}"
+    let data = "{\"context\":${q(item.frame)},\"timestamp\":$now,\"navigation\":${q(item.navigation)},\"url\":${q(item.url)},\"download\":${q(guid)},$status}"
     bidi_emit(mut f,item.t,"browsingContext.downloadEnd",data)
 }

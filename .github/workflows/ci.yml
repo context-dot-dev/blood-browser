@@ -2,42 +2,47 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_call: # Publish runs these same checks on main.
 
 permissions:
   contents: read
 
 jobs:
-  jog-access:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id
-    permissions:
-      actions: read
-      pull-requests: read
-    uses: ./.github/workflows/jog-access.yml
-
   metadata:
-    needs: jog-access
-    if: ${{ !cancelled() }}
-    runs-on: ${{ ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || needs.jog-access.outputs.eligible == 'true') && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Test release tooling
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '^24.20.0' # TestsStream events need entryFile (added in Node 24.20.0).
+          package-manager-cache: false
+      - name: Test release tooling and offline fixtures
         run: |
-          node --test packaging/publish.test.mjs
+          lab=$(mktemp -d)
+          BB_LAB="$lab" node packaging/ci/node-units.mjs
           node packaging/npm/test/windows.mjs
-          node packaging/npm/test/update.cjs
           packaging/ci/test/provision-compiler-memory.test.sh
+      - name: Test benchmark tooling with stub engines
+        run: |
+          # bench/markdown.mjs verifies this bundle's SHA-256 before loading it.
+          home=$(mktemp -d)
+          bundle="$home/.cache/bb-bench/node_modules/commonmark/dist"
+          mkdir -p "$bundle"
+          curl -fsS https://registry.npmjs.org/commonmark/-/commonmark-0.31.2.tgz -o "$home/commonmark.tgz"
+          echo "da3b40eb5a06824b4618ed5a2964bec3f4e6a95fd3dd904715f9293c777828f1  $home/commonmark.tgz" | sha256sum -c -
+          tar -xOf "$home/commonmark.tgz" package/dist/commonmark.js > "$bundle/commonmark.js"
+          HOME="$home" node packaging/ci/node-units.mjs bench
       - name: Validate GitHub community files
         run: |
           ruby -e 'require "yaml"; ARGV.each { |path| data = YAML.load_file(path, aliases: true); abort "#{path}: expected a YAML mapping" unless data.is_a?(Hash) }' \
             .github/ISSUE_TEMPLATE/*.yml .github/dependabot.yml
   web:
-    needs: jog-access
-    if: ${{ !cancelled() }}
-    runs-on: ${{ ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || needs.jog-access.outputs.eligible == 'true') && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
@@ -50,6 +55,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: apps/web/package-lock.json
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            tests/cdp/package-lock.json
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm run lint
+      - run: npm ci --prefix ../../tests/cdp --ignore-scripts --no-audit --no-fund
+      - run: npm run check -- --test

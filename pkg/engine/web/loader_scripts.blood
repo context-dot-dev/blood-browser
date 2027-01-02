@@ -48,7 +48,7 @@ pub struct Scripts {
     /// `<details open>` from markup, by node, until their `toggle` has been.
     pub unfolded: Vec<u32> = []
     /// Open details in template contents have no task until connected.
-    pub template_details: Set<u32> = Set.new()
+    pub template_details: base.IdSet = base.IdSet {}
     /// `<svg>` elements inside others that the parser made, until their `load` has been.
     pub drawings: Vec<base.NodeId> = []
     /// The parser made some, and their first nodes haven't been told yet.
@@ -64,6 +64,7 @@ pub struct Scripts {
     pub blocking: u32 = NO_SLOT
     pub deferred: Vec<u32> = []
     pub next: u64 = 0
+    pub again: Vec<u32> = []
     pub realm: u32 = NO_SLOT
     pub interactive: bool = false
     pub dom_ready: bool = false
@@ -78,7 +79,11 @@ pub struct Scripts {
     pub ignore_destructive_writes: bool = false
     pub current: base.NodeId = base.NO_NODE
     pub modules: Map<str, u32> = Map.new()
-    pub imports: Map<str, str> = Map.new()
+    /// Flat (scope, name, address) triples to keep View within Blood's closure type limit.
+    pub imports: Vec<str> = []
+    /// Which module asked for what, for the first 1024 of them. A later import map leaves that alone.
+    /// Alternating referrers and names keep the Page type graph within the compiler limit.
+    pub asked: Vec<str> = []
 }
 
 priv fn classic_type(t: str) -> bool {
@@ -106,6 +111,7 @@ priv fn queue_script(mut h: Host, node: base.NodeId, parser: bool) {
     let module = kind == "module"
     if kind == "importmap" {
         h.doc.nodes[node.ix].flags |= dom.F_SCRIPT_STARTED
+        if script_source(h.doc, node).is_some() { h.schedule(.ScriptFailure, node.ix, 0, false); return }
         let text = h.doc.text_content(node)
         import_map(mut h, text)
         return
@@ -197,7 +203,7 @@ priv fn blocked(h: Host) -> bool {
     false
 }
 
-priv fn run_script(mut p: Page, ix: u32) {
+priv fn run_script(mut p: Page, ix: u32) needs { jsjit.RunGenerated } {
     // document.open (including implicit open from document.write) replaces
     // Scripts. No slot or pending count survives that call, even at the same ix.
     let opens = p.host.view.scripts.opens
@@ -221,7 +227,7 @@ priv fn run_script(mut p: Page, ix: u32) {
 }
 
 /// Parser blockers and deferred scripts wait for styles; async scripts do not.
-priv fn script_tasks(mut p: Page) -> bool {
+priv fn script_tasks(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     if p.host.unsettled { p.host.bound.clear() }
     if !p.host.bound.is_empty() && pump_network(mut p) { return true }
     if !p.host.o.scripts { return false }
@@ -284,6 +290,11 @@ priv fn script_tasks(mut p: Page) -> bool {
                 let _ = dispatch(mut p, .Script(i.to_u32()))
                 changed = true
                 if p.host.view.scripts.opens != opens { break }
+                // It was asked for again. ImportAgain answers in another turn, or a page that keeps asking holds up the rest.
+                if p.host.view.scripts.items[i].importing && !p.host.view.scripts.again.contains(i.to_u32()) {
+                    if p.host.view.scripts.again.is_empty() { p.host.schedule(.ImportAgain, 0, 0, false) }
+                    p.host.view.scripts.again.push(i.to_u32())
+                }
                 p.host.view.scripts.items[i].importing = false
             }
             let order = p.host.view.scripts.items[i].order
@@ -369,6 +380,11 @@ priv fn script_tasks(mut p: Page) -> bool {
             // and the frame element's load, before releasing the parent.
             if !p.host.view.retired && p.host.view.scripts.opens == opens {
                 fire(mut p, "pageshow", base.NO_NODE)
+            }
+            // Whoever waits for the load may type at once. The page's own listeners came first, as in Chrome,
+            // where the first frame of a small page follows its load.
+            if p.host.view.parent == NO_SLOT && !p.host.view.retired && p.host.view.scripts.opens == opens && autofocus_waits(p.host) {
+                let _ = dispatch(mut p, .Autofocus)
             }
             if p.host.view.parent != NO_SLOT { left_frame(mut p.host) }
             if p.host.view.print_pending {

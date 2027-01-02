@@ -44,6 +44,7 @@ test('only direct, opted-in npm global launches upgrade after success', { skip: 
     fs.appendFileSync(home + '/calls', JSON.stringify(args) + '\\n');
     const mode = fs.readFileSync(home + '/mode', 'utf8');
     console.error('must not leak');
+    if (args[0] === 'install') fs.writeFileSync(home + '/installed', 'done');
     if (args[0] === 'root') console.log(mode === 'other' ? '/other' : home + '/lib/node_modules');
     if (args[0] === 'view') console.log(JSON.stringify({version: mode, optionalDependencies: {
       ['${native}']: mode === '2.0.1' ? '1.9.9' : mode
@@ -78,7 +79,10 @@ test('only direct, opted-in npm global launches upgrade after success', { skip: 
 
   run();
   run();
-  for (let i = 0; i < 100 && calls().length < 4; i++) await new Promise(resolve => setTimeout(resolve, 50));
+  // File creation precedes the first append. Never parse the log while npm is writing it.
+  const installed = path.join(prefix, 'installed');
+  for (let i = 0; i < 100 && !fs.existsSync(installed); i++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(fs.existsSync(installed));
   run();
   assert.deepEqual(calls().map(a => a[0]), ['root', 'view', 'cache', 'install']);
   assert.deepEqual(calls()[2].slice(0, 4), ['cache', 'add', name + '@1.10.0', native + '@1.10.0']);

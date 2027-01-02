@@ -1,0 +1,303 @@
+/// Sandbox restrictions from iframe attributes and CSP directives: forms, modals,
+/// top-level navigation and the restriction flags descendants inherit.
+namespace web
+
+priv fn first_frame(h: Host) -> u32 {
+    let k = h.view.frames.keys_view()[0]
+    h.view.frames.lookup(k) ?? 0
+}
+
+priv fn sandbox_page(markup: str) -> Page needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    let _ = p.set_content("<!doctype html><body>$markup</body>", "https://events.test/page")
+    let _ = try p.wait(.Load, 1000)
+    move p
+}
+
+test "sandbox flags come from the attribute and descendants cannot relax them" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe id=f sandbox='allow-scripts allow-same-origin' srcdoc='<p>x'></iframe>")?
+    defer p.close()
+    let child = first_frame(p.host)
+    let v: view View = frame_view(p.host, child)
+    assert v.boxed && v.no_forms && v.no_modals && v.no_top && v.no_top_active && !v.sandbox_scripts && !v.opaque_origin
+
+    let parent = View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 })
+    sandbox_frame(mut parent, View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 }), true, "allow-scripts allow-forms allow-modals allow-top-navigation")
+    assert !parent.no_forms && !parent.no_modals && !parent.no_top && !parent.no_top_active
+    let childv = View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 })
+    sandbox_frame(mut childv, parent, true, "allow-scripts allow-forms allow-modals allow-top-navigation")
+    assert !childv.no_forms
+    let stricter = View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 })
+    sandbox_frame(mut stricter, parent, true, "allow-scripts")
+    assert stricter.no_forms && stricter.no_modals && stricter.no_top && stricter.no_top_active
+    let relaxed = View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 })
+    sandbox_frame(mut relaxed, stricter, true, "allow-scripts allow-forms allow-modals allow-top-navigation")
+    assert relaxed.no_forms && relaxed.no_modals && relaxed.no_top && relaxed.no_top_active
+    }
+}
+
+test "sandbox blocks downloads unless allowed, and a popup inherits that" {
+    let size = base.Size { w: 100.0, h: 100.0 }
+    let open = View.new(PageOptions {}, size)
+    sandbox_frame(mut open, View.new(PageOptions {}, size), true, "allow-scripts allow-downloads")
+    assert !open.no_downloads
+    let strict = View.new(PageOptions {}, size)
+    sandbox_frame(mut strict, open, true, "allow-scripts")
+    assert strict.no_downloads
+    let nested = View.new(PageOptions {}, size)
+    sandbox_frame(mut nested, strict, true, "allow-downloads")
+    assert nested.no_downloads
+    sandbox_csp(mut open, "allow-downloads")
+    assert !open.no_downloads
+    sandbox_csp(mut open, "allow-scripts")
+    assert open.no_downloads
+    for blocked in [false, true] {
+        let popup = View.new(PageOptions {}, size)
+        popup_sandbox(mut popup, PopupSandbox { boxed: true, no_downloads: blocked })
+        assert popup.no_downloads == blocked
+        let replaced = View.new(PageOptions {}, size)
+        popup_sandbox(mut replaced, inherited_popup(popup.popup_sandbox))
+        assert replaced.no_downloads == blocked && !replaced.no_modals
+    }
+}
+
+test "sandbox allows top-level navigation only with its token, or with activation" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe id=f sandbox='allow-scripts' srcdoc='<p>x'></iframe>")?
+    defer p.close()
+    let child = first_frame(p.host)
+    let top = p.host.at
+    assert !may_navigate_target(mut p.host, child, top)
+
+    let q = sandbox_page("<iframe id=f sandbox='allow-scripts allow-top-navigation' srcdoc='<p>x'></iframe>")?
+    defer q.close()
+    let c2 = first_frame(q.host)
+    assert may_navigate_target(mut q.host, c2, q.host.at)
+    // A sandboxed frame may always navigate itself.
+    assert may_navigate_target(mut p.host, child, child)
+
+    let r = sandbox_page("<iframe id=f sandbox='allow-scripts allow-top-navigation-by-user-activation' srcdoc='<p>x'></iframe>")?
+    defer r.close()
+    let c3 = first_frame(r.host)
+    assert !may_navigate_target(mut r.host, c3, r.host.at)
+    r.host.enter(c3)
+    r.user_gesture()
+    assert may_navigate_target(mut r.host, c3, 0)
+    assert take_activation(mut r.host)
+    assert !may_navigate_target(mut r.host, c3, 0)
+    r.host.enter(0)
+    }
+}
+
+test "sandboxed forms and modals are blocked unless allowed, dialog methods still close" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe id=f sandbox='allow-scripts allow-same-origin' srcdoc=\"<form id=g action='/go'><button id=b>go</button></form><dialog id=d open><form id=h method=dialog><button id=hb value=no>close</button></form></dialog>\"></iframe>")?
+    defer p.close()
+    p.host.platform.confirm_answer = true
+    p.host.platform.prompt_answer = .Some("yes")
+    let got = p.evaluate("var w=f.contentWindow, n=0; w.g.addEventListener('submit', e=>{n++; e.preventDefault()}); w.g.querySelector('#b').click(); w.g.submit(); var modal=[w.confirm('x'), w.prompt('x')].join(); w.h.querySelector('#hb').click(); [n, modal, w.d.open].join('|')")?
+    assert got == "\"0|false,|false\""
+    let q = sandbox_page("<iframe id=f sandbox='allow-scripts allow-same-origin allow-forms allow-modals' srcdoc=\"<form id=g action='/go'><button id=b>go</button></form>\"></iframe>")?
+    defer q.close()
+    q.host.platform.confirm_answer = true
+    let got2 = q.evaluate("var w=f.contentWindow, n=0; w.g.addEventListener('submit', e=>{n++; e.preventDefault()}); w.g.querySelector('#b').click(); [n, w.confirm('x')].join('|')")?
+    assert got2 == "\"1|true\""
+    }
+}
+
+test "CSP sandbox sets the same flags and inherits them to child frames" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe id=f srcdoc='<p>x'></iframe>")?
+    defer p.close()
+    let child = first_frame(p.host)
+    p.host.enter(child)
+    let head = net.Head { status: 200, status_text: "OK", url: "https://events.test/frame", redirected: false, headers: [net.Header { name: "content-security-policy", value: "sandbox allow-scripts allow-forms" }], protocol: "http/1.1" }
+    csp_document(mut p.host, head)
+    assert p.host.view.boxed && p.host.view.no_modals && p.host.view.no_top && p.host.view.no_top_active && !p.host.view.no_forms && !p.host.view.sandbox_scripts
+    let top = 0
+    assert !may_navigate_target(mut p.host, child, top)
+    let v = View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 })
+    sandbox_frame(mut v, p.host.view, false, "")
+    assert v.no_top && v.no_modals && v.boxed && !v.no_forms
+    p.host.enter(top)
+    }
+}
+
+test "sandbox rechecks a form method changed by its submit handler" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe id=f sandbox='allow-scripts allow-same-origin' srcdoc=\"<dialog id=d open><form id=g method=dialog><button id=b>go</button></form></dialog>\"></iframe>")?
+    defer p.close()
+    let got = p.evaluate("var w=f.contentWindow,n=0; w.g.addEventListener('submit',()=>{n++;w.g.method='get'}); w.b.click(); [n,w.d.open].join('|')")?
+    assert got == "\"1|true\""
+    }
+}
+
+test "CSP popup escape permission is intersected with prior policies" {
+    let v = View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 })
+    sandbox_csp(mut v, "allow-scripts allow-popups allow-popups-to-escape-sandbox")
+    assert v.free_popups
+    sandbox_csp(mut v, "allow-scripts allow-popups")
+    assert !v.free_popups
+
+    let parent = View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 })
+    sandbox_frame(mut parent, View.new(PageOptions {}, base.Size { w: 100.0, h: 100.0 }), true, "allow-scripts allow-popups")
+    assert !parent.free_popups
+    sandbox_csp(mut parent, "allow-scripts allow-popups allow-popups-to-escape-sandbox")
+    assert !parent.free_popups
+}
+
+test "activation from another document does not authorize sandboxed top navigation" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe id=f sandbox='allow-scripts allow-top-navigation-by-user-activation' srcdoc='<p>x'></iframe>")?
+    defer p.close()
+    let child = first_frame(p.host)
+    let top = p.host.at
+    p.user_gesture()
+    p.host.enter(child)
+    assert !may_navigate_target(mut p.host, child, top)
+    p.host.enter(top)
+    }
+}
+
+test "a popup keeps its opening sandbox across document replacement" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe sandbox='allow-scripts allow-popups' srcdoc='<p>x'></iframe>")?
+    defer p.close()
+    let child = first_frame(p.host)
+    p.host.enter(child)
+    let size = p.host.view.size
+    let popup = open_top(mut p.host, true, "", size)
+    p.host.enter(popup)
+    for url in ["https://events.test/a", "https://events.test/b"] {
+        p.fresh_document(url)
+        assert p.host.view.boxed && p.host.view.no_forms && p.host.view.no_modals && p.host.view.opaque_origin
+        assert !p.host.view.no_popups && !p.host.view.sandbox_scripts
+        sandbox_csp(mut p.host.view, "")
+    }
+    }
+}
+
+test "gesture notification reaches ancestors and same-origin descendants, consumption covers the window" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe srcdoc='<p>a'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>b'></iframe>")?
+    defer p.close()
+    assert p.host.documents() == 3
+    p.user_gesture()
+    assert source_user_active(p.host, 1) && !source_user_active(p.host, 2)
+    p.host.enter(1)
+    assert take_activation(mut p.host)
+    assert !source_user_active(p.host, 0)
+    p.user_gesture()
+    assert source_user_active(p.host, 0) && !source_user_active(p.host, 2)
+    p.host.enter(2)
+    p.user_gesture()
+    assert source_user_active(p.host, 0) && source_user_active(p.host, 1)
+    assert take_activation(mut p.host)
+    assert !source_user_active(p.host, 0) && !source_user_active(p.host, 1) && !source_user_active(p.host, 2)
+    assert frame_view(p.host, 1).ever_active && frame_view(p.host, 2).ever_active
+    }
+}
+
+test "a click reaches same-origin siblings but not opaque siblings or a separate window" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe srcdoc='<p>a'></iframe><iframe srcdoc='<p>b'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>c'></iframe>")?
+    defer p.close()
+    assert p.host.documents() == 4
+    let size = p.host.view.size
+    let popup = open_top(mut p.host, true, "", size)
+    p.host.enter(1)
+    p.user_gesture()
+    assert source_user_active(p.host, 0) && source_user_active(p.host, 2)
+    assert !source_user_active(p.host, 3) && !source_user_active(p.host, popup)
+    p.host.enter(2)
+    assert take_activation(mut p.host)
+    assert !source_user_active(p.host, 1)
+    p.host.enter(3)
+    p.user_gesture()
+    assert source_user_active(p.host, 0) && source_user_active(p.host, 3)
+    assert !source_user_active(p.host, 1) && !source_user_active(p.host, 2)
+    }
+}
+
+test "restricted noopener popups stay sandboxed and named auxiliaries remember their document opener" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe id=a sandbox='allow-scripts allow-popups' srcdoc='<p>a'></iframe><iframe id=b sandbox='allow-scripts allow-popups' srcdoc='<p>b'></iframe><iframe id=escape sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox' srcdoc='<p>escape'></iframe>")?
+    defer p.close()
+    let a = p.host.view.frames.get(html_by_id(p.host.doc, p.host.doc.root, "a").ix)?
+    let b = p.host.view.frames.get(html_by_id(p.host.doc, p.host.doc.root, "b").ix)?
+    let escape = p.host.view.frames.get(html_by_id(p.host.doc, p.host.doc.root, "escape").ix)?
+    p.host.tools.on = true
+    p.host.enter(a)
+    // Connected restricted noopener does not use Detached IPC and inherits restrictions.
+    open_apart(mut p.host, "https://events.test/noopener", false, "")
+    assert p.host.tools.popups.is_empty() && p.host.tops.len() == 2
+    let no = p.host.tops[1].doc
+    assert frame_view(p.host, no).boxed && frame_view(p.host, no).no_forms && frame_view(p.host, no).no_modals
+    // The frame with explicit escape keeps the client-visible detached path.
+    p.host.enter(escape)
+    open_apart(mut p.host, "https://events.test/escape", false, "")
+    assert p.host.tools.popups.len() == 1
+    p.host.tools.popups.clear()
+    // A linked auxiliary records the exact opening document, not a sibling's top window.
+    p.host.enter(a)
+    let size = p.host.view.size
+    let owned = open_top(mut p.host, true, "owned", size)
+    assert find_window(p.host, "owned") == owned
+    send_to(mut p.host, owned, "https://events.test/next")
+    assert frame_view(p.host, owned).refresh is .Some(r) && r.0 == 0.0 && r.1 == "https://events.test/next" && r.2.doc == a
+    assert may_navigate_target(mut p.host, a, owned)
+    p.host.enter(owned)
+    p.fresh_document("https://events.test/replaced")
+    let replaced = p.host.at
+    assert may_navigate_target(mut p.host, a, replaced)
+    p.host.enter(b)
+    assert !may_navigate_target(mut p.host, b, replaced)
+    p.host.enter(0)
+    }
+}
+
+test "sandbox navigation uses the parent for its own script but the child for redirected Location operations" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe sandbox='allow-scripts allow-same-origin' srcdoc='<p>child'></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("function go() { location.href = '#parent' }; 1")?
+    for op in ["parent.location.href = '#direct'", "parent.location.assign('#direct')"] {
+        assert p.evaluate("frames[0].eval(\"try { $op; 'allowed' } catch (e) { e.name }\")")? == "\"SecurityError\""
+    }
+    assert p.evaluate("frames[0].eval('parent.go()'); location.hash")? == "\"#parent\""
+    }
+}
+
+test "restricted noopener popups carry the opening referrer once unless suppressed" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("<iframe sandbox='allow-scripts allow-popups' srcdoc='<p>child'></iframe>")?
+    defer p.close()
+    let child = first_frame(p.host)
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    p.host.tools.connect(out.sink(), .None)
+    out.release()
+    p.host.enter(child)
+    p.host.doc.url = "https://events.test/child"
+    for quiet in [false, true] {
+        open_apart(mut p.host, "https://events.test/popup", quiet, "")
+        let popup = p.host.tops[p.host.tops.len() - 1].doc
+        let .Some(request) = p.take_navigation(popup) else { assert false; return }
+        assert request.url == "https://events.test/popup"
+        assert request.referrer == (if quiet { "" } else { "https://events.test/child" })
+        assert p.take_navigation(popup).is_none() && p.take_refresh(popup).is_none()
+    }
+    }
+}
+
+test "the page pump uses the opener referrer for a local noopener popup without automation" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = sandbox_page("")?
+    defer p.close()
+    open_apart(mut p.host, "https://events.test/popup", false, "")
+    p.host.enter(p.host.tops[1].doc)
+    assert pending_navigation(mut p)
+    assert p.host.view.referrer == "https://events.test/page"
+    assert p.host.doc.url == "https://events.test/popup"
+    }
+}

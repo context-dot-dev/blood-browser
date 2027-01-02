@@ -13,3 +13,32 @@ test "WebSocket extra fields cannot replace handshake, credentials or origin" {
     assert hs.len() == 3 && hs[0].1 == "https://a.test"
     assert hs[1].1 == "second" && hs[2].1 == "yes"
 }
+
+test "one WebSocket read delivers complete messages before a protocol error" {
+    provide { std.sys.Host } {
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let sink = events.sink()
+        defer sink.release()
+        let boot: std.sync.Channel<Boot> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.close_drain(move boot, { move b => b.release() })
+        let io = io_open(Config {}, sink, boot)?
+        defer io.close()
+        let id = ReqId { raw: 1 }
+        // RFC 6455 example nonce, with no socket: the entire input is already buffered.
+        io.sockets.push(WsState { inspect:false, id, ci:0, url:std.url.parse("ws://localhost/")?,
+            protocols:[], origin:"", nonce:b"the sample nonce", client:http.WsClient.closed() })
+        io.conns.push_linear(Conn { live:true, gen:0, group:NONE, host:"localhost", port:80,
+            secure:false, via:.Direct, stage:.Ready, began_ns:0, deadline_ns:0, ws:0,
+            dials:Vec.new_linear<Vec<std.os.Fd>>(), fd:Vec.new_linear<std.os.Fd>(),
+            outer:[], inner:[], h2:[], mid:std.bytes.Bytes.new(), rx:std.bytes.Bytes.new(), tx:std.bytes.Bytes.new() })
+        io.open = 1
+        io.ws_connected(0)
+        io.conns[0].rx.push_bytes(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x05Hello\xc1\x02no")
+        io.ws_read(0)
+        assert events.try_recv() is .Ok(.WsOpened { id: got, .. }) && got == id
+        assert events.try_recv() is .Ok(.WsMessage { id: got, text:true, bytes }) && got == id && bytes == std.bytes.of_str("Hello")
+        assert events.try_recv() is .Ok(.WsClosed { id: got, code:1006, clean:false, .. }) && got == id
+        assert events.try_recv().is_err()
+    }
+}

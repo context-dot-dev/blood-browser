@@ -9,6 +9,15 @@ pub struct Top {
     pub doc: u32
     /// The context of the window that opened it, or `NO_SLOT`.
     pub opener: u32 = NO_SLOT
+    /// Animation clock for this popup. The main window keeps its anchors in Cssom.
+    pub motion_rate: f64 = 1.0
+    pub motion_from: f64 = 0.0
+    pub motion_base: f64 = 0.0
+    /// The creating window reported to automation, even with noopener.
+    /// A modifier or middle click opens an independent tab instead.
+    pub client_opener: u32 = NO_SLOT
+    /// The exact document allowed by its sandbox to navigate this auxiliary window.
+    pub sandbox_opener: u32 = NO_SLOT
     pub name: str = ""
     /// Closed, or about to be: scripts already see `closed`.
     pub closed: bool = false
@@ -20,10 +29,14 @@ pub struct Top {
     pub loader: str = ""
     /// Opened with features that ask for a small window without bars.
     pub popup: bool = false
+    /// An explicitly opened blank page is already the requested document,
+    /// not a placeholder waiting for the first URL passed to window.open.
+    priv opened_blank: bool = false
     /// Opened with a `javascript:` address: it stays without one, as nothing is ever committed.
     pub scripted: bool = false
     /// Clients have heard that its blank document is committed.
     pub landed: bool = false
+    /// First request for a form target or a local noopener popup.
     pub submission: Option<net.Request> = .None
 }
 
@@ -54,25 +67,30 @@ priv fn know_main(mut h: Host) {
 }
 
 /// A new window that shows a blank document of whoever opens it. Gives its context.
-priv fn open_top(mut h: Host, opener: bool, name: str, size: base.Size) -> u32 {
+priv fn open_top(mut h: Host, opener: bool, name: str, size: base.Size, alone: bool = false) -> u32 {
     know_main(mut h)
     let from = h.at
     let v = View.new(h.o, size)
-    let by = if opener { h.window_of(from) } else { NO_SLOT }
+    let by = h.window_of(from)
     v.creator = if opener { from } else { NO_SLOT }
     if opener { v.referer_policy = h.view.referer_policy.clone() }
     if h.view.boxed && !h.view.free_popups {
-        v.boxed = true
-        v.sandbox_scripts = h.view.sandbox_scripts
-        v.opaque_origin = h.view.opaque_origin
-        v.no_popups = h.view.no_popups
-        v.no_modals = h.view.no_modals
+        popup_sandbox(mut v, PopupSandbox { boxed: true, scripts: h.view.sandbox_scripts,
+            no_top: h.view.no_top, no_top_active: h.view.no_top_active, opaque: h.view.opaque_origin,
+            no_popups: h.view.no_popups, no_forms: h.view.no_forms, no_modals: h.view.no_modals,
+            no_downloads: h.view.no_downloads })
     }
     let base_url = if h.doc.base_url.is_empty() { h.doc.url.clone() } else { h.doc.base_url.clone() }
     let ix = h.add_document(move v)
     h.parked[ix].view.context = ix
-    h.tops.push(Top { context: ix, doc: ix, opener: by, name: base.own(name) })
+    h.tops.push(Top {
+        context: ix, doc: ix, name: base.own(name)
+        opener: if opener { by } else { NO_SLOT }
+        client_opener: if alone { NO_SLOT } else { by }
+        sandbox_opener: if opener && h.view.boxed { from } else { NO_SLOT }
+    })
     if opener {
+        copy_session_storage(mut h, by, ix)
         for i in 0..h.tools.preload.len() {
             let script = h.tools.preload[i].clone()
             if !script.inherit || script.window != by { continue }
@@ -102,6 +120,21 @@ priv fn open_top(mut h: Host, opener: bool, name: str, size: base.Size) -> u32 {
     ix
 }
 
+priv fn supersede_popup(mut h: Host, doc: u32) {
+    // An opener can replace the first navigation while the popup still
+    // shows its initial blank document. Retire only that document request
+    // now, so a queued response cannot commit over the newer destination.
+    if !frame_view(h, doc).popup_url.is_empty() && frame_view(h, doc).phase is .Requested {
+        let pending: Vec<u64> = []
+        h.loads.for_each { id, load => if load.doc == doc && load.what is .Document { pending.push(id) } }
+        for id in pending {
+            h.io.cancel(net.ReqId { raw: id })
+            let _ = finish_load(mut h, id)
+        }
+        h.view_at(doc) { v => { v.popup_url = ""; v.phase = .Complete } }
+    }
+}
+
 /// Go to `url` in the window or frame that shows `doc`, once no script runs.
 /// Whether document `doc` is a page with scripts. It gets navigations as a task of its own: only the fragment may
 /// change, and it may take the navigation over. An empty frame has nothing to decide.
@@ -109,10 +142,13 @@ priv fn decides_itself(h: Host, doc: u32) -> bool {
     let v: view View = frame_view(h, doc)
     h.o.scripts && v.scripts.realm != NO_SLOT && !v.sandbox_scripts && !v.retired && !v.blank
 }
-priv fn send_to(mut h: Host, doc: u32, url: str, referer_policy: str) {
+priv fn send_to(mut h: Host, doc: u32, url: str, referer_policy: str = "", sandbox_guard: bool = true, form: Option<SentForm> = .None) {
     if is_unloading(h, doc) { return }
-    let source = NavigationSource { doc: h.at, url: h.doc.url.clone(), policy: base.own(referer_policy) }
+    let target = frame_current(h, doc)
+    if sandbox_guard && !may_navigate_target(mut h, h.nav_source(), target) { return }
+    let source = NavigationSource { doc: h.nav_source(), url: h.doc.url.clone(), policy: base.own(referer_policy), form: form.clone() }
     let itself = decides_itself(h, doc)
+    supersede_popup(mut h, doc)
     h.view_at(doc) { v =>
         v.script_urls.clear()
         if itself {
@@ -208,18 +244,41 @@ priv fn read_features(text: str) -> Features {
 priv fn open_apart(mut h: Host, url: str, quiet: bool, name: str, alone: bool = false, referer_policy: str = "") {
     if is_script_url(url) { return }
     let policy = if quiet { "no-referrer" } else { referer_policy }
-    if h.tools.on {
+    if h.tools.on && !(h.view.boxed && !h.view.free_popups) {
         let referrer = document_referrer_policy(h.doc.url, url, policy)
         h.tools.popups.push(Detached { window: h.window_of(h.at), url: base.own(url), referrer, alone })
         return
     }
     if h.tops.len() >= MAX_WINDOWS { return }
     let size = h.view.size
-    let c = open_top(mut h, false, name, size)
-    if url != "about:blank" { send_to(mut h, c, url, policy) }
+    let c = open_top(mut h, false, name, size, alone)
+    if url == "about:blank" { return }
+    // A refresh would use the new window's about:blank as its referrer.
+    // Queue the whole request, including an explicitly empty referrer.
+    h.parked[c].view.initiator = h.nav_source()
+    if top_index(h, c) is .Some(i) {
+        h.tops[i].submission = .Some(net.Request { url: base.own(url), dest: .Document, mode: .Navigate, stream: true, referrer: if quiet { "" } else { h.doc.url.clone() }, referer_policy: base.own(policy) })
+    }
 }
 
-pub fn Window_open(mut rt: js.Runtime, url: str, target: str, features: str) -> js.Value fails { js.Throw } {
+priv fn take_opening(mut h: Host, doc: u32) -> Option<net.Request> {
+    for top in mut h.tops {
+        if top.doc == doc && top.submission.is_some() { return std.mem.take(mut top.submission) }
+    }
+    .None
+}
+
+/// A sandboxed document may reuse precisely the auxiliary context it opened.
+/// The identity is a document, not its containing top-level window, and remains
+/// valid after that auxiliary has replaced its initial document.
+pub fn Host.may_navigate_auxiliary(h: Host, source: u32, target: u32) -> bool {
+    if source >= h.documents() || frame_view(h, source).retired { return false }
+    let context = h.window_of(target)
+    let .Some(i) = top_index(h, context) else { return false }
+    !h.tops[i].closed && h.tops[i].doc == target && h.tops[i].sandbox_opener == source
+}
+
+pub fn Window_open(mut rt: js.Runtime, url: str, target: str, features: str) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let f = read_features(features)
     let to = ""
     if !url.is_empty() {
@@ -246,12 +305,17 @@ pub fn Window_open(mut rt: js.Runtime, url: str, target: str, features: str) -> 
     let page = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
     let size = base.Size { w: if f.w > 0.0 { std.f32.clamp(f.w, 100.0, 16384.0) } else { page.w }, h: if f.h > 0.0 { std.f32.clamp(f.h, 100.0, 16384.0) } else { page.h } }
     let context = open_top(mut rt.host, true, name, size)
+    if to.is_empty() || to == "about:blank" {
+        if top_index(rt.host, context) is .Some(i) { rt.host.tops[i].opened_blank = true }
+        // The explicit blank document exposes its creator's URL, not a network Referer.
+        rt.host.parked[context].view.referrer = rt.host.doc.url.clone()
+    }
     // Asking for anything but all of a normal window's bars makes a popup.
     if top_index(rt.host, context) is .Some(i) { rt.host.tops[i].popup = f.popup ?? (f.any && !(f.bars && f.menu && !f.fixed && f.scroll && f.status)) }
     if is_script_url(to) {
         if top_index(rt.host, context) is .Some(i) { rt.host.tops[i].scripted = true }
-        send_script_url(mut rt.host, context, to)
-    } else if !to.is_empty() && to != "about:blank" { send_to(mut rt.host, context, to, policy) }
+        send_script_url(mut rt.host, context, to, false)
+    } else if !to.is_empty() && to != "about:blank" { send_to(mut rt.host, context, to, policy, false) }
     hold_window(mut rt.host, context)
     peer_window(mut rt, context)?
 }
@@ -278,7 +342,7 @@ priv fn follow_elsewhere(mut rt: js.Runtime, n: base.NodeId, url: str) -> bool {
     if rt.host.tops.len() >= MAX_WINDOWS || !rt.host.o.scripts { return true }
     let size = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
     let context = open_top(mut rt.host, true, name, size)
-    if is_script_url(url) { send_script_url(mut rt.host, context, url) } else if url != "about:blank" { send_to(mut rt.host, context, url, policy) }
+    if is_script_url(url) { send_script_url(mut rt.host, context, url, false) } else if url != "about:blank" { send_to(mut rt.host, context, url, policy, false) }
     true
 }
 
@@ -287,7 +351,7 @@ priv fn own_top(rt: js.Runtime) -> Option<u64> {
     top_index(rt.host, rt.host.window_of(rt.host.at))
 }
 
-pub fn Window_opener(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+pub fn Window_opener(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let .Some(i) = own_top(rt) else { return js.NULL }
     let by = rt.host.tops[i].opener
     if by == NO_SLOT { return js.NULL }
@@ -374,16 +438,86 @@ priv fn sweep_windows(mut h: Host) -> bool {
 }
 
 /// End a window from outside.
-pub fn Page.close_window(mut p: Page, context: u32) {
+pub fn Page.close_window(mut p: Page, context: u32) needs { jsjit.RunGenerated } {
     know_main(mut p.host)
     if top_index(p.host, context) is .Some(i) { p.host.tops[i].closed = true }
     let _ = sweep_windows(mut p.host)
     tell_leaving(mut p)
 }
 
+/// Let the document at `url` take the place of a popup's initial blank one in the same `Window`, as the HTML
+/// standard has it when both are of one origin. What the opener left on that window since `window.open`
+/// (properties, listeners, timers) stays. False when the document needs a window of its own.
+pub fn Page.keep_window(mut p: Page, url: str, headers: Vec<net.Header>) -> bool {
+    let doc = p.host.at
+    let context = p.host.window_of(doc)
+    if !p.host.view.blank || p.host.view.scripts.opens != 0 || p.host.view.scripts.realm == NO_SLOT { return false }
+    if p.host.view.creator == NO_SLOT || p.host.view.opaque_origin || p.host.window_doc(context) != doc { return false }
+    if top_index(p.host, context) is .Some(i) && p.host.tops[i].opened_blank { return false }
+    let to = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    // Distinct opaque origins both serialize as "null".
+    let origin = frame_origin(p.host, doc)
+    if origin == "null" || origin != to.origin() { return false }
+    if !p.host.tools.no_policies && csp_opaque_origin(headers) { return false }
+    let how = p.host.view.arrival
+    let from = p.host.doc.url.clone()
+    let creator = p.host.view.initiator
+    if creator != NO_SLOT && frame_view(p.host, creator).retired { creator = NO_SLOT }
+    // The parser owns slot zero. Save the old tree as a separate document in the
+    // same arena, so references held by the opener still see the blank page.
+    let info = info_of(p.host.doc, dom.PAGE)
+    let old = p.host.doc.create_document(move info, 0)
+    while p.host.doc.at(dom.PAGE).first.is_some() {
+        let child = p.host.doc.at(dom.PAGE).first
+        p.host.doc.adopt(child, old)
+        p.host.doc.append(old, child)
+    }
+    let realm = p.host.view.scripts.realm
+    let root = node_target(p.host.doc, dom.PAGE)
+    target_free(mut p.runtimes[realm].host, root)
+    detach_blank(mut p.runtimes[realm], old)
+    reopen(mut p.host)
+    p.host.view.leaving = false
+    p.host.view.departed = false
+    p.host.view.hidden = false
+    p.host.view.parser.clear()
+    p.host.view.scripts.opened = false
+    p.host.view.phase = .Empty
+    p.host.view.head = .None
+    p.host.view.blank = false
+    p.host.view.load_over = false
+    p.host.view.arrival = .Auto
+    p.host.view.creator = creator
+    p.host.view.initiator = NO_SLOT
+    p.host.view.referer_policy = ""
+    p.host.view.domain = ""
+    p.host.view.base_node = base.NO_NODE
+    p.host.view.base_before = ""
+    p.host.doc.base_url = ""
+    journal_arrive(mut p.host, doc, how, from, true, url, .None)
+    true
+}
+
+/// The saved document keeps its wrapper in each world. The arriving one gets a new wrapper.
+priv fn detach_blank(mut rt: js.Runtime, old: base.NodeId) {
+    let back = rt.host.bindings.world
+    for i in 0..std.num.max(1u64, rt.host.bindings.worlds.len()) {
+        use_world(mut rt.host.bindings, i.to_u32())
+        if rt.host.bindings.nodes.is_empty() || rt.host.bindings.nodes[0] == NO_OBJ { continue }
+        let obj = rt.host.bindings.nodes[0]
+        let wrapper = js.Value.object(obj)
+        let bits = rt.hidden(wrapper, 0).bits
+        rt.set_hidden(wrapper, 0, js.Value.raw(bits | old.ix.to_u64()))
+        rt.host.bindings.nodes[0] = NO_OBJ
+        while rt.host.bindings.nodes.len() < old.ix { rt.host.bindings.nodes.push(NO_OBJ) }
+        rt.host.bindings.nodes.push(obj)
+    }
+    use_world(mut rt.host.bindings, back)
+}
+
 /// Make room for the next document of the window that shows the current one, and enter it. A window
 /// alone in its process starts from scratch.
-pub fn Page.fresh_document(mut p: Page, url: str) {
+pub fn Page.fresh_document(mut p: Page, url: str) needs { jsjit.RunGenerated } {
     let context = p.host.window_of(p.host.at)
     let leaver = p.host.at
     if !(p.host.view.arrival is .Traverse) { journal_scroll(mut p.host) }
@@ -397,6 +531,7 @@ pub fn Page.fresh_document(mut p: Page, url: str) {
     let blank = p.host.view.blank
     let old = p.host.at
     let v = View.new(p.host.o, p.host.view.size)
+    popup_sandbox(mut v, inherited_popup(p.host.view.popup_sandbox))
     v.context = context
     v.creator = p.host.view.initiator
     if v.creator == NO_SLOT || frame_view(p.host, v.creator).retired { v.creator = NO_SLOT }
@@ -409,7 +544,7 @@ pub fn Page.fresh_document(mut p: Page, url: str) {
 }
 
 /// Start the window that shows the current document from scratch, for `url`. Any other window goes.
-priv fn restart_window(mut p: Page, url: str) {
+priv fn restart_window(mut p: Page, url: str) needs { jsjit.RunGenerated } {
     let leaver = p.host.at
     if !(p.host.view.arrival is .Traverse) { journal_scroll(mut p.host) }
     farewell(mut p, leaver)
@@ -417,8 +552,16 @@ priv fn restart_window(mut p: Page, url: str) {
     let how = p.host.view.arrival
     let from = p.host.doc.url.clone()
     let blank = p.host.view.blank
+    let inherited = inherited_popup(p.host.view.popup_sandbox)
     let sheet = take_sheet(mut p.host)
+    // Reset gives the surviving window context 0. Discard closed windows'
+    // session areas before their document numbers can be reused.
+    p.host.platform.areas.retain { a => !a.session || a.window == window }
+    for i in 0..p.host.platform.areas.len() {
+        if p.host.platform.areas[i].session { p.host.platform.areas[i].window = 0 }
+    }
     reset_page(mut p)
+    popup_sandbox(mut p.host.view, inherited)
     p.host.view.css.borrow_ua(mut sheet)
     journal_reset(mut p.host, window, 0)
     // Another site gets no name that the last one left.
@@ -434,24 +577,24 @@ pub fn BarProp_visible(rt: js.Runtime) -> bool {
     let top = rt.host.window_of(rt.host.at)
     if top_index(rt.host, top) is .Some(i) { !rt.host.tops[i].popup } else { true }
 }
-pub fn Window_locationbar(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_BAR_PROP) }
-pub fn Window_menubar(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_BAR_PROP) }
-pub fn Window_personalbar(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_BAR_PROP) }
-pub fn Window_scrollbars(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_BAR_PROP) }
-pub fn Window_statusbar(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_BAR_PROP) }
-pub fn Window_toolbar(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_BAR_PROP) }
+pub fn Window_locationbar(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_BAR_PROP) }
+pub fn Window_menubar(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_BAR_PROP) }
+pub fn Window_personalbar(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_BAR_PROP) }
+pub fn Window_scrollbars(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_BAR_PROP) }
+pub fn Window_statusbar(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_BAR_PROP) }
+pub fn Window_toolbar(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_BAR_PROP) }
 
 /// Pages may ask to move and size their window; only a popup's size follows.
 pub fn Window_move_to(x: i32, y: i32) { let _ = (x, y) }
 pub fn Window_move_by(x: i32, y: i32) { let _ = (x, y) }
-pub fn Window_resize_to(mut rt: js.Runtime, w: i32, h: i32) {
+pub fn Window_resize_to(mut rt: js.Runtime, w: i32, h: i32) needs { jsjit.RunGenerated } {
     let .Some(i) = own_top(rt) else { return }
     if rt.host.tops[i].context == 0 { return }
     rt.host.view.size = base.Size { w: std.f32.clamp(w.to_f32(), 100.0, 16384.0), h: std.f32.clamp(h.to_f32(), 100.0, 16384.0) }
     rt.host.view.layout_dirty = true
     let _ = fire_event(mut rt, WINDOW, "resize", false, false, false)
 }
-pub fn Window_resize_by(mut rt: js.Runtime, dx: i32, dy: i32) {
+pub fn Window_resize_by(mut rt: js.Runtime, dx: i32, dy: i32) needs { jsjit.RunGenerated } {
     let s = rt.host.view.size
     Window_resize_to(mut rt, s.w.to_i32().wrapping_add(dx), s.h.to_i32().wrapping_add(dy))
 }
@@ -472,7 +615,7 @@ pub fn Host.crowded(h: Host) -> bool {
 
 /// A page can go through any number of frames. Give back the trees and heaps of those it left longest
 /// ago. Only between tasks: no script is running.
-priv fn sweep_documents(mut p: Page) {
+priv fn sweep_documents(mut p: Page) needs { jsjit.RunGenerated } {
     let retired: Vec<u32> = []
     let deferred = false
     for d in 1..p.host.documents() {
@@ -490,7 +633,7 @@ priv fn sweep_documents(mut p: Page) {
     p.host.sweep_at = if deferred { 0 } else { p.host.documents() + 12 }
 }
 
-priv fn hollow(mut p: Page, d: u32) {
+priv fn hollow(mut p: Page, d: u32) needs { jsjit.RunGenerated } {
     // An answer still on its way names its script or sheet by a place in lists that are about to go.
     let late: Vec<u64> = []
     // Nor can a document still on its way into one of its frames be checked against it, or shown.
@@ -518,6 +661,8 @@ priv fn hollow(mut p: Page, d: u32) {
     p.host.view_at(d) { v => {
         v.gone = true
         v.retired = true
+        v.refresh = .None
+        v.script_urls.clear()
         v.scripts = Scripts {}
         v.spec = Speculation {}
         v.labels = LabelIndex {}
@@ -535,6 +680,7 @@ priv fn hollow(mut p: Page, d: u32) {
     } }
     if d < p.host.platform.parked.len() { p.host.platform.parked[d] = WindowState {} }
     let _ = p.host.scheduler.ticks.remove(d)
+    let _ = p.host.scheduler.heard_ticks.remove(d)
     let _ = p.host.html_api.focused.remove(d)
     p.host.html_api.decodes.retain { w => w.doc != d }
     p.host.html_api.popovers.retain { w => w.doc != d }

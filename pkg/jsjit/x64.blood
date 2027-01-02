@@ -1,0 +1,530 @@
+namespace jsjit
+
+/// An x86-64 assembler for a byte buffer. Nothing in the browser uses it yet.
+/// Labels are offsets, not native pointers. bench/js/encodings.py checks
+/// instruction forms against clang (x64.tsv, x64_forms_tests.blood).
+/// Use register numbers 0..15, except where an operation says otherwise.
+/// Pass signed displacements and immediates as their two's-complement bits.
+pub struct X64 {
+    /// Raw prefix before the first cursor write; complete output after `resolve`.
+    pub bytes: Vec<u8> = []
+    // The named operations write here through a cursor, checking for
+    // eight bytes of space at each store.
+    priv code: Vec<u8> = []
+    priv pos: u64 = 0
+    pub labels: Vec<u32> = []
+    priv referenced: Vec<bool> = []
+    priv patches: Vec<Patch32> = []
+    // Eight-bit displacements: position and label, in pairs.
+    priv shorts: Vec<u32> = []
+    /// Jumps and calls out of this buffer: position and address, in pairs.
+    priv outside: Vec<u64> = []
+    /// Offset of the displacement for an unbound or out-of-range reference.
+    pub far: u32 = 0
+}
+
+// A failed resolution can be retried after binding another label. Keep
+// each label number separate from the displacement written into the code.
+priv struct Patch32 { pos:u32, label:u32, next:u32 }
+
+pub const RAX:u8 = 0
+pub const RCX:u8 = 1
+pub const RDX:u8 = 2
+pub const RBX:u8 = 3
+pub const RSP:u8 = 4
+pub const RBP:u8 = 5
+pub const RSI:u8 = 6
+pub const RDI:u8 = 7
+pub const R8:u8 = 8
+pub const R9:u8 = 9
+pub const R10:u8 = 10
+pub const R11:u8 = 11
+pub const R12:u8 = 12
+pub const R13:u8 = 13
+pub const R14:u8 = 14
+pub const R15:u8 = 15
+pub const XMM0:u8 = 0
+pub const XMM1:u8 = 1
+
+/// The low bit inverts conditions 0..15. ALWAYS is only for jump and hop.
+pub const OVERFLOW:u8 = 0
+pub const BELOW:u8 = 2
+pub const NOT_BELOW:u8 = 3
+pub const EQUAL:u8 = 4
+pub const NOT_EQUAL:u8 = 5
+pub const NOT_ABOVE:u8 = 6
+pub const ABOVE:u8 = 7
+pub const NEGATIVE:u8 = 8
+pub const NOT_NEGATIVE:u8 = 9
+pub const PARITY:u8 = 10
+pub const NOT_PARITY:u8 = 11
+pub const LESS:u8 = 12
+pub const NOT_LESS:u8 = 13
+pub const NOT_GREATER:u8 = 14
+pub const GREATER:u8 = 15
+pub const ALWAYS:u8 = 16
+
+/// Two-operand integer operations, by their number in the encoding.
+pub const ADD:u8 = 0
+pub const OR:u8 = 1
+pub const AND:u8 = 4
+pub const SUB:u8 = 5
+pub const XOR:u8 = 6
+pub const CMP:u8 = 7
+
+pub const SHL:u8 = 4
+pub const SHR:u8 = 5
+pub const SAR:u8 = 7
+
+/// Scalar double operations.
+pub const ADDSD:u8 = 0x58
+pub const MULSD:u8 = 0x59
+pub const SUBSD:u8 = 0x5c
+pub const DIVSD:u8 = 0x5e
+
+/// [base+index*8+disp]. RSP can't be an index, so it stands for none.
+/// `far` keeps a 32-bit displacement even when eight bits would do.
+@derive(Copy)
+pub struct Mem { pub base:u8, pub index:u8, pub disp:u32, pub far:bool }
+
+@inline(always)
+pub fn at(base:u8, disp:u32) -> Mem { Mem { base, index:4, disp, far:false } }
+@inline(always)
+pub fn indexed(base:u8, index:u8, disp:u32) -> Mem { Mem { base, index, disp, far:false } }
+/// RIP-relative memory at a label in this buffer.
+@inline(always)
+pub fn pooled(label:u32) -> Mem { Mem { base:16, index:4, disp:label, far:true } }
+@inline(always)
+pub fn indexed_far(base:u8, index:u8, disp:u32) -> Mem { Mem { base, index, disp, far:true } }
+
+/// Make room for an eight-byte store. Bytes appended before the
+/// first cursor write move along.
+@inline(never)
+priv fn X64.grow(mut m:X64) {
+    if m.code.is_empty() && !m.bytes.is_empty() {
+        m.pos = m.bytes.len()
+        m.code = std.mem.take(mut m.bytes)
+    }
+    let size = std.num.max(m.code.len()*2,256)
+    m.code.resize_u8(size,0)
+}
+
+/// The low n bytes of x, least significant first.
+@inline(always)
+@overflow(wrap)
+priv fn X64.put(mut m:X64, x:u64, n:u64) {
+    if m.pos+8 > m.code.len() { m.grow() }
+    m.code.put_u64_le(m.pos,x)
+    m.pos += n
+}
+
+/// Append raw bytes without interpreting them as instructions.
+pub fn X64.emit(mut m:X64, data:[u8]) {
+    if m.code.is_empty() { for x in data { m.bytes.push(x) } }
+    else { for x in data { m.put(x.to_u64(),1) } }
+}
+
+@inline
+pub fn X64.word(mut m:X64, x:u32) {
+    if m.code.is_empty() { m.bytes.push_u32_le(x) } else { m.put(x.to_u64(),4) }
+}
+
+@inline(always)
+priv fn X64.put32(mut m:X64, x:u32) { m.put(x.to_u64(),4) }
+
+/// Legacy prefix (or 0), REX, escape byte and opcode.
+@inline(always)
+@overflow(wrap)
+priv fn X64.lead(mut m:X64, prefix:u8, wide:bool, escape:bool, code:u8, reg:u8, index:u8, base:u8) -> (u64,u64) {
+    let _ = m
+    let x = 0u64
+    let n = 0u64
+    if prefix != 0 { x = prefix.to_u64(); n = 8 }
+    let rex = 0x40u8 | (if wide { 8 } else { 0 }) | ((reg>>3)<<2) | ((index>>3)<<1) | (base>>3)
+    if rex != 0x40 { x |= rex.to_u64()<<n; n += 8 }
+    if escape { x |= 0x0fu64<<n; n += 8 }
+    x |= code.to_u64()<<n
+    (x,n+8)
+}
+
+/// op reg,rm with a register operand.
+@inline
+@overflow(wrap)
+priv fn X64.form(mut m:X64, prefix:u8, wide:bool, escape:bool, code:u8, reg:u8, rm:u8) {
+    let (x,n) = m.lead(prefix,wide,escape,code,reg,0,rm)
+    m.put(x | ((0xc0 | ((reg&7)<<3) | (rm&7)).to_u64()<<n),(n>>3)+1)
+}
+
+/// op reg,rm with a memory operand.
+@inline(never)
+@overflow(wrap)
+priv fn X64.form_mem(mut m:X64, prefix:u8, wide:bool, escape:bool, code:u8, reg:u8, rm:Mem, tail:u32 = 0) {
+    if rm.base == 16 {
+        // RIP points past any immediate following the displacement.
+        let (y,k) = m.lead(prefix,wide,escape,code,reg,0,0)
+        m.put(y | ((5 | ((reg&7)<<3)).to_u64()<<k),(k>>3)+1)
+        m.reference(rm.disp,tail)
+        return
+    }
+    let (x,n) = m.lead(prefix,wide,escape,code,reg,if rm.index == 4 { 0 } else { rm.index },rm.base)
+    let small = !rm.far && rm.disp+128 < 256
+    let none = small && rm.disp == 0 && rm.base&7 != 5
+    let sib = rm.index != 4 || rm.base&7 == 4
+    let mode = if none { 0u8 } else if small { 0x40 } else { 0x80 }
+    x |= (mode | ((reg&7)<<3) | (if sib { 4 } else { rm.base&7 })).to_u64()<<n
+    n += 8
+    if sib {
+        x |= ((if rm.index == 4 { 0x20u8 } else { 0xc0 | ((rm.index&7)<<3) }) | (rm.base&7)).to_u64()<<n
+        n += 8
+    }
+    if small && !none { x |= (rm.disp&255).to_u64()<<n; n += 8 }
+    m.put(x,n>>3)
+    if !small { m.put32(rm.disp) }
+}
+
+/// A 32-bit displacement to a label, filled in by `resolve`.
+@inline
+priv fn X64.reference(mut m:X64, id:u32, tail:u32 = 0) {
+    m.referenced[id] = true
+    let p = m.pos.to_u32()
+    m.patches.push(Patch32 { pos:p, label:id, next:p+4+tail })
+    m.put32(0)
+}
+
+// -- Moves
+
+/// movabs reg,x
+@overflow(wrap)
+pub fn X64.imm(mut m:X64, reg:u8, x:u64) {
+    m.put((0x48 | (reg>>3)).to_u64() | ((0xb8+(reg&7)).to_u64()<<8),2)
+    m.put(x,8)
+}
+
+/// mov reg32,x
+@overflow(wrap)
+pub fn X64.imm32(mut m:X64, reg:u8, x:u32) {
+    if reg >= 8 { m.put(0x41 | ((0xb8+reg-8).to_u64()<<8) | (x.to_u64()<<16),6) }
+    else { m.put((0xb8+reg).to_u64() | (x.to_u64()<<8),5) }
+}
+
+/// mov reg8,x of the first four registers. The rest of the register stays.
+@inline
+pub fn X64.imm8(mut m:X64, reg:u8, x:u8) { m.put((0xb0+reg).to_u64() | (x.to_u64()<<8),2) }
+@inline
+pub fn X64.mov(mut m:X64, wide:bool, dst:u8, src:u8) { m.form(0,wide,false,0x89,src,dst) }
+@inline
+pub fn X64.load(mut m:X64, wide:bool, dst:u8, from:Mem) { m.form_mem(0,wide,false,0x8b,dst,from) }
+@inline
+pub fn X64.store(mut m:X64, wide:bool, to:Mem, src:u8) { m.form_mem(0,wide,false,0x89,src,to) }
+/// mov dword [to],x
+@inline
+pub fn X64.store_imm(mut m:X64, to:Mem, x:u32) { m.form_mem(0,false,false,0xc7,0,to,4); m.put32(x) }
+@inline
+pub fn X64.lea(mut m:X64, dst:u8, from:Mem) { m.form_mem(0,true,false,0x8d,dst,from) }
+/// movzx dst32,src8 of the first four registers.
+@inline
+pub fn X64.zero_extend(mut m:X64, dst:u8, src:u8) { m.form(0,false,true,0xb6,dst,src) }
+/// movzx dst32,byte [from]
+@inline
+pub fn X64.load_byte(mut m:X64, dst:u8, from:Mem) { m.form_mem(0,false,true,0xb6,dst,from) }
+/// movzx dst32,word [from]
+@inline
+pub fn X64.load_half(mut m:X64, dst:u8, from:Mem) { m.form_mem(0,false,true,0xb7,dst,from) }
+/// repe cmpsb: compare up to RCX bytes at RSI and RDI. RCX=0 leaves flags unchanged.
+@inline
+pub fn X64.compare_bytes(mut m:X64) { m.put(0xa6f3,2) }
+/// cmovcc dst,src
+@inline
+pub fn X64.move_if(mut m:X64, cc:u8, wide:bool, dst:u8, src:u8) { m.form(0,wide,true,0x40|cc,dst,src) }
+pub fn X64.push(mut m:X64, reg:u8) { if reg >= 8 { m.put(0x41 | ((0x48u64+reg.to_u64())<<8),2) } else { m.put((0x50+reg).to_u64(),1) } }
+pub fn X64.pop(mut m:X64, reg:u8) { if reg >= 8 { m.put(0x41 | ((0x50u64+reg.to_u64())<<8),2) } else { m.put((0x58+reg).to_u64(),1) } }
+
+/// mov reg,[rdi+slot*8] or its inverse. slot*8 must fit a signed 32-bit displacement.
+@inline
+@overflow(wrap)
+pub fn X64.slot(mut m:X64, load:bool, reg:u8, slot:u32) {
+    let x = 0x48u64 | ((reg>>3)<<2).to_u64() | (if load { 0x8b00 } else { 0x8900 })
+    let reg = reg&7
+    if slot < 16 { m.put(x | ((0x47+reg*8).to_u64()<<16) | ((slot*8).to_u64()<<24),4) }
+    else { m.put(x | ((0x87+reg*8).to_u64()<<16) | ((slot*8).to_u64()<<24),7) }
+}
+
+// -- Integer arithmetic
+
+/// op dst,src
+@inline
+pub fn X64.alu(mut m:X64, op:u8, wide:bool, dst:u8, src:u8) { m.form(0,wide,false,(op<<3)|1,src,dst) }
+/// op dst,[from]
+@inline
+pub fn X64.alu_load(mut m:X64, op:u8, wide:bool, dst:u8, from:Mem) { m.form_mem(0,wide,false,(op<<3)|3,dst,from) }
+/// op [to],src
+@inline
+pub fn X64.alu_store(mut m:X64, op:u8, wide:bool, to:Mem, src:u8) { m.form_mem(0,wide,false,(op<<3)|1,src,to) }
+/// op dst,x; x is sign-extended when wide.
+@inline(never)
+@overflow(wrap)
+pub fn X64.alu_imm(mut m:X64, op:u8, wide:bool, dst:u8, x:u32) {
+    if x+128 < 256 {
+        m.form(0,wide,false,0x83,op,dst)
+        m.put((x.to_u8()).to_u64(),1)
+    } else {
+        if dst == RAX { if wide { m.put(0x48 | (((op<<3)|5).to_u64()<<8),2) } else { m.put(((op<<3)|5).to_u64(),1) } }
+        else { m.form(0,wide,false,0x81,op,dst) }
+        m.put32(x)
+    }
+}
+/// op [to],x
+@inline(never)
+@overflow(wrap)
+pub fn X64.alu_mem(mut m:X64, op:u8, wide:bool, to:Mem, x:u32) {
+    if x+128 < 256 {
+        m.form_mem(0,wide,false,0x83,op,to,1)
+        m.put((x.to_u8()).to_u64(),1)
+    } else {
+        m.form_mem(0,wide,false,0x81,op,to,4)
+        m.put32(x)
+    }
+}
+/// cmp dword [to],x with a 32-bit immediate whatever x is.
+@inline
+pub fn X64.cmp_id(mut m:X64, to:Mem, x:u32) { m.form_mem(0,false,false,0x81,CMP,to,4); m.put32(x) }
+@inline
+pub fn X64.cmp_byte(mut m:X64, to:Mem, x:u8) { m.form_mem(0,false,false,0x80,CMP,to,1); m.put((x).to_u64(),1) }
+@inline
+pub fn X64.test_byte(mut m:X64, to:Mem, x:u8) { m.form_mem(0,false,false,0xf6,0,to,1); m.put((x).to_u64(),1) }
+@inline
+pub fn X64.test(mut m:X64, wide:bool, a:u8, b:u8) { m.form(0,wide,false,0x85,b,a) }
+/// test dst32,x
+@inline
+pub fn X64.test_imm(mut m:X64, reg:u8, x:u32) {
+    if reg == RAX { m.put(0xa9,1) } else { m.form(0,false,false,0xf7,0,reg) }
+    m.put32(x)
+}
+/// bt reg,n: the bit goes to the carry flag.
+@inline
+pub fn X64.bit(mut m:X64, wide:bool, reg:u8, n:u8) { m.form(0,wide,true,0xba,4,reg); m.put(n.to_u64(),1) }
+/// btc reg,n: invert the bit.
+@inline
+pub fn X64.flip_bit(mut m:X64, wide:bool, reg:u8, n:u8) { m.form(0,wide,true,0xba,7,reg); m.put(n.to_u64(),1) }
+/// or al,x
+@inline
+pub fn X64.or_al(mut m:X64, x:u8) { m.put(0x0c | (x.to_u64()<<8),2) }
+/// setcc of the first four byte registers.
+@inline
+pub fn X64.set(mut m:X64, cc:u8, reg:u8) { m.form(0,false,true,0x90|cc,0,reg) }
+@inline
+pub fn X64.inc(mut m:X64, wide:bool, reg:u8) { m.form(0,wide,false,0xff,0,reg) }
+@inline
+pub fn X64.dec(mut m:X64, wide:bool, reg:u8) { m.form(0,wide,false,0xff,1,reg) }
+@inline
+pub fn X64.inc_mem(mut m:X64, wide:bool, to:Mem) { m.form_mem(0,wide,false,0xff,0,to) }
+@inline
+pub fn X64.dec_mem(mut m:X64, wide:bool, to:Mem) { m.form_mem(0,wide,false,0xff,1,to) }
+@inline
+pub fn X64.not(mut m:X64, wide:bool, reg:u8) { m.form(0,wide,false,0xf7,2,reg) }
+@inline
+pub fn X64.neg(mut m:X64, wide:bool, reg:u8) { m.form(0,wide,false,0xf7,3,reg) }
+@inline
+pub fn X64.shift(mut m:X64, op:u8, wide:bool, reg:u8, n:u8) { m.form(0,wide,false,0xc1,op,reg); m.put((n).to_u64(),1) }
+/// Shift by CL.
+@inline
+pub fn X64.shift_cl(mut m:X64, op:u8, wide:bool, reg:u8) { m.form(0,wide,false,0xd3,op,reg) }
+@inline
+pub fn X64.mul(mut m:X64, wide:bool, dst:u8, src:u8) { m.form(0,wide,true,0xaf,dst,src) }
+/// imul dst,src,x with a 32-bit immediate unless eight bits do.
+@inline
+@overflow(wrap)
+pub fn X64.mul_imm(mut m:X64, wide:bool, dst:u8, src:u8, x:u32) {
+    if x+128 < 256 { m.form(0,wide,false,0x6b,dst,src); m.put((x.to_u8()).to_u64(),1) }
+    else { m.form(0,wide,false,0x69,dst,src); m.put32(x) }
+}
+/// EDX:EAX by reg: quotient in EAX, remainder in EDX.
+@inline
+pub fn X64.div(mut m:X64, reg:u8) { m.form(0,false,false,0xf7,6,reg) }
+
+// -- Doubles
+
+/// op xmm0,xmm1
+@inline
+pub fn X64.scalar(mut m:X64, op:u8) { m.form(0xf2,false,true,op,XMM0,XMM1) }
+@inline
+pub fn X64.int_to_double(mut m:X64, wide:bool, dst:u8, src:u8) { m.form(0xf2,wide,true,0x2a,dst,src) }
+/// cvttsd2si
+@inline
+pub fn X64.double_to_int(mut m:X64, wide:bool, dst:u8, src:u8) { m.form(0xf2,wide,true,0x2c,dst,src) }
+/// xorps reg,reg: zero both halves before a scalar conversion from an
+/// integer, which would otherwise preserve the previous upper half.
+@inline
+pub fn X64.clear_double(mut m:X64, reg:u8) { m.form(0,false,true,0x57,reg,reg) }
+@inline
+pub fn X64.sqrt(mut m:X64, dst:u8, src:u8) { m.form(0xf2,false,true,0x51,dst,src) }
+@inline
+pub fn X64.to_double(mut m:X64, dst:u8, src:u8) { m.form(0x66,true,true,0x6e,dst,src) }
+@inline
+pub fn X64.from_double(mut m:X64, dst:u8, src:u8) { m.form(0x66,true,true,0x7e,src,dst) }
+/// ucomisd: unordered sets PARITY.
+@inline
+pub fn X64.compare_double(mut m:X64, a:u8, b:u8) { m.form(0x66,false,true,0x2e,a,b) }
+
+// -- Control
+
+pub fn X64.label(mut m:X64) -> u32 {
+    let n = m.labels.len().to_u32()
+    m.labels.push(0xffff_ffff)
+    m.referenced.push(false)
+    n
+}
+
+pub fn X64.bind(mut m:X64, id:u32) {
+    let offset = if m.code.is_empty() { m.bytes.len() } else { m.pos }
+    m.labels[id] = offset.to_u32()
+}
+
+/// Condition 16 denotes an unconditional jump.
+pub fn X64.jump(mut m:X64, cc:u8, id:u32) {
+    if cc == ALWAYS { m.put(0xe9,1) } else { m.put(0x0f | ((0x80|cc).to_u64()<<8),2) }
+    m.reference(id)
+}
+
+/// Jump by -128..127 bytes from the end of the instruction; `resolve` checks.
+pub fn X64.hop(mut m:X64, cc:u8, id:u32) {
+    m.put(if cc == ALWAYS { 0xeb } else { (0x70|cc).to_u64() },2)
+    m.referenced[id] = true
+    m.shorts.push(m.pos.to_u32()-1)
+    m.shorts.push(id)
+}
+
+/// call label in this buffer.
+pub fn X64.call(mut m:X64, id:u32) {
+    m.put(0xe8,1)
+    m.reference(id)
+}
+
+/// call or jmp to an absolute target address; `link` fills in the displacement.
+pub fn X64.call_out(mut m:X64, address:u64) {
+    m.put(0xe8,1)
+    m.leave_to(address)
+}
+pub fn X64.jump_out(mut m:X64, address:u64) {
+    m.put(0xe9,1)
+    m.leave_to(address)
+}
+priv fn X64.leave_to(mut m:X64, address:u64) {
+    m.outside.push(m.pos)
+    m.outside.push(address)
+    m.put(0,4)
+}
+
+/// After `resolve`, patch external calls and jumps for buffer address `at`.
+/// Link again if the buffer moves. Use the bytes only on success: an external
+/// target may be outside the signed 32-bit displacement range.
+@overflow(wrap)
+pub fn X64.link(mut m:X64, at:u64) -> bool {
+    let i = 0u64
+    while i < m.outside.len() {
+        let p = m.outside[i]
+        let rel = m.outside[i+1]-at-p-4
+        if rel+0x8000_0000 >= 0x1_0000_0000 { return false }
+        m.bytes.put_u32_le(p,rel.to_u32())
+        i += 2
+    }
+    true
+}
+
+/// A label counts as used: for code that is emitted for others to reach.
+pub fn X64.keep(mut m:X64, id:u32) { m.referenced[id] = true }
+
+/// lea reg,[rip+label]: the address of data or code in this buffer.
+@overflow(wrap)
+pub fn X64.lea_label(mut m:X64, reg:u8, id:u32) {
+    m.put((0x48 | ((reg>>3)<<2)).to_u64() | (0x8d<<8) | ((5 | ((reg&7)<<3)).to_u64()<<16),3)
+    m.reference(id)
+}
+
+/// Eight bytes of data.
+pub fn X64.quad(mut m:X64, x:u64) { m.put(x,8) }
+
+/// jmp reg
+@inline
+pub fn X64.jump_reg(mut m:X64, reg:u8) { m.form(0,false,false,0xff,4,reg) }
+/// jmp [from]
+@inline
+pub fn X64.jump_mem(mut m:X64, from:Mem) { m.form_mem(0,false,false,0xff,4,from) }
+@inline
+pub fn X64.ret(mut m:X64) { m.put(0xc3,1) }
+/// Set the carry flag.
+@inline
+pub fn X64.stc(mut m:X64) { m.put(0xf9,1) }
+
+/// Resolve local references and finish the buffer. Its size must be below 2 GiB.
+@overflow(wrap)
+pub fn X64.resolve(mut m:X64) -> bool {
+    if m.code.is_empty() { m.grow() }
+    if m.pos >= 0x8000_0000 { return false }
+    m.far = 0
+    for patch in m.patches {
+        let p = patch.pos
+        let id = patch.label
+        if id >= m.labels.len() || m.labels[id] == 0xffff_ffff { m.far = p; return false }
+        m.code.put_u32_le(p.to_u64(),m.labels[id]-patch.next)
+    }
+    let i = 0u64
+    while i < m.shorts.len() {
+        let p = m.shorts[i]
+        let id = m.shorts[i+1]
+        let rel = m.labels[id]-p-1
+        if m.labels[id] == 0xffff_ffff || rel+128 >= 256 { m.far = p; m.code.truncate(m.pos); m.bytes = std.mem.take(mut m.code); return false }
+        m.code[p] = rel.to_u8()
+        i += 2
+    }
+    m.code.truncate(m.pos)
+    m.bytes = std.mem.take(mut m.code)
+    true
+}
+
+test "clang -c / objdump -d: movq 256(%rdi),%rsi; addsd %xmm1,%xmm0; jne start" {
+    let m = X64 {}
+    let start = m.label()
+    m.bind(start)
+    m.slot(true,6,32)
+    m.scalar(0x58)
+    m.jump(5,start)
+    assert m.resolve()
+    let expected:[u8;17] = [0x48,0x8b,0xb7,0,1,0,0,0xf2,0x0f,0x58,0xc1,0x0f,0x85,0xef,0xff,0xff,0xff]
+    assert m.bytes.len() == expected.len()
+    for i in 0..expected.len() { assert m.bytes[i] == expected[i] }
+}
+
+test "jumps out of a buffer are aimed when its address is known" {
+    let m = X64 {}
+    m.call_out(0x7000_0000_1000)
+    m.jump_out(0x6fff_ffff_f000)
+    assert m.resolve()
+    assert m.link(0x7000_0000_0000)
+    let expected:[u8;10] = [0xe8,0xfb,0x0f,0,0,0xe9,0xf6,0xef,0xff,0xff]
+    assert m.bytes.len() == expected.len()
+    for i in 0..expected.len() { assert m.bytes[i] == expected[i] }
+    // 2 GB and more in either direction.
+    assert !m.link(0x7000_8000_1000)
+    assert !m.link(0x6fff_7fff_0000)
+}
+
+pub fn X64.new() -> X64 { X64 {} }
+
+pub fn X64.used(m:X64,id:u32) -> bool { m.referenced[id] }
+
+/// Preallocate a fresh assembler for an estimated number of input words.
+pub fn X64.reserve_plan(mut m:X64, words:u64) {
+    m.code = Vec.zeroed_u8(words*88+64)
+    m.labels = Vec.with_capacity(words*5)
+    m.referenced = Vec.with_capacity(words*5)
+    m.patches = Vec.with_capacity(words*6)
+}
+
+/// LFENCE; RDTSC; combine EDX:EAX and store at [r9+offset].
+/// Restore RAX and RDX; arithmetic flags change.
+pub fn X64.stamp(mut m:X64,offset:u32) {
+    m.emit([0x50,0x52,0x0f,0xae,0xe8,0x0f,0x31,0x48,0xc1,0xe2,32,0x48,0x09,0xd0,0x49,0x89,0x81])
+    m.word(offset)
+    m.emit([0x5a,0x58])
+}

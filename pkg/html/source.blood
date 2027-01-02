@@ -49,6 +49,40 @@ fn Source.set_text(mut s: Source) {
 
 fn Source.push(mut s: Source, b: [u8]) { s.raw.push_bytes(b) }
 
+fn Source.decode_into(mut s: Source, b: [u8], ended: bool, mut out: str) {
+    let text: str = ""
+    s.decoder.push(b, ended, mut text)
+    if out.len() == 0 && !s.cr && scan1(text, 0, '\r') == text.len() { out = move text } else { push_newlines(mut out, text, mut s.cr) }
+}
+
+/// Push `b` and decode directly into `out` without copying into `s.raw` when the encoding is
+/// settled (or can be settled immediately from a BOM or header label) and not tentative.
+fn Source.feed_and_take(mut s: Source, b: [u8], mut out: str, ended: bool) -> bool {
+    if s.text_only { return false }
+    if s.decided && !s.tentative && s.raw.is_empty() {
+        s.decode_into(b, ended, mut out)
+        return false
+    }
+    if !s.decided && s.raw.is_empty() && b.len() >= 3 {
+        if read_bom(b) is .Some(m) {
+            s.settle(m.0, false)
+            s.named = true
+            s.guess = .Never
+            s.decode_into(b[m.1..], ended, mut out)
+            return true
+        }
+        if find_encoding(s.label) is .Some(e) {
+            s.settle(e, false)
+            s.named = true
+            s.guess = .Never
+            s.decode_into(b, ended, mut out)
+            return true
+        }
+    }
+    s.push(b)
+    s.take(mut out, ended)
+}
+
 fn Source.name(s: Source) -> str { ENCODINGS[s.encoding].clone() }
 
 fn Source.settle(mut s: Source, e: u64, tentative: bool) {
@@ -94,13 +128,12 @@ fn Source.take(mut s: Source, mut out: str, ended: bool) -> bool {
     if s.tentative {
         // One piece at a time, and the next only when the parser has used this one.
         if out.len() > 0 { return news }
-        for i in 0..s.piece.len() { if s.piece[i] >= 128 { s.ascii_so_far = false } }
+        if s.ascii_so_far && scan_non_ascii(s.piece, 0) < s.piece.len() { s.ascii_so_far = false }
         // A cursor, not a copy of the remaining suffix for every piece.
         let end = std.num.min(s.raw.len(), s.consumed + GUESS_PIECE)
         if !(s.guess is .Never) {
             // The first bytes past ASCII decide. All before them reads the same in any of these encodings.
-            let high = false
-            for i in s.consumed..end { if s.raw[i] >= 128 { high = true; break } }
+            let high = scan_non_ascii(s.raw.view_of()[s.consumed..end], 0) < end - s.consumed
             if high {
                 let e = guess_encoding(s.raw.view_of()[s.consumed..], s.guess)
                 s.guess = .Never
@@ -117,7 +150,7 @@ fn Source.take(mut s: Source, mut out: str, ended: bool) -> bool {
         s.piece_cr = s.cr
         let text: str = ""
         s.decoder.push(s.piece, ended && s.raw.len() == 0, mut text)
-        push_newlines(mut out, text, mut s.cr)
+        if out.len() == 0 && !s.cr && scan1(text, 0, '\r') == text.len() { out = move text } else { push_newlines(mut out, text, mut s.cr) }
         return news
     }
     let raw = std.mem.take(mut s.raw)
@@ -182,24 +215,30 @@ fn Source.switch(mut s: Source, text: str, at: u64) -> bool {
 /// The value of `charset=` in a `content` attribute, "" when there is none.
 priv fn charset_in(content: str) -> str {
     let low = lowered(content)
+    let (from, to) = charset_span(low)
+    base.own(low[from..to])
+}
+
+/// Where that value is in a lower-case `content`, an empty span when there is none.
+priv fn charset_span(low: str) -> (u64, u64) {
     let b: [u8] = low
     let i: u64 = 0
     while true {
         i = b.find(i, b.len(), "charset")
-        if i >= b.len() { return "" }
+        if i >= b.len() { return (0, 0) }
         i = skip_space(b, i + 7)
         if i < b.len() && b[i] == '=' { break }
     }
     i = skip_space(b, i + 1)
-    if i >= b.len() { return "" }
+    if i >= b.len() { return (0, 0) }
     if b[i] == '"' || b[i] == '\'' {
         let end = scan1(b, i + 1, b[i])
-        if end == b.len() { return "" }
-        return base.own(low[i + 1..end])
+        if end == b.len() { return (0, 0) }
+        return (i + 1, end)
     }
     let end = i
     while end < b.len() && !is_space(b[end]) && b[end] != ';' { end += 1 }
-    base.own(low[i..end])
+    (i, end)
 }
 
 /// Look for an encoding in the first bytes, without decoding them.

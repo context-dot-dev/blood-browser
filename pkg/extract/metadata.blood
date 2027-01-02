@@ -22,24 +22,33 @@ priv struct Meta {
     microdata: Vec<std.json.Value> = []
 }
 
-priv fn meta_field(mut m: Meta, d: dom.Document, n: base.NodeId) {
-    let v = base.own(attr_or(d, n, base.atom.CONTENT).trim_view())
-    if v.is_empty() { return }
-    let raw: view str = attr_or(d, n, base.atom.PROPERTY)
-    if raw.is_empty() { raw = attr_or(d, n, base.atom.NAME) }
-    if raw.is_empty() { raw = attr_or(d, n, base.atom.ITEMPROP) }
-    let key = std.text.ascii_lower_str(raw.trim())
-    if key == "og:updated_time" { m.modified = v.clone() }
-    if key.starts_with("og:") { m.open_graph.push_entry(base.own(key[3..]), move v); return }
-    if key.starts_with("twitter:") { m.twitter.push_entry(base.own(key[8..]), move v); return }
-    if key == "description" && m.description.is_empty() { m.description = move v }
+priv fn meta_apply(mut m: Meta, mut generic_date: str, key: str, v: str) {
+    if key == "og:updated_time" { m.modified = base.own(v) }
+    if key.starts_with("og:") { m.open_graph.push_entry(base.own(key[3..]), base.own(v)); return }
+    if key.starts_with("twitter:") { m.twitter.push_entry(base.own(key[8..]), base.own(v)); return }
+    if key == "description" && m.description.is_empty() { m.description = base.own(v) }
     else if key == "robots" {
         if !m.robots.is_empty() { m.robots.push(", ") }
         m.robots.push(v)
-    } else if key == "author" || key == "article:author" { m.author = move v }
-    else if key == "language" && m.language.is_empty() { m.language = move v }
-    else if key == "article:published_time" || key == "datepublished" || key == "date" || key == "pubdate" || key == "dc.date" { m.published = move v }
-    else if key == "article:modified_time" || key == "datemodified" || key == "last-modified" { m.modified = move v }
+    } else if key == "author" || key == "article:author" { m.author = base.own(v) }
+    else if key == "language" && m.language.is_empty() { m.language = base.own(v) }
+    else if key == "article:published_time" || key == "datepublished" || key == "pubdate" { m.published = base.own(v) }
+    else if key == "date" || key == "dc.date" { generic_date = base.own(v) }
+    else if key == "article:modified_time" || key == "datemodified" || key == "last-modified" { m.modified = base.own(v) }
+}
+
+priv fn meta_field(mut m: Meta, mut generic_date: str, d: dom.Document, n: base.NodeId) {
+    let v = base.own(attr_or(d, n, base.atom.CONTENT).trim_view())
+    if v.is_empty() { return }
+    let seen: Set<str> = Set.new()
+    for attr in [base.atom.PROPERTY, base.atom.NAME] {
+        let k = std.text.ascii_lower_str(attr_or(d, n, attr).trim())
+        if !k.is_empty() && seen.insert(k.clone()) { meta_apply(mut m, mut generic_date, k, v) }
+    }
+    for word in words(attr_or(d, n, base.atom.ITEMPROP)) {
+        let k = std.text.ascii_lower_str(word)
+        if !k.is_empty() && seen.insert(k.clone()) { meta_apply(mut m, mut generic_date, k, v) }
+    }
 }
 
 priv fn meta_link(mut m: Meta, d: dom.Document, n: base.NodeId, b: Base) {
@@ -118,7 +127,15 @@ priv fn micro(d: dom.Document, root: base.NodeId, b: Base, index: MicroIndex, de
         let v: std.json.Value = if d.has_attr(n, base.atom.ITEMSCOPE) {
             micro(d, n, b, index, depth + 1, mut budget)
         } else { .Str(micro_value(d, n, b)) }
-        for k in move words(attr_or(d, n, base.atom.ITEMPROP)) { item.properties.push_entry(move k, v.clone()) }
+        // Each name applies once per element. Two different elements can
+        // still supply the same value, and names keep their first-seen order.
+        let names = words(attr_or(d, n, base.atom.ITEMPROP))
+        let single = names.len() == 1
+        let added: Set<u64> = Set.new()
+        for k in move names {
+            let slot = item.properties.ensure_default(move k)
+            if single || added.insert(slot) { item.properties.push_at(slot, v.clone()) }
+        }
     }
     std.json.Value.parse(std.json.encode(item)) ?? .Null
 }
@@ -150,6 +167,8 @@ pub fn metadata(d: dom.Document) -> str {
 pub fn metadata_at(d: dom.Document, root: base.NodeId) -> str {
     if root.ix >= d.nodes.len() { return "null" }
     let b = base_of(d, "")
+    // A generic date is only a fallback for an explicit publication date.
+    let generic_date = ""
     let m = Meta { open_graph: Map.new(), twitter: Map.new() }
     let items: Vec<base.NodeId> = []
     let index = MicroIndex {}
@@ -170,7 +189,7 @@ pub fn metadata_at(d: dom.Document, root: base.NodeId) -> str {
         let a = x.name
         if a == base.atom.HTML { m.language = base.own(attr_or(d, n, base.atom.LANG)) }
         else if a == base.atom.TITLE && m.title.is_empty() { m.title = collapse(d.text_content(n)) }
-        else if a == base.atom.META { meta_field(mut m, d, n) }
+        else if a == base.atom.META { meta_field(mut m, mut generic_date, d, n) }
         else if a == base.atom.LINK { meta_link(mut m, d, n, b) }
         else if a == base.atom.SCRIPT && mime_is(attr_or(d, n, base.atom.TYPE), "application/ld+json") {
             if (try std.json.Value.parse(d.text_content(n))).ok() is .Some(v) { m.json_ld.push(v.clone()) }
@@ -181,6 +200,7 @@ pub fn metadata_at(d: dom.Document, root: base.NodeId) -> str {
             else if !props.contains("dateModified") && first.is_empty() { first = micro_value(d, n, b) }
         }
     }
+    if m.published.is_empty() { m.published = move generic_date }
     if has_refs && !items.is_empty() {
         index.order = Vec.filled(d.nodes.len(), 0)
         let rank: u32 = 0

@@ -23,7 +23,25 @@ pub fn is_off(d: dom.Document, n: base.NodeId) -> bool { is_disabled(d, n) }
 /// The editable region `n` is in.
 pub fn editable_region(d: dom.Document, n: base.NodeId) -> base.NodeId { editing_host(d, n) }
 /// What a form control holds passes its constraints. Fires nothing.
-pub fn control_passes(rt: js.Runtime, n: base.NodeId) -> bool { !can_validate(rt.host.doc, n) || validation_flags(rt, n) == 0 }
+pub fn control_passes(rt: js.Runtime, n: base.NodeId) -> bool { !can_validate(rt.host.doc, n) || validation_flags(rt.host, n) == 0 }
+
+priv fn push_shown_frag(t: layout.Tree, k: u32, mut last: u32, mut out: Vec<str>) {
+    let f = t.frags[k]
+    if last != std.u32.MAX && f.text_from > last {
+        let gap = t.text.view_range(last.to_u64(), f.text_from.to_u64())
+        if std.bytes.count_byte(gap, 10) > 0 { out.push("\n") }
+        // The space that a line was broken at belongs to it.
+        else if std.bytes.count_byte(gap, 32) > 0 { out.push(" ") }
+    }
+    last = f.text_to
+    if f.text_to > f.text_from { out.push(std.text.from_utf8_lossy(t.text.view_range(f.text_from.to_u64(), f.text_to.to_u64()))) }
+}
+
+priv fn has_trailing_break_space(t: layout.Tree, b: u32, last: u32) -> bool {
+    let x: view layout.LBox = t.boxes[b]
+    let from = if last == std.u32.MAX { x.text_from } else { last }
+    x.text_to > from && std.bytes.count_byte(t.text.view_range(from.to_u64(), x.text_to.to_u64()), 32) == (x.text_to - from).to_u64()
+}
 
 /// The text node `n` as shown, after `white-space` and `text-transform`: its lines, with the breaks
 /// that were written as lines of their own.
@@ -37,24 +55,54 @@ pub fn shown_lines(h: Host, n: base.NodeId) -> Vec<str> {
     if owner == layout.NONE { return out }
     let cursor = fragments(h, b, owner)
     while next_fragment(mut cursor, h) is .Some(k) {
-        let f = h.view.tree.frags[k]
-        if last != std.u32.MAX && f.text_from > last {
-            let gap = h.view.tree.text.view_range(last.to_u64(), f.text_from.to_u64())
-            if std.bytes.count_byte(gap, 10) > 0 { out.push("\n") }
-            // The space that a line was broken at belongs to it.
-            else if std.bytes.count_byte(gap, 32) > 0 { out.push(" ") }
-        }
-        last = f.text_to
-        if f.text_to > f.text_from { out.push(std.text.from_utf8_lossy(h.view.tree.text.view_range(f.text_from.to_u64(), f.text_to.to_u64()))) }
+        push_shown_frag(h.view.tree, k, mut last, mut out)
     }
     // A space at the end that a line was broken at, when something follows in the same block.
-    let x: view layout.LBox = h.view.tree.boxes[b]
-    let from = if last == std.u32.MAX { x.text_from } else { last }
-    if x.text_to > from && std.bytes.count_byte(h.view.tree.text.view_range(from.to_u64(), x.text_to.to_u64()), 32) == (x.text_to - from).to_u64() {
+    if has_trailing_break_space(h.view.tree, b, last) {
+        let x_to = h.view.tree.boxes[b].text_to
         let o: view layout.LBox = h.view.tree.boxes[owner]
         if o.lines_to > o.lines_from {
             let line = h.view.tree.lines[o.lines_to - 1]
-            for k in line.from..line.to { if h.view.tree.frags[k].text_from >= x.text_to && h.view.tree.frags[k].text_to > h.view.tree.frags[k].text_from { out.push(" "); break } }
+            for k in line.from..line.to { if h.view.tree.frags[k].text_from >= x_to && h.view.tree.frags[k].text_to > h.view.tree.frags[k].text_from { out.push(" "); break } }
+        }
+    }
+    out
+}
+
+/// Same as `shown_lines`, using `index` to avoid O(F) rescans across large inline formatting contexts.
+pub fn shown_lines_indexed(h: Host, n: base.NodeId, mut index: LineIndex) -> Vec<str> {
+    let out: Vec<str> = []
+    let last = std.u32.MAX
+    if n.ix >= h.view.tree.of_node.len() { return out }
+    let b = h.view.tree.of_node[n.ix]
+    if b == layout.NONE || !(h.view.tree.boxes[b].kind is .Text) { return out }
+    let owner = line_owner(h, b)
+    if owner == layout.NONE { return out }
+    let t: view layout.Tree = h.view.tree
+    if ensure_line_owner(mut index, t, owner) is .Some(max_from) {
+        let link = if b < index.chains.0.len() { index.chains.0[b] } else { layout.NONE }
+        while link != layout.NONE {
+            let entry = index.chains.1[link]
+            push_shown_frag(t, entry.0, mut last, mut out)
+            link = entry.1
+        }
+        if has_trailing_break_space(t, b, last) && max_from != NO_LAST_NONEMPTY && max_from >= t.boxes[b].text_to.to_u64() {
+            out.push(" ")
+        }
+        return out
+    }
+    let o: view layout.LBox = t.boxes[owner]
+    for j in o.lines_from..o.lines_to {
+        let line = t.lines[j]
+        for k in line.from..line.to {
+            if t.frags[k].box == b { push_shown_frag(t, k, mut last, mut out) }
+        }
+    }
+    if has_trailing_break_space(t, b, last) && o.lines_to > o.lines_from {
+        let x_to = t.boxes[b].text_to
+        let line = t.lines[o.lines_to - 1]
+        for k in line.from..line.to {
+            if t.frags[k].text_from >= x_to && t.frags[k].text_to > t.frags[k].text_from { out.push(" "); break }
         }
     }
     out

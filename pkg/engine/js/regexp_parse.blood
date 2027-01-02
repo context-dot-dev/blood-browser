@@ -57,6 +57,8 @@ priv const F_NOT: u8 = 8
 priv struct Node { kind: Kind, flags: u8 = 0, a: u32 = 0, b: u32 = 0, c: u32 = 0, d: u32 = 0, e: u32 = 0 }
 
 priv struct Tree {
+    /// Literal validation needs the grammar and work limits, not a matcher.
+    checking: bool
     // Limit expansion and repeated set operations independently of the source length.
     work: u64 = 32_000_000
     at: u64
@@ -158,11 +160,11 @@ priv fn count_groups(src: [u16], nested: bool) -> Counted {
     Counted { groups: n, named }
 }
 
-priv fn parse(src: [u16], unicode: bool, sets_mode: bool, icase: bool, multiline: bool, dotall: bool) -> Tree fails { Error } {
+priv fn parse(src: [u16], unicode: bool, sets_mode: bool, icase: bool, multiline: bool, dotall: bool, checking: bool = false) -> Tree fails { Error } {
     if src.len() > 1_048_576 { refuse("Regular expression too large", 0)? }
     let k: Counted = count_groups(src, sets_mode)
     let p: Tree = Tree {
-        at: 0, unicode, sets_mode, icase, multiline, dotall
+        at: 0, unicode, sets_mode, icase, multiline, dotall, checking
         named: k.named, total: k.groups, groups: 0
         nodes: [], kids: [], sets: [], strings: [], names: [], named_groups: [], visible: []
         backrefs: false, has_cases: false, cases: CaseMap { from: [], to: [] }
@@ -185,6 +187,9 @@ priv fn parse(src: [u16], unicode: bool, sets_mode: bool, icase: bool, multiline
 
 @overflow(wrap)
 priv fn add(mut p: Tree, n: Node) -> u32 {
+    // Only named backreferences are visited after the grammar has
+    // finished. Their final check includes the reference work charge.
+    if p.checking && n.kind != .NameRef { return 0 }
     p.nodes.push(n)
     (p.nodes.len() - 1).to_u32()
 }
@@ -209,9 +214,10 @@ priv fn disjunction(mut p: Tree, src: [u16], depth: u32) -> u32 fails { Error } 
         loop {
             let c: u32 = peek(src, p.at)
             if c == EOF || c == '|' || c == ')' { break }
-            items.push(term(mut p, src, depth)?)
+            let item = term(mut p, src, depth)?
+            if !p.checking { items.push(item) }
         }
-        alts.push(list(mut p, .Seq, items))
+        if !p.checking { alts.push(list(mut p, .Seq, items)) }
         // Names of one alternative don't clash with those of the next.
         for i in first..p.visible.len() { done.push(p.visible[i]) }
         p.visible.truncate(first)
@@ -634,6 +640,7 @@ priv fn atom_escape(mut p: Tree, src: [u16]) -> u32 fails { Error } {
 
 @overflow(wrap)
 priv fn set_node(mut p: Tree, move s: Vec<u32>) -> u32 {
+    if p.checking { return 0 }
     if s.len() == 2 && s[1] == s[0] + 1 { return add(mut p, Node { kind: .Char, a: s[0] }) }
     // The same few classes come again and again in one pattern.
     let n: u64 = p.sets.len()
@@ -655,6 +662,7 @@ priv fn load_cases(mut p: Tree) {
 /// One literal character, or everything that equals it when case is ignored.
 @overflow(wrap)
 priv fn char_node(mut p: Tree, c: u32) -> u32 {
+    if p.checking { return 0 }
     if !p.icase { return add(mut p, Node { kind: .Char, a: c }) }
     if c < 128 {
         if !is_letter(c) { return add(mut p, Node { kind: .Char, a: c }) }
@@ -683,6 +691,7 @@ priv fn closed(mut p: Tree, move s: Vec<u32>) -> Vec<u32> {
 
 /// A finished class: its strings of two or more characters, then its characters, then nothing.
 priv fn class_node(mut p: Tree, move c: ClassSet) -> u32 {
+    if p.checking { return 0 }
     if c.strs.is_empty() { return set_node(mut p, closed(mut p, move c.set)) }
     let longer: Vec<Vec<u32>> = []
     let empty: bool = false
@@ -844,6 +853,9 @@ priv fn class(mut p: Tree, src: [u16]) -> u32 fails { Error } {
         }
     }
     p.at += 1
+    // Keep the set operations above: their intermediate sizes are
+    // charged to the work limit. Only the final expansion is optional.
+    if p.checking { return 0 }
     s = closed(mut p, move s)
     set_node(mut p, if not { set_not(s) } else { s })
 }

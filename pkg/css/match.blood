@@ -1,7 +1,14 @@
 namespace css
 
 priv fn attribute(d: dom.Document, n: base.NodeId, name: str) -> Option<view str> {
-    d.attr(n, d.atoms.find(name)?)
+    // Avoid a hash table lookup for every ancestor probe. The element
+    // already has the interned names; compare in place for small lists.
+    let attrs:[dom.Attr] = d.nodes[n.ix].attrs
+    if attrs.len() > 4 { return d.attr(n, d.atoms.find(name)?) }
+    for i in 0..attrs.len() {
+        if attrs[i].ns is .None && d.atoms.text(attrs[i].name) == name { return .Some(attrs[i].value) }
+    }
+    .None
 }
 priv fn has(d: dom.Document, n: base.NodeId, name: str) -> bool { attribute(d, n, name).is_some() }
 
@@ -241,6 +248,31 @@ priv fn find_answers(d: dom.Document, s: Selector, depth: u32, mut budget: Work)
     budget.has.insert(s.uid, move out)
 }
 
+/// How far from the asker the last compound of an argument of `:has()` can be. The asker's next siblings, or
+/// its children, are the first level.
+@derive(Copy)
+priv struct HasSpan {
+    /// Elements of the first level.
+    beside:u32 = std.u32.MAX
+    /// Levels below the first.
+    below:u32 = 0
+}
+priv fn has_span(s: Selector) -> HasSpan {
+    let sib = s.parts[1].comb is '+' | '~'
+    let beside: u32 = 0
+    let down: u32 = 0
+    for i in 1..s.parts.len() {
+        match s.parts[i].comb {
+            '+' => if down == 0 && beside != std.u32.MAX { beside += 1 }
+            '~' => if down == 0 { beside = std.u32.MAX }
+            '>' => if down != std.u32.MAX { down += 1 }
+            _ => down = std.u32.MAX
+        }
+    }
+    if sib { return HasSpan { beside, below:down } }
+    HasSpan { below:if down == std.u32.MAX { down } else { down - 1 } }
+}
+
 priv fn relative_ok(d: dom.Document, n: base.NodeId, sub: SelectorList, depth: u32, mut budget: Work) -> bool {
     for s in sub.items {
         if s.parts.len() < 2 { continue }
@@ -258,14 +290,29 @@ priv fn relative_ok(d: dom.Document, n: base.NodeId, sub: SelectorList, depth: u
             }
             continue
         }
-        let root = if sib { d.at(n).parent } else { n }
+        let span = has_span(s)
         let i = if sib { d.at(n).next } else { d.at(n).first }
         let steps: u64 = 0
+        let passed: u32 = 0
+        let below: u32 = 0
         let found = false
         while i.is_some() && budget.left > 0 {
+            if below == 0 && d.at(i).kind is .Element {
+                if passed == span.beside { break }
+                passed += 1
+            }
             steps += 1
             if right(d, i, s, s.parts.len() - 1, n, depth, mut budget) { found = true; break }
-            i = d.next_in(i, root)
+            if below < span.below && d.at(i).first.is_some() {
+                i = d.at(i).first
+                below += 1
+                continue
+            }
+            while below > 0 && d.at(i).next.is_none() {
+                i = d.at(i).parent
+                below -= 1
+            }
+            i = d.at(i).next
         }
         if keep {
             let was = if budget.has.get_view(s.uid) is .Some(a) { if a.dear { std.u64.MAX } else { a.spent } } else { 0 }
@@ -333,12 +380,16 @@ priv fn test_ok(d: dom.Document, n: base.NodeId, t: TestSel, scope: base.NodeId,
         kw.POPOVER_OPEN => el.flags & dom.F_POPOVER_OPEN != 0
         kw.MODAL => el.flags & dom.F_MODAL != 0
         kw.FULLSCREEN | kw.WEBKIT_FULL_SCREEN => el.flags & dom.F_FULLSCREEN != 0
-        kw.CHECKED | kw.DEFAULT => checked(d, n, k == kw.DEFAULT)
-        kw.INDETERMINATE => name == "progress" && !has(d, n, "value")
-        kw.IN_RANGE | kw.OUT_OF_RANGE => input && !has(d,n,"readonly") && !disabled(d, n) && range_state(d, n) == (if k == kw.IN_RANGE { 1 } else { 2 })
+        kw.DEFAULT => checked(d, n, true)
+        // The DOM has both states at once, selectors only the one that shows.
+        kw.CHECKED => checked(d, n, false) && !mixed(d, n)
+        kw.INDETERMINATE => name == "progress" && !has(d, n, "value") || mixed(d, n)
+        kw.IN_RANGE => form_state(d, n, dom.FORM_IN_RANGE)
+        kw.OUT_OF_RANGE => form_state(d, n, dom.FORM_OUT_OF_RANGE)
         kw.READ_ONLY | kw.READ_WRITE => ((input && !has(d, n, "readonly") && !has(d, n, "disabled")) || has(d, n, "contenteditable")) == (k == kw.READ_WRITE)
-        kw.PLACEHOLDER_SHOWN => input && has(d, n, "placeholder") && !(attribute(d, n, "value") is .Some(v) && v != "")
-        kw.VALID | kw.INVALID => input && !disabled(d, n) && validates(d,n) && invalid_control(d, n) == (k == kw.INVALID)
+        kw.PLACEHOLDER_SHOWN => form_state(d, n, dom.FORM_PLACEHOLDER)
+        kw.VALID => form_state(d, n, dom.FORM_VALID)
+        kw.INVALID => form_state(d, n, dom.FORM_INVALID)
         _ => false
     }
 }
@@ -346,6 +397,25 @@ priv fn test_ok(d: dom.Document, n: base.NodeId, t: TestSel, scope: base.NodeId,
 /// Only ID and class selectors fold ASCII case, not attribute selectors.
 priv fn selector_name(d: dom.Document, a: str, b: str) -> bool {
     a == b || d.quirks is .Yes && std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn attr_value_ok(a: Attribute, v: str, html: bool) -> bool {
+    if a.op == 0 { return true }
+    if a.fold && (a.explicit || html) { return attr_op_fold(v, a.op, a.val) }
+    attr_op(v, a.op, a.val)
+}
+/// An attribute selector with capitals or `*|` in its name. HTML elements have lower-case names, XML has them as
+/// written, and SVG in HTML has both kinds. Of several with one local name any may have the value.
+priv fn attr_by_case(d: dom.Document, n: base.NodeId, a: Attribute) -> bool {
+    let el = d.at(n)
+    let page = d.is_html(el.owner)
+    let low = if page || a.written == "" { d.atoms.find(a.name) ?? base.NO_ATOM } else { base.NO_ATOM }
+    let exact = if a.written == "" || (page && el.ns is .Html) { low } else { d.atoms.find(a.written) ?? base.NO_ATOM }
+    for x in el.attrs {
+        if !a.any_ns && !(x.ns is .None) { continue }
+        if (x.name == low || x.name == exact) && attr_value_ok(a, x.value, el.ns is .Html) { return true }
+    }
+    false
 }
 
 priv fn right(d: dom.Document, n: base.NodeId, s: Selector, ix: u64, scope: base.NodeId, depth: u32, mut budget: Work) -> bool {
@@ -403,11 +473,12 @@ priv fn right_at(d: dom.Document, n: base.NodeId, s: Selector, ix: u64, scope: b
         }
     }
     for a in c.attrs {
+        if a.any_ns || a.written != "" {
+            if !attr_by_case(d, n, a) { return false }
+            continue
+        }
         let .Some(v) = attribute(d, n, a.name) else { return false }
-        if a.op == 0 { continue }
-        if a.fold && (a.explicit || el.ns is .Html) {
-            if !attr_op_fold(v, a.op, a.val) { return false }
-        } else if !attr_op(v, a.op, a.val) { return false }
+        if !attr_value_ok(a, v, el.ns is .Html) { return false }
     }
     for t in c.tests {
         // Only the subject of the style walk has a known sibling index.
@@ -476,7 +547,7 @@ priv struct Ending {
     /// 0 anything, 1 this id, 2 this class, 3 an attribute of this name, 4 this tag name.
     kind:u8 = 0
     name:base.Atom = base.NO_ATOM
-    /// The tag name as written, for elements of XML.
+    /// The tag or attribute name as written, for elements of SVG and XML.
     other:base.Atom = base.NO_ATOM
 }
 /// False when no element of the document can match. Quirks compare without regard to case, so there it is any.
@@ -488,7 +559,12 @@ priv fn ending(d:dom.Document, s:Selector, ix:u64, mut out:Vec<Ending>) -> bool 
         if c.id != "" { e.kind = 1; e.name = d.atoms.find(c.id) ?? return false }
         else if !c.classes.is_empty() { e.kind = 2; e.name = d.atoms.find(c.classes[0]) ?? return false }
     }
-    if e.kind == 0 && !c.attrs.is_empty() { e.kind = 3; e.name = d.atoms.find(c.attrs[0].name) ?? return false }
+    if e.kind == 0 && !c.attrs.is_empty() {
+        e.kind = 3
+        e.name = d.atoms.find(c.attrs[0].name) ?? base.NO_ATOM
+        e.other = if c.attrs[0].written == "" { e.name } else { d.atoms.find(c.attrs[0].written) ?? base.NO_ATOM }
+        if e.name == base.NO_ATOM && e.other == base.NO_ATOM { return false }
+    }
     if e.kind == 0 && c.tag != "" {
         e.kind = 4
         e.name = d.atoms.find(c.tag) ?? base.NO_ATOM
@@ -503,13 +579,19 @@ priv fn ends_in(el:dom.Node, e:Ending) -> bool {
     match e.kind {
         1 => el.id == e.name
         2 => el.classes.contains(e.name)
-        3 => { for a in el.attrs { if a.name == e.name { return true } }; false }
+        3 => { for a in el.attrs { if a.name == e.name || a.name == e.other { return true } }; false }
         4 => el.name == e.name || el.name == e.other
         _ => true
     }
 }
 
 pub fn query(doc: dom.Document, root: base.NodeId, list: SelectorList, first: bool) -> Vec<base.NodeId> {
+    query_up_to(doc, root, list, if first { 1 } else { std.u64.MAX })
+}
+
+/// Return at most limit matches in document order, stopping at the last requested match.
+pub fn query_up_to(doc: dom.Document, root: base.NodeId, list: SelectorList, limit: u64) -> Vec<base.NodeId> {
+    if limit == 0 { return [] }
     let out: Vec<base.NodeId> = []
     let ends: Vec<Ending> = []
     for k in 0..list.items.len() { let _ = ending(doc, list.items[k], k, mut ends) }
@@ -531,7 +613,7 @@ pub fn query(doc: dom.Document, root: base.NodeId, list: SelectorList, first: bo
                 left = left.saturating_sub((given - budget.left).to_u64())
                 if ok { out.push(i); break }
             }
-            if first && !out.is_empty() { break }
+            if out.len() >= limit { break }
         }
         i = doc.next_in(i, root)
     }
@@ -555,54 +637,24 @@ pub fn disabled(d: dom.Document, n: base.NodeId) -> bool {
     }
     false
 }
-priv fn attr_number(d: dom.Document, n: base.NodeId, name: str) -> Option<f64> {
-    let v = attribute(d, n, name)?
-    (try std.num.parse_f64(v)).ok()
-}
-/// 0 no range constraint, 1 in range, 2 out of range.
-priv fn range_state(d: dom.Document, n: base.NodeId) -> u8 {
-    if !(attribute(d, n, "type") is .Some(t) && (t == "number" || t == "range")) { return 0 }
-    let lo = attr_number(d, n, "min")
-    let hi = attr_number(d, n, "max")
-    if lo.is_none() && hi.is_none() && !(attribute(d, n, "type") is .Some(t) && t == "range") { return 0 }
-    let .Some(v) = attr_number(d, n, "value") else { return 1 }
-    if (lo is .Some(x) && v < x) || (hi is .Some(y) && v > y) { return 2 }
-    1
+/// What a control holds is not in the document: whoever runs the page says what follows from it.
+priv fn form_state(d: dom.Document, n: base.NodeId, bit: u8) -> bool {
+    d.form_state(n) & bit != 0
 }
 priv fn checked(d: dom.Document, n: base.NodeId, original: bool) -> bool {
     let el = d.at(n)
-    if !original && el.flags & dom.F_CHECKED_DIRTY != 0 { return el.flags & dom.F_CHECKED != 0 }
+    let input = d.atoms.text(el.name) == "input"
+    // A type change can leave checkedness set on a non-checkable input.
+    if input {
+        let .Some(t) = attribute(d, n, "type") else { return false }
+        if !std.text.eq_ignore_ascii_case(t, "checkbox") && !std.text.eq_ignore_ascii_case(t, "radio") { return false }
+    }
+    if !original && el.name == base.atom.OPTION { return el.flags & dom.F_CHECKED != 0 }
+    if !original && input { return d.input_checked(n) }
     if d.atoms.text(el.name) == "option" { return has(d, n, "selected") }
-    d.atoms.text(el.name) == "input" && attribute(d, n, "type") is .Some(t) && (t == "checkbox" || t == "radio") && has(d, n, "checked")
+    input && has(d, n, "checked")
 }
-priv fn validates(d: dom.Document, n: base.NodeId) -> bool {
-    if has(d,n,"readonly") && !(d.is_element(n,base.atom.SELECT)) { return false }
-    if d.is_element(n,base.atom.INPUT) && attribute(d,n,"type") is .Some(t) {
-        if t is "hidden" | "button" | "reset" { return false }
-    }
-    true
-}
-
-priv fn invalid_control(d: dom.Document, n: base.NodeId) -> bool {
-    if range_state(d, n) == 2 { return true }
-    if d.is_element(n,base.atom.INPUT) && attribute(d,n,"type") is .Some(kind) &&
-        attribute(d,n,"value") is .Some(raw) && !raw.is_empty() {
-        let v = raw.trim_view()
-        if std.text.eq_ignore_ascii_case(kind,"email") {
-            if v.is_empty() { return has(d,n,"required") }
-            if !has(d,n,"multiple") { return !dom.valid_mail(v) }
-            let start: u64 = 0
-            for i in 0..=v.len() {
-                if i == v.len() || v.byte(i) == ',' {
-                    if !dom.valid_mail(v[start..i].trim_view()) { return true }
-                    start = i+1
-                }
-            }
-        }
-        if std.text.eq_ignore_ascii_case(kind,"url") && !v.is_empty() { return (try std.url.parse(v)).is_err() }
-    }
-    if !has(d, n, "required") { return false }
-    if attribute(d, n, "type") is .Some(t) && (t == "checkbox" || t == "radio") { return !checked(d, n, false) }
-    if d.atoms.text(d.at(n).name) == "textarea" && d.at(n).first.is_some() { return false }
-    !(attribute(d, n, "value") is .Some(v) && v != "")
+/// A checkbox that shows neither on nor off.
+priv fn mixed(d: dom.Document, n: base.NodeId) -> bool {
+    d.mixed.contains(n.ix) && d.is_element(n,base.atom.INPUT) && attribute(d,n,"type") is .Some(t) && std.text.eq_ignore_ascii_case(t,"checkbox")
 }

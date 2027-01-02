@@ -3,20 +3,19 @@
 /// `Range` rectangles and carets.
 namespace web
 
-/// Something at the point. Later ones are painted over earlier ones.
+/// Something at the point.
 @derive(Copy)
 priv struct Hit { box: u32, frag: u32 }
 priv struct HitWalk {
-    /// The point in the coordinates `at` uses for the layer being walked.
+    /// The point in the coordinates of `HitIndex.at` for the layer being walked.
     x: f32
     y: f32
-    /// Top left of every border box from the page's corner, scrolled, without transforms.
-    at: Vec<base.Point>
+    /// Only what is above the first element that can be a target is asked for.
+    first: bool
     out: Vec<Hit>
-    /// What each inline layer has in lines: the block of the line and the fragment.
-    inlines: Vec<Vec<(u32, u32)>>
-    /// For every box which of those paints it, if one does. Empty without such layers.
-    within: Vec<u32>
+    ix: HitIndex
+    /// Scratch space of `index_spot`.
+    chain: Vec<u32>
 }
 priv const NO_BOX: u32 = layout.NONE
 
@@ -26,8 +25,10 @@ priv fn hit_inert(h: Host, b: u32) -> bool {
     let at = b
     while h.view.tree.boxes[at].node.is_none() && h.view.tree.boxes[at].parent != NO_BOX { at = h.view.tree.boxes[at].parent }
     let n = h.view.tree.boxes[at].node
+    // No element has an attribute whose name the document never met.
+    let .Some(inert) = h.doc.atoms.find("inert") else { return false }
     while n.is_some() {
-        if has_html(h.doc, n, "inert") { return true }
+        if h.doc.has_attr(n, inert) { return true }
         if h.doc.at(n).flags & dom.F_MODAL != 0 { return false }
         n = shown_parent(h, n)
     }
@@ -46,22 +47,20 @@ priv fn in_top_layer(h: Host, b: u32) -> bool {
         h.view.tree.of_node[box.node.ix] == b &&
         h.doc.at(box.node).flags & dom.F_TOP != 0
 }
-priv fn is_layer(h: Host, b: u32) -> bool {
+/// Whether `b`, which is a stacking context or not, is among the layers of one.
+priv fn is_layer(h: Host, b: u32, context: bool) -> bool {
     let s = box_style(h, b)
-    if b == 0 || s >= h.view.styles.pool.len() || h.view.tree.boxes[b].kind is .Text { return false }
-    let n = h.view.tree.boxes[b]
-    if n.node.is_none() { return false }
-    let p: view css.ComputedStyle = h.view.styles.pool[s]
-    !(p.position is .Static) || is_context(h, b)
+    if b == 0 || s >= h.view.styles.pool.len() || h.view.tree.boxes[b].kind is .Text || h.view.tree.boxes[b].node.is_none() { return false }
+    context || !(h.view.styles.pool[s].position is .Static)
 }
 /// A stacking context: its layers are ordered among themselves.
-priv fn is_context(h: Host, b: u32) -> bool {
+priv fn is_context(h: Host, b: u32, root: base.NodeId) -> bool {
     let s = box_style(h, b)
     if b == 0 || in_top_layer(h,b) { return true }
     if s >= h.view.styles.pool.len() { return false }
     let p: view css.ComputedStyle = h.view.styles.pool[s]
     let node = h.view.tree.boxes[b].node
-    if node.is_some() && node == root_element(h.doc) && h.view.tree.boxes[b].pseudo is .None { return true }
+    if node.is_some() && node == root && h.view.tree.boxes[b].pseudo is .None { return true }
     let up = h.view.tree.boxes[b].parent
     if up == 0 && node.is_some() && h.doc.top_layer.contains(node.ix) { return true }
     let item = up != NO_BOX && h.view.tree.boxes[up].kind is .Flex | .Grid
@@ -73,56 +72,81 @@ priv fn is_context(h: Host, b: u32) -> bool {
     p.position is .Fixed | .Sticky || p.z_index is .Some(_) && (!(p.position is .Static) || item) || p.opacity < 1.0 || turned || !p.filters.is_empty()
         || !p.backdrop_filters.is_empty() || p.isolate || p.will_change_stacking || p.blend != 0 || !p.clip_path.is_empty()
 }
-priv fn level_of(h: Host, b: u32) -> i32 {
-    let p: view css.ComputedStyle = h.view.styles.pool[box_style(h, b)]
+/// The level of `b` if its style is `s`.
+priv fn level_of(h: Host, b: u32, s: u32) -> i32 {
+    let p: view css.ComputedStyle = h.view.styles.pool[s]
     // `z-index` is only for what is positioned, and for flex and grid items.
     if p.position is .Static && !is_item(h, b) { 0 } else { p.z_index ?? 0 }
 }
 
-/// The layers below `top` that `top`'s context orders, in tree order.
-priv fn layers_in(h: Host, top: u32) -> Vec<(i32, u32)> {
-    let out: Vec<(i32, u32)> = []
-    let b = h.view.tree.boxes[top].first
-    while b != NO_BOX {
-        let deeper = true
-        if is_layer(h, b) {
-            if !in_top_layer(h,b) && !(h.view.tree.boxes[b].pseudo is .Backdrop) { out.push((level_of(h,b),b)) }
-            if is_context(h, b) { deeper = false }
-        }
-        if deeper && h.view.tree.boxes[b].first != NO_BOX { b = h.view.tree.boxes[b].first; continue }
-        while b != top && b != NO_BOX && h.view.tree.boxes[b].next == NO_BOX { b = h.view.tree.boxes[b].parent }
-        if b == top || b == NO_BOX { break }
-        b = h.view.tree.boxes[b].next
-    }
-    // Same level: tree order, which is how they were found.
-    let sorted: Vec<(i32, u32)> = []
-    for x in out {
-        let i = sorted.len()
-        while i > 0 && sorted[i - 1].0 > x.0 { i -= 1 }
-        let _ = try sorted.insert(i, x)
-    }
-    sorted
-}
-priv fn walk_layer(h: Host, b: u32, cx: f32, cy: f32, mut w: HitWalk, depth: u32) {
-    if depth > layout.MAX_DEPTH { return }
-    let context = is_context(h, b)
+/// A layer with the layers in it, the topmost first. True when nothing more is asked for.
+priv fn walk_layer(h: Host, b: u32, cx: f32, cy: f32, mut w: HitWalk, depth: u32) -> bool {
+    if depth > layout.MAX_DEPTH { return false }
+    let seat = seat_of(w.ix, b)
     // The point as this layer's own coordinates see it.
     let m = box_matrix(h, b, NO_BOX)
     let det = m.a * m.d - m.b * m.c
-    let seen = det != 0.0 && det.is_finite() && layer_shown(h, b, cx, cy)
+    let invertible = det != 0.0 && det.is_finite()
+    let at = w.spot(h, b)
     let lx: f32 = 0.0
     let ly: f32 = 0.0
-    if seen {
+    if invertible {
         let px = cx - m.e
         let py = cy - m.f
-        lx = (m.d * px - m.c * py) / det + w.at[b].x
-        ly = (m.a * py - m.b * px) / det + w.at[b].y
+        lx = (m.d * px - m.c * py) / det + at.x
+        ly = (m.a * py - m.b * px) / det + at.y
+        // A fixed descendant can escape ancestor overflow, but this layer's clip-path still applies.
+        if seat != NO_BOX && !paint.in_clip_path(h.view.tree, h.doc, h.view.styles, h.pictures, b, lx - at.x, ly - at.y) { return false }
     }
-    let kids = if context { layers_in(h, b) } else { [] }
-    if seen { w.x = lx; w.y = ly; hit_box(h, b, mut w) }
-    for k in kids { if k.0 < 0 { walk_layer(h, k.1, cx, cy, mut w, depth + 1) } }
-    if seen { w.x = lx; w.y = ly; walk_content(h, b, mut w, depth + 1) }
-    for k in kids { if k.0 >= 0 { walk_layer(h, k.1, cx, cy, mut w, depth + 1) } }
+    if seat != NO_BOX && walk_kids(h, w.ix.kid_mid[seat], w.ix.kid_to[seat], cx, cy, mut w, depth) { return true }
+    if invertible && !away(w.ix.reach, b.to_u64(), lx - at.x, ly - at.y) && layer_shown(h, b, cx, cy) {
+        w.x = lx
+        w.y = ly
+        let from = w.out.len()
+        // The box itself is under the layers below the content.
+        walk_content(h, b, mut w, depth + 1)
+        if w.settled(h, from) { return true }
+        if seat != NO_BOX && walk_kids(h, w.ix.kid_from[seat], w.ix.kid_mid[seat], cx, cy, mut w, depth) { return true }
+        w.x = lx
+        w.y = ly
+        from = w.out.len()
+        hit_box(h, b, mut w)
+        return w.settled(h, from)
+    }
+    seat != NO_BOX && walk_kids(h, w.ix.kid_from[seat], w.ix.kid_mid[seat], cx, cy, mut w, depth)
+}
+/// The layers `HitIndex.kids[from..to]`, the topmost first, without those that don't reach the point.
+priv fn walk_kids(h: Host, from: u32, to: u32, cx: f32, cy: f32, mut w: HitWalk, depth: u32) -> bool {
+    let first = from.to_u64()
+    let i = to.to_u64()
+    let px = cx + h.view.scroll.x
+    let py = cy + h.view.scroll.y
+    while i > first {
+        let j = i - 1
+        // At the end of a run, or where the search begins: leave out the longest that is away.
+        if i == to.to_u64() || i % RUN == 0 {
+            let whole = RUN * RUN * RUN
+            if (i == to.to_u64() || i % whole == 0) && away(w.ix.far_rows, j / whole, px, py) { i = std.num.max(j / whole * whole, first); continue }
+            whole = RUN * RUN
+            if (i == to.to_u64() || i % whole == 0) && away(w.ix.far_runs, j / whole, px, py) { i = std.num.max(j / whole * whole, first); continue }
+            if away(w.ix.far_run, j / RUN, px, py) { i = std.num.max(j / RUN * RUN, first); continue }
+        }
+        i = j
+        w.ix.looked += 1
+        if !away(w.ix.far, i, px, py) && walk_layer(h, w.ix.kids[i], cx, cy, mut w, depth + 1) { return true }
+    }
+    false
+}
+@inline
+priv fn HitWalk.spot(mut w: HitWalk, h: Host, b: u32) -> base.Point { index_spot(mut w.ix, h, b, mut w.chain) }
+/// What was found from `from` on came in the order it is painted: turn it round. True when it has all that is asked for.
+priv fn HitWalk.settled(mut w: HitWalk, h: Host, from: u64) -> bool {
+    let i = from
+    let j = w.out.len()
+    while i + 1 < j { j -= 1; let x = w.out[i]; w.out[i] = w.out[j]; w.out[j] = x; i += 1 }
+    if !w.first { return false }
+    for k in from..w.out.len() { if hit_visible(h, w.out[k].box) && element_of(h, w.out[k].box).is_some() { return true } }
+    false
 }
 /// Whether no clip between a layer and the viewport hides the point.
 priv fn layer_shown(h: Host, b: u32, cx: f32, cy: f32) -> bool {
@@ -200,11 +224,16 @@ priv fn in_corners(h: Host, b: u32, w: f32, t: f32, x: f32, y: f32, edge: base.E
 priv fn hit_box(h: Host, b: u32, mut w: HitWalk) {
     let x: view layout.LBox = h.view.tree.boxes[b]
     if x.kind is .Inline | .Text | .Break | .WordBreak || x.node.is_none() { return }
-    let dx = w.x - w.at[b].x
-    let dy = w.y - w.at[b].y
+    let at = w.spot(h, b)
+    let dx = w.x - at.x
+    let dy = w.y - at.y
     if dx >= 0.0 && dy >= 0.0 && dx < x.w && dy < x.h && in_corners(h, b, x.w, x.h, dx, dy) { w.out.push(Hit { box: b, frag: NO_BOX }) }
 }
-priv fn blocked_here(h: Host, b: u32, w: HitWalk) -> bool { b != 0 && clips(h, b) && !in_clip(h, b, w.x - w.at[b].x, w.y - w.at[b].y) }
+priv fn blocked_here(h: Host, b: u32, mut w: HitWalk) -> bool {
+    if w.ix.what[b] & H_CLIPS == 0 { return false }
+    let at = w.spot(h, b)
+    !in_clip(h, b, w.x - at.x, w.y - at.y)
+}
 priv fn floats(h: Host, b: u32) -> bool {
     let s = box_style(h, b)
     s < h.view.styles.pool.len() && !(h.view.styles.pool[s].float is .None) && !(h.view.tree.boxes[b].kind is .Text)
@@ -229,95 +258,119 @@ priv fn push_inline(h: Host, hit: Hit, from: u64, mut w: HitWalk) {
 /// What a box paints besides its own background and its layers: backgrounds of blocks inside, then
 /// floats, then lines.
 priv fn walk_content(h: Host, top: u32, mut w: HitWalk, depth: u32) {
-    if depth > layout.MAX_DEPTH || blocked_here(h, top, w) { return }
+    if depth > layout.MAX_DEPTH || blocked_here(h, top, mut w) { return }
     let from = w.out.len()
+    let inside = w.near(h, h.view.tree.boxes[top].first, top)
     for phase in 0..3 {
-        let b = top
-        loop {
+        if phase == 2 {
+            if h.view.tree.boxes[top].kind is .Inline && w.ix.what[top] & H_LAYER != 0 {
+                let layer = w.ix.within[top]
+                for i in w.ix.part_from[layer]..w.ix.part_from[layer + 1] { walk_frag(h, w.ix.part_block[i], w.ix.part_frag[i], from, mut w, depth) }
+            } else { walk_lines(h, top, from, mut w, depth) }
+        }
+        let b = inside
+        while b != NO_BOX {
+            let bits = w.ix.what[b]
             let deeper = true
-            if b != top {
-                if is_layer(h, b) { deeper = false }
-                else if floats(h, b) {
-                    if phase == 1 { hit_box(h, b, mut w); walk_content(h, b, mut w, depth + 1) }
-                    deeper = false
-                } else if is_item(h, b) {
-                    if phase == 2 { hit_box(h, b, mut w); walk_content(h, b, mut w, depth + 1) }
-                    deeper = false
-                } else if h.view.tree.boxes[b].kind is .Marker {
-                    if phase == 2 { hit_box(h, b, mut w) }
-                    deeper = false
-                } else if h.view.tree.boxes[b].kind is .Inline {
-                    // Its own fragments come with the lines; blocks and floats inside it don't.
-                } else if h.view.tree.boxes[b].inline_level || h.view.tree.boxes[b].kind is .Text | .Replaced && in_line(h, b) { deeper = false }
-                else if phase == 0 { hit_box(h, b, mut w) }
-                if deeper && blocked_here(h, b, w) { deeper = false }
+            if bits & H_FLOAT != 0 {
+                if phase == 1 { hit_box(h, b, mut w); walk_content(h, b, mut w, depth + 1) }
+                deeper = false
+            } else if bits & H_ITEM != 0 {
+                if phase == 2 { hit_box(h, b, mut w); walk_content(h, b, mut w, depth + 1) }
+                deeper = false
+            } else if h.view.tree.boxes[b].kind is .Marker {
+                if phase == 2 { hit_box(h, b, mut w) }
+                deeper = false
+            } else if h.view.tree.boxes[b].kind is .Inline {
+                // Its own fragments come with the lines; blocks and floats inside it don't.
+            } else if h.view.tree.boxes[b].inline_level || h.view.tree.boxes[b].kind is .Text | .Replaced && in_line(h, b) { deeper = false }
+            else if phase == 0 { hit_box(h, b, mut w) }
+            if deeper && blocked_here(h, b, mut w) { deeper = false }
+            if deeper {
+                if phase == 2 { walk_lines(h, b, from, mut w, depth) }
+                let child = w.near(h, h.view.tree.boxes[b].first, b)
+                if child != NO_BOX { b = child; continue }
             }
-            if phase == 2 && b == top && h.view.tree.boxes[b].kind is .Inline && is_layer(h, b) {
-                for x in std.mem.take(mut w.inlines[w.within[b]]) { walk_frag(h, x.0, x.1, from, mut w, depth) }
-            } else if phase == 2 && (deeper || b == top) { walk_lines(h, b, from, mut w, depth) }
-            if deeper && h.view.tree.boxes[b].first != NO_BOX { b = h.view.tree.boxes[b].first; continue }
-            while b != top && b != NO_BOX && h.view.tree.boxes[b].next == NO_BOX { b = h.view.tree.boxes[b].parent }
-            if b == top || b == NO_BOX { break }
-            b = h.view.tree.boxes[b].next
+            loop {
+                let up = h.view.tree.boxes[b].parent
+                b = w.near(h, h.view.tree.boxes[b].next, up)
+                if b != NO_BOX || up == top || up == NO_BOX { break }
+                b = up
+            }
         }
     }
+}
+/// The first of `b` and the siblings behind it, children of `up`, that paints something where the point is and is no layer.
+priv fn HitWalk.near(mut w: HitWalk, h: Host, b: u32, up: u32) -> u32 {
+    let b = b
+    while b != NO_BOX {
+        w.ix.looked += 1
+        if w.ix.what[b] & H_RUN != 0 {
+            let g = w.ix.run[b]
+            let at = w.spot(h, up)
+            let x = w.x - at.x + h.view.tree.boxes[up].scroll_x
+            let y = w.y - at.y + h.view.tree.boxes[up].scroll_y
+            while g != NO_BOX && !away(w.ix.run_reach, g.to_u64(), x, y) { g = w.ix.run_less[g] }
+            if g != NO_BOX { b = w.ix.run_after[g]; continue }
+        }
+        if w.ix.what[b] & H_LAYER == 0 {
+            let at = w.spot(h, b)
+            if !away(w.ix.reach, b.to_u64(), w.x - at.x, w.y - at.y) { return b }
+        }
+        b = h.view.tree.boxes[b].next
+    }
+    NO_BOX
 }
 /// Replaced elements and the like sit in a line when their nearest block has lines.
 priv fn in_line(h: Host, b: u32) -> bool {
     let o = line_owner(h, b)
     o != NO_BOX && h.view.tree.boxes[o].lines_to > h.view.tree.boxes[o].lines_from
 }
-/// Sorts what is in lines by the inline layer that paints it, like the scene of a picture.
-priv fn sort_inlines(h: Host, mut w: HitWalk) {
-    let n = h.view.tree.boxes.len().to_u32()
-    let own: Map<u32, u32> = Map.new()
-    for b in 0..n {
-        if h.view.tree.boxes[b].kind is .Inline && is_layer(h, b) { own.insert(b, w.inlines.len().to_u32()); w.inlines.push([]) }
-    }
-    if own.is_empty() { return }
-    w.within = Vec.filled(n.to_u64(), NO_BOX)
-    let done: Vec<bool> = Vec.filled(n.to_u64(), false)
-    let chain: Vec<u32> = []
-    for i in 0..n {
-        let b = i
-        while b != NO_BOX && !done[b] { done[b] = true; chain.push(b); b = h.view.tree.boxes[b].parent }
-        while (try chain.pop()).ok() is .Some(c) {
-            let up = h.view.tree.boxes[c].parent
-            let around = if up != NO_BOX && h.view.tree.boxes[up].kind is .Inline { w.within[up] } else { NO_BOX }
-            w.within[c] = own.lookup(c) ?? around
-        }
-    }
-    for b in 0..n {
-        for i in h.view.tree.boxes[b].lines_from..h.view.tree.boxes[b].lines_to {
-            for k in h.view.tree.lines[i].from..h.view.tree.lines[i].to {
-                let layer = w.within[h.view.tree.frags[k].box]
-                if layer != NO_BOX { w.inlines[layer].push((b, k)) }
-            }
-        }
-    }
-}
 /// The lines of block `b`, without what inline layers paint.
 priv fn walk_lines(h: Host, b: u32, from: u64, mut w: HitWalk, depth: u32) {
-    for i in h.view.tree.boxes[b].lines_from..h.view.tree.boxes[b].lines_to {
+    let first = h.view.tree.boxes[b].lines_from.to_u64()
+    let to = h.view.tree.boxes[b].lines_to.to_u64()
+    if first >= to { return }
+    let runs = if w.ix.what[b] & H_LINES != 0 { w.ix.line_run[b] } else { NO_BOX }
+    let small = (to - first + RUN - 1) / RUN
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    if runs != NO_BOX {
+        let at = w.spot(h, b)
+        x = w.x - at.x + h.view.tree.boxes[b].scroll_x
+        y = w.y - at.y + h.view.tree.boxes[b].scroll_y
+    }
+    let i = first
+    while i < to {
+        let j = i - first
+        if runs != NO_BOX && j % RUN == 0 {
+            if j % (RUN * RUN) == 0 && away(w.ix.line_reach, runs.to_u64() + small + j / (RUN * RUN), x, y) { i += RUN * RUN; continue }
+            if away(w.ix.line_reach, runs.to_u64() + j / RUN, x, y) { i += RUN; continue }
+        }
         let line = h.view.tree.lines[i]
         for k in line.from..line.to {
-            if !w.within.is_empty() && w.within[h.view.tree.frags[k].box] != NO_BOX { continue }
+            if !w.ix.within.is_empty() && w.ix.within[h.view.tree.frags[k].box] != NO_BOX { continue }
             walk_frag(h, b, k, from, mut w, depth)
         }
+        i += 1
     }
 }
 /// Fragment `k` in a line of block `b`.
 priv fn walk_frag(h: Host, b: u32, k: u32, from: u64, mut w: HitWalk, depth: u32) {
     let f = h.view.tree.frags[k]
     let kind = h.view.tree.boxes[f.box].kind
-    if !(kind is .Inline) && is_layer(h, f.box) { return }
+    w.ix.looked += 1
     if !(kind is .Inline | .Text | .Break | .WordBreak) {
+        if w.ix.what[f.box] & H_LAYER != 0 { return }
+        let at = w.spot(h, f.box)
+        if away(w.ix.reach, f.box.to_u64(), w.x - at.x, w.y - at.y) { return }
         hit_box(h, f.box, mut w)
         walk_content(h, f.box, mut w, depth + 1)
         return
     }
-    let x = w.x - w.at[b].x + h.view.tree.boxes[b].scroll_x
-    let y = w.y - w.at[b].y + h.view.tree.boxes[b].scroll_y
+    let at = w.spot(h, b)
+    let x = w.x - at.x + h.view.tree.boxes[b].scroll_x
+    let y = w.y - at.y + h.view.tree.boxes[b].scroll_y
     if x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h {
         let hit = Hit { box: f.box, frag: k }
         if !(kind is .Inline) { w.out.push(hit); return }
@@ -331,41 +384,34 @@ priv fn walk_frag(h: Host, b: u32, k: u32, from: u64, mut w: HitWalk, depth: u32
         if in_corners(h, f.box, f.w, f.h, x - f.x, y - f.y, base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }, first, last, !(t.writing_mode is .HorizontalTb)) { push_inline(h, hit, from, mut w) }
     }
 }
-/// Everything at a point of the viewport, the topmost last.
-priv fn hits_at(mut h: Host, x: f32, y: f32) -> Vec<Hit> {
+/// Everything at a point of the viewport, the topmost first. With `first` only down to the first that shows,
+/// lets pointers through to an element and belongs to one.
+priv fn hits_at(mut h: Host, x: f32, y: f32, first: bool) -> Vec<Hit> {
     h.layout_for("hit")
     if h.view.tree.boxes.is_empty() { return [] }
-    let n = h.view.tree.boxes.len().to_u32()
-    let at: Vec<base.Point> = Vec.filled(n.to_u64(), base.Point { x: 0.0, y: 0.0 })
-    let done: Vec<bool> = Vec.filled(n.to_u64(), false)
-    let chain: Vec<u32> = []
-    for i in 0..n {
-        let b = i
-        while b != NO_BOX && !done[b] { done[b] = true; chain.push(b); b = h.view.tree.boxes[b].origin }
-        while (try chain.pop()).ok() is .Some(c) {
-            let o = h.view.tree.boxes[c].origin
-            let p = base.Point { x: h.view.tree.boxes[c].x, y: h.view.tree.boxes[c].y }
-            if o != NO_BOX { p.x += at[o].x - h.view.tree.boxes[o].scroll_x; p.y += at[o].y - h.view.tree.boxes[o].scroll_y }
-            at[c] = p
-        }
-    }
-    let w = HitWalk { x, y, at, out: [], inlines: [], within: [] }
-    sort_inlines(h, mut w)
-    walk_layer(h, 0, x, y, mut w, 0)
+    let ix = take_hits(mut h)
+    index_far(mut ix, h)
+    let w = HitWalk { x, y, first, out: [], ix: move ix, chain: [] }
+    walk_top(h, x, y, mut w)
+    let out = std.mem.take(mut w.out)
+    h.view.hits = std.mem.replace(mut w.ix, HitIndex {})
+    out
+}
+priv fn walk_top(h: Host, x: f32, y: f32, mut w: HitWalk) {
     // Match paint's top layer. The most recent modal makes lower
     // contexts inert; a point on its backdrop targets the dialog.
-    for id in h.doc.top_layer.keys_view() {
-        let node = base.NodeId { ix: id }
+    let ids = h.doc.top_layer.keys_view()
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        let node = base.NodeId { ix: ids[i] }
         if node.ix >= h.view.tree.of_node.len() { continue }
         let b = h.view.tree.of_node[node.ix]
         if b == NO_BOX || b == 0 { continue }
-        if h.doc.at(node).flags & dom.F_MODAL != 0 {
-            w.out.clear()
-            w.out.push(Hit { box:b,frag:NO_BOX })
-        }
-        walk_layer(h,b,x,y,mut w,0)
+        if walk_layer(h, b, x, y, mut w, 0) { return }
+        if h.doc.at(node).flags & dom.F_MODAL != 0 { w.out.push(Hit { box: b, frag: NO_BOX }); return }
     }
-    std.mem.take(mut w.out)
+    let _ = walk_layer(h, 0, x, y, mut w, 0)
 }
 /// The element a box belongs to.
 priv fn element_of(h: Host, b: u32) -> base.NodeId {
@@ -391,14 +437,60 @@ priv fn around_slot(h: Host, b: u32, n: base.NodeId) -> base.NodeId {
     }
     n
 }
+/// Whether `n` has no box only because what it is in is skipped: `content-visibility: hidden`, a closed `<details>`.
+priv fn only_skipped(h: Host, n: base.NodeId) -> bool {
+    let id = style_of(h, n)
+    if !css.rendered_style(h.view.styles, id) || h.view.styles.pool[id].display is .Contents { return false }
+    let at = n
+    while at.is_some() && !unslotted(h, at) {
+        // The skipped wrapper may be inside the shadow tree, above the assigned slot.
+        let slot = slot_of(h, at)
+        if slot.is_some() && h.view.unslotted_frames.contains(n.ix) { return false }
+        let up = if slot.is_some() { slot } else { flat_parent(h.doc, at) }
+        if up.is_none() { return false }
+        if collapsed_details(h, up) && !h.doc.is_element(at, base.atom.SUMMARY) { return true }
+        let s = style_of(h, up)
+        if s < h.view.styles.pool.len() && h.view.styles.pool[s].content_visibility_hidden { return true }
+        at = up
+    }
+    false
+}
+/// Whether the current document shows anywhere: its frame has a box, and so has each frame around that.
+/// Looks at the layouts there are, `sync_frame_viewport` brings them up to date. A skipped frame counts, as in Chrome.
+priv fn frame_has_box(mut h: Host) -> bool {
+    let at = h.at
+    for _ in 0..MAX_FRAME_DEPTH + 1 {
+        let parent = frame_view(h, at).parent
+        let owner = frame_view(h, at).owner
+        if parent == NO_SLOT || owner.is_none() { return true }
+        if parent >= h.documents() || frame_view(h, parent).frames.lookup(owner.ix) != .Some(at) { return false }
+        let boxed = {
+            let t: view layout.Tree = frame_view(h, parent).tree
+            owner.ix < t.of_node.len() && t.of_node[owner.ix] != NO_BOX
+        }
+        if !boxed {
+            let back = h.at
+            h.enter(parent)
+            let skipped = only_skipped(h, owner)
+            h.enter(back)
+            if !skipped { return false }
+        }
+        at = parent
+    }
+    true
+}
 /// Elements at a point, topmost first. The root is always there.
 pub fn elements_at(mut h: Host, x: f32, y: f32, first: bool) -> Vec<base.NodeId> {
+    if h.view.parent != NO_SLOT { sync_frame_viewport(mut h) }
     if !inside_viewport(h, x.to_f64(), y.to_f64()) { return [] }
-    let list = hits_at(mut h, x, y)
+    if !frame_has_box(mut h) {
+        // Nothing is hit, but Chrome still has the root in the list.
+        let root = root_element(h.doc)
+        return if first || root.is_none() { [] } else { [root] }
+    }
+    let list = hits_at(mut h, x, y, first)
     let out: Vec<base.NodeId> = []
-    let i = list.len()
-    while i > 0 {
-        i -= 1
+    for i in 0..list.len() {
         if !hit_visible(h, list[i].box) { continue }
         let n = element_of(h, list[i].box)
         // In a list, text in a slot stands for what is around the slot; its own parent comes when its box does.
@@ -495,10 +587,8 @@ pub fn pointer_hit(mut h: Host, x: f32, y: f32) -> base.NodeId {
     let area = map_area(mut h, n, x, y)
     if area.is_some() { return area }
     if n.is_none() || h.doc.shadows == 0 || h.doc.at(n).shadow.is_none() { return n }
-    let list = hits_at(mut h, x, y)
-    let i = list.len()
-    while i > 0 {
-        i -= 1
+    let list = hits_at(mut h, x, y, true)
+    for i in 0..list.len() {
         if !hit_visible(h, list[i].box) { continue }
         let text = h.view.tree.boxes[list[i].box].node
         if text.is_none() || !(h.doc.at(text).kind is .Text) || h.doc.at(text).parent != n { return n }
@@ -657,7 +747,7 @@ priv fn range_rects(mut rt: js.Runtime, this: Handle) -> Vec<base.Rect> {
     }
     out
 }
-pub fn Range_get_client_rects(mut rt: js.Runtime, this: Handle) -> Handle {
+pub fn Range_get_client_rects(mut rt: js.Runtime, this: Handle) -> Handle needs { jsjit.RunGenerated } {
     let list = range_rects(mut rt, this)
     new_rect_list(mut rt, list)
 }
@@ -672,18 +762,16 @@ pub struct CaretPosition { pub node: base.NodeId = base.NO_NODE, pub at: u32 = 0
 /// The place in the text nearest to a point.
 priv fn caret_at(mut h: Host, x: f32, y: f32) -> Option<Bound> {
     if !inside_viewport(h, x.to_f64(), y.to_f64()) { return .None }
-    let list = hits_at(mut h, x, y)
-    let i = list.len()
+    let list = hits_at(mut h, x, y, true)
     let within = base.NO_NODE
-    while i > 0 {
-        i -= 1
+    for i in 0..list.len() {
         if !hit_visible(h, list[i].box) { continue }
         within = element_of(h, list[i].box)
         break
     }
     if within.is_none() { within = root_element(h.doc) }
     if within.is_none() { return .None }
-    if list.len() > 0 && h.view.tree.boxes[list[list.len() - 1].box].kind is .Replaced {
+    if list.len() > 0 && h.view.tree.boxes[list[0].box].kind is .Replaced {
         let r = bounding_rect(mut h, within)
         let k = h.doc.index_of(within)
         return .Some(Bound { node: h.doc.at(within).parent, at: if x > r.x + r.w / 2.0 { k + 1 } else { k } })

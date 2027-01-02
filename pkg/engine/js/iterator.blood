@@ -1,13 +1,18 @@
 namespace js
 
+// The Array iterator methods double as the mode in state slot 3.
+priv const ITER_KEYS: u64 = 1
+priv const ITER_ENTRIES: u64 = 2
+priv const ITER_VALUES: u64 = 3
+
 /// Cache next once, as required even if someone changes it during iteration.
 @derive(Copy)
 pub struct Iter { pub object: Value, pub next: Value }
 
-pub fn Runtime.iterate(mut rt: Runtime, v: Value) -> Iter fails { Throw } {
+pub fn Runtime.iterate(mut rt: Runtime, v: Value) -> Iter needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.get_method(v, js.sym.AT_ITERATOR)?
     if f.is_undefined() { fail rt.type_error("Value is not iterable") }
-    let object = if v.is_object() && f == rt.proto(F_ARRAY_VALUES) { array_iterator(mut rt, v, 3) } else { rt.call(f, v, [])? }
+    let object = if v.is_object() && f == rt.proto(F_ARRAY_VALUES) { array_iterator(mut rt, v, ITER_VALUES) } else { rt.call(f, v, [])? }
     if !object.is_object() { fail rt.type_error("Iterator is not an object") }
     Iter { object, next: rt.get(object, js.sym.NEXT)? }
 }
@@ -26,18 +31,20 @@ priv fn plain_iterator(rt: Runtime, it: Iter) -> u32 {
         STATE_STRING_ITERATOR => F_STRING_ITERATOR_NEXT
         STATE_MAP_ITERATOR => F_MAP_ITERATOR_NEXT
         STATE_SET_ITERATOR => F_SET_ITERATOR_NEXT
+        STATE_REGEXP_ITERATOR => F_REGEXP_ITERATOR_NEXT
         _ => { return 0 }
     }
     if it.next == rt.proto(next) { kind } else { 0 }
 }
 
-pub fn Runtime.step(mut rt: Runtime, it: Iter) -> Option<Value> fails { Throw } {
+pub fn Runtime.step(mut rt: Runtime, it: Iter) -> Option<Value> needs { jsjit.RunGenerated } fails { Throw } {
     let kind = plain_iterator(rt, it)
     if kind != 0 {
         rt.tick()?
         // A getter of an element may run a script, and the caller holds bare values.
         rt.no_gc += 1
         defer { rt.no_gc -= 1 }
+        if kind == STATE_REGEXP_ITERATOR { return rx_step(mut rt, it.object)? }
         return if kind <= STATE_STRING_ITERATOR { iterator_next(mut rt, it.object, kind)? } else { collection_next(mut rt, it.object, kind)? }
     }
     let o = rt.call(it.next, it.object, [])?
@@ -47,7 +54,7 @@ pub fn Runtime.step(mut rt: Runtime, it: Iter) -> Option<Value> fails { Throw } 
     .Some(rt.get(o, js.sym.VALUE)?)
 }
 
-pub fn Runtime.close_iter(mut rt: Runtime, it: Iter) fails { Throw } {
+pub fn Runtime.close_iter(mut rt: Runtime, it: Iter) needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.get_method(it.object, js.sym.RETURN)?
     if f.is_undefined() { return }
     let result = rt.call(f, it.object, [])?
@@ -55,8 +62,8 @@ pub fn Runtime.close_iter(mut rt: Runtime, it: Iter) fails { Throw } {
 }
 
 /// Add everything `it` still has to the new array `out`. Elements of an array up to a hole are copied.
-priv fn append_rest(mut rt: Runtime, out: Value, it: Iter) fails { Throw } {
-    if plain_iterator(rt, it) == STATE_ARRAY_ITERATOR && rt.hidden(it.object, 3).bits == 3 {
+priv fn append_rest(mut rt: Runtime, out: Value, it: Iter) needs { jsjit.RunGenerated } fails { Throw } {
+    if plain_iterator(rt, it) == STATE_ARRAY_ITERATOR && rt.hidden(it.object, 3).bits == ITER_VALUES {
         let o = rt.hidden(it.object, 1)
         let index = rt.hidden(it.object, 2)
         if rt.class_of(o) == CLASS_ARRAY && index.is_int() {
@@ -89,7 +96,7 @@ priv fn append_rest(mut rt: Runtime, out: Value, it: Iter) fails { Throw } {
     while rt.step(it)? is .Some(v) { rt.array_push(out, v) }
 }
 
-pub fn Runtime.iterate_to_vec(mut rt: Runtime, v: Value) -> Vec<Value> fails { Throw } {
+pub fn Runtime.iterate_to_vec(mut rt: Runtime, v: Value) -> Vec<Value> needs { jsjit.RunGenerated } fails { Throw } {
     let it = rt.iterate(v)?
     let items: Vec<Value> = []
     rt.no_gc += 1
@@ -112,7 +119,7 @@ pub fn Runtime.iter_result(mut rt: Runtime, v: Value, done: bool) -> Value {
 }
 
 priv fn install_iterators(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: iterator_dispatch })
+    let m = rt.add_mod(NativeMod.Iterator)
     let iterator = rt.proto(P_ITERATOR)
     rt.install(iterator, m, [Def { name: "@@iterator", id: 0 }])
     let array = rt.proto(P_ARRAY)
@@ -150,20 +157,20 @@ priv fn char_end(rt: Runtime, c: Chars, i: u32) -> u32 {
 
 /// Would `method`, as found on a string, walk its code points and nothing else? Then no script can tell
 /// whether the iterator and its result objects were ever made.
-priv fn walks_string(mut rt: Runtime, x: Value, method: Value) -> bool fails { Throw } {
+priv fn walks_string(mut rt: Runtime, x: Value, method: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if !x.is_string() || method != rt.proto(F_STRING_VALUES) { return false }
     let .Some(d) = rt.get_own(rt.proto(P_STRING_ITERATOR).ix(), js.sym.NEXT)? else { return false }
     !d.is_accessor() && d.value == rt.proto(F_STRING_ITERATOR_NEXT)
 }
 
-priv fn iterator_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+priv fn iterator_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let this = rt.this(Args { base, argc })
     let result = iterator_call(mut rt, id, this) catch { Throw { v } => { return rt.threw(v) } }
     rt.ret = result
     true
 }
 
-priv fn iterator_call(mut rt: Runtime, id: u32, this: Value) -> Value fails { Throw } {
+priv fn iterator_call(mut rt: Runtime, id: u32, this: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if id == 0 { return this }
     if id <= 3 {
         let o = rt.to_object(this)?
@@ -181,15 +188,19 @@ priv fn iterator_call(mut rt: Runtime, id: u32, this: Value) -> Value fails { Th
 }
 
 /// The next value of an array or string iterator.
-priv fn iterator_next(mut rt: Runtime, this: Value, kind: u32) -> Option<Value> fails { Throw } {
+priv fn iterator_next(mut rt: Runtime, this: Value, kind: u32) -> Option<Value> needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.is_state(this, kind) { fail rt.type_error("Invalid iterator receiver") }
     let o = rt.hidden(this, 1)
     if o.is_undefined() { return .None }
     let index = rt.hidden(this, 2)
     let i = index.as_num().to_u64()
+    let host = web.NO_REF
     let len = if kind == STATE_STRING_ITERATOR { rt.str_len(o).to_u64() } else if rt.class_of(o) == CLASS_TYPED_ARRAY {
         let .Some(span) = view_span(rt, o) else { fail rt.type_error("Invalid typed array iterator") }
         span.bytes / WIDTHS[rt.hidden(o, 3).ix()]
+    } else if (rt.class_of(o) == CLASS_HOST_EXOTIC || rt.class_of(o) == CLASS_HOST_ALL) && closed_call(rt) && rt.exotic_mod is .Web {
+        host = web.indexed_receiver(rt, o)
+        indexed_length(mut rt, o, mut host)?
     } else { rt.length_of(o)? }
     if i >= len {
         rt.set_hidden(this, 1, UNDEFINED)
@@ -203,11 +214,31 @@ priv fn iterator_next(mut rt: Runtime, this: Value, kind: u32) -> Option<Value> 
     }
     rt.set_hidden(this, 2, Value.uint(i + 1))
     let mode = rt.hidden(this, 3).bits
-    if mode == 1 { return .Some(index) }
-    let v = index_fast(mut rt, o, index)
+    if mode == ITER_KEYS { return .Some(index) }
+    // Same hook as an exotic indexed read. We just checked its bound;
+    // a missing item still needs ordinary and inherited properties.
+    let v = if host.cls != 0 { web.indexed_get(mut rt, host.cls, host.ix, i.to_u32())? }
+        else { index_fast(mut rt, o, index) }
     if v.is_empty() {
         let k = rt.key_at(i)
         v = rt.get(o, k)?
     }
-    .Some(if mode == 2 { rt.new_array([index, v]) } else { v })
+    .Some(if mode == ITER_ENTRIES { rt.new_array([index, v]) } else { v })
+}
+
+/// Re-read live state on every step. Only a genuine WebIDL length
+/// proves the index is in range for the corresponding indexed getter.
+priv fn indexed_length(mut rt: Runtime, o: Value, mut host: web.Ref) -> u64 needs { jsjit.RunGenerated } fails { Throw } {
+    if host.cls == 0 { return rt.length_of(o)? }
+    // LegacyOverrideBuiltIns: a named form control can hide length.
+    // The own lookup may update the past-names map; do it only once.
+    if web.IFACES[host.cls].flags & web.OVERRIDE != 0 && rt.get_own(o.ix(), js.sym.LENGTH)? is .Some(d) {
+        host = web.NO_REF
+        return rt.to_length(d.value)?
+    }
+    check_call_entry(mut rt, false, 0)?
+    let len = web.indexed_len(mut rt, host.cls, host.ix)?
+    // As in native_window: even a length getter can allocate (SVG lists).
+    rt.poll()?
+    len.to_u64()
 }

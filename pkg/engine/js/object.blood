@@ -171,7 +171,7 @@ priv fn ordinary_get_own(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> {
     .Some(Desc.data(v, p.flags & 7))
 }
 
-pub fn Runtime.get_own(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> fails { Throw } {
+pub fn Runtime.get_own(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> needs { jsjit.RunGenerated } fails { Throw } {
     if rt.kind_of(o) == CLASS_PROXY && proxy_visible(rt, key) { return proxy_own(mut rt, o, key)? }
     match rt.kind_of(o) {
         CLASS_MODULE => { return module_get(mut rt, o, key)? }
@@ -234,7 +234,7 @@ priv fn arg_slot(rt: Runtime, o: u32, key: Key) -> u32 {
 
 /// The value of property `key` of object `o`, running a getter with `this` = `receiver`.
 @inline(never)
-pub fn Runtime.get_prop(mut rt: Runtime, o: u32, key: Key, receiver: Value) -> Value fails { Throw } {
+pub fn Runtime.get_prop(mut rt: Runtime, o: u32, key: Key, receiver: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let at = o
     loop {
         let class = rt.kind_of(at)
@@ -274,9 +274,16 @@ pub fn Runtime.get_prop(mut rt: Runtime, o: u32, key: Key, receiver: Value) -> V
             }
         }
         at = rt.shapes[rt.shape_of(at)].proto
-        if at == 0 { return UNDEFINED }
+        if at == 0 { return if rt.kind_of(o) == CLASS_HOST { unfound(mut rt, o, key)? } else { UNDEFINED } }
     }
     UNDEFINED
+}
+
+/// Nothing in the chain of a DOM wrapper has `key`. A document still answers with the elements of that name.
+@inline(never)
+priv fn unfound(mut rt: Runtime, o: u32, key: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let v = web.document_named(mut rt, o, key)?
+    if v.is_empty() { UNDEFINED } else { v }
 }
 
 @inline
@@ -284,7 +291,7 @@ priv fn is_lazy_key(key: Key) -> bool {
     key.bits == js.sym.LENGTH.bits || key.bits == js.sym.NAME.bits || key.bits == js.sym.PROTOTYPE.bits
 }
 
-pub fn Runtime.has_prop(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw } {
+pub fn Runtime.has_prop(mut rt: Runtime, o: u32, key: Key) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     let at = o
     loop {
         let class = rt.kind_of(at)
@@ -303,7 +310,7 @@ pub fn Runtime.has_prop(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw
             if rt.get_own(at, key)?.is_some() { return true }
             at = rt.shapes[rt.shape_of(at)].proto
         }
-        if at == 0 { return false }
+        if at == 0 { return rt.kind_of(o) == CLASS_HOST && !web.document_named(mut rt, o, key, true)?.is_empty() }
     }
     false
 }
@@ -313,7 +320,7 @@ pub fn Runtime.has_prop(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw
 /// `receiver[key] = v`, looking for setters from `o` up. False when the standard says so: read-only,
 /// no setter, not extensible.
 @inline(never)
-pub fn Runtime.set_prop(mut rt: Runtime, o: u32, key: Key, v: Value, receiver: Value) -> bool fails { Throw } {
+pub fn Runtime.set_prop(mut rt: Runtime, o: u32, key: Key, v: Value, receiver: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if receiver == Value.object(o) && rt.kind_of(o) == CLASS_HOST_EXOTIC && rt.exotic(EXOTIC_SET, o, key, v)? {
         return rt.ret != FALSE
     }
@@ -347,10 +354,9 @@ pub fn Runtime.set_prop(mut rt: Runtime, o: u32, key: Key, v: Value, receiver: V
                 let p = rt.prop_at(shape, pos)
                 let slot = rt.slot_at(at, shape, p.slot)
                 if p.flags & ACCESSOR != 0 {
-                    let s = rt.val(rt.val(slot).ix() + 2)
-                    if s.is_undefined() { return false }
-                    let _ = rt.call(s, receiver, [v])?
-                    return true
+                    let pair = rt.val(slot).ix()
+                    let d = Desc.accessor(rt.val(pair + 1), rt.val(pair + 2), p.flags & 6)
+                    return call_setter(mut rt, d, key, v, receiver, at)?
                 }
                 if p.flags & WRITABLE == 0 { return false }
                 if receiver.is_object() && receiver.ix() == at {
@@ -366,12 +372,8 @@ pub fn Runtime.set_prop(mut rt: Runtime, o: u32, key: Key, v: Value, receiver: V
     false
 }
 
-priv fn set_found(mut rt: Runtime, d: Desc, key: Key, v: Value, receiver: Value, at: u32) -> bool fails { Throw } {
-    if d.flags & ACCESSOR != 0 {
-        if d.set.is_undefined() { return false }
-        let _ = rt.call(d.set, receiver, [v])?
-        return true
-    }
+priv fn set_found(mut rt: Runtime, d: Desc, key: Key, v: Value, receiver: Value, at: u32) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    if d.flags & ACCESSOR != 0 { return call_setter(mut rt, d, key, v, receiver, at)? }
     if d.flags & WRITABLE == 0 { return false }
     if receiver.is_object() && receiver.ix() == at && rt.kind_of(at) != CLASS_HOST_EXOTIC {
         return rt.define_own(at, key, Desc { value: v, get: UNDEFINED, set: UNDEFINED, flags: HAS_VALUE })?
@@ -379,8 +381,19 @@ priv fn set_found(mut rt: Runtime, d: Desc, key: Key, v: Value, receiver: Value,
     put_on_receiver(mut rt, key, v, receiver)?
 }
 
+/// A global that hasn't been made yet has a setter only inside the engine. To a script it is a writable property, so a
+/// write to an object that inherits from the global object belongs to that object.
+priv fn call_setter(mut rt: Runtime, d: Desc, key: Key, v: Value, receiver: Value, at: u32) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    if d.set.is_undefined() { return false }
+    if receiver != Value.object(at) && web.lazy_global(mut rt, at, key, d)?.is_some() {
+        return put_on_receiver(mut rt, key, v, receiver)?
+    }
+    let _ = rt.call(d.set, receiver, [v])?
+    true
+}
+
 /// The last step of an ordinary [[Set]]: change or make a data property of the receiver itself.
-priv fn put_on_receiver(mut rt: Runtime, key: Key, v: Value, receiver: Value) -> bool fails { Throw } {
+pub fn put_on_receiver(mut rt: Runtime, key: Key, v: Value, receiver: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if !receiver.is_object() { return false }
     let r = receiver.ix()
     let class = rt.kind_of(r)
@@ -469,7 +482,7 @@ priv fn undense(mut rt: Runtime, o: u32) {
 
 // -- [[DefineOwnProperty]] ------------------------------------------------------------------------
 
-pub fn Runtime.define_own(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool fails { Throw } {
+pub fn Runtime.define_own(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if rt.kind_of(o) == CLASS_PROXY && proxy_visible(rt, key) { return proxy_define(mut rt, o, key, d)? }
     match rt.kind_of(o) {
         CLASS_MODULE => {
@@ -596,7 +609,7 @@ priv fn define_argument(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool fail
 }
 
 /// ArraySetLength.
-priv fn define_length(mut rt: Runtime, o: u32, d: Desc) -> bool fails { Throw } {
+priv fn define_length(mut rt: Runtime, o: u32, d: Desc) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     let old = rt.array_len(o)
     let n = old
     if d.flags & HAS_VALUE != 0 {
@@ -672,7 +685,7 @@ priv fn truncate_array(mut rt: Runtime, o: u32, n: u32) -> bool {
 
 // -- [[Delete]] -----------------------------------------------------------------------------------
 
-pub fn Runtime.delete_own(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw } {
+pub fn Runtime.delete_own(mut rt: Runtime, o: u32, key: Key) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if rt.kind_of(o) == CLASS_PROXY && proxy_visible(rt, key) { return proxy_has_delete(mut rt, o, key, true)? }
     match rt.kind_of(o) {
         CLASS_MODULE => { return !module_has(mut rt, o, key)? }
@@ -721,7 +734,7 @@ priv fn ordinary_delete(mut rt: Runtime, o: u32, key: Key) -> bool {
 
 /// The keys "0" to `n - 1`. Whoever asks makes a string of each, so a number that can't fit on the heap is refused
 /// before the list takes a gigabyte.
-priv fn index_keys(mut rt: Runtime, n: u64) -> Vec<Key> fails { Throw } {
+priv fn index_keys(mut rt: Runtime, n: u64) -> Vec<Key> needs { jsjit.RunGenerated } fails { Throw } {
     if n > rt.heap_limit / 32 { fail rt.range_error("Too many keys") }
     let out: Vec<Key> = Vec.with_capacity(n + 1)
     for i in 0..n { out.push(Key.index(i.to_u32())) }
@@ -730,7 +743,7 @@ priv fn index_keys(mut rt: Runtime, n: u64) -> Vec<Key> fails { Throw } {
 
 /// The own keys in the standard's order: indexes ascending, strings, then symbols, both as added.
 /// Private names are left out.
-pub fn Runtime.own_keys(mut rt: Runtime, o: u32) -> Vec<Key> fails { Throw } {
+pub fn Runtime.own_keys(mut rt: Runtime, o: u32) -> Vec<Key> needs { jsjit.RunGenerated } fails { Throw } {
     if rt.kind_of(o) == CLASS_PROXY { return proxy_keys(mut rt, o)? }
     let out: Vec<Key> = []
     match rt.kind_of(o) {
@@ -793,7 +806,7 @@ pub fn Runtime.plain_proto(rt: Runtime, o: Value) -> Value {
     if p == 0 { NULL } else { Value.object(p) }
 }
 
-pub fn Runtime.proto_of(mut rt: Runtime, o: u32) -> Value fails { Throw } {
+pub fn Runtime.proto_of(mut rt: Runtime, o: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if rt.kind_of(o) == CLASS_PROXY { return proxy_proto(mut rt, o, EMPTY)? }
     let p = rt.shapes[rt.shape_of(o)].proto
     if p == 0 { NULL } else { Value.object(p) }
@@ -812,7 +825,7 @@ priv fn pinned_host(rt: Runtime, o: u32) -> bool {
 }
 
 /// [[SetPrototypeOf]]: `proto` is an object or null.
-pub fn Runtime.set_proto_of(mut rt: Runtime, o: u32, proto: Value) -> bool fails { Throw } {
+pub fn Runtime.set_proto_of(mut rt: Runtime, o: u32, proto: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if rt.kind_of(o) == CLASS_PROXY { return proxy_proto(mut rt, o, proto)? == TRUE }
     let p = if proto.is_object() { proto.ix() } else { 0 }
     if rt.shapes[rt.shape_of(o)].proto == p { return true }
@@ -827,12 +840,12 @@ pub fn Runtime.set_proto_of(mut rt: Runtime, o: u32, proto: Value) -> bool fails
     true
 }
 
-pub fn Runtime.is_extensible(mut rt: Runtime, o: u32) -> bool fails { Throw } {
+pub fn Runtime.is_extensible(mut rt: Runtime, o: u32) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if rt.kind_of(o) == CLASS_PROXY { return proxy_extensible(mut rt, o, false)? }
     rt.heap[o] & HF_NO_EXTEND == 0
 }
 
-pub fn Runtime.prevent_extensions(mut rt: Runtime, o: u32) -> bool fails { Throw } {
+pub fn Runtime.prevent_extensions(mut rt: Runtime, o: u32) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if pinned_host(rt,o) { return false }
     if rt.kind_of(o) == CLASS_PROXY { return proxy_extensible(mut rt, o, true)? }
     if rt.kind_of(o) == CLASS_TYPED_ARRAY {

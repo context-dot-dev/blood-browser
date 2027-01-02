@@ -14,7 +14,6 @@ github:GatienBoquet
 github:LukasFB
 github:meetdhruva
 github:mrmps
-github:N-NeelPatel
 github:nikhilrado
 github:premdevai
 github:zzwong
