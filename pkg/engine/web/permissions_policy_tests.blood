@@ -1,0 +1,164 @@
+/// Permissions-Policy header parsing, iframe `allow` inheritance, Permissions API and gated APIs.
+/// Spec: https://w3c.github.io/webappsec-permissions-policy/
+namespace web
+
+priv fn pp_head(url: str, headers: Vec<str>) -> net.Head {
+    let list: Vec<net.Header> = []
+    for v in headers { list.push(net.Header { name: "permissions-policy", value: v.clone() }) }
+    net.Head { status: 200, status_text: "OK", url: url.clone(), redirected: false, headers: move list, protocol: "http/1.1" }
+}
+
+test "permissions-policy: RFC 8941 dictionary header parsing" {
+    let d = parse_permissions_policy_headers(["geolocation=(), camera=(self), clipboard-write=(self \"https://a.test/path\" \"https://b.test:8443\"), fullscreen=*"])
+    assert d.len() == 4
+    assert d[0].feature == "geolocation" && !d[0].allow.all && !d[0].allow.own && d[0].allow.origins.is_empty()
+    assert d[1].feature == "camera" && !d[1].allow.all && d[1].allow.own && d[1].allow.origins.is_empty()
+    assert d[2].feature == "clipboard-write" && d[2].allow.own && d[2].allow.origins.len() == 2
+        && d[2].allow.origins[0] == "https://a.test" && d[2].allow.origins[1] == "https://b.test:8443"
+    assert d[3].feature == "fullscreen" && d[3].allow.all
+
+    // Single-item allowlists, parameters ignored, multiple headers, later key wins.
+    let d2 = parse_permissions_policy_headers(["geolocation=self;report-to=default, camera=\"https://ok.test\"", "geolocation=()"])
+    assert d2.len() == 2
+    assert d2[0].feature == "geolocation" && !d2[0].allow.own && d2[0].allow.origins.is_empty()
+    assert d2[1].feature == "camera" && d2[1].allow.origins.len() == 1 && d2[1].allow.origins[0] == "https://ok.test"
+
+    // Invalid origins inside an inner list are ignored; malformed dictionaries fail cleanly.
+    let d3 = parse_permissions_policy_headers(["geolocation=(\"not-a-url\" \"https://valid.test\")"])
+    assert d3.len() == 1 && d3[0].allow.origins.len() == 1 && d3[0].allow.origins[0] == "https://valid.test"
+    assert parse_permissions_policy_headers(["GEOLOCATION=()"]).is_empty()
+    assert parse_permissions_policy_headers(["geolocation=(self"]).is_empty()
+    assert parse_permissions_policy_headers(["geolocation=(),"]).is_empty()
+}
+
+test "permissions-policy: iframe allow and allowfullscreen parsing" {
+    let c = parse_iframe_allow("geolocation; camera 'self' https://a.test; microphone 'none'; display-capture *; geolocation *", true, "https://child.test")
+    // First occurrence of geolocation wins and defaults to 'src'.
+    assert c.len() == 5
+    assert c[0].feature == "geolocation" && !c[0].allow.all && c[0].allow.origins.len() == 1 && c[0].allow.origins[0] == "https://child.test"
+    assert c[1].feature == "camera" && c[1].allow.own && c[1].allow.origins.len() == 1 && c[1].allow.origins[0] == "https://a.test"
+    assert c[2].feature == "microphone" && !c[2].allow.all && !c[2].allow.own && c[2].allow.origins.is_empty()
+    assert c[3].feature == "display-capture" && c[3].allow.all
+    assert c[4].feature == "fullscreen" && c[4].allow.all
+
+    // Explicit fullscreen in allow takes precedence over allowfullscreen.
+    let c2 = parse_iframe_allow("fullscreen 'none'", true, "https://child.test")
+    assert c2.len() == 1 && c2[0].feature == "fullscreen" && !c2[0].allow.all && !c2[0].allow.own && c2[0].allow.origins.is_empty()
+}
+
+test "permissions-policy: Permissions API reports denied and overrides grants" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = doc_lab()?
+    defer rt.close()
+    rt.host.tools.grants = [
+        PermissionOverride { name: "geolocation", origin: "", state: "granted" },
+        PermissionOverride { name: "camera", origin: "", state: "granted" },
+    ]
+    rt.host.view.head = .Some(pp_head("https://a.test/", ["geolocation=(), camera=(), clipboard-write=()"]))
+    assert nav_gives(mut rt,
+        "for(const n of ['geolocation','camera','clipboard-write','microphone','notifications']) navigator.permissions.query({name:n}).then(p=>put(n+':'+p.state))",
+        "geolocation:denied|camera:denied|clipboard-write:denied|microphone:prompt|notifications:prompt")?
+
+    // (self) allows the document's own origin again.
+    rt.host.view.head = .Some(pp_head("https://a.test/", ["geolocation=(self), clipboard-write=(self)"]))
+    assert nav_gives(mut rt,
+        "for(const n of ['geolocation','clipboard-write']) navigator.permissions.query({name:n}).then(p=>put(n+':'+p.state))",
+        "geolocation:granted|clipboard-write:granted")?
+    }
+}
+
+test "permissions-policy: gated APIs reject when blocked by header" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = doc_lab()?
+    defer rt.close()
+    rt.host.tools.grants = [PermissionOverride { name: "geolocation", origin: "", state: "granted" }]
+    rt.host.tools.place = .Some((37.7749, -122.4194, 5.0))
+    rt.host.view.head = .Some(pp_head("https://a.test/", ["geolocation=(), camera=(), clipboard-write=(), clipboard-read=(), fullscreen=()"]))
+
+    // Clipboard writeText / readText reject with NotAllowedError.
+    assert nav_gives(mut rt,
+        "navigator.clipboard.writeText('hi').then(()=>put('ok'), e=>put('w:'+e.name)); navigator.clipboard.readText().then(()=>put('ok'), e=>put('r:'+e.name))",
+        "w:NotAllowedError|r:NotAllowedError")?
+
+    // Geolocation returns PERMISSION_DENIED (code 1) even when granted and mocked.
+    assert nav_gives(mut rt,
+        "navigator.geolocation.getCurrentPosition(()=>put('ok'), e=>put('geo:'+e.code))",
+        "geo:1")?
+
+    // getUserMedia rejects with NotAllowedError for blocked camera, NotFoundError for allowed microphone.
+    assert nav_gives(mut rt,
+        "navigator.mediaDevices.getUserMedia({video:true}).catch(e=>put('cam:'+e.name)); navigator.mediaDevices.getUserMedia({audio:true}).catch(e=>put('mic:'+e.name))",
+        "cam:NotAllowedError|mic:NotFoundError")?
+
+    // Fullscreen is disabled and requestFullscreen rejects.
+    assert nav_gives(mut rt,
+        "document.body.innerHTML='<div id=d></div>'; put('fs:'+document.fullscreenEnabled); document.getElementById('d').requestFullscreen().then(()=>put('ok'), e=>put('req:'+e.name))",
+        "fs:false|req:TypeError")?
+    }
+}
+
+test "permissions-policy: iframe inheritance and allow attribute delegation" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe id=f1 allow='geolocation' srcdoc='<p>a</p>'></iframe><iframe id=f2 allow=\"geolocation 'none'\" srcdoc='<p>b</p>'></iframe><iframe id=f3></iframe><iframe id=f4 allow='geolocation'></iframe><iframe id=f5 allowfullscreen></iframe>")?
+    defer p.close()
+    let ids = p.host.view.frames.keys_view()
+    assert ids.len() == 5
+
+    // Locate child document indices by owner element id.
+    let f1: u32 = 0; let f2: u32 = 0; let f3: u32 = 0; let f4: u32 = 0; let f5: u32 = 0
+    for key in ids {
+        let n = base.NodeId { ix: key }
+        let cid = p.host.view.frames.lookup(key) ?? 0
+        match ha(p.host.doc, n, "id") {
+            "f1" => f1 = cid
+            "f2" => f2 = cid
+            "f3" => f3 = cid
+            "f4" => f4 = cid
+            "f5" => f5 = cid
+            _ => {}
+        }
+    }
+
+    // Make f3, f4, f5 cross-origin documents (https://other.test/).
+    p.host.doc.url = "https://a.test/"
+    for cid in [f3, f4, f5] {
+        p.host.enter(cid)
+        p.host.doc.url = "https://other.test/embed"
+        p.host.enter(0)
+    }
+
+    // Without parent header:
+    // - f1 (same-origin srcdoc, allow=geolocation): allowed
+    // - f2 (same-origin srcdoc, allow="geolocation 'none'"): denied
+    // - f3 (cross-origin, no allow): geolocation & fullscreen denied, storage-access (*) allowed
+    // - f4 (cross-origin, allow=geolocation): geolocation allowed, camera denied
+    // - f5 (cross-origin, allowfullscreen): fullscreen allowed, geolocation denied
+    assert permissions_policy_allows(p.host, f1, "geolocation")
+    assert !permissions_policy_allows(p.host, f2, "geolocation")
+    assert !permissions_policy_allows(p.host, f3, "geolocation")
+    assert !permissions_policy_allows(p.host, f3, "fullscreen")
+    assert permissions_policy_allows(p.host, f3, "storage-access")
+    assert permissions_policy_allows(p.host, f4, "geolocation")
+    assert !permissions_policy_allows(p.host, f4, "camera")
+    assert permissions_policy_allows(p.host, f5, "fullscreen")
+    assert !permissions_policy_allows(p.host, f5, "geolocation")
+
+    // Parent header geolocation=() cannot be relaxed by f1 or f4's allow attribute.
+    p.host.view.head = .Some(pp_head("https://a.test/", ["geolocation=()"]))
+    assert !permissions_policy_allows(p.host, 0, "geolocation")
+    assert !permissions_policy_allows(p.host, f1, "geolocation")
+    assert !permissions_policy_allows(p.host, f4, "geolocation")
+
+    // Parent header geolocation=(self) allows f1 (same-origin) but blocks f4 (cross-origin).
+    p.host.view.head = .Some(pp_head("https://a.test/", ["geolocation=(self)"]))
+    assert permissions_policy_allows(p.host, 0, "geolocation")
+    assert permissions_policy_allows(p.host, f1, "geolocation")
+    assert !permissions_policy_allows(p.host, f4, "geolocation")
+
+    // Parent header geolocation=("https://other.test") denies parent, allows f4 (delegated), blocks f3 (no allow).
+    p.host.view.head = .Some(pp_head("https://a.test/", ["geolocation=(\"https://other.test\")"]))
+    assert !permissions_policy_allows(p.host, 0, "geolocation")
+    assert permissions_policy_allows(p.host, f4, "geolocation")
+    assert !permissions_policy_allows(p.host, f3, "geolocation")
+    }
+}
