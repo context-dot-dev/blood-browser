@@ -85,10 +85,19 @@ routines, without a reset. Three successive publication failures stop
 compilation in that heap until a new generation.
 
 The driver compares generations before entry and forgets targets, descriptors,
-stubs, decoded words and trials on a change. Formerly published functions
+stubs, blind-call bits and trials on a change. Formerly published functions
 are one event from reheating. A refused function stops requesting compilation:
 only a published function gets HEAT_DONE. A thread without the owner's
 nonzero generation cannot publish or enter.
+
+On Linux, after unlinking a function, the driver can return its private
+whole pages with MADV_DONTNEED. The owner records the exact entry offset
+and whole-page count only after sealing a linked body. Two such bodies
+cannot start on the same page. Discard requires the same idle owner,
+live generation and exact recorded entry. It does not change permissions,
+rewind the allocator or reuse a virtual address. Shared edges, stubs and
+realm routines stay until reset. Generated calls reload the live target;
+no return into the discarded body is pending at this boundary.
 
 A process that begins another page or job (`cdp_page`, `worker_main`) resets the
 arena too, so that no code of another browser context stays mapped. Navigation
@@ -119,7 +128,7 @@ handoff to the driver leaves a live frame and returns EMPTY. This
 internal sentinel cannot be a JavaScript value, not even undefined:
 hot and full returns, promise suspension and yield reject it as an
 activation result when the tier is enabled. A side exit uses the
-predecoded operands or gives the PC back to the interpreter. Actual
+operands at that PC or gives the PC back to the interpreter. Actual
 throws pass through the original unwind_frames handler search. Coverage
 recording uses ordinary dispatch. Interpreter-only and cold cases include
 resumable functions, cross-realm activations and switch tables. Merely
@@ -205,7 +214,7 @@ calls `forget_tier` for this heap. Even retained callers must warm up again.
 This discards the PC targets, call descriptors, trials, shared routines
 and built-in identities, without resetting another heap's arena. Clear the
 lookup table too: top-level names use unit numbers, not a shape epoch.
-Clear decoded instructions with the target table, and reset the
+Clear blind-call bits with the target table, and reset the
 function heat and both birth words even for a closure never compiled.
 
 No collector can run in the launcher. On leaving it, the driver restores
@@ -251,30 +260,45 @@ No slice borrow survives a poll, callback, exception or collection.
 Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
 control row, the call-slot index, trial times (profiling only), common routines
 and built-ins, then the publication byte count for this generation.
-From row 6 on, only published functions have operand data:
-a bias (1 minus three times the first PC), then three words per position (instruction and a, b and c, opcode
-and next PC). Retirement drops that row; a reset drops them all.
-The control row has the control words, then from word 44 four counters per
-function (native work, avoided boundary credits, side exit costs,
-trials, a settled bit and a request to extend call sites), then eight descriptor words per function (start/regs,
-first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
-object header, flags: 2 for a constructor that is not derived), call feedback growing backwards
-from word 35's origin, a direct-transfer counter, then the target table.
+That last row also has a bitmap through the last call compiled blind.
+There are no per-function operand rows. A step copies its narrow or wide
+instruction from live bytecode before permitting any callbacks. A RET
+returns RSI in place of the consumed entry target; the corresponding
+register in the stack is still live.
 
-Up to half a chunk of target addresses, this last table is flat. Beyond
-that, word 35 points to a directory indexed by PC >> 6. Adding the PC to
-the directory entry (modulo 2⁶⁴) gives the word index of the target.
-Unpopulated groups share a page of 64 zeros. A control-row resize rebases
-the directory by the change in origin. A switch of format discards the old
-addresses before publishing new stubs. Both forms use the same PC bound
-and return zero for an absent target. Change the templates in bench/js/abi
-and regenerate frames.blood if changing the directory layout.
+Starting at word 46, each lowered function gets a stable slot: four
+counters (work, avoided boundaries, exit cost, trials with flags) followed
+by eight descriptor words (start/regs, first_site/prefix, realm/mode,
+constructor shape, spill offset, prototype, new object header, flags).
+Retirement clears the descriptor but preserves the slot for reheating:
+another compiled function may still refer to the counters by index.
+A link compiled before the callee had a slot looks it up only after
+checking the live PC target. An address reset recycles the whole pool.
+
+After the slots: a count of slots used, a PC directory, then one word
+per function number up to the directory capacity (zero for absent, else
+the descriptor's index). Call feedback grows backwards from the direct
+transfer count immediately before the target table. The regions grow
+independently. No address into the control row survives an entry.
+
+Adding an absolute PC to directory entry PC >> 6 (modulo 2⁶⁴) gives the
+target's word index. Absent pages share 64 zeros at the data origin.
+Up to half a chunk of addresses, maintain a contiguous prefix following
+those zeros; beyond that allocate pages only for published ranges. The
+early stubs check prefix bounds and can continue into the sparse part;
+stubs first published on large programs need only the directory path.
+Storage changes do not force earlier publication or refresh. A resize
+rebases the directory; allocated pages retain their index relative to
+the data origin. Direct arms can use that index but must always load
+the live target. Change the templates in bench/js/abi and regenerate
+frames.blood if changing the directory layout.
 The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 
 | Word | Meaning |
 |---|---|
-| 0, 35 | exclusive PC limit, and origin of the target table |
-| 34, 33 | number of functions, and the word their descriptors begin at |
+| 0, 35 | exclusive PC limit, and PC directory origin |
+| 34, 33 | function directory capacity and origin |
+| 44, 45 | target data origin, exclusive flat-prefix PC limit |
 | 1, 2 and 42, 43 | inner and outer deferred handler: owner depth and PC+1, saved environment. The outer pair is used only while the inner one is |
 | 3 to 7 | relative frame depth, stack top, stack limit, handler depth, global |
 | 8, 9, 10 | call mode, native calls, native returns |
@@ -316,8 +340,7 @@ packet to `tier_dispatch` **without replay**. It first publishes generated
 state and recovers pending handlers, as for any other exit. A new generation,
 a function given up or coverage recording still prevents re-entry. Apart
 from the native pad below, frequent exits are run by tier_step from the
-decoded operands, by
-the functions the interpreter's arms use; the rest return to the
+bytecode itself, by the functions the interpreter's arms use; the rest return to the
 interpreter at the exit PC. Counters are moved to the page's statistics when
 Blood.getJitStats or CLI timings ask, and before a heap is parked or discarded.
 
@@ -454,10 +477,10 @@ The runtime emits and publishes code in Blood without an external tool.
 
 The interpreter samples script callees during warmup, by bytecode PC.
 Feedback is a hint, not a proof or a complete census. One word at
-`control[control[35] - 2 - slot]` holds three 19-bit Func numbers plus one
+`control[control[44] - 2 - slot]` holds three 19-bit Func numbers plus one
 (zero means absent), in observation order. The sign bit is a sticky
 veto; the other high bits can distinguish native, bound, foreign and
-construct observations. The counter at `control[35] - 1` counts all
+construct observations. The counter at `control[44] - 1` counts all
 successful direct transfers, not individual arms. An observed call or a call in a function being
 compiled gets a stable slot. The PC index can rehash without changing
 the displacement embedded in any caller. Both tables grow geometrically
