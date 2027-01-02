@@ -2380,14 +2380,16 @@ priv fn Lower.transfer(mut c:Lower, mode:u32, window:u32, dst:u32, argc:u32, par
     c.to_stub(c.call_stub,16)
 }
 
-/// Whether a built-in has a form in place at all.
-priv fn has_place(q:u8) -> bool {
-    match q { Q_IMUL | Q_FLOOR | Q_CEIL | Q_ABS | Q_MIN | Q_MAX | Q_IS_ARRAY | Q_HAS_OWN | Q_SAME | Q_PUSH | Q_POP | Q_RX_TEST | Q_INDEX_OF | Q_INCLUDES | Q_ROUND => true, Q_CHAR_CODE_AT | Q_CHAR_AT => TEXT_AT_HAND, _ => q >= Q_SET_ADD && q <= Q_MAP_HAS }
+/// Conversions have both a register-only success arm and a
+/// committed-window fallback. All other leaves use in_place.
+priv fn converts_primitive(q:u8,n:u64) -> bool {
+    n != 0 && (q == Q_STRING || (q == Q_NUMBER && TEXT_AT_HAND))
 }
 
 /// The built-ins that are done in place, by their number in quick.blood.
 /// `this` and the arguments are registers.
 priv fn in_place(rt:Runtime, q:u8, this:u32, n:u64) -> bool {
+    (q == Q_FROM_CHAR_CODE && n == 1) || (q == Q_SQRT && n >= 1) ||
     (q == Q_IMUL && n >= 2) || ((q == Q_FLOOR || q == Q_CEIL || q == Q_ROUND || q == Q_ABS) && n >= 1) || ((q == Q_MIN || q == Q_MAX) && n == 2) ||
         (q == Q_IS_ARRAY && n >= 1) || (q == Q_HAS_OWN && n >= 1 && rt.lookup != 0 && this != NIL) || (q == Q_SAME && n >= 2) ||
         (q == Q_PUSH && n == 1 && this != NIL) || (q == Q_POP && this != NIL) ||
@@ -2428,6 +2430,33 @@ priv fn Lower.inline_builtin(mut c:Lower, rt:Runtime, q:u8, this:u32, args:Vec<u
     if q == Q_POP { c.pop_last(this,dst,miss); return }
     let x = args[0]
     match q {
+        Q_FROM_CHAR_CODE => {
+            // ToUint16 of an integer. The entire Latin-1 range is
+            // preallocated. Wider units must allocate in the runtime.
+            c.want(x,INT_HI,miss)
+            c.m.load(false,RAX,low(x))
+            c.m.alu_imm(jsjit.AND,false,RAX,65535)
+            c.unit_text(miss)
+            c.m.slot(false,RAX,dst)
+        }
+        Q_SQRT => {
+            let integer = c.m.label()
+            let calc = c.m.label()
+            c.m.slot(true,RAX,x)
+            c.tag(R10,RAX)
+            c.m.alu_imm(jsjit.CMP,false,R10,TAG_INT.to_u32())
+            c.m.jump(ABOVE,miss)
+            c.m.hop(EQUAL,integer)
+            c.m.to_double(XMM0,RAX)
+            c.m.hop(ALWAYS,calc)
+            c.m.bind(integer)
+            c.m.clear_double(XMM0)
+            c.m.int_to_double(false,XMM0,RAX)
+            c.m.bind(calc)
+            c.m.sqrt(XMM0,XMM0)
+            c.call(BOX)
+            c.m.slot(false,RAX,dst)
+        }
         Q_IMUL => {
             let join = c.m.label()
             let slow = c.defer_to(LATER_INTS,0,reg_operand(x),reg_operand(args[1]),dst,0,join)
@@ -2780,10 +2809,9 @@ priv fn Lower.convert_window(mut c:Lower, q:u8, from:u32, dst:u32, complete:u32)
     c.m.bind(pad)
 }
 
-/// A generated-to-native tail transfer, separate from the script call
-/// template. Only the declared native descriptor is specialized: no
-/// function, property site or heap address becomes part of the guard.
-priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, argc:u32, parameter:u32, fallback:u32) {
+/// A descriptor proof works for a captured native as well as an
+/// immediately visible intrinsic. Nothing is materialized on success.
+priv fn Lower.guard_native(mut c:Lower, raw:u64, fallback:u32) {
     // RAX is the result of the guarded method lookup or a register
     // load. Check the current class and every bit of the descriptor,
     // including the realm, flags, module and id.
@@ -2798,6 +2826,13 @@ priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, a
     c.m.imm(R10,raw)
     c.m.alu_load(jsjit.CMP,true,R10,cell(R11,16))
     c.m.jump(NOT_EQUAL,fallback)
+}
+
+/// A generated-to-native tail transfer, separate from the script call
+/// template. Only the declared native descriptor is specialized: no
+/// function, property site or heap address becomes part of the guard.
+priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, argc:u32, parameter:u32, fallback:u32) {
+    c.guard_native(raw,fallback)
     if c.poll == NIL { c.poll = c.m.label() }
     c.m.alu_imm(jsjit.CMP,false,R8,1)
     c.m.jump(NOT_ABOVE,c.poll)
@@ -2815,7 +2850,7 @@ priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, a
         c.m.slot(false,RSI,window+1)
     }
     let converted = NIL
-    if argc != 0 && (q == Q_STRING || (q == Q_NUMBER && TEXT_AT_HAND)) {
+    if converts_primitive(q,argc.to_u64()) {
         converted = c.m.label()
         c.convert_window(q,window+2,d.a,converted)
     }
@@ -2889,7 +2924,9 @@ priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
         for i in 0u32..argc { args.push(window+2+i) }
     }
     if argc > 255 || window+2+argc > f.regs { return false }
-    if callee == 0 && d.op != NEW { c.blind.push(c.pc) }
+    let hint = if d.op != NEW && c.call_stub != 0 && c.pc < SITE_LIMIT { call_feedback(rt,c.pc) } else { SITE_STOP }
+    let observed = hint & SEEN_QUICK == SEEN_QUICK
+    if !observed && d.op != NEW && callee == 0 { c.blind.push(c.pc) }
     let mode = if d.op == NEW { 2 } else if f.strict && tail_return(rt.code,d.next,d.a) { 1 } else { 0 }
     let q = if d.op == NEW { 0u8 } else { native_quick(rt,callee) }
     let first = callee
@@ -2939,10 +2976,25 @@ priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
     }
     // Observed script identities outrank a predicted native. Each
     // specialization has exactly one fallback: ordinary transfer.
-    let seen = if mode == 0 && c.call_stub != 0 && c.pc < SITE_LIMIT { call_feedback(rt,c.pc) } else { SITE_STOP }
+    let seen = if mode == 0 { hint } else { SITE_STOP }
     if seen != 0 && seen < SITE_STOP && c.direct_call_site(rt,f,d,window,argc,parameter,seen,this) {
         c.transfer(mode,window,d.a,argc,parameter)
         return true
+    }
+    if observed {
+        let raw = hint & RAW_QUICK
+        let observed_q = (hint>>48).to_u8()
+        let primitive = converts_primitive(observed_q,args.len())
+        if pad_form(raw,observed_q,rt.realm) && (primitive || in_place(rt,observed_q,this,args.len())) {
+            let receiver = if this == NIL { fixed(UNDEFINED.bits) } else { reg_operand(this) }
+            let generic = c.defer_to(LATER_CALL,mode,Operand { known:true, reg:parameter, bits:argc.to_u64() },receiver,d.a,window,miss)
+            if primitive { c.native_pad(d,raw,observed_q,window,argc,parameter,generic) }
+            else {
+                c.guard_native(raw,generic)
+                c.write_builtin(rt,observed_q,this,args,d.a)
+            }
+            return true
+        }
     }
     let candidate = Value { bits:first }
     if predicted && d.op != NEW && candidate.is_object() && candidate.ix() < rt.heap.len() && rt.kind_of(candidate.ix()) == CLASS_NATIVE {
@@ -2960,6 +3012,9 @@ priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
         }
     }
     if this == NIL { c.constant(RSI,UNDEFINED.bits) } else { c.m.slot(true,RSI,this) }
+    // A nonempty register prediction is not necessarily a target:
+    // it may contain a previous temporary at an OSR entry.
+    if !observed && d.op != NEW && callee != 0 { c.blind.push(c.pc) }
     if seen == 0 { c.learn_target(rt) }
     c.transfer(mode,window,d.a,argc,parameter)
     true
