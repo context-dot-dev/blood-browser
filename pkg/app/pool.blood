@@ -15,6 +15,8 @@ pub struct PoolConfig {
     pub memory: u64 = 1_073_741_824
     /// A worker is replaced after this many pages.
     pub max_pages: u64 = 200
+    /// Close files to the workers with Landlock. A worker that can't doesn't start.
+    pub sandbox: bool = false
 }
 
 /// The interpreter weighs the whole process, including retained allocator
@@ -117,7 +119,9 @@ pub fn count(p: Pool, s: WorkerState) -> u64 {
 
 /// Starts one process on a fresh socket pair and returns its pid and our end.
 priv fn start_process(p: Pool) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
-    spawn_page(p.config.exe, ["blood-browser", WORKER_ARG, "${p.config.max_output}", "${p.config.memory * 4 + 2_147_483_648}", if p.config.warm { "warm" } else { "fresh" }], p.env)?
+    let args: Vec<str> = ["blood-browser", WORKER_ARG, "${p.config.max_output}", "${p.config.memory * 4 + 2_147_483_648}", if p.config.warm { "warm" } else { "fresh" }]
+    if p.config.sandbox { args.push("sandbox") }
+    spawn_page(p.config.exe, args, p.env)?
 }
 
 /// Starts `program` ("" is this executable) with its end of a socket pair as descriptor 0.
@@ -179,7 +183,7 @@ priv fn spawn_flop(mut p: Pool, now: u64, why: str) needs { std.sys.Stdio } {
     p.flops += 1
     let wait = std.num.min(5_000_000_000, 50_000_000 << std.num.min(p.flops, 8))
     p.retry_at = now + wait
-    if p.flops < 4 || p.flops % 32 == 0 { std.sys.Stdio.eprintln("{\"event\":\"spawn_failed\",\"reason\":\"$why\",\"retry_ms\":${wait / 1_000_000}}") }
+    if p.flops < 4 || p.flops % 32 == 0 { std.sys.Stdio.eprintln("{\"event\":\"spawn_failed\",\"reason\":${std.json.encode(why)},\"retry_ms\":${wait / 1_000_000}}") }
 }
 
 /// Kills the process in `slot` and frees the slot. Says nothing about its job.
@@ -323,6 +327,14 @@ pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEv
     if p.workers[slot].rx.len() < 4 { return }
     let size = std.bytes.load_u32_le(p.workers[slot].rx, 0).to_u64()
     if p.workers[slot].state is .Starting {
+        if size > 0 {
+            // It refuses to start, and says why.
+            if size <= 4096 && p.workers[slot].rx.len() < 4 + size { return }
+            let why = std.text.from_utf8_lossy(p.workers[slot].rx.view_range(4, p.workers[slot].rx.len()))
+            p.end_worker(mut poller, slot)
+            spawn_flop(mut p, std.perf.now_ns(), why)
+            return
+        }
         p.flops = 0
         p.workers[slot].rx.clear()
         p.workers[slot].state = .Idle

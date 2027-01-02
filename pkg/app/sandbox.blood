@@ -1,0 +1,123 @@
+/// The optional file sandbox of `serve`'s page processes: Linux Landlock, asked for with
+/// `--sandbox-workers`. It only limits which files a worker can open, change or remove. The network,
+/// system calls, the service process and a worker's own memory and environment are not covered.
+///
+/// Numbers and layouts are those of Linux's include/uapi/linux/landlock.h and syscall tables. The
+/// system call numbers are the same on x86-64 and arm64.
+namespace app
+
+/// `struct landlock_ruleset_attr` up to its first field, which every Landlock version accepts.
+@derive(Copy) @repr(C)
+pub struct LandlockRuleset { handled_fs: u64 }
+
+/// `struct landlock_path_beneath_attr`. C packs it to 12 bytes; the fields are at the same offsets.
+@derive(Copy) @repr(C)
+pub struct LandlockPath { allowed: u64, parent: i32 }
+
+priv const SYS_LANDLOCK_CREATE_RULESET: i64 = 444
+priv const SYS_LANDLOCK_ADD_RULE: i64 = 445
+priv const SYS_LANDLOCK_RESTRICT_SELF: i64 = 446
+priv const LANDLOCK_CREATE_RULESET_VERSION: u64 = 1
+priv const LANDLOCK_RULE_PATH_BENEATH: u64 = 1
+priv const O_PATH: i32 = 0x20_0000
+
+// LANDLOCK_ACCESS_FS_*
+priv const FS_WRITE_FILE: u64 = 0x2
+priv const FS_READ_FILE: u64 = 0x4
+priv const FS_READ_DIR: u64 = 0x8
+priv const FS_REMOVE_FILE: u64 = 0x20
+priv const FS_MAKE_REG: u64 = 0x100
+priv const FS_TRUNCATE: u64 = 0x4000
+
+priv const SANDBOX_READ: u64 = FS_READ_FILE | FS_READ_DIR
+/// What replacing a file through a temporary one beside it takes.
+priv const SANDBOX_CACHE: u64 = SANDBOX_READ | FS_WRITE_FILE | FS_REMOVE_FILE | FS_MAKE_REG | FS_TRUNCATE
+
+/// What a worker reads during its life besides fonts. Missing ones are skipped.
+priv const SANDBOX_READS: [str; 17] = [
+    // Time zones, shared fonts and certificates, and libraries the C library loads late.
+    "/usr", "/lib", "/lib64", "/etc/ld.so.cache"
+    // Trusted certificates: where std looks, and where distributions' links there lead.
+    "/etc/ssl/certs", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem", "/etc/pki/tls/certs", "/etc/pki/tls/cacert.pem"
+    "/etc/pki/ca-trust/extracted", "/etc/ca-certificates/extracted", "/var/lib/ca-certificates"
+    // Name lookups. systemd-resolved replaces its file, so its folder is needed.
+    "/etc/resolv.conf", "/run/systemd/resolve", "/etc/hosts"
+    // Its own threads and limits, and the network devices for navigator.onLine.
+    "/proc/self", "/dev/urandom"
+]
+
+priv struct SandboxRule { path: str, rights: u64 }
+
+/// Every file right that Landlock version `abi` can refuse. A newer kernel than we know gets the
+/// newest set here.
+priv fn sandbox_handled(abi: i64) -> u64 {
+    // Version 5 added device ioctls, version 9 connecting to Unix sockets by path.
+    if abi >= 9 { 0x1_FFFF } else if abi >= 5 { 0xFFFF } else { 0x7FFF }
+}
+
+/// The kernel's Landlock version, or why the sandbox can't work here. Before version 3 a process could
+/// still empty any file its user can write, so that counts as missing.
+priv fn sandbox_version() -> i64 needs { Sys } fails { ApiError } {
+    if std.os.target() is .Linux {
+        let abi = Sys.landlock_version(SYS_LANDLOCK_CREATE_RULESET, 0, 0, LANDLOCK_CREATE_RULESET_VERSION) catch {
+            std.os.Errno { code } => fail bad("--sandbox-workers: Landlock is missing or turned off in this kernel (error $code)")
+        }
+        if abi < 3 { fail bad("--sandbox-workers: this kernel has Landlock version $abi, and version 3 (Linux 6.2) or newer is needed") }
+        return abi
+    }
+    fail bad("--sandbox-workers needs Linux")
+}
+
+priv fn sandbox_rules() -> Vec<SandboxRule> needs { std.sys.Env, std.sys.Fs } {
+    let rules: Vec<SandboxRule> = []
+    for p in SANDBOX_READS { rules.push(SandboxRule { path: p.clone(), rights: SANDBOX_READ }) }
+    let config = net.host_paths(net.Config {})
+    for p in net.font_paths(config) { rules.push(SandboxRule { path: p.clone(), rights: SANDBOX_READ }) }
+    if !config.profile_dir.is_empty() {
+        // The font index. A rule needs the folder to exist.
+        let _ = try std.sys.Fs.make_dir_all(config.profile_dir)
+        rules.push(SandboxRule { path: config.profile_dir.clone(), rights: SANDBOX_CACHE })
+    }
+    rules
+}
+
+priv fn allow_path(set: i64, rule: SandboxRule) needs { std.sys.Fs, std.os.Libc, Sys } fails { ApiError } {
+    if std.os.target() is .Linux {
+        // Without a rule the path stays closed, so leaving one out is safe.
+        let .Some(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(rule.path))).ok() else { return }
+        let fd = std.os.open(rule.path, O_PATH, 0) catch {
+            std.os.Errno { code } => fail bad("--sandbox-workers: can't open ${rule.path} (error $code)")
+        }
+        let raw = std.os.into_raw(move fd)
+        defer { let _ = Sys.close(raw) }
+        // The kernel refuses folder rights on a file.
+        let allowed = if st.kind is .Dir { rule.rights } else { rule.rights & FS_READ_FILE }
+        let _ = Sys.landlock_rule(SYS_LANDLOCK_ADD_RULE, set, LANDLOCK_RULE_PATH_BENEATH, LandlockPath { allowed, parent: raw }, 0) catch {
+            std.os.Errno { code } => fail bad("--sandbox-workers: the kernel refused the rule for ${rule.path} (error $code)")
+        }
+    }
+}
+
+/// Closes every file to this thread, and to threads and processes it starts later, except by `rules`.
+/// It can't be undone. Needs no-new-privileges, which `worker_limits` sets.
+priv fn enter_sandbox(rules: Vec<SandboxRule>) needs { std.sys.Fs, std.os.Libc, Sys } fails { ApiError } {
+    let handled_fs = sandbox_handled(sandbox_version()?)
+    if std.os.target() is .Linux {
+        let set = Sys.landlock_create(SYS_LANDLOCK_CREATE_RULESET, LandlockRuleset { handled_fs }, 8, 0) catch {
+            std.os.Errno { code } => fail bad("--sandbox-workers: the kernel refused the rule set (error $code)")
+        }
+        defer { let _ = Sys.close(set.to_i32()) }
+        for r in rules { allow_path(set, r)? }
+        let _ = Sys.landlock_enter(SYS_LANDLOCK_RESTRICT_SELF, set, 0) catch {
+            std.os.Errno { code } => fail bad("--sandbox-workers: the kernel refused to apply the rules (error $code)")
+        }
+    }
+}
+
+/// Puts a worker in the sandbox. Landlock binds one thread and those it starts, so this comes before
+/// the I/O thread and before anything from a page.
+priv fn sandbox_worker() needs { std.sys.Env, std.sys.Fs, std.os.Libc, Sys } fails { ApiError } {
+    let threads = std.sys.Fs.list("/proc/self/task") ?? []
+    if threads.len() != 1 { fail bad("--sandbox-workers: the worker has ${threads.len()} threads before its sandbox, not 1") }
+    enter_sandbox(sandbox_rules())?
+}

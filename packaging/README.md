@@ -185,7 +185,9 @@ while busy, plus completion). Only Linux uses a higher RLIMIT_DATA as a
 backstop. Neither OS provides an exact RSS ceiling here. Size the
 machine for the number of workers, limits and buffered results. Keep the
 service private: Blood is pre-alpha, its TLS is unaudited, and process
-separation isn't an OS sandbox for hostile multi-tenant use.
+separation isn't an OS sandbox for hostile multi-tenant use. On Linux 6.2
+or newer `--sandbox-workers` closes most files to the workers. See
+[what it covers](../apps/web/content/docs/security.mdx#close-files-to-page-processes).
 
 ## Running as a service on Linux
 

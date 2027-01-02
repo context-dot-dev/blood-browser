@@ -29,6 +29,8 @@ The page runs on the main thread because it has the big stack. It waits for even
 
 Two packages share the `net` namespace. The engine depends only on `pkg/net`, whose capability list is empty. The app also depends on `pkg/netio`, which provides `net.run` and `net.with_io`. Only this second package needs authority to open sockets, read files, or get host randomness. The I/O thread sends a poller waker and the initial clock and seed through a boot channel. The page consumes its linear handle with `Handle.close` (which sends `Quit` and wakes the loop) before `with_io` joins the thread.
 
+**File sandbox (Linux, `serve --sandbox-workers`).** A pool worker puts itself under Landlock in `worker_main`, after its limits and before its I/O thread, its first frame and any page. Landlock binds the calling thread and the threads it starts, so a worker with more than one thread at that point refuses. What it may open is the list in `pkg/app/sandbox.blood` plus the font folders from `net.font_paths`; a new file read in the I/O thread has to be added there. A worker that can't apply a rule sends the reason instead of its empty first frame, and exits. DevTools page processes, the prepared launcher and the command line don't use it: their uploads, downloads and `file:` pages name paths only after the worker has started.
+
 ## Pages, popups and processes
 
 `window.open` gives the script the new window at once, and `popup.document.body` must work on the next line when the origins match. Two processes can't do that without stopping both for every property. So:

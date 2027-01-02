@@ -15,11 +15,13 @@ Be clear about what this program is and isn't:
 
 - **There has been no security audit.** The HTML, CSS, JavaScript, image, font
   and network code is new and hasn't been reviewed by an outside party.
-- **Worker processes are not a sandbox.** Pages run in separate processes so
+- **Worker processes are not a sandbox by default.** Pages run in separate processes so
   that one page's crash or memory doesn't take others down. That separation is
   not a security boundary between users. Don't run pages for tenants you don't
   trust in the same service, and don't run it on a machine with secrets you
-  can't afford to lose.
+  can't afford to lose. On Linux, `serve --sandbox-workers` closes most files to
+  them, which limits the damage but doesn't change this advice. See
+  [what it covers](apps/web/content/docs/security.mdx#close-files-to-page-processes).
 - **The control ports are trusted.** Anyone who can reach the CDP, WebDriver,
   HTTP or MCP port can drive the browser, read its pages and cookies, and make
   it fetch any address it can reach. Keep them on `127.0.0.1`, set a token
