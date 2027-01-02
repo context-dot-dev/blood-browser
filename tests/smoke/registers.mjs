@@ -1,6 +1,7 @@
 // Every way of calling from a function with 240 to 263 variables. The short form of an instruction has one byte for a
 // register, so what belongs to a call lies on both sides of register 256 in these: callee, receiver, arguments, result.
-// Each has to give what it gives with 240, each time, and leave the variables alone. With and without the numeric tier.
+// Each has to give what it gives with 240, each time, and leave the variables alone. With the tier off, with the numeric
+// worker and with all of it compiled.
 import { spawn } from 'node:child_process';
 
 const script = `(()=>{const bad=[],ref={};
@@ -27,14 +28,32 @@ for(const strict of ['','"use strict";'])for(const name in ways)for(const form o
   catch(e){first='threw '+e}
   const key=strict+name+form;ref[key]??=first;if(first!==ref[key])bad.push(strict.length+name+form+n+': '+first.slice(0,60)+' for '+ref[key].slice(0,60));
 }
+// A built-in used as an accessor may fall back to its original native after
+// warming. There is no argument window before the destination of a GET.
+const a=[7,8,9];
+for(let i=0;i<30;i++)a.at(0);
+Object.defineProperty(a,'first',{get:Array.prototype.at});
+function params(o,x,y){const n=o.first;return x===11&&y===22&&n===7}
+function locals(o){let x=11,y=22;const n=o.first;return x===11&&y===22&&n===7}
+function literal(o){return [1,2,o.first,4].join(',')==='1,2,7,4'}
+for(let i=0;i<100;i++){
+  if(!params(a,11,22)||!locals(a)||!literal(a)){bad.push('built-in accessor clobbered the caller on turn '+i);break}
+}
 return bad.length?bad.length+': '+bad.slice(0,8).join(' ; '):Object.keys(ref).length+' alike'})()`;
 
 export async function registers(bin, check) {
-  for (const jit of ['0', '1']) {
-    const child = spawn(bin, ['eval', '--html', '', '--script', script], { env: { ...process.env, BLOOD_JS_JIT: jit }, stdio: ['ignore', 'pipe', 'pipe'] });
+  for (const [jit, tier] of [['0', ''], ['1', ''], ['baseline', 'heat=1 exit=0']]) {
+    const child = spawn(bin, ['eval', '--html', '', '--script', script], { env: { ...process.env, BLOOD_JS_JIT: jit, BLOOD_JS_TIER: tier }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (x) => { out += x; }); child.stderr.on('data', (x) => { out += x; });
-    await new Promise((done) => child.on('close', done));
-    check(`js: calls from functions of about 256 registers, BLOOD_JS_JIT=${jit}`, out.trim() === '"210 alike"', out.slice(0, 1500));
+    const status = await new Promise((done) => child.on('close', done));
+    // The portable smoke suite also runs where baseline isn't supported.
+    // Never call a fallback a compiled pass or skip an explicit request.
+    if (jit === 'baseline' && status === 4 && out.includes('baseline execution unavailable') &&
+        !['baseline', 'profile'].includes(process.env.BLOOD_JS_JIT)) {
+      console.error('skip compiled register probe: baseline execution unavailable');
+      continue;
+    }
+    check(`js: calls from functions of about 256 registers, ${jit === '0' ? 'interpreted' : jit === '1' ? 'numeric' : 'compiled'}`, status === 0 && out.trim() === '"210 alike"', out.slice(0, 1500));
   }
 }

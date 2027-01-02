@@ -113,7 +113,9 @@ batch is ready, or keep the default.
 Hot JavaScript can use a [native execution tier](docs/JS-JIT.md)
 automatically on supported Linux x86-64 hosts. No flags or extra downloads
 are needed. Other environments use the interpreter. Set `BLOOD_JS_JIT=0`
-to opt out or use `--timings` to see which paths actually ran.
+to opt out or use `--timings` to see which paths actually ran. On supported
+hosts, `BLOOD_JS_JIT=baseline` selects the [experimental compiler](docs/JS-TIERS.md)
+instead of the numeric worker for trusted inputs.
 
 ## Use it with your tools
 
