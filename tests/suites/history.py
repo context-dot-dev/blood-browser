@@ -105,14 +105,16 @@ def summarize(name, data, prev=None):
     fresh = bool(prev) and signature != prev['control']
     if fresh:
         prev = None
-    # A compact mask, indexed by sorted upstream ID, preserves every verdict
-    # without checking in even the upstream titles. Track Blood-only wins too.
+    # Use the same bit positions for both browsers. The intersection gives
+    # the score, but losses also include passes outside Chrome's denominator.
     order = sorted(a)
+    reference_mask = sum(1 << i for i, k in enumerate(order) if k in passed)
     mask = sum(1 << i for i, k in enumerate(order) if b[k]['status'] == 'passed')
     lost = (int(prev['passMask'], 16) & ~mask) if prev else 0
     regressions = [k for i, k in enumerate(order) if lost & (1 << i)]
     return dict(control=signature, **({'newControl': True} if fresh else {}), selected=len(a), reference=len(passed), matched=len(matched),
-                passMask=hex(mask), lost=len(regressions), seconds=data['blood']['seconds'],
+                passMask=hex(mask), referenceMask=hex(reference_mask), idDigest=digest(order),
+                lost=len(regressions), seconds=data['blood']['seconds'],
                 chromeSeconds=data['chrome']['seconds'], chrome=dict(Counter(v['status'] for v in a.values())),
                 blood=dict(Counter(v['status'] for v in b.values()))), regressions, sorted(passed - matched)
 
@@ -192,8 +194,14 @@ def generate(revision, partial=False):
         data = json.loads(path.read_text()) if path.exists() else {}
         if 'areas' not in data and partial and name not in existing.get('suites', {}):
             continue
-        if data.get('commit') != commit or not data['version'].startswith('Google Chrome 151.'):
+        version = data.get('version', '')
+        if data.get('commit') != commit or not version.startswith(
+                ('Google Chrome 151.', 'Google Chrome for Testing 151.')):
             raise ValueError(f'wrong or missing result {path}')
+        chrome_sha = data['chrome'].get('sha256')
+        if (not chrome_sha or chrome_sha != current.setdefault('chromeSha256', chrome_sha) or
+                version != current.setdefault('chromeVersion', version)):
+            raise ValueError(f'missing or inconsistent Chrome build: {path}')
         sha = data['blood']['sha256']
         if sha != current.setdefault('binary', sha):
             raise ValueError('mixed candidate binaries')

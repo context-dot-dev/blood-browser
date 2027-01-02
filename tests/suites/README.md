@@ -190,15 +190,18 @@ reference as the mapper. No Blood test is selected by Chrome verdict.
 
 Raw files stay under out/main/REV/SUITE. Repeating a queue reuses completed
 outputs; never use a directory for another binary. The publisher validates
-the selection, recomputes intersection counts, rejects missing IDs and
-changed denominators, updates the marked section in docs/CONFORMANCE.md
+the selection, recomputes intersection counts, rejects missing IDs,
+marks changes of control, updates the marked section in docs/CONFORMANCE.md
 and writes the loss and triage queue to out/main/REV/failures.md. Use
-`--partial` for an explicitly incomplete round. Compact per-release JSON
-in history/ retains times in seconds, all outcome counts, a signature of
-the Chrome ID/status set, and a hex mask of Blood passes (bit 0 = first
-sorted ID). This allows exact losses between main builds without checking
-in upstream sources or logs. Even a formerly passing ID outside the Chrome
-denominator is a loss. See out/main/REV/lost.json for the full keys. Put
+`--partial` for an explicitly incomplete round. All suites in a round must
+use the same Chrome 151 or Chrome for Testing 151 build. The JSON in
+history/ records its version and SHA-256, times in seconds, outcome counts and a
+signature of the Chrome ID/status set. Each suite includes a digest of the
+sorted IDs (`idDigest`) and two hex masks of passes (`referenceMask` for
+Chrome and `passMask` for Blood). Bit 0 is the first sorted ID in both.
+Count the set bits in their intersection to recover the matched count.
+The Blood mask also tracks losses between main builds, including passes
+outside the Chrome denominator. See out/main/REV/lost.json for the full keys. Put
 verified attribution in investigations/REV.json keyed by SUITE:FULL_ID.
 A single failure under load is not proof of the offending commit.
 

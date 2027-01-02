@@ -241,7 +241,7 @@ if not os.fork():
         self.assertEqual(data['chrome'], prior['chrome'])
 
     def test_history_compares_all_ids(self):
-        ref = {'x': {'status': 'passed'}, 'y': {'status': 'failed'}}
+        ref = {'y': {'status': 'failed'}, 'x': {'status': 'passed'}}
         before = {k: {'status': 'passed'} for k in ref}
         after = {k: {'status': 'timedOut'} for k in ref}
 
@@ -253,6 +253,9 @@ if not os.fork():
 
         stats, lost, misses = history.summarize('page', report(before))
         self.assertEqual((stats['matched'], lost, misses), (1, [], []))
+        # Both masks index sorted IDs, including a Blood pass outside the denominator.
+        self.assertEqual(stats['idDigest'], history.digest(['x', 'y']))
+        self.assertEqual((stats['referenceMask'], stats['passMask']), ('0x1', '0x3'))
         newer, lost, misses = history.summarize('page', report(after), stats)
         self.assertEqual((newer['matched'], lost, misses), (0, ['x', 'y'], ['x']))
         self.assertRaises(ValueError, history.summarize, 'page', report({}), stats)
@@ -262,7 +265,52 @@ if not os.fork():
         ref['x']['status'] = 'failed'
         fresh, lost, misses = history.summarize('page', report(after), stats)
         self.assertTrue(fresh['newControl'])
+        self.assertEqual(fresh['idDigest'], stats['idDigest'])
+        self.assertEqual(fresh['referenceMask'], '0x0')
         self.assertEqual((fresh['reference'], lost, misses), (0, [], []))
+
+    def test_history_records_one_chrome_build_per_release(self):
+        commit = 'a' * 40
+        rev = commit[:8]
+        version = 'Google Chrome for Testing 151.0.7922.108'
+        sha = 'b' * 64
+        doc = self.root / 'docs/CONFORMANCE.md'
+        doc.parent.mkdir()
+        doc.write_text('## Browser control\n')
+        out = self.root / 'out'
+        saved = self.root / 'history' / (rev + '.json')
+
+        def write_result(name, label, binary=sha):
+            tests = {'case': {'status': 'passed'}}
+            data = dict(commit=commit, suite=name, date='2026-12-26', version=label,
+                        grep='', shard='1/1', timeout=history.SCHEDULE[name][0], upstream=['repo', 'rev'],
+                        chrome=dict(tests=tests, seconds=2, sha256=binary),
+                        blood=dict(tests=tests, seconds=1, sha256='c' * 64), areas=compare(tests, tests))
+            path = out / rev / name / 'results.json'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data))
+
+        with (
+            patch.multiple(history, ROOT=self.root, HERE=self.root, HISTORY=saved.parent, OUT=out),
+            patch.object(subprocess, 'check_output', return_value=commit + '\n'),
+            redirect_stdout(io.StringIO()),
+        ):
+            for label in ('Google Chrome 151.0.7922.108', version):
+                write_result('wpt-interop', label)
+                write_result('chromedp', label)
+                history.generate(rev, partial=True)
+                published = json.loads(saved.read_text())
+                self.assertEqual((published['chromeVersion'], published['chromeSha256']), (label, sha))
+            other = 'Google Chrome for Testing 151.0.7922.109'
+            for label, binary in [(version, 'd' * 64), (version, ''), (other, sha)]:
+                with self.subTest(version=label, sha=binary):
+                    write_result('chromedp', label, binary)
+                    with self.assertRaisesRegex(ValueError, 'Chrome build'):
+                        history.generate(rev, partial=True)
+                    self.assertEqual(json.loads(saved.read_text()), published)
+            for name in ('wpt-interop', 'chromedp'):
+                write_result(name, 'Google Chrome for Testing 152.0.0.0')
+            self.assertRaises(ValueError, history.generate, rev, partial=True)
 
     def test_generated_sections_preserve_neighbors(self):
         path = self.root / 'doc'
