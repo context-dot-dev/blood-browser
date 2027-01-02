@@ -41,7 +41,7 @@ pub const TW_LAUNCHER:u64 = 32
 /// Where the regions behind the control words begin, in words.
 pub const TW_FUNCS_AT:u64 = 33
 pub const TW_FUNCS:u64 = 34
-pub const TW_TARGETS_AT:u64 = 35
+pub const TW_DIRECTORY:u64 = 35
 pub const TW_LEFT_AT:u64 = 36
 pub const TW_ENTERED_AT:u64 = 37
 pub const TW_COMPILED:u64 = 38
@@ -56,7 +56,8 @@ pub const TW_OUTER_ENV:u64 = 43
 /// The counters of TW_FUNCS functions follow, four words each. At
 /// TW_FUNCS_AT are their descriptors, eight words each, and at TW_TARGETS_AT
 /// the target directory for TW_TARGETS bytecode positions.
-pub const TW_FUNCTIONS:u64 = 44
+pub const TW_TARGETS_AT:u64 = 44
+pub const TW_FUNCTIONS:u64 = 45
 pub const TF_WORDS:u64 = 4
 pub const TF_ATTEMPTS:u64 = 0
 pub const TF_ENTRIES:u64 = 1
@@ -112,6 +113,7 @@ priv const PUBLISH_TRIES:u64 = 3
 pub fn init_tier(mut rt:Runtime) {
     if !rt.tier.is_empty() { return }
     rt.tier.push(Vec.filled<u64>(TW_FUNCTIONS+2,0))
+    rt.tier[ROW_CONTROL][TW_DIRECTORY] = TW_FUNCTIONS+1
     rt.tier[ROW_CONTROL][TW_FUNCS_AT] = TW_FUNCTIONS+1
     rt.tier[ROW_CONTROL][TW_TARGETS_AT] = TW_FUNCTIONS+2
     for _ in 0..4 { rt.tier.push([]) }
@@ -124,35 +126,43 @@ pub fn init_tier(mut rt:Runtime) {
 // this control row. grow_sites rebases the directory between entries.
 priv const TARGET_SHIFT:u32 = 6
 priv const TARGET_PAGE:u64 = 64
-priv const TARGET_PAGES:u64 = SITE_LIMIT/TARGET_PAGE
-// Keep the cheap single access until the target table would take
-// more than half a code chunk. Change format only between entries,
-// invalidating the old stubs first.
+// Grow a contiguous prefix up to half a chunk. After that use
+// sparse pages. Both share the same stub, so the change of storage
+// doesn't force recompilation. Keep the existing refresh boundary.
 priv const FLAT_LIMIT:u64 = jsjit.ARENA_CHUNK/16
+priv const REFRESH_LIMIT:u64 = jsjit.ARENA_CHUNK/4
 
 @inline(always)
 @overflow(wrap)
 priv fn target_index(c:[u64],pc:u32) -> u64 {
-    if c[TW_TARGETS] <= FLAT_LIMIT { return c[TW_TARGETS_AT]+pc.to_u64() }
-    c[c[TW_TARGETS_AT]+(pc>>TARGET_SHIFT).to_u64()]+pc.to_u64()
+    c[c[TW_DIRECTORY]+(pc>>TARGET_SHIFT).to_u64()]+pc.to_u64()
+}
+
+priv fn target_room(mut rt:Runtime,start:u32,end:u32,limit:u64) {
+    let count = rt.tier[ROW_CONTROL][TW_FUNCS_AT]-rt.tier[ROW_CONTROL][TW_DIRECTORY]
+    let need = (limit+63)/64
+    if need > count {
+        grow_sites(mut rt,rt.tier[ROW_CONTROL][TW_FUNCS],0,0,std.num.max(count*2,need))
+    }
+    target_pages(mut rt.tier[ROW_CONTROL],start,end,limit)
 }
 
 @overflow(wrap)
-priv fn target_room(mut c:Vec<u64>,start:u32,end:u32,limit:u64) {
-    let dir = c[TW_TARGETS_AT]
-    if limit <= FLAT_LIMIT {
-        while c.len() < dir+limit { c.push(0) }
-        c[TW_TARGETS] = limit
-        return
-    }
-    let zero = dir+TARGET_PAGES
+priv fn target_pages(mut c:Vec<u64>,start:u32,end:u32,limit:u64) {
+    let dir = c[TW_DIRECTORY]
+    let zero = c[TW_TARGETS_AT]
     if c[TW_TARGETS] == 0 {
         while c.len() < zero+TARGET_PAGE { c.push(0) }
     }
-    for i in (c[TW_TARGETS]+63)/64..(limit+63)/64 {
-        c[dir+i] = zero-i*TARGET_PAGE
-    }
+    let prior = (c[TW_TARGETS]+63)/64
+    let need = (limit+63)/64
     c[TW_TARGETS] = limit
+    if limit <= FLAT_LIMIT {
+        for i in prior..need { c[dir+i] = zero+TARGET_PAGE }
+        while c.len() < zero+(need+1)*TARGET_PAGE { c.push(0) }
+        return
+    }
+    for i in prior..need { c[dir+i] = zero-i*TARGET_PAGE }
     for i in (start.to_u64()/64)..(end.to_u64()+63)/64 {
         if c[dir+i]+i*TARGET_PAGE == zero {
             c[dir+i] = c.len()-i*TARGET_PAGE
@@ -164,7 +174,7 @@ priv fn target_room(mut c:Vec<u64>,start:u32,end:u32,limit:u64) {
 @overflow(wrap)
 priv fn tier_room(mut rt:Runtime,n:u32) {
     reserve_func(mut rt,n)
-    target_room(mut rt.tier[ROW_CONTROL],rt.funcs[n].start,rt.funcs[n].end,rt.code.len())
+    target_room(mut rt,rt.funcs[n].start,rt.funcs[n].end,rt.code.len())
 }
 
 @inline(always)
@@ -209,7 +219,7 @@ priv fn publish_stubs(mut rt:Runtime) -> bool needs { jsjit.RunGenerated } {
     // Every call and return runs through these: each begins a cache line.
     while m.bytes.len()%64 != 0 { m.bytes.push(0xcc) }
     let call_at = m.bytes.len()
-    if rt.code.len() <= FLAT_LIMIT { m.native_stub() } else { m.paged_native_stub() }
+    m.paged_native_stub()
     if profile {
         // Both template failure exits end with a single RET.
         m.bytes.truncate(m.bytes.len()-1)
@@ -218,7 +228,7 @@ priv fn publish_stubs(mut rt:Runtime) -> bool needs { jsjit.RunGenerated } {
     }
     while m.bytes.len()%64 != 0 { m.bytes.push(0xcc) }
     let ret_at = m.bytes.len()
-    if rt.code.len() <= FLAT_LIMIT { m.return_stub() } else { m.paged_return_stub() }
+    m.paged_return_stub()
     if profile {
         m.bytes.truncate(m.bytes.len()-1)
         m.stamp((TW_LEFT_AT*8).to_u32())
@@ -356,6 +366,7 @@ pub fn forget_tier(mut rt:Runtime) needs { jsjit.RunGenerated } {
     std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,TW_FUNCTIONS)
     row[TW_FUNCS] = 0
     row[TW_TARGETS] = 0
+    row[TW_DIRECTORY] = TW_FUNCTIONS+1
     row[TW_FUNCS_AT] = TW_FUNCTIONS+1
     row[TW_TARGETS_AT] = TW_FUNCTIONS+2
     row[TW_FUNCTIONS+1] = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-1]
@@ -438,7 +449,7 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
         return
     }
     let prior = rt.tier[ROW_CONTROL][TW_TARGETS]
-    if prior <= FLAT_LIMIT && rt.code.len() > FLAT_LIMIT && (prior != 0 || rt.tier[ROW_CONTROL][TW_CALL_STUB] != 0) {
+    if prior <= REFRESH_LIMIT && rt.code.len() > REFRESH_LIMIT && (prior != 0 || rt.tier[ROW_CONTROL][TW_CALL_STUB] != 0) {
         forget_addresses(mut rt)
     }
     let start = rt.tier[ROW_CONTROL][TW_COMPILE_NS]
@@ -633,7 +644,7 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
 }
 
 @inline
-priv fn tier_target(rt:Runtime,pc:u32) -> u64 { target_word(rt.tier[ROW_CONTROL],pc) }
+pub fn tier_target(rt:Runtime,pc:u32) -> u64 { target_word(rt.tier[ROW_CONTROL],pc) }
 
 @inline
 @overflow(wrap)
@@ -949,7 +960,7 @@ priv fn profile_bucket(mut stats:Vec<u64>,pc:u32,op:u32,reason:u64) -> u64 {
 /// Closed windows are summed; open ones still count in their own slots.
 pub fn tier_attempts(rt:Runtime) -> u64 {
     let count = rt.tier[ROW_CONTROL][TW_ATTEMPTS]
-    let used = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_FUNCS_AT]-1]
+    let used = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_DIRECTORY]-1]
     for i in 0..used { count += rt.tier[ROW_CONTROL][TW_FUNCTIONS+i*ENTRY_STRIDE+TF_ATTEMPTS] }
     count
 }
