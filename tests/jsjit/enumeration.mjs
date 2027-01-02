@@ -162,6 +162,18 @@ function spilledAdditions(){
   return [stores,sum];
 }
 
+function lateNames() {
+  let hits=0;
+  const form=document.createElement('form');
+  form.name='lateProbe';
+  for(let i=0;i<800;i++){
+    if(i===300)document.body.appendChild(form);
+    if(i===600)form.remove();
+    if('lateProbe' in document)hits++;
+  }
+  return hits;
+}
+
 let expected;
 for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 poison=1'],['profile','heat=2 exit=0 poison=1']]){
   const browser=await chromium.launch({executablePath:resolve(process.argv[2]),
@@ -177,6 +189,7 @@ for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 p
     assert.deepEqual(await page.evaluate(projections),projections());
     assert.equal(await page.evaluate(captured),captured());
     assert.deepEqual(await page.evaluate(spilledAdditions),spilledAdditions());
+    assert.equal(await page.evaluate(lateNames),300);
     const got=await page.evaluate(fuzz);
     if(mode==='0')expected=got;
     else assert.equal(got,expected);

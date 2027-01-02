@@ -10,7 +10,7 @@
 ///
 ///   word 0  shape | LOOK_* | key << 32, the key being a cell index
 ///   word 1  where or what (below) | epoch << 32
-///   word 2  LOOK_ADD: the shape after the property is there
+///   word 2  LOOK_IN: optional addition (successor shape | offset << 32)
 ///   word 3  independent own-key probe; never moved by look_put
 ///
 /// Word 1 is an offset from the object, or with LOOK_SPILL one from its
@@ -31,8 +31,6 @@ namespace js
 /// no room for so many shapes in any heap.
 priv const LOOK_READ: u32 = 0
 priv const LOOK_WRITE: u32 = 0x1000_0000
-/// Writing adds the property.
-priv const LOOK_ADD: u32 = 0x2000_0000
 /// `delete` finds nothing, or a shared shrink transition. For the latter
 /// LOOK_SPILL tags the new shape; word 2 holds the first slot's offset
 /// (including its own spill bit) and the number of slots to slide.
@@ -283,8 +281,7 @@ priv fn learn_object(mut rt: Runtime, o: Value, k: Key) -> bool {
 priv fn learn_write(mut rt: Runtime, o: Value, k: Key) {
     if !look_key(rt, k) || !look_object(mut rt, o, k) { return }
     let shape = rt.shape_of(o.ix())
-    // A known addition still leaves when there is no room for it.
-    if look_known(rt, shape | LOOK_WRITE, k.ix()) || look_known(rt, shape | LOOK_ADD, k.ix()) || look_known(rt, shape | LOOK_NO_WRITE, k.ix()) { return }
+    if look_known(rt, shape | LOOK_WRITE, k.ix()) || look_known(rt, shape | LOOK_NO_WRITE, k.ix()) { return }
     let pos = rt.find_prop(shape, k)
     if pos != NIL {
         let p = rt.prop_at(shape, pos)
@@ -295,12 +292,26 @@ priv fn learn_write(mut rt: Runtime, o: Value, k: Key) {
     }
     let class = rt.kind_of(o.ix())
     if class != CLASS_OBJECT && class != CLASS_HOST && class != CLASS_FUNCTION { return }
+    // A shared entry must meet learn_in's requirements too.
+    if class != CLASS_OBJECT && is_lazy_key(k) { return }
+    if class == CLASS_HOST && web.has_late_names(rt,o) { return }
     if rt.heap[o.ix()] & HF_LAZY != 0 || rt.shapes[shape].flags & (SF_DICT | SF_NO_EXTEND) != 0 { return }
     let chain = look_chain(mut rt, rt.shapes[shape].proto, k)
     if !chain.known || chain.found { look_put(mut rt, shape | LOOK_NO_WRITE, k.ix(), LOOK_FIXED, 0); return }
     // The assignment that is about to run takes the same step.
     let to = rt.shape_with(shape, k, PLAIN)
-    if to != 0 { look_put(mut rt, shape | LOOK_ADD, k.ix(), look_offset(rt, to, rt.shapes[to].count - 1), to.to_u64()) }
+    if to != 0 { remember_absence(mut rt,shape,k,to) }
+}
+
+/// The very same watched absence justifies both a negative "in"
+/// and the transition. A presence test alone never authorizes a
+/// write: only a nonzero payload can do so. Both expire together.
+priv fn remember_absence(mut rt:Runtime, shape:u32, k:Key, to:u32) {
+    let payload = if to == 0 { 0u64 } else {
+        let offset = look_offset(rt,to,rt.shapes[to].count-1)
+        (offset.to_u64()<<32) | to.to_u64()
+    }
+    look_put(mut rt,shape|LOOK_IN,k.ix(),LOOK_FIXED,payload)
 }
 
 priv fn learn_delete(mut rt: Runtime, o: Value, k: Key) {
@@ -374,6 +385,8 @@ priv fn learn_in(mut rt: Runtime, o: Value, k: Key) {
     }
     let chain = look_chain(mut rt, rt.shapes[shape].proto, k)
     if !chain.known { return }
+    // A document can supply a name even though no shape declares it.
+    if !chain.found && rt.kind_of(o.ix()) == CLASS_HOST && web.has_late_names(rt,o) { return }
     note_dictionary(mut rt, shape, false)
     look_put(mut rt, shape | LOOK_IN, k.ix(), LOOK_FIXED | (if chain.found { 1 } else { 0 }), 0)
 }
@@ -441,4 +454,23 @@ test "facts about a constructor go when it does" {
 priv fn forget_lookup(mut rt: Runtime) {
     if rt.lookup == 0 { return }
     for i in 0u32..LOOK_ENTRIES * 4 { rt.heap[rt.lookup + i] = 0 }
+}
+
+test "cached addition needs a current absence proof and an explicit successor" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.eval_script("let proto = {}; let receiver = Object.create(proto); receiver", "add.js")?
+    make_lookup(mut rt)
+    let k = rt.key("added")
+    let shape = rt.shape_of(o.ix())
+    let at = rt.lookup + look_hash(shape | LOOK_IN,k.ix()) * 4
+    learn_in(mut rt,o,k)
+    assert look_known(rt,shape | LOOK_IN,k.ix())
+    assert rt.heap[at+2] == 0
+    learn_write(mut rt,o,k)
+    assert rt.heap[at+2].to_u32() != 0
+    let _ = rt.eval_script("Object.defineProperty(proto,'added',{set(x){ this.handled = x }})", "setter.js")?
+    assert !look_known(rt,shape | LOOK_IN,k.ix())
+    }
 }
