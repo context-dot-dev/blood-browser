@@ -100,6 +100,7 @@ priv fn ic_date_pattern(mut c: IC, mut fields: IC, hc: str, ds: str, ts: str, da
     let time = ""
     let month = ic(fields,"month")
     let glue = "@, #"
+    let weekday_clock = false
     if ds != "" {
         let link = ic_index(IC_STYLE,ds)
         date = data[2+link].clone()
@@ -112,6 +113,23 @@ priv fn ic_date_pattern(mut c: IC, mut fields: IC, hc: str, ds: str, ts: str, da
             date = ic_calendar_patterns(c.id).split("|")[mask].clone()
             let m: u64 = match month { "long" => 2,"short" => 1,"narrow" => 3,_ => 0 }
             if data[105+m] != "" { glue = data[105+m].clone() }
+            // The joiners are for these times only. Others keep the one of a date.
+            let plain = !fields.data.contains("era") && !fields.data.contains("timeZoneName") && !fields.data.contains("fractionalSecondDigits") &&
+                (fields.data.contains("minute") || !fields.data.contains("second"))
+            if mask%54 == 0 && fields.data.contains("hour") && plain {
+                // A distinct interval joins the weekday to the whole time range,
+                // not to a single clock reading. Keep the date joiner for it.
+                weekday_clock = true
+                let part: u64 = if fields.data.contains("second") { 2 } else if fields.data.contains("minute") { 1 } else { 0 }
+                let k = (if h12 { 112u64 } else { 109u64 })+part
+                if data[k] != "" { glue = data[k].clone() }
+                // A 24-hour clock ignores dayPeriod. Keep the weekday joiner if
+                // the flexible clock cannot be separated from the full pattern.
+                if h12 && fields.data.contains("dayPeriod") {
+                    let periods = ic_weekday_period(c.id).split("|")
+                    if periods[part] != "" { glue = periods[part].clone() }
+                }
+            }
         }
         if cal == "iso8601" && mask == 13 { date = "%y-%M-%D" }
         if fields.data.contains("era") && !date.contains("%e") { date.push(" %e") }
@@ -139,6 +157,7 @@ priv fn ic_date_pattern(mut c: IC, mut fields: IC, hc: str, ds: str, ts: str, da
             else { time.push(" %z") }
         }
     }
+    if weekday_clock { ic_put(mut c,"_weekdayClock",time) }
     let spec = if date == "" { time } else if time == "" { date } else {
         glue.replace("@",date).replace("#",time)
     }
@@ -305,9 +324,9 @@ priv fn ic_date_parts(c: IC, t: i64, offset: i64) -> Vec<ICPart> {
     out
 }
 
-priv fn ic_date_range(c: IC, a: Vec<ICPart>, b: Vec<ICPart>) -> Vec<ICPart> {
+priv fn ic_date_range(c: IC, separate: bool, same_half: bool, a: Vec<ICPart>, b: Vec<ICPart>) -> Vec<ICPart> {
     let out: Vec<ICPart> = []
-    if ic_same(a,b) {
+    if !separate && ic_same(a,b) {
         ic_source(mut out,a,0,a.len(),"shared")
         return out
     }
@@ -317,9 +336,22 @@ priv fn ic_date_range(c: IC, a: Vec<ICPart>, b: Vec<ICPart>) -> Vec<ICPart> {
     let has_time = spec.contains("%h") || spec.contains("%H")
     let named = spec.contains("%L") || spec.contains("%b")
     let sep = match c.id { 26 => "～", 28 | 29 => "至", 2 => "–", _ => " – " }
-    if (named || has_time) && a.len() == b.len() {
+    if c.data.contains("_intervalDash") { sep = ic(c,"_intervalDash") }
+    let japanese = c.id == 26 && c.data.contains("_weekdayClock") && !c.data.contains("second") && !spec.contains("%d")
+    if japanese && spec.ends_with("分") { sep = "分～" }
+    if japanese && spec.ends_with("時") { sep = "時～" }
+    // Weekday clocks on different days repeat even if the labels coincide
+    // (for example one week apart). ICU joins the final literal to the dash.
+    if separate && c.id == 26 && spec.ends_with(")") {
+        shared = 1
+        sep = ")～"
+    }
+    if !separate && (named || has_time) && a.len() == b.len() {
         let diff = ""
         for i in 0..a.len() {
+            // Japanese intervals share the leading period within a half-day,
+            // even if the flexible label at the second endpoint changes.
+            if japanese && same_half && a[i].kind == "dayPeriod" && mut_start == i { mut_start += 1; continue }
             if a[i].text != b[i].text || a[i].kind != b[i].kind { diff = a[i].kind.clone(); break }
             if !ic_in("hour minute second dayPeriod",a[i].kind) && (i == 0 || mut_start == i) { mut_start += 1 }
         }
@@ -329,6 +361,8 @@ priv fn ic_date_range(c: IC, a: Vec<ICPart>, b: Vec<ICPart>) -> Vec<ICPart> {
         if !has_time || !spec.contains("%s") && !spec.contains("%S") && (mut_start > 0 || ic_in("hour minute",diff)) {
             while shared+mut_start < a.len() {
                 let i = a.len()-shared-1
+                // Keep a weekday and its closing punctuation in the same range part.
+                if i > 0 && a[i].kind == "literal" && a[i].text == ")" && a[i-1].kind == "weekday" { break }
                 if a[i].text != b[i].text || !ic_in("literal year month dayPeriod timeZoneName",a[i].kind) { break }
                 shared += 1
             }
@@ -435,6 +469,7 @@ priv fn ic_format_date(mut rt: Runtime, c: IC, x: Value, y: Value, op: u32) -> V
 
 priv fn ic_render_date(mut rt: Runtime, c: IC, left: i64, right: i64, op: u32) -> Value fails { Throw } {
     let range = op == 5 || op == 6
+    let collapsed = false
     let lo_offset = ic_page_offset(rt,c,left)
     let parts = ic_date_parts(c,left,lo_offset)
     if range {
@@ -446,7 +481,30 @@ priv fn ic_render_date(mut rt: Runtime, c: IC, left: i64, right: i64, op: u32) -
         let interval = c.clone()
         let spec = ic(c,"_pattern")
         let time = spec.contains("%h") || spec.contains("%H")
-        if different && time && !spec.contains("%y") && !spec.contains("%Y") && !spec.contains("%d") && !spec.contains("%D") {
+        let clock = ic(c,"_weekdayClock")
+        let same_half = !different && first.hour/12 == last.hour/12
+        collapsed = clock != "" && !different && ic_same(parts,end)
+        if clock != "" && !different && !collapsed {
+            let part: u64 = if c.data.contains("second") { 2 } else if c.data.contains("minute") { 1 } else { 0 }
+            let cycle: u64 = if ic(c,"hour12") != "true" { 0 } else if c.data.contains("dayPeriod") { 2 } else { 1 }
+            let row = ic_weekday_range(c.id).split("|")
+            let k = 2*(cycle*3+part)
+            if row[k] != "" {
+                let date = ic_calendar_patterns(c.id).split("|")[ic_field_id(c,"weekday")*54]
+                // ICU Japanese Hm/hm intervals use units instead of a colon.
+                if c.id == 26 && part == 1 && cycle != 2 { clock = clock.replace(":","時"); clock.push("分") }
+                spec = row[k].replace("@",date).replace("#",clock)
+                if cycle == 0 || same_half { ic_put(mut interval,"_intervalDash",row[k+1]) }
+            }
+        } else if clock != "" && different && (c.data.contains("second") || first.year == last.year && first.month == last.month) {
+            // Different days of one month use the weekday-plus-day skeleton.
+            // With seconds the interval fallback repeats the complete pattern.
+            if !c.data.contains("second") {
+                let date = ic_calendar_patterns(c.id).split("|")[ic_field_id(c,"weekday")*54+1]
+                let glue = ic_skeletons(c.id).split("|")[105]
+                spec = (if glue == "" { "@, #" } else { glue }).replace("@",date).replace("#",clock)
+            }
+        } else if different && time && !spec.contains("%y") && !spec.contains("%Y") && !spec.contains("%d") && !spec.contains("%D") {
             let data = ic_skeletons(c.id).split("|")
             spec = "${data[29]}, $spec"
         }
@@ -460,11 +518,12 @@ priv fn ic_render_date(mut rt: Runtime, c: IC, left: i64, right: i64, op: u32) -
             parts = ic_date_parts(interval,left,lo_offset)
             end = ic_date_parts(interval,right,hi_offset)
         }
-        parts = ic_date_range(interval,parts,end)
+        parts = ic_date_range(interval,different && clock != "",same_half,parts,end)
     }
     // V8 in Chrome 151 folds CLDR nonbreaking and thin date spaces in
     // both strings and parts. Node 24 only does so in format().
-    if op != 4 && !range || c.id == 0 {
+    // A collapsed weekday interval renders the single clock reading.
+    if op != 4 && !range || c.id == 0 || collapsed {
         for p in mut parts { p.text = p.text.replace(" "," ").replace(" "," ").replace(" "," ") }
     }
     ic_finish(mut rt,parts,op == 4 || op == 6)

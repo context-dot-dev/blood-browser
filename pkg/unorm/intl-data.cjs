@@ -156,7 +156,34 @@ table("skeletons",l=>{
     const glue=skeleton(dt(l,{...date,...time})).replace(skeleton(dt(l,date)),"@").replace(skeleton(dt(l,time)),"#")
     a.push(glue.includes("@")&&glue.includes("#")?glue:"")
   }
+  // A weekday alone joins a time in its own way: "Sun 3:00 PM".
+  for(const hour12 of [false,true])a.push(...weekdayGlue(l,{hour12}))
   return a
+})
+function weekdayGlue(l,options){
+  return [{},{minute:"numeric"},{minute:"numeric",second:"numeric"}].map(more=>{
+    const date={weekday:"long"}, time={hour:"numeric",...options,...more}
+    const glue=skeleton(dt(l,{...date,...time})).replace(skeleton(dt(l,date)),"@").replace(skeleton(dt(l,time)),"#")
+    return glue.includes("@")&&glue.includes("#")?glue:""
+  })
+}
+// Flexible periods can change the separator even when the clock fields match.
+table("weekday_period",l=>weekdayGlue(l,{hour12:true,dayPeriod:"short"}))
+// A weekday shared by a time interval can have a different joiner from a
+// single reading. Extract only a leading weekday and a simple range dash.
+table("weekday_range",l=>{
+  const row=[]
+  for(const clock of [{hour12:false},{hour12:true},{hour12:true,dayPeriod:"short"}]){
+    for(const more of [{},{minute:"numeric"},{minute:"numeric",second:"numeric"}]){
+      const parts=dt(l,{weekday:"long",hour:"numeric",...clock,...more}).formatRangeToParts(sample,sample+3600000)
+      const [day,next]=parts
+      const end=parts.findIndex(p=>p.source==="endRange")
+      const dash=parts[end-1]
+      row.push(day.type==="weekday" && day.source==="shared" ? "@"+(next.type==="literal"?next.value:"")+"#" : "")
+      row.push(dash?.source==="shared" && dash.type==="literal" && dash.value.trim()==="–" ? dash.value : "")
+    }
+  }
+  return row
 })
 table("months",l=>{
   let a=[]
