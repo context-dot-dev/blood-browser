@@ -108,7 +108,8 @@ browser also offers the numeric worker under the same platform, worker
 capacity and process permission checks as usual. This is a choice at job
 creation; the port is not disconnected under live bytecode. The initial phase
 runs the ordinary loops without per-function observation. Its budget
-is floor(heat / 8) polls at low fuel. This works even if no numeric
+is floor(heat / 8) polls at low fuel, capped at eight plus four times
+the requested heat in fuel quanta. This works even if no numeric
 worker is available. The static ObserveHeat layer controls only
 observation, not the permission to execute code. A poll can exhaust
 the budget but does not transfer control in the middle of an operation:
