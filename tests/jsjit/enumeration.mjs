@@ -5,6 +5,26 @@ import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 const {chromium}=createRequire(new URL('../cdp/package.json',import.meta.url))('playwright-core');
 
+// Short snapshots can finish at setup, but an empty walk must not
+// assign its target. A nested walk has its own cursor.
+function shortWalks() {
+  let total=0;
+  const empty={}, single={'':1}, parent=Object.create({z:1});
+  for(let i=0;i<800;i++){
+    let last='start';
+    for(last in empty)throw Error('empty');
+    if(last!=='start')throw Error('target');
+    for(last in single){
+      single.late=1;
+      for(const inner in parent)total+=inner.length;
+      delete single.late;
+    }
+    if(last!=='')throw Error('empty string key');
+    for(const k in parent)for(const j in parent)total+=k===j?1:0;
+  }
+  return total;
+}
+
 function exercise() {
   let out=[], calls=0;
   function walk(o,change) {
@@ -129,6 +149,7 @@ for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 p
     const stats=()=>cdp.send('Blood.getJitStats');
     const before=await stats();
     assert.deepEqual(await page.evaluate(exercise),exercise());
+    assert.equal(await page.evaluate(shortWalks),shortWalks());
     assert.deepEqual(await page.evaluate(projections),projections());
     assert.equal(await page.evaluate(captured),captured());
     const got=await page.evaluate(fuzz);
@@ -160,6 +181,8 @@ for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 p
       assert(hot.baselineAttempts>warm.baselineAttempts);
       const misses=exits(hot)-exits(warm);
       assert(misses<10,'enumeration exits: '+misses);
+      await cdp.send('HeapProfiler.collectGarbage');
+      assert.equal(await evaluate('countKeys(sample,1000)'),5000);
     }
     console.log(mode,knobs,'enumeration and seeded mutations ok');
   } finally {await browser.close();}
