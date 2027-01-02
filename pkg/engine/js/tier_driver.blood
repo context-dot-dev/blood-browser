@@ -6,7 +6,7 @@ namespace js
 ///
 /// Rows: everything generated code reads (control words, counters and
 /// descriptors, call slots and PC targets), the slot index, profiling
-/// times, shared code and roots, then decoded operands.
+/// times, shared code and roots, publication bytes, then decoded operands.
 /// The control words, whose byte offsets baseline.blood and the stubs in
 /// bench/js/abi know, are described in docs/JS-TIERS.md.
 pub const TW_TARGETS:u64 = 0
@@ -73,7 +73,10 @@ priv const ROW_CONTROL:u64 = 0
 /// After the shared rows each published function owns its own decoded
 /// operands. Word zero is the bias 1-3*start, so exits can index
 /// directly by absolute PC without another Func lookup.
-priv const ROW_DECODED:u64 = 5
+priv const ROW_DECODED:u64 = 6
+/// Function bytes published by this runtime since the arena reset.
+/// TW_BYTES, unlike this count, is drained when statistics are read.
+priv const ROW_ARENA:u64 = 5
 priv const ROW_TRIAL_NS:u64 = 2
 /// Shared routines by realm: what they hold, then their addresses.
 priv const ROW_COMMON:u64 = 3
@@ -115,6 +118,7 @@ pub fn init_tier(mut rt:Runtime) {
     rt.tier[ROW_CONTROL][TW_FUNCS_AT] = TW_FUNCTIONS
     rt.tier[ROW_CONTROL][TW_TARGETS_AT] = TW_FUNCTIONS+1
     for _ in 0..4 { rt.tier.push([]) }
+    rt.tier.push([0])
 }
 
 // Native and return stubs read this directory too. Each page contains
@@ -304,6 +308,7 @@ priv fn publish_function(mut rt:Runtime, f:Func, trace:bool, n:u32) -> (Baseline
         }
         jsjit.RunGenerated.reset()
         forget_addresses(mut rt)
+        rt.tier[ROW_ARENA][0] = 0
         rt.tier[ROW_CONTROL][TW_GENERATION] = jsjit.RunGenerated.generation()
         rt.tier[ROW_CONTROL][TW_FAILURES] += 1
     }
@@ -428,8 +433,13 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
     }
     if trace { rt.tier[ROW_TRIAL_NS][n] = elapsed+16 }
     tier_room(mut rt,n)
+    // Published text consumes resident memory but no JS heap cells.
+    // Charge growth once, not as live cells on every collection.
+    rt.charge(plan.asm64.bytes.len())
+    rt.grown += plan.asm64.bytes.len()
     rt.tier[ROW_CONTROL][TW_COMPILED] += 1
     rt.tier[ROW_CONTROL][TW_BYTES] += plan.asm64.bytes.len()
+    rt.tier[ROW_ARENA][0] += plan.asm64.bytes.len()
     rt.tier[ROW_CONTROL][TW_OPS] += plan.instructions.to_u64()
     let row = ROW_DECODED+n.to_u64()
     for i in f.start..f.end {
@@ -505,6 +515,7 @@ priv fn tier_current(mut rt:Runtime) -> bool needs { jsjit.RunGenerated } {
 priv fn renew_tier(mut rt:Runtime,now:u64,policy:u64) {
     forget_addresses(mut rt)
     rt.tier[ROW_CONTROL][TW_POLICY] = policy
+    rt.tier[ROW_ARENA][0] = 0
     rt.tier[ROW_CONTROL][TW_GENERATION] = now
 }
 
@@ -527,6 +538,17 @@ priv fn heat_event(mut f:Func,heat:bool) -> bool {
     if !heat { return left >= HEAT_SPARES }
     if left-2 < HEAT_NEVER-2 { f.heat = left-1; return false }
     left != HEAT_NEVER
+}
+
+// A wide function space can cost more in counters and descriptors
+// than the code itself. Ask for sustained use once their potential
+// footprint exceeds half an arena chunk. heat=1 still compiles at once.
+priv fn initial_heat(functions:u64,heat:u64) -> u32 {
+    let first = std.num.clamp(heat,1,0x7fff_ffff)
+    if functions > jsjit.ARENA_CHUNK/(16*(TD_WORDS+TF_WORDS)) {
+        return std.num.min(first*first,0x7fff_ffff).to_u32()
+    }
+    first.to_u32()
 }
 
 /// Realms and isolated worlds share the runtime and this cache. A function
@@ -553,7 +575,7 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
             rt.funcs[n].heat = HEAT_NEVER
             return false
         }
-        let first = std.num.clamp(jsjit.RunGenerated.tuning().heat,1,0x7fff_ffff).to_u32()
+        let first = initial_heat(rt.funcs.len(),jsjit.RunGenerated.tuning().heat)
         rt.funcs[n].heat = std.num.max(first-1,1)
         if first > 1 { return false }
     }
@@ -562,7 +584,11 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
         rt.realm != rt.units[info.unit].realm || pc < info.start || pc >= info.end {
         return false
     }
+    let before = rt.tier[ROW_ARENA][0]
     tier_up(mut rt,n)
+    // Let the allocator return pages from transient emitter buffers
+    // and old control rows, amortized over a chunk of publications.
+    if rt.tier[ROW_ARENA][0]/jsjit.ARENA_CHUNK > before/jsjit.ARENA_CHUNK { let _ = std.mem.trim_heap() }
     // Last, as beginning a new generation revives finished ones.
     // No target after a compilation refusal: don't probe an empty
     // table on every activation and every turn of the loop.
