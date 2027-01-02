@@ -26,6 +26,12 @@ static _Thread_local enum { NEW, OFF, READY, EDITING } state;
 static _Thread_local uint64_t live;
 static uint64_t depth;
 
+// A linked body with a private page cannot share its start page
+// with another such start. Keep one receipt per possible start page,
+// not per function. Only written for chunks that get large bodies.
+enum { CHUNK_SIZE = 1 << 20, PAGE_SIZE_ = 4096 };
+static uint32_t interiors[32][CHUNK_SIZE / PAGE_SIZE_];
+
 // A quarantined or exhausted arena can still be taken for a cleanup retry,
 // but it has no live entries.
 static void ready(void) {
@@ -55,6 +61,8 @@ int32_t bb_process_take(uint64_t *out, size_t n) {
 
 void bb_process_put(const uint64_t *in, size_t n) {
     if (state != EDITING || n != WORDS) return;
+    if (in[0] != arena[0])
+        memset(interiors, 0, arena[2] * sizeof interiors[0]);
     memcpy(arena, in, sizeof arena);
     ready();
 }
@@ -115,6 +123,38 @@ uint64_t bb_code_run(uint64_t generation, uint64_t *regs, size_t nr,
     return value;
 }
 
+// Only PageProcess.link registers a just-sealed function. Never
+// register the launcher, shared routines or a stand-alone entry.
+void bb_body_record(const struct entry *e, uint64_t size) {
+    if (!live || depth || e->generation != live || !arena[2]) return;
+    uint64_t i = e->offset / CHUNK_SIZE, off = e->offset % CHUNK_SIZE;
+    if (i != arena[2] - 1 || e->address != arena[3+i] + off ||
+        size > CHUNK_SIZE-off || ((off+size+15)&~UINT64_C(15)) != arena[1]) return;
+    uint64_t first = (off + PAGE_SIZE_-1) / PAGE_SIZE_;
+    uint64_t end = (off + size) / PAGE_SIZE_;
+    if (first < end)
+        interiors[i][off / PAGE_SIZE_] = (uint32_t)((end-first) << 12) | (off % PAGE_SIZE_);
+}
+
+// No raw size from the engine. Only the exact entry in this live
+// generation, on its idle owner, can surrender its private pages.
+// Keep the address space reserved and W^X unchanged. Mixed pages
+// remain live until reset. Failure only delays reclamation.
+int32_t bb_body_discard(uint64_t generation, uint64_t entry) {
+    if (!live || depth || live != generation) return 0;
+    for (size_t i = 0; i < arena[2]; ++i) {
+        uint64_t off = entry - arena[3+i];
+        if (off >= CHUNK_SIZE) continue;
+        uint32_t *receipt = &interiors[i][off / PAGE_SIZE_];
+        if (!*receipt || (*receipt & 4095) != off % PAGE_SIZE_) return 0;
+        uint64_t page = (entry + PAGE_SIZE_-1) & ~UINT64_C(4095);
+        size_t bytes = *receipt & ~4095U;
+        *receipt = 0;
+        return madvise((void *)(uintptr_t)page, bytes, MADV_DONTNEED) == 0;
+    }
+    return 0;
+}
+
 uint64_t bb_code_map(uint64_t size) {
     if (state != EDITING || sysconf(_SC_PAGESIZE) != 4096) return UINT64_MAX;
     return (uintptr_t)mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -159,6 +199,8 @@ int32_t bb_generated_allowed(void) { return 0; }
 int32_t bb_process_take(uint64_t *out, size_t n) { return 0; }
 void bb_process_put(const uint64_t *in, size_t n) {}
 struct result bb_code_invoke(const struct entry *code) { return (struct result){0}; }
+void bb_body_record(const struct entry *e, uint64_t size) {}
+int32_t bb_body_discard(uint64_t generation, uint64_t entry) { return 0; }
 uint64_t bb_code_map(uint64_t size) { return UINT64_MAX; }
 int32_t bb_code_writable(uint64_t at, uint64_t size) { return 0; }
 void bb_code_copy(uint64_t at, const uint8_t *bytes, size_t size) {}
