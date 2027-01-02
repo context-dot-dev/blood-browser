@@ -1,0 +1,130 @@
+namespace app
+
+/// A request for the page `html`, as the service reads it and a worker gets it.
+priv fn capped(what: What, fields: str, html: str, port: u16) -> Job fails { ApiError, BadFrame } {
+    let r = read_request(what, "{\"html\":\"x\",\"timeout_ms\":20000,\"max_wait_ms\":300$fields}", "")?
+    r.job.html = .Some(base.own(html))
+    r.job.url = "http://127.0.0.1:$port/"
+    Job.decode(r.job.encode())?
+}
+
+test "max wait returns the page as it is while something it loads never answers" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Connections are taken by the system and never answered.
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        for (fields, tag) in [
+            ("", "<script async src=/a.js></script>"), ("", "<script src=/a.js></script>"), ("", "<link rel=stylesheet href=/a.css>")
+            (",\"wait_until\":\"load\"", "<script async src=/a.js></script>"), (",\"wait_until\":\"networkidle0\"", "<script async src=/a.js></script>")
+            (",\"wait_until\":\"domcontentloaded\"", "<script src=/a.js></script>"), (",\"advance_ms\":50", "<script async src=/a.js></script>")
+            (",\"wait_until\":\"domcontentloaded\",\"advance_ms\":50", "<script async src=/a.js></script>")
+        ] {
+            let start = std.perf.now_ns()
+            let o = render(capped(.Text, fields, "<!doctype html><p>before</p>$tag<p>after</p>", port)?)
+            let ms = (std.perf.now_ns() - start) / 1_000_000
+            assert o.ok()
+            let text = std.text.from_utf8(o.body)?
+            assert text.contains("before") && text.contains("after")
+            assert o.notes.contains("stopped loading at the max-wait-ms limit")
+            assert ms >= 250 && ms < 10_000
+        }
+    }
+    }
+}
+
+test "max wait holds for the stylesheets a picture waits for" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        let start = std.perf.now_ns()
+        let o = render(capped(.Screenshot, ",\"wait_until\":\"domcontentloaded\",\"width\":80,\"height\":60", "<!doctype html><link rel=stylesheet href=/a.css><p>x</p>", port)?)
+        assert o.ok() && o.body.len() > 8
+        assert o.notes.contains("stopped loading at the max-wait-ms limit")
+        assert (std.perf.now_ns() - start) / 1_000_000 < 10_000
+    }
+    }
+}
+
+test "max wait ends the load, and what is asked for by name keeps the whole timeout" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        let late = "<!doctype html><img src=/a.png><p>a</p><script>setTimeout(()=>{document.querySelector('p').id='late'},1200)</script>"
+        for field in [",\"wait_for\":\"#late\"", ",\"wait_function\":\"document.querySelector('#late')\"", ",\"actions\":[{\"wait_for\":\"#late\"}]"] {
+            let o = render(capped(.Evaluate, "$field,\"script\":\"document.querySelector('p').id\"", late, port)?)
+            assert o.ok() && std.text.from_utf8(o.body)? == "\"late\""
+        }
+        let never = capped(.Text, ",\"wait_for\":\"#never\"", "<!doctype html><img src=/a.png><p>a</p>", port)?
+        never.timeout_ms = 1500
+        let o = render(never)
+        assert o.fail is .NoSuchElement
+    }
+    }
+}
+
+test "max wait has nothing to return before the server answers, and changes nothing for a page that loads in time" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        let job = capped(.Text, "", "", port)?
+        job.html = .None
+        let start = std.perf.now_ns()
+        assert render(job).fail is .Timeout
+        assert (std.perf.now_ns() - start) / 1_000_000 < 10_000
+        let quick = parse_batch(.Text, ["text", "--html", "<p>done</p>", "--max-wait-ms", "15000"])?
+        let o = render(quick.job)
+        assert o.ok() && o.notes.is_empty() && std.text.from_utf8(o.body)?.contains("done")
+        for wrong in ["0", "3600001", "no"] {
+            let refused: Option<Batch> = try parse_batch(.Text, ["text", "--html", "<p>x", "--max-wait-ms", wrong.clone()])
+            assert refused.is_none()
+        }
+    }
+    }
+}
+
+test "max wait holds for a picture that only the paper of a PDF asks for" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        let start = std.perf.now_ns()
+        let o = render(capped(.Pdf, "", "<!doctype html><style>@page{size:500px 600px;margin:50px}body{margin:0}section{container-type:inline-size}div{height:50px}@container (min-width:450px){div{background:url(/a.png)}}</style><section><div></div></section><b style='display:block;width:500px'>wide</b>", port)?)
+        assert o.ok() && o.body.len() > 8
+        assert (std.perf.now_ns() - start) / 1_000_000 < 10_000
+        assert o.notes.contains("stopped loading at the max-wait-ms limit")
+    }
+    }
+}
+
+test "max wait says so when a script was still busy" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for script in ["onload=()=>{for(;;);}", "onload=()=>setTimeout(()=>{for(;;);},0)"] {
+            let o = render(capped(.Text, "", "<!doctype html><p>before</p><script>$script</script><p>after</p>", 9)?)
+            assert o.ok() && std.text.from_utf8(o.body)?.contains("after")
+            assert o.notes.contains("stopped loading at the max-wait-ms limit")
+        }
+    }
+    }
+}
+
+test "max wait has no page to return when a script sent the page to a server that is silent" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        let o = render(capped(.Text, "", "<!doctype html><p>before</p><script>location='/next'</script>", port)?)
+        assert o.fail is .Timeout && o.message.contains("/next")
+    }
+    }
+}

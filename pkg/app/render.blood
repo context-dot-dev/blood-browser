@@ -241,29 +241,39 @@ priv fn page_options(job: Job) -> web.PageOptions {
 
 priv fn work(mut page: web.Page, job: Job, timezone: str) -> Output needs { jsjit.RunGenerated, std.tasks.Tasks } fails { web.LoadError } {
     let until = web.deadline_in(job.timeout_ms)
-    page.host.deadline = until
+    // Loading may stop sooner than the job has to, with time left to hand over what there is.
+    let soft = if job.max_wait_ms == 0 { until } else { std.num.min(until, web.deadline_in(job.max_wait_ms)) }
+    page.host.deadline = soft
     if !timezone.is_empty() && !page.set_zone(timezone) { return Output.failed(.BadJob, "invalid timezone") }
     if job.html is .Some(text) {
         let _ = page.set_content(text, job.url)
     } else {
-        let _ = page.goto_timed(job.url, left(until))?
+        let _ = page.goto_timed(job.url, left(soft))?
     }
     let w: web.Wait = match job.until { .Settled | .SettledVirtual => .Settled, .Load => .Load, .DomReady => .DomReady, .NetworkIdle => .NetworkIdle, .NetworkIdle2 => .NetworkIdle2 }
     let load_timeout = false
-    page.wait(w, left(until)) catch {
+    // Whether the result lacks something for want of time to load.
+    let cut = false
+    page.wait(w, left(soft)) catch {
         // What has loaded so far is still worth showing.
-        web.LoadError { kind, message } if kind is .Timeout => { load_timeout = true; page.host.note(message); page.finish_document() }
+        web.LoadError { kind, message } if kind is .Timeout => { load_timeout = true; cut = true; page.host.note(message); page.finish_document() }
         web.LoadError { kind, message } => fail web.LoadError { kind, message }
     }
+    // A script sent the page elsewhere, and there is no answer yet: an empty document is no partial page.
+    if cut && soft < until && page.host.view.phase is .Requested { fail web.LoadError { kind: .Timeout, message: "no answer from ${page.host.doc.url}" } }
+    // A script that was still busy was stopped, which doesn't count as late.
+    if page.host.unsettled && left(soft) == 0 { cut = true }
     if !job.wait_selector.is_empty() { page.wait(.Selector(job.wait_selector.clone()), left(until))? }
     if !job.wait_function.is_empty() { page.wait(.Function(job.wait_function.clone()), left(until))? }
     if !page.host.unsettled && job.advance_ms > 0 {
         // A page that is still loading when time is up is shown as it is, here as above.
-        page.wait(.Advance(job.advance_ms), left(until)) catch {
+        page.wait(.Advance(job.advance_ms), left(soft)) catch {
             web.LoadError { kind, message } if kind is .Timeout => page.host.note(message)
             web.LoadError { kind, message } => fail web.LoadError { kind, message }
         }
+        if left(soft) == 0 { cut = true }
     }
+    page.host.deadline = until
     if !page.host.unsettled && job.delay_ms > 0 { page.wait(.Delay(job.delay_ms), left(until))? }
     page.action_deadline = until
     for action in job.actions {
@@ -290,7 +300,9 @@ priv fn work(mut page: web.Page, job: Job, timezone: str) -> Output needs { jsji
     }
     // A paint can require render-blocking CSS even if the caller only
     // requested DOM ready. Do not wait for unrelated images or fetches.
-    if page.host.o.visuals && !(job.until is .Load | .Settled | .SettledVirtual) { page.before_snapshot(until) }
+    if page.host.o.visuals && !(job.until is .Load | .Settled | .SettledVirtual) {
+        if !page.before_snapshot(soft) { cut = true }
+    }
     if job.animations == "finish" && (job.what is .Screenshot ||
         job.what is .Render && (job.outputs.is_empty() || job.outputs.contains(.Screenshot))) {
         page.finish_for_export(until)
@@ -299,14 +311,15 @@ priv fn work(mut page: web.Page, job: Job, timezone: str) -> Output needs { jsji
         job.what is .Render && (job.outputs.is_empty() || job.outputs.contains(.Screenshot))) {
         page.host.snapshot_fonts(until)
     }
-    let out = one_output(mut page, job, job.what, until)?
+    let out = one_output(mut page, job, job.what, until, soft)?
+    if cut && soft < until && !out.notes.contains(MAX_WAIT_NOTE) { out.notes.push(base.own(MAX_WAIT_NOTE)) }
     // Finishing an incomplete response can itself stop scripts and mark
     // the page unsettled. That is not a script snapshot eligible for grace.
     out.snapshot_cutoff = !load_timeout && page.host.unsettled
     move out
 }
 
-priv fn one_output(mut page: web.Page, job: Job, what: What, until: u64) -> Output needs { jsjit.RunGenerated, std.tasks.Tasks } fails { web.LoadError } {
+priv fn one_output(mut page: web.Page, job: Job, what: What, until: u64, soft: u64 = 0) -> Output needs { jsjit.RunGenerated, std.tasks.Tasks } fails { web.LoadError } {
     match what {
         .Screenshot => shoot(mut page, job)?
         .Evaluate => {
@@ -367,7 +380,7 @@ priv fn one_output(mut page: web.Page, job: Job, what: What, until: u64) -> Outp
             text_output("text/html; charset=utf-8", text)
         }
         .Render => bundle(mut page, job, until)?
-        .Pdf => print_page(mut page,job,until)
+        .Pdf => print_page(mut page,job,until,true,soft)
     }
 }
 

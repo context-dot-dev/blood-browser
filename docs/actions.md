@@ -234,6 +234,15 @@ The example prints `Already here`, reports the settlement note and exits 0.
 Run `node tests/page/settle.mjs /path/to/blood-browser` for the CLI and
 service checks, including a stalled subresource.
 
+`--max-wait-ms N` / `max_wait_ms` (1–3,600,000, off by default) is the soft
+limit for loading: the answer, `wait_until`, render-blocking stylesheets and
+`advance_ms`. When it runs out the current document is returned with the
+note `stopped loading at the max-wait-ms limit` and exit 0, also from a batch
+or the service, as long as the hard limit leaves time for the output. No
+answer by then is a timeout (exit 5). A selector, function, delay or action
+still has until the hard limit. If the HTML itself was incomplete or a script
+was still busy, scripts stop: a delay is skipped and actions fail.
+
 Run `node tests/page/settled.mjs /path/to/blood-browser 5` for local
 post-load data, module, XHR, long-poll and stream regressions plus paired
 wall-time measurements against explicit load. The polling fixture uses a
