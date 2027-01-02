@@ -352,15 +352,18 @@ against this same frame/stack representation.
 
 ### Driver regression checks
 
-The Linux x64 PR integration job runs the browser-only late-name check.
-Run the following separately on a Linux x64 development
+The Linux x64 PR integration job runs the browser-only late-name, CLI timing
+and navigation checks. Run the following separately on a Linux x64 development
 or evaluation host with executable mappings enabled, permission to trace child
-processes with strace (including fault injection) and setarch linux32 support.
-The browser-only job does not build the two extra entry points or require
-tracing. Missing prerequisites are errors, not passes.
+processes with strace (including fault injection), setarch linux32 support and user instruction
+counters available to perf. The browser-only job does not build the two extra
+entry points or require tracing or performance counters. Missing prerequisites
+are errors, not passes.
 
     blood build jsbench.main -o /tmp/jsbench
     blood build jsprobe.main -o /tmp/jsprobe
     node tests/jsjit/realm.mjs /tmp/jsbench
     python3 tests/jsjit/refused.py /tmp/jsbench /tmp/jsprobe /path/to/blood-browser
     python3 tests/jsjit/dispatch.py /path/to/blood-browser
+    python3 tests/jsjit/tuning.py /path/to/blood-browser
+    python3 bench/js/instructions_test.py
