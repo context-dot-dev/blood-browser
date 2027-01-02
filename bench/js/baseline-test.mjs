@@ -228,9 +228,21 @@ async function worker(n) {
     writeFileSync(file, script);
     try {
       const want = (await run(process.execPath, ['-e', 'const f=eval(require("fs").readFileSync(process.argv[1],"utf8"));f();console.log(String(f()))', file])).stdout.trim();
-      const { stdout } = await run(process.argv[2], ['baseline', file, expression.includes('const V=') ? '1' : '3', ...(name === 'doubled text' ? [] : ['gc'])], { maxBuffer: 1 << 26 });
-      const fields = stdout.trim().split('\t');
-      assert.equal(fields[0], want, name);
+      const args = ['baseline', file, expression.includes('const V=') ? '1' : '3', ...(name === 'doubled text' ? [] : ['gc'])];
+      async function measure(env) {
+        const { stdout } = await run(process.argv[2], args, { env, maxBuffer: 1 << 26 });
+        const fields = stdout.trim().split('\t');
+        assert.equal(fields[0], want, name);
+        return fields;
+      }
+      // Each native entry ends in one of these five exits. Short cases can
+      // stay cold or retire during warmup; retry from the first call without retirement.
+      const entered = fields => fields.slice(7, 12).some(n => Number(n) > 0);
+      const fields = await measure(process.env);
+      if (!entered(fields)) {
+        const hot = await measure({ ...process.env, BLOOD_JS_TIER: process.env.BLOOD_JS_TIER + ' heat=1 exit=0' });
+        assert.ok(entered(hot), name + ': no compiled entry');
+      }
       // Taken apart later, the text must not cost many times what it costs the interpreter.
       if (name === 'doubled text') assert.ok(+fields[2] < 8 * +fields[1], `${fields[2]} ns against ${fields[1]}`);
       if (name === 'inline builtin fuel') assert.ok(+fields[11] >= 80, 'fuel exits: ' + fields[11]);
@@ -248,6 +260,9 @@ async function worker(n) {
     }
   }
 }
-try { await Promise.all(Array.from({ length: 8 }, (_, n) => worker(n))); }
+try {
+  assert.ok(queue.length, 'no matching baseline cases');
+  await Promise.all(Array.from({ length: 8 }, (_, n) => worker(n)));
+}
 finally { rmSync(dir, { recursive: true }); }
 process.exit(failed ? 1 : 0);
