@@ -1,0 +1,97 @@
+namespace js
+
+priv fn deletes(code: str) -> str needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let v = rt.eval_script(code, "delete.js") catch { Throw { v } => return rt.format_uncaught(v) }
+    rt.to_text(v) ?? "?"
+}
+
+test "objects that lose the same property share a shape and keep the rest" {
+    provide { jsjit.RunGenerated.Off } {
+    // Ten properties: some in the cell, some in the list beside it. Objects of one kind lose each one in turn.
+    assert deletes("""
+        const names='abcdefghij'.split('');let bad=[];
+        for(const gone of names){
+          const all=[];
+          for(let i=0;i<5;i++){const o={a:1,b:2};for(const k of names)o[k]=k+i;all.push(o)}
+          all.forEach((o,i)=>{
+            if(!delete o[gone]||gone in o||o[gone]!==undefined)bad.push(gone);
+            const rest=names.filter(k=>k!==gone);
+            if(Object.keys(o).join()!==rest.join()||rest.some(k=>o[k]!==k+i))bad.push(gone+i+Object.keys(o));
+            o[gone]='back';
+            if(Object.keys(o).join()!==[...rest,gone].join()||o[gone]!=='back')bad.push('back '+gone+i);
+            for(const k of names)o[k]=k;
+            if(names.some(k=>o[k]!==k))bad.push('write '+gone+i);
+          });
+        }
+        bad.join(';')||'ok'
+        """)? == "ok"
+    // All of them, in several orders, with getters, symbols and attributes among them.
+    assert deletes("""
+        const s=Symbol();let out=[];
+        const make=i=>Object.defineProperty({x:i,get y(){return this.x*2},[s]:i+1,z:{i}},'hidden',{value:i,configurable:true});
+        for(const order of [['x',s,'z'],['z','x','y'],['hidden','y','x'],['y',s,'hidden']])for(let i=1;i<5;i++){
+          const o=make(i),copy=make(i);
+          for(const k of order){
+            delete o[k];
+            for(const r of Reflect.ownKeys(copy))if(!order.slice(0,order.indexOf(k)+1).includes(r)){
+              const a=Object.getOwnPropertyDescriptor(o,r),b=Object.getOwnPropertyDescriptor(copy,r);
+              if(!a||a.enumerable!==b.enumerable||a.configurable!==b.configurable||!!a.get!==!!b.get||JSON.stringify(a.value)!==JSON.stringify(b.value))out.push(String(k)+String(r)+i);
+            }
+          }
+          if(Reflect.ownKeys(o).length!==2)out.push('keys');
+        }
+        const sealed=i=>Object.freeze({a:i,b:2});
+        for(let i=0;i<4;i++){'use strict';const o=sealed(i);if(delete o.a||o.a!==i)out.push('frozen')}
+        for(let i=0;i<4;i++){const o=Object.preventExtensions({a:i,b:2});delete o.a;o.a=1;if(Object.keys(o).join()!=='b')out.push('closed')}
+        out.join(';')||'ok'
+        """)? == "ok"
+    }
+}
+
+test "caches notice a property that is gone from a shared shape" {
+    provide { jsjit.RunGenerated.Off } {
+    assert deletes("""
+        class P{get own(){return 'proto'}}P.prototype.v='inherited';
+        const read=o=>o.v,call=o=>o.f?.();let out=[];
+        for(let i=0;i<60;i++){
+          const o=new P;o.w=i;o.v=i;o.f=()=>i;
+          if(read(o)!==i||call(o)!==i)out.push('before'+i);
+          delete o.v;if(read(o)!=='inherited'||o.w!==i||call(o)!==i)out.push('v'+i);
+          delete o.f;if(call(o)!==undefined||o.w!==i)out.push('f'+i);
+          o.v=-i;if(read(o)!==-i)out.push('again'+i);
+          o.u=1;let seen='';for(const k in o){seen+=k+' ';if(k==='w'){delete o.u;delete o.v}}
+          if(seen!=='w v ')out.push(seen);
+        }
+        // Prototypes that lose a method.
+        for(let i=0;i<4;i++){
+          const base={m(){return 1},n(){return 2}},o=Object.create(base);let sum=0;
+          for(let j=0;j<20;j++){if(j==10){delete base.m;base.__proto__={m(){return 100}}}sum+=o.m()+o.n()}
+          if(sum!==10+1000+40)out.push('proto'+sum);
+        }
+        out.slice(0,5).join(';')||'ok'
+        """)? == "ok"
+    }
+}
+
+test "deleting makes few shapes for objects alike and no more than before for keys that don't come back" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("function node(i){const o={tag:i};o.fiber=i;o.props=i;o.events=i;return o} function detach(o){delete o.fiber;delete o.props;delete o.events;delete o.nothing}", "a")?
+    let shapes = rt.shapes.len()
+    let _ = rt.eval_script("for(let i=0;i<5000;i++)detach(node(i))", "b")?
+    assert rt.shapes.len() - shapes < 64
+    shapes = rt.shapes.len()
+    let tables = rt.tables.len()
+    // Requests under way by number: a dictionary from the first deletion on, with a new number each time that it drops
+    // the deleted entries.
+    let _ = rt.eval_script("const waiting={};for(let i=0;i<5000;i++){waiting['id'+i]=i;delete waiting['id'+i]}", "c")?
+    assert rt.shapes.len() - shapes < 200 && rt.tables.len() - tables < 16
+    shapes = rt.shapes.len()
+    // A cache that drops its oldest entry goes through the orders of its keys.
+    let _ = rt.eval_script("for(let n=0;n<50;n++){const c={a:1,b:2,c:3,d:4,e:5,f:6};let x=n+1;for(let i=0;i<100;i++){x=x*16807%2147483647;const k='abcdef'[x%6];delete c[k];c[k]=i}}", "d")?
+    assert rt.shapes.len() - shapes < 400
+    }
+}

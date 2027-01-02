@@ -139,6 +139,232 @@ test "strict interception skips pauses that expire while preparing a Fetch event
     }
 }
 
+priv fn fetch_test_page(move sink: std.sync.Sink<net.Cmd>) -> web.Page {
+    let io = net.Handle.make(move sink, std.sync.Channel.unbounded<net.Event>(), net.Boot.disabled(0.0, [0u8; 32]))
+    web.Page.open(move io, web.PageOptions { visuals: false })
+}
+
+test "a Fetch URL edit drops inherited origin fields before applying destination headers" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let p = fetch_test_page(commands.sink())
+    defer p.close()
+    let c = runtime_test_cdp()
+    c.net.synchronous = true
+    c.sess.push(PageSess { ix: 1, sid: "" })
+    let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", .Null)?
+    for replace in [false, true] {
+        let fields: Vec<net.Header> = [net.Header { name: "Authorization", value: "fixture" }, net.Header { name: "X-Color", value: "blue" }]
+        let id = p.host.io.start(net.Request { url: "http://127.0.0.1:8001/shape", cookies: .Some("shape=oval"),
+            headers: fields.clone(), byte_fields: fields.clone(), credentials: .Include })
+        net_notes(mut c, mut p)
+        let .Some(r) = c.net.reqs.get_view(id.raw) else { assert false; return }
+        let extra = if replace { ",\"headers\":[{\"name\":\"Cookie\",\"value\":\"shape=star\"}]" } else { "" }
+        let change = std.json.Value.parse("{\"requestId\":${q(r.paused)},\"url\":\"http://127.0.0.1:8002/color\"$extra}")?
+        let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.continueRequest", change)?
+        let .Ok(.Start { req, .. }) = move commands.try_recv() else { assert false; return }
+        assert req.credentials == .Include && req.url == "http://127.0.0.1:8002/color"
+        if replace { assert req.cookies is .Some(v) && v == "shape=star" }
+        else { assert req.cookies.is_none() && req.headers.len() == 1 && req.headers[0].name == "X-Color" }
+        assert !req.byte_fields.any({ h => h.name == "Authorization" })
+    }
+    }
+}
+
+test "settling a redirect on Fetch disable leaves its new hop for network policy" {
+    provide { jsjit.RunGenerated.Off } {
+    for strict in [false, true] {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let events = p.host.io.rx.sink()
+        defer events.release()
+        let c = runtime_test_cdp()
+        c.sess.push(PageSess { ix: 1, sid: "" })
+        c.net.blocked.push("*/next")
+        p.host.io.tap.strict_interception = strict
+        let pattern = std.json.Value.parse("{\"patterns\":[{\"requestStage\":\"Response\"}]}")?
+        let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", pattern)?
+        let id = p.host.io.start(net.Request { url: "http://127.0.0.1/start", credentials: .Omit })
+        net_notes(mut c, mut p)
+        assert commands.try_recv() is .Ok(.Start { .. })
+        let head = net.Head { status: 302, status_text: "Found", url: "http://127.0.0.1/start", headers: [],
+            redirected: false, protocol: "http/1.1", hop: [net.Request { url: "http://127.0.0.1/next", credentials: .Omit }] }
+        let _ = events.send(.Head { id, head: move head })
+        assert p.host.io.next(0).is_none()
+        net_notes(mut c, mut p)
+        let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.disable", .Null)?
+        net_notes(mut c, mut p)
+        assert commands.try_recv().is_err()
+        assert p.host.backlog.any({ e => e is .Failed { id: key, message, .. } && key == id && message == "net::ERR_BLOCKED_BY_CLIENT" })
+    }
+    }
+}
+
+test "a synchronous wait during Fetch handoff uses the accepted edit or fails in strict mode" {
+    provide { jsjit.RunGenerated.Off } {
+    for strict in [false, true] {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let events = p.host.io.rx.sink()
+        defer events.release()
+        let c = runtime_test_cdp()
+        p.host.io.tap.strict_interception = strict
+        for ix in [1u32, 2u32] {
+            c.sess.push(PageSess { ix, sid: "" })
+            let _ = fetch_command(mut c, mut p, ix, 1, "Fetch.enable", .Null)?
+        }
+        let id = p.host.io.start(net.Request { url: "http://127.0.0.1/first", credentials: .Omit })
+        net_notes(mut c, mut p)
+        let .Some(r) = c.net.reqs.get_view(id.raw) else { assert false; return }
+        let owner = r.owner
+        let change = std.json.Value.parse("{\"requestId\":${q(r.paused)},\"url\":\"http://127.0.0.1/revised\"}")?
+        let _ = fetch_command(mut c, mut p, owner, 2, "Fetch.continueRequest", change)?
+        let .Some(next) = c.net.reqs.get_view(id.raw) else { assert false; return }
+        let second = next.owner
+        assert second != owner && !next.paused.is_empty()
+        let late = std.json.Value.parse("{\"requestId\":${q(next.paused)}}")?
+        assert commands.try_recv().is_err()
+        assert p.host.io.next(1_000_000_000).is_none()
+        if strict {
+            assert p.host.io.next(0) is .Some(.Failed { id: key, kind: .Timeout, .. }) && key == id
+            assert commands.try_recv().is_err()
+        } else {
+            assert commands.try_recv() is .Ok(.Start { id: key, req }) && key == id && req.url == "http://127.0.0.1/revised"
+            assert (try fetch_command(mut c, mut p, second, 3, "Fetch.fulfillRequest", late)).is_err()
+            let _ = events.send(.Done { id, bytes: [] })
+            assert p.host.io.next(0) is .Some(.Done { .. })
+            net_notes(mut c, mut p)
+            assert c.net.reqs.get_view(id.raw) is .Some(done) && done.done && done.paused.is_empty()
+            assert (try fetch_command(mut c, mut p, second, 4, "Fetch.continueRequest", late)).is_err()
+            assert commands.try_recv().is_err() && p.host.backlog.is_empty()
+        }
+    }
+    }
+}
+
+test "retiring a frame settles only its own pending Fetch turn" {
+    provide { jsjit.RunGenerated.Off } {
+    for swap in [false, true] {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        c.frames.push(FrameRec { doc: 0, id: "child", loader: "child", parent: 0, remote: true })
+        c.sess.push(PageSess { ix: 1, sid: "child", worker: 1 })
+        let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", .Null)?
+        let id = p.host.io.start(net.Request { url: "http://127.0.0.1/held", dest: .Frame, credentials: .Omit })
+        c.frames[1].pending_request = id.raw
+        net_notes(mut c, mut p)
+        assert c.net.reqs.get_view(id.raw) is .Some(r) && r.owner == 1
+        let later = p.host.io.start(net.Request { url: "http://127.0.0.1/later", credentials: .Omit })
+        if swap { swap_frame(mut c, mut p, 1) } else { drop_frame(mut c, mut p, 1) }
+        if swap { assert commands.try_recv() is .Ok(.Start { id: sent, .. }) && sent == id }
+        else { assert commands.try_recv() is .Ok(.Cancel(key)) && key == id }
+        assert commands.try_recv().is_err()
+        net_notes(mut c, mut p)
+        assert commands.try_recv() is .Ok(.Start { id: sent, .. }) && sent == later
+    }
+    }
+}
+
+test "only removal cancels a frame's paused load while keepalive and page requests continue" {
+    provide { jsjit.RunGenerated.Off } {
+    for swap in [false, true] {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        c.frames.push(FrameRec { doc: 1, id: "tile", loader: "tile", parent: 0, remote: true })
+        c.sess.push(PageSess { ix: 1, sid: "page", whole: true })
+        c.sess.push(PageSess { ix: 2, sid: "tile", worker: 1 })
+        for ix in [1u32, 2u32] { let _ = fetch_command(mut c, mut p, ix, 1, "Fetch.enable", .Null)? }
+        let child = p.host.io.start(net.Request { url: "http://127.0.0.1/tile", credentials: .Omit })
+        let keep = p.host.io.start(net.Request { url: "http://127.0.0.1/keep", credentials: .Omit })
+        let page = p.host.io.start(net.Request { url: "http://127.0.0.1/page", credentials: .Omit })
+        for id in [child, keep, page] {
+            p.host.loads.insert(id.raw, web.Pending { doc: if id == page { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+        }
+        let _ = p.host.network.persistent.insert(keep.raw)
+        net_notes(mut c, mut p)
+        assert c.net.reqs.get_view(child.raw) is .Some(r) && r.owner == 2
+        if swap { swap_frame(mut c, mut p, 1) } else { drop_frame(mut c, mut p, 1) }
+        if !swap { assert p.host.io.next(0) is .Some(.Failed { id, kind: .Aborted, .. }) && id == child }
+        assert p.host.io.next(0).is_none() && commands.try_recv().is_err()
+        let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.disable", .Null)?
+        let sent: Vec<net.ReqId> = []
+        while move commands.try_recv() is .Ok(.Start { id, .. }) { sent.push(id) }
+        assert sent.contains(keep) && sent.contains(page) && sent.contains(child) == swap
+    }
+    }
+}
+
+test "a paused preflight follows the original load's document and keepalive policy" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let p = fetch_test_page(commands.sink())
+    defer p.close()
+    let c = runtime_test_cdp()
+    c.frames.push(FrameRec { doc: 1, id: "panel", loader: "panel", parent: 0 })
+    c.sess.push(PageSess { ix: 1, sid: "page" })
+    let events = p.host.io.rx.sink()
+    defer events.release()
+    let pattern = std.json.Value.parse("{\"patterns\":[{\"urlPattern\":\"*/check\"},{\"urlPattern\":\"*/next\"},{\"urlPattern\":\"*/reply\",\"requestStage\":\"Response\"}]}")?
+    let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", pattern)?
+    let parent = p.host.io.fresh_id()
+    let keep = p.host.io.fresh_id()
+    let other = p.host.io.fresh_id()
+    let waiting = p.host.io.fresh_id()
+    let saved = p.host.io.fresh_id()
+    for id in [parent, keep, other, waiting, saved] {
+        p.host.loads.insert(id.raw, web.Pending { doc: if id == other { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+    }
+    let _ = p.host.network.persistent.insert(keep.raw)
+    let child = p.host.io.start(net.Request { url: "http://127.0.0.1/check", probe: .Some(parent), credentials: .Omit })
+    for id in [keep, other] {
+        let _ = p.host.io.start(net.Request { url: "http://127.0.0.1/next", probe: .Some(id), credentials: .Omit })
+    }
+    let _ = p.host.network.persistent.insert(saved.raw)
+    let reply = p.host.io.start(net.Request { url: "http://127.0.0.1/reply", probe: .Some(waiting), credentials: .Omit })
+    let survivor = p.host.io.start(net.Request { url: "http://127.0.0.1/reply", probe: .Some(saved), credentials: .Omit })
+    net_notes(mut c, mut p)
+    for id in [reply, survivor] {
+        assert commands.try_recv() is .Ok(.Start { id: sent, .. }) && sent == id
+        let head = net.Head { status: 204, status_text: "No Content", url: "http://127.0.0.1/reply", headers: [], redirected: false, protocol: "http/1.1" }
+        let _ = events.send(.Head { id, head: move head })
+        let _ = events.send(.Done { id, bytes: [] })
+        assert p.host.io.next(0).is_none() && p.host.io.next(0).is_none()
+    }
+    net_notes(mut c, mut p)
+    drop_frame(mut c, mut p, 1)
+    let aborted: Vec<net.ReqId> = []
+    while move p.host.io.next(0) is .Some(.Failed { id, kind: .Aborted, .. }) { aborted.push(id) }
+    assert aborted.len() == 2 && aborted.contains(child) && aborted.contains(reply)
+    net_notes(mut c, mut p)
+    let refused: Vec<net.ReqId> = []
+    while move commands.try_recv() is .Ok(.PreflightAnswer { parent: key, status: 0, .. }) { refused.push(key) }
+    assert refused.len() == 2 && refused.contains(parent) && refused.contains(waiting)
+    let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.disable", .Null)?
+    let sent: Vec<net.ReqId> = []
+    while move commands.try_recv() is .Ok(.Start { req, .. }) {
+        if req.probe is .Some(key) { sent.push(key) }
+    }
+    assert sent.len() == 2 && sent.contains(keep) && sent.contains(other)
+    assert p.host.io.next(0) is .Some(.Head { id, head }) && id == survivor && head.status == 204
+    assert p.host.io.next(0) is .Some(.Done { id, .. }) && id == survivor
+    net_notes(mut c, mut p)
+    assert commands.try_recv() is .Ok(.PreflightAnswer { parent: key, status: 204, .. }) && key == saved
+    assert commands.try_recv().is_err() && p.host.io.next(0).is_none()
+    }
+}
+
 test "CDP page memory defaults to 768 MiB and accepts explicit budgets from 256 to 1536 MiB" {
     assert cdp_config(["serve", "--cdp"], "")?.page.memory_limit == 768 * 1_048_576
     for mb in [256u64, 767, 768, 1024, 1536] {
@@ -784,5 +1010,132 @@ test "restoring a checkpoint discards script IDs and coverage hits for recycled 
     assert c.cover.scripts.any({ s => s.unit == unit && s.url == "saved.js" })
     assert p.runtimes[0].coverage_hits[first + 1] == 0
     assert p.evaluate("saved()")? == "41"
+    }
+}
+
+test "Fetch retirement settles a terminal proxy wait once in its owning window" {
+    provide { jsjit.RunGenerated.Off } {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        let other = runtime_test_cdp()
+        other.window = 2
+        for raw in [1u64, 2u64, 3u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 2 { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+            let head = net.Head { status: 407, status_text: "", url: "", headers: [], redirected: false, protocol: "proxy" }
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 0, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new(), head: .Some(move head),
+                owner: 1, paused: "job-$raw", auth_wait: true })
+        }
+        let _ = p.host.network.persistent.insert(3)
+        cancel_frame_pauses(mut other, mut p, 1)
+        assert p.host.backlog.is_empty()
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert c.net.reqs.get_view(1) is .Some(r) && !r.auth_wait && r.owner == NONE_IX && r.paused == ""
+        assert c.net.reqs.get_view(2) is .Some(r) && r.auth_wait
+        assert c.net.reqs.get_view(3) is .Some(r) && r.auth_wait
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert p.host.backlog.len() == 1 && p.host.backlog.any({ e => e is .Failed { id, kind: .Aborted, .. } && id.raw == 1 })
+        assert commands.try_recv().is_err()
+        net_notes(mut c, mut p)
+        assert c.net.reqs.get_view(1) is .Some(r) && r.failed
+    }
+}
+
+test "Fetch retirement consumes queued terminal notices only for the departing document" {
+    provide { jsjit.RunGenerated.Off } {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        let other = runtime_test_cdp()
+        other.window = 2
+        for raw in [1u64, 2u64, 3u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 2 { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 0, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new() })
+            p.host.io.tap.notes.push(.ProxyPrompt { id: net.ReqId { raw }, challenge: "" })
+        }
+        let _ = p.host.network.persistent.insert(3)
+        cancel_frame_pauses(mut other, mut p, 1)
+        assert p.host.backlog.is_empty() && p.host.io.tap.notes.len() == 3
+        cancel_frame_pauses(mut c, mut p, 1)
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert p.host.backlog.len() == 1 && p.host.backlog[0] is .Failed { id, kind: .Aborted, .. } && id.raw == 1
+        assert p.host.io.tap.notes.len() == 3
+        assert p.host.io.tap.notes[0] is .ProxyPrompt { id, .. } && id.raw == 2
+        assert p.host.io.tap.notes[1] is .ProxyPrompt { id, .. } && id.raw == 3
+        assert p.host.io.tap.notes[2] is .Failed { id, kind: .Aborted, .. } && id.raw == 1
+        assert commands.try_recv().is_err()
+    }
+}
+
+test "Fetch retirement on slot replacement releases the old document only" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<iframe id=f srcdoc='old'></iframe>", "https://example.test/")
+        p.wait(.Load, 2000)?
+        let c = runtime_test_cdp()
+        sync_frames(mut c, mut p)
+        assert c.frames.len() == 2
+        let old = c.frames[1].doc
+        let _ = p.evaluate("document.querySelector('iframe').srcdoc='new';1")?
+        let child = p.host.view.frames.lookup(c.frames[1].owner.ix) ?? web.NO_SLOT
+        assert child != old && child != web.NO_SLOT
+        for raw in [11u64, 12u64, 13u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 12 { child } else { old }, what: .Bound { api: 0, token: 0 } })
+            let head = net.Head { status: 407, status_text: "", url: "", headers: [], redirected: false, protocol: "proxy" }
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 1, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new(), head: .Some(move head),
+                owner: 1, paused: "job-$raw", auth_wait: true })
+        }
+        let _ = p.host.network.persistent.insert(13)
+        sync_frames(mut c, mut p)
+        assert c.frames[1].live && c.frames[1].doc == child
+        assert c.net.reqs.get_view(11) is .Some(r) && !r.auth_wait && r.owner == NONE_IX && r.paused == ""
+        assert c.net.reqs.get_view(12) is .Some(r) && r.auth_wait && r.owner == 1
+        assert c.net.reqs.get_view(13) is .Some(r) && r.auth_wait && r.owner == 1
+        assert p.host.backlog.any({ e => e is .Failed { id, kind: .Aborted, .. } && id.raw == 11 })
+
+        // The terminal note may also arrive after the frame record has moved.
+        let late = net.ReqId { raw: 14 }
+        p.host.loads.insert(late.raw, web.Pending { doc: old, what: .Bound { api: 0, token: 0 } })
+        c.net.reqs.insert(late.raw, ReqRec { id: "14", frame: 1, loader: "first", url: "", kind: "Fetch",
+            req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new() })
+        proxy_prompt(mut c, mut p, late, "")
+        assert p.host.backlog.any({ e => e is .Failed { id, message, .. } && id == late && message == "net::ERR_ABORTED" })
+    }
+}
+test "a page begins in the default time zone, and clearing an override goes back to it" {
+    provide { jsjit.RunGenerated.Off } {
+    // Offsets, because an offline page has nobody to read zoneinfo for it.
+    let zone = "[Intl.DateTimeFormat().resolvedOptions().timeZone,new Date(0).getHours()]"
+    for (given, began) in [("+09:00", "[\"+09:00\",9]"), ("", "[\"UTC\",0]"), ("Not a zone", "[\"UTC\",0]")] {
+        let c = Cdp {
+            id: "target", config: CdpPageConfig { timezone: given.clone() }, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        start_timezone(mut c, mut p)
+        assert p.evaluate(zone)? == began
+
+        let set = std.json.decode_value_bytes("{\"timezoneId\":\"-05:00\"}", 8)?
+        let _ = emulation_command(mut c, mut p, 0, "Emulation.setTimezoneOverride", set)?
+        assert p.evaluate(zone)? == "[\"-05:00\",19]"
+
+        let bad = std.json.decode_value_bytes("{\"timezoneId\":\"Not a zone\"}", 8)?
+        assert (try emulation_command(mut c, mut p, 0, "Emulation.setTimezoneOverride", bad)).is_err()
+        assert p.evaluate(zone)? == "[\"-05:00\",19]"
+
+        let clear = std.json.decode_value_bytes("{\"timezoneId\":\"\"}", 8)?
+        let _ = emulation_command(mut c, mut p, 0, "Emulation.setTimezoneOverride", clear)?
+        assert p.evaluate(zone)? == began
+    }
     }
 }

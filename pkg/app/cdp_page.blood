@@ -41,7 +41,7 @@ priv struct PageSess {
     /// First epoch of this session's current Profiler interval, or 0 if stopped.
     precise_since: u64 = 0
     log: bool = false
-    fetch: bool = false
+    fetch: web.FetchPolicy = web.FetchPolicy {}
 }
 
 priv struct Preload { id: u64, source: str, world: str, inherit: bool = false }
@@ -165,7 +165,7 @@ priv fn listens(s: PageSess, w: Who) -> bool {
         .Page => s.page
         .FileChooser => s.page && (s.observe_choosers || s.intercept_choosers)
         .Dom => s.dom, .Lifecycle => s.lifecycle, .Runtime => s.runtime
-        .Network => s.network, .Log => s.log, .Fetch => s.fetch
+        .Network => s.network, .Log => s.log, .Fetch => s.fetch.enabled
     }
 }
 
@@ -180,9 +180,7 @@ pub fn Cdp.emit_in(mut c: Cdp, frame: u32, w: Who, method: str, params: str) {
     let home = c.home_of(frame)
     let apart = home != 0 && c.frames[home].remote
     // Until a client has attached to a frame's target, the page's sessions hear of its traffic.
-    if home != 0 && c.frames[home].remote && (w is .Fetch && !c.sess.any({ s => s.worker == home && s.fetch }) || w is .Network && !c.sess.any({ s => s.worker == home && s.network })) { home = 0 }
-    // A request somebody intercepts must reach whoever can let it go.
-    if home != 0 && w is .Fetch && !c.sess.any({ s => s.worker == home && s.fetch }) { home = 0 }
+    if apart && w is .Network && !c.sess.any({ s => s.worker == home && s.network }) { home = 0 }
     // The driver's private subscription spans the entire page, including its
     // worker targets. Worker creation carries owner and type separately.
     if home != 0 && c.frames[home].worker != 0 && c.driver.session != 0 && method != "Runtime.executionContextCreated" && w is .Runtime | .Network {
@@ -350,7 +348,7 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
     let _ = page.pump(by)
 }
 
-priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, move jit: Option<jsjit.Port>) -> (u64, bool) needs { jsjit.RunGenerated, std.tasks.Tasks, Replies } {
+priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, zoneinfo: str, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, move jit: Option<jsjit.Port>) -> (u64, bool) needs { jsjit.RunGenerated, std.tasks.Tasks, Replies } {
     if j_str(open,"op") == "install" {
         if move jit is .Some(port) { port.close() }
         let handle = move io
@@ -365,6 +363,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
     let events = io.rx.sink()
     let page = web.Page.open(move io, page_options_of(config))
     page.host.attach_jit(move jit)
+    page.host.o.zoneinfo_dir = zoneinfo.clone()
     page.prepare_navigation(window)
     page.lend_sheet(mut window)
     set_identity(mut page, config)
@@ -380,6 +379,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
         id: j_str(open, "id"), ctx: j_str(open, "context"), config: config.clone(), objects: Map.new(), functions: Map.new()
         net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }, trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: seed, first_url: j_str(open, "url")
     }
+    start_timezone(mut c, mut page)
     let cookies = cookies_of(j_at(open, "cookies"))
     if !cookies.is_empty() { page.host.io.send(.LoadCookies(move cookies)) }
     page.host.io.send(.WatchCookies)
@@ -414,7 +414,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
         page.initial_blank_since(at)
         c.told_url = "about:blank"
     }
-    c.committed(page, 0)
+    c.committed(mut page, 0)
     let tabs: Vec<Cdp> = [move c]
     let quit = false
     // A screen shows a new document at its next frame, not in the middle of
@@ -633,7 +633,7 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
             let opener = if source == web.NO_SLOT { "" } else { tabs[by].id.clone() }
             c.tell_front("{\"op\":\"window\",\"id\":\"${c.id}\",\"opener\":\"$opener\",\"pending\":$pending}")
         }
-        c.committed(p, 0)
+        c.committed(mut p, 0)
         if pending || known != "" { c.opening = true; c.frames[0].url = "" }
         if known != "" { c.early = true; c.lands = p.host.tops[i].landed }
         join_window(mut tabs,mut c)
@@ -743,6 +743,7 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value,
         "detach" => {
             if p.host.observe && p.host.changes.owner == session { p.host.end_observation(); p.host.changes = web.ChangeLog {} }
             if c.saved_checkpoint is .Some(saved) && saved.owner == session { clear_checkpoint(mut c, mut p) }
+            disable_fetch(mut c, mut p, session)
             c.sess.retain { s => s.ix != session }
             forget_objects(mut c, mut p, { r => r.session == session }, .AllTargets)
             c.waits.retain { w =>
@@ -778,13 +779,48 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value,
             if url != "" && url != "about:blank" { let _ = try navigate(mut c, mut p, 0, url, "", 0, 0) }
         }
         "cookies" => {
-            p.load_cookies(cookies_of(j_at(v, "list")))
+            // The pump may have run a writer before settle. Replay only the
+            // unacknowledged batches over each snapshot, so unrelated peer
+            // transitions reach cookieStore even if the final jar omits them.
+            share_page_storage(mut c,mut p)
+            if j_bool(v,"ack",false) && !p.host.tools.pending_cookie_batches.is_empty() {
+                let _ = try p.host.tools.pending_cookie_batches.remove(0)
+            }
+            let list = cookies_of(j_at(v,"list"))
+            let unix = j_num(v,"unix",0.0).to_i64()
+            for batch in p.host.tools.pending_cookie_batches {
+                let changes = std.json.decode<Vec<net.Cookie>>(batch) ?? return
+                list = net.merge_cookie_changes(move list,changes,unix)
+            }
+            p.load_cookies(move list)
         }
         "database" => {
             web.receive_database(mut p.host, database_image(v), j_str(v, "parent"))
         }
         "permissions" => load_grants(mut p, v)
-        "storage_change" => p.host.receive_storage_change(j_str(v,"origin"),storage_change_value(j_at(v,"key")),storage_change_value(j_at(v,"old")),storage_change_value(j_at(v,"value")),j_str(v,"url"),j_bool(v,"notify",true))
+        "storage_change" => {
+            let origin = j_str(v,"origin")
+            let key = storage_change_value(j_at(v,"key"))
+            let notify = j_bool(v,"notify",true)
+            // The pump can run a timer and receive its predecessor's echo
+            // before settle publishes the timer's writes. Count those too.
+            if !notify {
+                if !p.host.tools.storage_changes.is_empty() || !p.host.tools.storage_overflow.is_empty() {
+                    publish_storage(mut c,mut p)
+                }
+                if !current_storage_echo(mut p.host.tools,origin,key.clone()) {
+                    // A queued peer insert can have landed locally between our
+                    // clear and its echo. Keep only post-clear local keys.
+                    if key.is_none() && p.host.tools.storage_echo_clears.lookup(origin).is_none() {
+                        let items = p.host.local_storage(origin)
+                        items.retain { item => p.host.tools.storage_echo_keys.lookup((origin.clone(),item.0.clone())).is_some() }
+                        p.host.set_local_storage(origin,items)
+                    }
+                    return
+                }
+            }
+            p.host.receive_storage_change(origin,move key,storage_change_value(j_at(v,"old")),storage_change_value(j_at(v,"value")),j_str(v,"url"),notify)
+        }
         "broadcast" => {
             p.host.receive_broadcast(j_str(v,"origin"),j_str(v,"name"),j_str(v,"body"))
             c.tell_front("{\"op\":\"broadcast_taken\",\"size\":$frame_size}")

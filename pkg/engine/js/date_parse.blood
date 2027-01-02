@@ -275,25 +275,41 @@ pub fn parse(text: [u8]) -> f64 { parse_in(text, Zone {}) }
 // authority (even a dependency on Blood's time package requires .Fs).
 // JS uses Unix seconds, not the leap-second-aware "right" database.
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Change { at: i64, offset: i32 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Rule {
     month: i64 = 0, week: i64 = 0, day: i64 = 0
     julian: bool = false, seconds: i64 = 7200
 }
 
+@derive(Eq)
 priv struct Tail {
     standard: i32 = 0, summer: i32 = 0
     start: Rule = Rule {}, end: Rule = Rule {}
 }
 
+@derive(Eq)
 pub struct Zone {
+    /// Loaded from TZDIR rather than a standard fallback.
+    pub configured: bool = false
     pub name: str = "UTC"
     priv first: i32 = 0
     priv changes: Vec<Change> = []
-    priv tail: Option<Tail> = .None
+    // Inline the parsed recurrence so configured snapshots stay within
+    // Blood 0.0.21's ownership traversal budget.
+    priv recurring: bool = false
+    priv standard: i32 = 0, summer: i32 = 0
+    priv start: Rule = Rule {}, end: Rule = Rule {}
+}
+
+priv fn Zone.set_tail(mut z: Zone, t: Tail) {
+    z.recurring = true
+    z.standard = t.standard
+    z.summer = t.summer
+    z.start = t.start
+    z.end = t.end
 }
 
 priv fn be32(b: [u8], at: u64) -> u64 {
@@ -351,7 +367,7 @@ pub fn Zone.parse(name: str, b: [u8]) -> Option<Zone> {
     }
     if width == 8 {
         if b.len() < h.end + 2 || b[h.end] != '\n' || b[b.len() - 1] != '\n' { return .None }
-        if b.len() > h.end + 2 { z.tail = .Some(footer(b[h.end + 1..b.len() - 1])?) }
+        if b.len() > h.end + 2 { z.set_tail(footer(b[h.end + 1..b.len() - 1])?) }
     }
     .Some(z)
 }
@@ -359,7 +375,9 @@ pub fn Zone.parse(name: str, b: [u8]) -> Option<Zone> {
 pub fn Zone.offset_at(zone: Zone, seconds: i64) -> i32 {
     let hi = zone.changes.len()
     if hi == 0 || seconds > zone.changes[hi - 1].at {
-        if zone.tail is .Some(t) { return tail_offset(t, seconds) }
+        if zone.recurring {
+            return tail_offset(Tail { standard: zone.standard, summer: zone.summer, start: zone.start, end: zone.end }, seconds)
+        }
     }
     let lo: u64 = 0
     while lo < hi {
@@ -409,6 +427,35 @@ priv fn rule(mut r: Reader) -> Option<Rule> {
     }
     if r.eat('/') { v.seconds = hms(mut r, 167)? }
     .Some(v)
+}
+
+/// Validate the optional offset and transition pair after a TZ daylight
+/// abbreviation, even when the caller uses only the standard offset.
+pub fn valid_dst_suffix(b: [u8]) -> bool {
+    if b.len() == 0 { return true }
+    for i in 0..b.len() {
+        if (b[i] == ':' || b[i] == '.') && (i + 1 == b.len() || !digit(b[i+1])) { return false }
+    }
+    let r = Reader { text: b }
+    if r.peek() != ',' && hms(mut r, 24).is_none() { return false }
+    if r.at == b.len() { return true }
+    rule(mut r).is_some() && rule(mut r).is_some() && r.at == b.len()
+}
+
+/// A validated host TZ with a daylight designation uses the same recurring
+/// rules as a TZif footer, but has no historical transitions. Keep the
+/// complete rule in the name so an Intl formatter can snapshot it.
+pub fn Zone.daylight(name: str) -> Option<Zone> {
+    let spec = name.clone()
+    if !spec.contains(",") {
+        // With no zone file or explicit rules the choice is implementation
+        // defined. Use current US dates, or EU dates for Central Europe.
+        spec.push(if name == "CET-1CEST" { ",M3.5.0,M10.5.0/3" } else { ",M3.2.0,M11.1.0" })
+    }
+    let tail = footer(spec)?
+    let zone = Zone { name: spec }
+    zone.set_tail(tail)
+    .Some(zone)
 }
 
 priv fn footer(b: [u8]) -> Option<Tail> {

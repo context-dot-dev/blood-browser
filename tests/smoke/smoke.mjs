@@ -50,6 +50,18 @@ const server = http.createServer((req, res) => {
   else if (req.url === '/text') send(200, 'text/markdown', 'word '.repeat(600), { 'content-security-policy': "default-src 'none'" });
   else if (req.url === '/kinds') send(200, 'text/html', KINDS);
   else if (req.url.startsWith('/u.js')) send(200, 'text/javascript', 'window.r=(window.r||[]).concat("\u0161".length)');
+  else if (req.url.startsWith('/hints/')) {
+    const [, , rel, count, missing] = req.url.split('/');
+    const links = Array.from({ length: Number(count) }, (_, i) =>
+      `<link id="l${i}" rel="${rel}" as="script" fetchpriority="${i % 2 ? 'high' : 'low'}" href="/hint/${missing && i === 48 ? 'missing' : i}.js">`).join('');
+    send(200, 'text/html', `<!doctype html><script>
+      window.events = [];
+      for (const type of ['load', 'error']) document.addEventListener(type, e => {
+        if (e.target.rel) events.push(e.target.id + ':' + type);
+      }, true);
+    </script>${links}`);
+  }
+  else if (req.url.startsWith('/hint/')) send(req.url === '/hint/missing.js' ? 404 : 200, 'text/javascript', 'export {}');
   else if (req.url.startsWith('/late')) send(200, 'text/html', LATE[req.url.slice(5)]);
   else if (req.url === '/hung') send(200, 'text/html', `<!doctype html><script src=/never.js></script><h1>Content</h1><script>document.body.append('ran')</script><p>end</p>`);
   else if (req.url === '/never.js') setTimeout(() => send(200, 'text/javascript', ''), 15000).unref();
@@ -194,8 +206,81 @@ if (process.argv.includes('--js')) {
   const t = (await run('markdown', `${base}/js`)).out.toString();
   check('js: innerHTML from a promise', /^## Scripted$/m.test(t) && t.includes('item 2') && !t.includes('loading'), t);
   check('js: timer before networkidle', (await run('markdown', `${base}/js`, '--wait-until', 'networkidle')).out.toString().includes('from a timer'));
+  // Check each link, not just the total: a failed request beyond the old cap must fire error.
+  for (const rel of ['modulepreload', 'preload']) {
+    for (const [count, missing] of [[48, false], [49, false], [60, false], [60, true]]) {
+      const url = `${base}/hints/${rel}/${count}${missing ? '/missing' : ''}`;
+      const expected = Array.from({ length: count }, (_, i) => `l${i}:${missing && i === 48 ? 'error' : 'load'}`).sort().join();
+      const r = await run('eval', url, '--script', `new Promise(resolve => {
+        let tries = 0;
+        function read() {
+          if (events.length >= ${count} || ++tries >= 100) resolve(events.sort().join());
+          else setTimeout(read, 20);
+        }
+        read();
+      })`);
+      check(`js: ${count} ${rel} events${missing ? ' including 404' : ''}`, r.out.toString().trim() === JSON.stringify(expected), r.out + r.err);
+    }
+  }
   const v = await run('eval', `${base}/js`, '--script', 'document.title + document.querySelectorAll("li").length');
   check('js: eval', v.out.toString().trim() === '"After3"', v.out + v.err);
+  const display = await run('eval', '--html',
+    '<select><button><selectedcontent></selectedcontent></button><option>A<option>B</select>', '--script', `
+    const s = document.querySelector('select');
+    s.value = 'B';
+    const copy = s.cloneNode(true);
+    const live = [s.value, s.querySelector('selectedcontent').textContent];
+    s.value = 'A';
+    s.options[0].textContent = 'Updated';
+    const edited = s.cloneNode(true);
+    [live, edited.value, edited.querySelector('selectedcontent').textContent,
+     copy.value, copy.querySelector('selectedcontent').textContent]
+  `);
+  check('js: cloned selectedcontent reflects the default, not the live choice',
+    display.out.toString().trim() === '[["B","B"],"Updated","Updated","A","A"]', display.out + display.err);
+  const labels = await run('eval', '--html',
+    '<select><button><selectedcontent></selectedcontent></button><option><x-label>A</x-label><option>B</select>', '--script', `
+    const s = document.querySelector('select'), made = [];
+    customElements.define('x-label', class extends HTMLElement {
+      constructor() { super(); made.push(this); }
+    });
+    function checkClone() {
+      made.length = 0;
+      const copy = s.cloneNode(true), display = copy.querySelector('selectedcontent').firstChild;
+      return [display.textContent, made.includes(display), made.length];
+    }
+    const current = checkClone();
+    s.value = 'B';
+    const changed = checkClone();
+    const other = document.implementation.createHTMLDocument('');
+    const label = other.importNode(s, true).querySelector('selectedcontent').firstChild;
+    [current, changed, label.ownerDocument === other, label.firstChild.ownerDocument === other]
+  `);
+  check('js: cloned displays upgrade the returned labels and respect the import document',
+    labels.out.toString().trim() === '[["A",true,2],["A",true,2],true,true]', labels.out + labels.err);
+  const defaults = await run('eval', '--html', '<form><select><option>A<option>B</select></form>', '--script', `
+    const s = document.querySelector('select');
+    s.value = 'B';
+    const copy = s.cloneNode(true);
+    const original = s.value;
+    s.selectedIndex = -1;
+    const fallback = s.cloneNode(true).value;
+    const b = s.options[1];
+    b.defaultSelected = true;
+    s.value = 'A';
+    b.setAttribute('selected', 'selected');
+    const beforeReset = s.value;
+    const option = b.cloneNode(true);
+    s.form.reset();
+    const reset = s.value;
+    s.options[0].defaultSelected = true;
+    const both = s.cloneNode(true);
+    [copy.value, original, fallback, option.selected, beforeReset, reset,
+      copy.querySelector('option:checked') === copy.options[0],
+      both.querySelectorAll('option:checked').length, both.value]
+  `);
+  check('js: cloned selects and options use defaults, not live selection',
+    defaults.out.toString().trim() === '["A","B","A",true,"A","B",true,1,"B"]', defaults.out + defaults.err);
   const leaf = await run('eval', `${base}/js`, '--script', `let add=(a,b)=>a+b, sub=(a,b)=>a-b; [add(2,3),sub(2,3),add(2147483647,1),sub(-2147483648,1),add(1.5,2),add('x',2),[1,2147483647,1.5,'x'].map(x=>x+1).join(','),[-2147483648,1].map(x=>x-1).join(',')].join('|')`);
   check('js: numeric leaf add/sub, overflow, doubles and fallback', leaf.out.toString().trim() === '"5|-1|2147483648|-2147483649|3.5|x2|2,2147483648,2.5,x1|-2147483649,0"', leaf.out + leaf.err);
   const long = '<p id=p></p><script>for(let i=0;i<200;i++)alert("x");p.innerHTML="<span>1</span> ".repeat(100000);p.offsetHeight</script>';
@@ -210,6 +295,26 @@ if (process.argv.includes('--js')) {
   const h = (await run('text', `${base}/hung`, '--timeout-ms', '1500')).out.toString();
 check('js: a text page wraps its lines whatever policy came with it', (await run('eval', `${base}/text`, '--script', 'getComputedStyle(document.querySelector("pre")).whiteSpace+(document.documentElement.scrollWidth<=innerWidth)')).out.toString().trim() === '"pre-wraptrue"');
   check('js: the character set of a script, and one that an observer switches off', (await run('eval', `${base}/kinds`, '--script', 'r.join()')).out.toString().trim() === '"1,2,2,end"');
+  const moved = await run('eval', '--html', '<body>', '--script', `
+    function records(whole, subtree) {
+      const fragment = document.createDocumentFragment(), p = document.createElement('p');
+      fragment.append(p);
+      const observer = new MutationObserver(() => {});
+      observer.observe(fragment, {attributes: true, subtree});
+      document.body.append(whole ? fragment : p);
+      p.id = 'x';
+      return observer.takeRecords().length;
+    }
+    const a = document.createElement('a'), b = document.createElement('b');
+    const f = document.createDocumentFragment(), obs = new MutationObserver(() => {});
+    f.append(a, b);
+    obs.observe(f, {attributes: true, subtree: true});
+    document.body.append(f);
+    a.id = 'a';
+    b.id = 'b';
+    [records(false, true), records(true, true), records(true, false), obs.takeRecords().length]
+  `);
+  check('js: fragment subtree observers follow moved children', moved.out.toString().trim() === '[1,1,0,2]', moved.out + moved.err);
     check('js: when time is up the rest of the document is still read, without its scripts', h.includes('Content') && h.includes('end') && !h.includes('ran'), h);
   for (let i = 0; i < LATE.length; i++) {
     const r = await run('eval', `${base}/late${i}`, '--script', 'getComputedStyle(document.body).backgroundColor');
@@ -254,9 +359,97 @@ if (process.platform === 'win32') {
   const saved = await run('run', `${dir}/saved.js`, '--allow-private-networks');
   check('run: a saved script', saved.code === 0 && saved.out.toString().trim() === '{"first":"first"}', saved.out + saved.err);
 }
+if (process.argv.includes('--js')) {
+  // Exercise automatic redirects in the CLI, not DevTools' manual redirect path.
+  const redirects = [301, 302, 303, 307, 308];
+  const hits = [];
+  const replay = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.setHeader('Content-Type', 'text/html');
+    // Match exact routes and build responses only from fixture constants.
+    for (const status of redirects) {
+      if (req.url === `/form/${status}`) {
+        return res.end(`<form method=post action="/via/${status}"><input name=q value=1></form><script>document.forms[0].submit()</script>`);
+      }
+      if (req.url === `/via/${status}`) {
+        res.writeHead(status, { Location: '/answer', 'Referrer-Policy': 'no-referrer' });
+        return res.end();
+      }
+    }
+    if (req.url !== '/answer') return res.end();
+    hits.push([req.method, body, req.headers['content-type'] || '', req.method === 'POST' ? req.headers.referer || '' : '']);
+    res.end(hits.length === 1 ? '<script>location.reload()</script>' : '<p>done</p>');
+  });
+  await new Promise(resolve => replay.listen(0, '127.0.0.1', resolve));
+  for (const status of redirects) {
+    hits.length = 0;
+    const result = await run('text', `http://127.0.0.1:${replay.address().port}/form/${status}`);
+    const expected = status >= 307 ? ['POST', 'q=1', 'application/x-www-form-urlencoded', ''] : ['GET', '', '', ''];
+    check(`js: reload after POST through ${status} repeats the final request`,
+      result.code === 0 && result.out.toString().trim() === 'done' &&
+      JSON.stringify(hits) === JSON.stringify([expected, expected]), JSON.stringify(hits) + result.err);
+  }
+  replay.close();
+}
 await workerCleanup(bin, check);
 await depth(bin, check);
+await checkTemporalZone({ TZ: 'JST-9DST-10,M3.2.0,M11.1.0' }, 21);
 if (process.argv.includes('--js')) await registers(bin, check);
+async function checkTemporalZone(env, hour) {
+  const script = `
+    const f = new Intl.DateTimeFormat('en-US', {hour:'numeric', minute:'2-digit', hourCycle:'h23'});
+    const ms = 1768478400000;
+    function view(a, b) {
+      return [f.format(a), f.formatToParts(a).map(p => p.value).join(''), f.formatRange(a, b)];
+    }
+    const instant = t => Temporal.Instant.fromEpochMilliseconds(t);
+    const plain = h => new Temporal.PlainDateTime(2026, 1, 15, h);
+    [view(new Date(ms), new Date(ms + 3600000)), view(instant(ms), instant(ms + 3600000)), view(plain(12), plain(13))]
+  `;
+  const r = await runWith(env, 'eval', 'data:text/html,x', '--script', script);
+  const expected = h => [`${h}:00`, `${h}:00`, `${h}:00 – ${h + 1}:00`];
+  check(`tz: Date and Instant use ${env.TZ} rules, PlainDateTime stays local`,
+    r.code === 0 && r.out.toString().trim() === JSON.stringify([expected(hour), expected(hour), expected(12)]), r.err || r.out);
+}
+
+// Named time zones from a relocated zoneinfo tree: TZDIR is read before the standard roots
+// (#755). The fixture copies Europe/London in as America/New_York, so a January date that
+// formats with an hour offset proves the bytes came from TZDIR, not the system tree.
+const zoneSrc = '/usr/share/zoneinfo/Europe/London';
+if (fs.existsSync(zoneSrc)) {
+  const zones = path.join(dir, 'zoneinfo');
+  fs.mkdirSync(path.join(zones, 'America'), { recursive: true });
+  fs.writeFileSync(path.join(zones, 'America', 'New_York'), fs.readFileSync(zoneSrc));
+  await checkTemporalZone({ TZDIR: zones, TZ: 'America/New_York' }, 12);
+  const tzRun = (args) => new Promise((resolve) => {
+    const p = spawn(bin, args, { timeout: 20000, env: { ...process.env, TZDIR: zones } }), out = [], err = [];
+    p.stdout.on('data', (d) => out.push(d)); p.stderr.on('data', (d) => err.push(d));
+    p.on('close', (code, signal) => resolve({ code, signal, out: Buffer.concat(out), err: Buffer.concat(err).toString() }));
+  });
+  const z = await tzRun(['eval', 'data:text/html,x', '--timezone', 'America/New_York', '--script',
+    "Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: 'numeric' }).format(1768478400000)"]);
+  const t = z.out.toString();
+  // London in its zone says 12:00 PM at that moment; a system New_York would say 7:00 AM.
+  check('tz: named zone read from a relocated TZDIR before the system tree',
+    z.code === 0 && t.includes('12:00') && !t.includes('7:00'), `${t}${z.err}`);
+  // The alternate name reaches the same fixture by spelling resolution, not by
+  // falling back to the system tree: the fixture has no US/Eastern at all.
+  const za = await tzRun(['eval', 'data:text/html,x', '--timezone', 'US/Eastern', '--script',
+    "Intl.DateTimeFormat('en-US', { timeZone: 'US/Eastern', hour: 'numeric', minute: 'numeric' }).format(1768478400000)"]);
+  const ta = za.out.toString();
+  check('tz: an alternate name keeps reading from the relocated TZDIR',
+    za.code === 0 && ta.includes('12:00') && !ta.includes('7:00'), `${ta}${za.err}`);
+  // The only alternate spelling can itself be an index link.
+  fs.renameSync(path.join(zones, 'America', 'New_York'), path.join(zones, 'Local'));
+  fs.writeFileSync(path.join(zones, 'tzdata.zi'), 'L Local US/Eastern\n');
+  const linked = await tzRun(['eval', 'data:text/html,x', '--timezone', 'America/New_York', '--script',
+    'new Date(1768478400000).getTimezoneOffset()']);
+  check('tz: an alternate spelling can be an index link in TZDIR',
+    linked.code === 0 && linked.out.toString().trim() === '0', linked.err);
+} else {
+  console.log('skip tz: no /usr/share/zoneinfo/Europe/London to build the fixture from');
+}
 server.close(); fs.rmSync(dir, { recursive: true });
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

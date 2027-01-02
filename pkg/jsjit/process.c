@@ -4,6 +4,8 @@
 // Mirror the two repr(C) types in generated.blood on every target.
 struct entry { uint64_t generation, offset, address; };
 struct result { uint64_t value, ok; };
+// jsjit.Tuning, in the order of its fields.
+struct tuning { uint64_t heat, exit_cost, saves, window, trials; _Bool poison; uint64_t cooldown; };
 
 #if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__) && !defined(BB_NO_JIT)
 #include <stdatomic.h>
@@ -57,15 +59,60 @@ void bb_process_put(const uint64_t *in, size_t n) {
     ready();
 }
 
+// Read-only after startup. Only the owner can initialize the compiler.
+enum { SETTINGS = 9 };
+static uint64_t settings[SETTINGS];
+void bb_process_begin(const uint64_t *words, size_t n) {
+    if (live && !depth && !settings[0] && n == SETTINGS)
+        memcpy(settings, words, sizeof settings);
+}
+uint64_t bb_process_generation(void) { return live; }
+uint64_t bb_process_setting(uint32_t i) { return i < SETTINGS ? settings[i] : 0; }
+struct tuning bb_process_tuning(void) {
+    return (struct tuning){settings[2], settings[3], settings[4], settings[5], settings[6], settings[7] != 0, settings[8]};
+}
+
 // Only jsjit.publish constructs an entry, after sealing its pages. A reset
 // changes the live generation before any other entry can run, even if a
 // base is reused.
-struct result bb_code_invoke(const struct entry *code) {
-    if (__builtin_expect(!live || live != code->generation, 0)) return (struct result){0};
+static inline int enter(const struct entry *code) {
+    if (__builtin_expect(!live || live != code->generation, 0)) return 0;
     ++depth;
+    return 1;
+}
+
+// PageProcess.enter and the compiler's typed entry share the same gate.
+struct result bb_code_invoke(const struct entry *code) {
+    if (!enter(code)) return (struct result){0};
     uint64_t value = ((uint64_t (*)(void))(uintptr_t)code->address)();
     --depth;
     return (struct result){value, 1};
+}
+
+// Each heap compiles the same launcher for the process's fixed settings.
+// Only a sealed entry is installed. A caller supplies the generation, not
+// a native address. The target within that generation is in control.
+static struct entry launcher;
+int32_t bb_code_install(const struct entry *code) {
+    if (!live || depth || live != code->generation) return 0;
+    launcher = *code;
+    return 1;
+}
+
+// Mirror the slice ABI of Enter.run. The generated launcher has no first
+// (generation) parameter. All ones cannot be an exit: reason 255 is reserved.
+typedef uint64_t (*launch_fn)(uint64_t *, size_t, uint64_t *, size_t, uint64_t,
+                              uint64_t *, size_t, void *, size_t, const uint8_t *, size_t,
+                              const uint16_t *, size_t);
+uint64_t bb_code_run(uint64_t generation, uint64_t *regs, size_t nr,
+                     uint64_t *heap, size_t nh, uint64_t fuel, uint64_t *control, size_t nc,
+                     void *frames, size_t nf, const uint8_t *latin, size_t nl,
+                     const uint16_t *wide, size_t nw) {
+    if (generation != live || !enter(&launcher)) return UINT64_MAX;
+    uint64_t value = ((launch_fn)(uintptr_t)launcher.address)(
+        regs, nr, heap, nh, fuel, control, nc, frames, nf, latin, nl, wide, nw);
+    --depth;
+    return value;
 }
 
 uint64_t bb_code_map(uint64_t size) {
@@ -96,6 +143,17 @@ int32_t bb_code_release(uint64_t at, uint64_t size) {
     return 0;
 }
 #else
+void bb_process_begin(const uint64_t *words, size_t n) {}
+uint64_t bb_process_generation(void) { return 0; }
+uint64_t bb_process_setting(uint32_t i) { return 0; }
+struct tuning bb_process_tuning(void) { return (struct tuning){0}; }
+int32_t bb_code_install(const struct entry *code) { return 0; }
+uint64_t bb_code_run(uint64_t generation, uint64_t *regs, size_t nr,
+                     uint64_t *heap, size_t nh, uint64_t fuel, uint64_t *control, size_t nc,
+                     void *frames, size_t nf, const uint8_t *latin, size_t nl,
+                     const uint16_t *wide, size_t nw) {
+    return UINT64_MAX;
+}
 void bb_generated_allow(int32_t on) {}
 int32_t bb_generated_allowed(void) { return 0; }
 int32_t bb_process_take(uint64_t *out, size_t n) { return 0; }
