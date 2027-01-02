@@ -234,9 +234,7 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
     // Redirects can continue without the body. A rejected final response must
     // wait for the transport failure before answering Page.navigate.
     if head.body_rejected { return }
-    let attached = std.text.trim_view(web.header(head, "content-disposition"))
-    let download = std.text.eq_ignore_ascii_case(attached[..attached.find(";") ?? attached.len()].trim(), "attachment")
-    if head.status == 204 || head.status == 205 || download || net.download_type(head.headers) {
+    if head.status == 204 || head.status == 205 || net.is_attachment(head.headers) || net.download_type(head.headers) {
         // Chrome shows its error page for a file that comes with an HTTP error, and downloads nothing.
         if head.status < 200 || head.status > 299 {
             request_failed(mut c, nav.req, "net::ERR_INVALID_RESPONSE", false)
@@ -247,12 +245,14 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
         // The document loader stops even when a download keeps using
         // the connection. A renderer-requested navigation needs exactly
         // one terminal event or automation waits forever for its commit.
+        let file = head.status != 204 && head.status != 205
+        if file { let _ = c.net.unwanted.insert(nav.req) }
         request_failed(mut c, nav.req, "net::ERR_ABORTED", true)
-        if head.status == 204 || head.status == 205 {
+        if !file {
             p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
             if c.driver.session != 0 { c.driver.failed = "net::ERR_ABORTED" }
         } else {
-            nav_download(mut c, mut p, nav.req, head, nav.url, nav.tool_seq)
+            nav_download(mut c, mut p.host.io, nav.req, head, nav.url, nav.tool_seq, 0, nav.from_page)
             c.nav_file = true
         }
         nav_failed(mut c, mut p, "net::ERR_ABORTED")
@@ -528,7 +528,8 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
         request_failed(mut c, raw, "net::ERR_ABORTED", true)
         nav_failed(mut c, mut p, "net::ERR_ABORTED")
     }
-    link_downloads(mut c, mut p)
+    // Before it runs, a client may still be about to hold what it asks for.
+    if c.started { link_downloads(mut c, mut p) }
     let i: u64 = 0
     while i < p.host.tools.popups.len() {
         if p.host.tools.popups[i].window != c.window { i += 1; continue }
@@ -660,6 +661,20 @@ priv fn cancel_frame_request(mut c: Cdp, mut p: web.Page, frame: u32) {
     request_failed(mut c, raw, "net::ERR_ABORTED", true)
 }
 
+/// End what only this window waits for. A download isn't, and goes on even if a client held it: its clients leave too.
+priv fn drop_requests(mut c: Cdp, mut p: web.Page) {
+    if c.nav is .Some(n) {
+        let raw = n.req
+        abort_control(mut c, mut p, raw)
+    }
+    for i in 1..c.frames.len() { cancel_frame_request(mut c, mut p, i.to_u32()) }
+    // Only files are let go. A client may hold anything else to block it.
+    let files = c.downloads.map({ d => d.req })
+    c.net.reqs.retain { raw, _ => files.contains(raw) }
+    let clients = c.sess.map({ s => s.ix })
+    for ix in clients { disable_fetch(mut c, mut p, ix) }
+}
+
 priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, response: Option<net.Head>) needs { jsjit.RunGenerated } {
     let ix = c.frames.find_index({ f => f.live && f.pending_request == id.raw }) ?? return
     let frame = ix.to_u32()
@@ -668,13 +683,12 @@ priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, respons
     let loader = std.mem.take(mut c.frames[frame].pending_loader)
     let start_ns = c.frames[frame].pending_start
     if response is .Some(head) && head.status != 204 && head.status != 205 {
-        let field = web.header(head, "content-disposition")
-        if std.text.eq_ignore_ascii_case(field[..field.find(";") ?? field.len()].trim(), "attachment") || net.download_type(head.headers) {
+        if net.is_attachment(head.headers) || net.download_type(head.headers) {
             if head.status < 200 || head.status > 299 {
                 if seq != 0 && seq == c.tools.seq { c.tools.refused = head.status }
                 request_failed(mut c, id.raw, "net::ERR_INVALID_RESPONSE", false)
                 p.host.io.send(.Cancel(id))
-            } else { nav_download(mut c, mut p, id.raw, head, head.url, seq, frame) }
+            } else { nav_download(mut c, mut p.host.io, id.raw, head, head.url, seq, frame) }
         } else {
             let asked: Option<net.Request> = if c.net.reqs.get_view(id.raw) is .Some(rec) { .Some(rec.req.clone()) } else { .None }
             let from = committed_referrer(c, id.raw, head)

@@ -40,6 +40,8 @@ pub struct Conn {
     live: bool
     gen: u32
     group: u32
+    /// Opened over the limit per host, for a script that waits, and the server hasn't said anything on it yet.
+    over: bool = false
     host: str
     port: u16
     secure: bool
@@ -59,6 +61,9 @@ pub struct Conn {
     target_ns: u64 = std.u64.MAX
     fd: Vec<std.os.Fd>
     writing: bool = false
+    /// Nothing is read from the socket until the disk has caught up with the file that comes over it. The server
+    /// notices by itself when the system's buffers are full.
+    resting: bool = false
     /// TLS to an HTTPS proxy.
     outer: Vec<Tls>
     /// TLS to the server.
@@ -131,7 +136,7 @@ priv fn via_for(cfg: net.Config, host: str, port: u16, secure: bool, tunnel: boo
 }
 
 /// Open a connection for a group, or for a WebSocket when `ws` is not `NONE`.
-pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, ws: u32) -> u32
+pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, ws: u32, over: bool = false) -> u32
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let via = via_for(io.config, host, port, secure, secure || ws != NONE)
     // Tunnels and SOCKS may resolve both target and proxy, even if the
@@ -146,7 +151,7 @@ pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, 
         fresh = false
     } else { slot = io.conns.len_linear().to_u32() }
     let c = Conn {
-        opening_ns: io.now, live: true, began_ns: io.now, gen, group, host: net.own(host), port, secure, via
+        opening_ns: io.now, live: true, began_ns: io.now, gen, group, over, host: net.own(host), port, secure, via
         stage: if via == .Socks || (via != .Direct && !io.config.allow_private) { .AskTarget } else { .AskHost }
         dials: Vec.new_linear<Vec<std.os.Fd>>(), fd: Vec.new_linear<std.os.Fd>()
         outer: [], inner: []
@@ -692,15 +697,36 @@ pub fn Io.conn_send(mut io: Io, c: u64) -> bool needs { std.sys.Net, std.sys.Pol
     }
     let more = io.conns[c].tx_at < io.conns[c].tx.len()
     if !more { io.conns[c].tx.clear(); io.conns[c].tx_at = 0 }
-    if more != io.conns[c].writing {
-        io.conns[c].writing = more
-        let want = if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-        if (try std.sys.Poll.modify_fd(mut io.poller, io.conns[c].fd[0].borrow(), conn_token(c.to_u32(), io.conns[c].gen, MAIN_ATTEMPT), want)) is .Err(e) {
-            io.conns[c].why = "$e"
-            return false
-        }
-    }
+    more == io.conns[c].writing || io.conn_watch(c, more, io.conns[c].resting)
+}
+
+/// Tell the poller what the socket is waited for. `false` when it can't be.
+priv fn Io.conn_watch(mut io: Io, c: u64, writing: bool, resting: bool) -> bool needs { std.sys.Poll } {
+    let before = io.conns[c].writing || !io.conns[c].resting
+    io.conns[c].writing = writing
+    io.conns[c].resting = resting
+    let want = if resting { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
+    if writing { want = want.with(.Writable) }
+    let token = conn_token(c.to_u32(), io.conns[c].gen, MAIN_ATTEMPT)
+    // A socket that is waited for nothing would still wake the loop when its peer hangs up, again and again.
+    let r = if want.is_empty() { try std.sys.Poll.deregister_fd(mut io.poller, io.conns[c].fd[0].borrow()) }
+        else if before { try std.sys.Poll.modify_fd(mut io.poller, io.conns[c].fd[0].borrow(), token, want) }
+        else { try std.sys.Poll.register_fd(mut io.poller, io.conns[c].fd[0].borrow(), token, want) }
+    if r is .Err(e) { io.conns[c].why = "$e"; return false }
     true
+}
+
+/// Whether the file that comes over this HTTP/1.1 connection has to wait for the disk.
+priv fn Io.conn_full(io: Io, c: u64) -> bool {
+    let j = io.conns[c].job
+    j != NONE && io.jobs[j].paced && io.job_waiting(j.to_u64()) >= SAVE_WINDOW
+}
+
+/// Read on when half of what was waiting has gone: not for every piece that is written.
+pub fn Io.conn_wake(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll } {
+    let c = ci.to_u64()
+    if !io.conns[c].resting || io.job_waiting(io.conns[c].job.to_u64()) > SAVE_WINDOW / 2 { return }
+    if !io.conn_watch(c, io.conns[c].writing, false) { let why = io.conns[c].why.clone(); io.conn_fail(ci, .Connect, "the connection broke: $why") }
 }
 
 /// As `conn_send`, failing the connection when its socket is dead. `false` then.
@@ -711,7 +737,8 @@ pub fn Io.conn_flush(mut io: Io, ci: u32) -> bool needs { std.sys.Net, std.sys.P
     if io.conns[c].stage == .Ready && io.conns[c].job != NONE && (try std.sys.Net.readable(io.conns[c].fd[0])).ok() is .Some(n) && n > 0 {
         io.conns[c].tx.clear()
         io.conns[c].tx_at = 0
-        return true
+        // With nothing left to send this only stops waiting for the socket to take more.
+        return io.conn_send(c)
     }
     let why = io.conns[c].why.clone()
     io.conn_fail(ci, if io.conns[c].stage == .Ready || io.conns[c].via == .Direct { .Connect } else { .Proxy }, "the connection broke: $why")
@@ -723,7 +750,7 @@ priv fn Io.conn_read(mut io: Io, ci: u32)
     let c = ci.to_u64()
     let gen = io.conns[c].gen
     let total: u64 = 0
-    while io.conns[c].live && io.conns[c].gen == gen && !io.conns[c].fd.is_empty_linear() && total < 1_048_576 {
+    while io.conns[c].live && io.conns[c].gen == gen && !io.conns[c].fd.is_empty_linear() && total < 1_048_576 && !io.conn_full(c) {
         let plain = io.conns[c].stage == .Ready && io.conns[c].inner.is_empty() && io.conns[c].outer.is_empty()
         io.net_in.clear()
         let got = read_packet(io.conns[c].fd, mut io.net_in, READ_SIZE)
@@ -751,6 +778,10 @@ priv fn Io.conn_read(mut io: Io, ci: u32)
         if n < 4096 { break }
     }
     if io.conns[c].live && io.conns[c].gen == gen && io.conns[c].tx_at < io.conns[c].tx.len() { let _ = io.conn_flush(ci) }
+    if io.conns[c].live && io.conns[c].gen == gen && !io.conns[c].resting && io.conn_full(c) && !io.conn_watch(c, io.conns[c].tx_at < io.conns[c].tx.len(), true) {
+        let why = io.conns[c].why.clone()
+        io.conn_fail(ci, .Connect, "the connection broke: $why")
+    }
 }
 
 /// The peer will send nothing more.
@@ -808,6 +839,7 @@ pub fn Io.conn_fail(mut io: Io, ci: u32, kind: net.ErrorKind, message: str) need
     if !io.conns[c].live { return }
     let was_ready = io.conns[c].stage == .Ready
     let used = io.conns[c].used
+    let over = io.conns[c].over
     let g = io.conns[c].group
     let ws = io.conns[c].ws
     let jobs: Vec<u32> = []
@@ -820,13 +852,17 @@ pub fn Io.conn_fail(mut io: Io, ci: u32, kind: net.ErrorKind, message: str) need
     for j in jobs {
         io.jobs[j.to_u64()].conn = NONE
         // Nothing of an answer has come, and the connection had worked before: the server most
-        // likely closed it as we sent. Browsers send the request again.
-        if was_ready && used && (io.jobs[j.to_u64()].method == "GET" || io.jobs[j.to_u64()].method == "HEAD") && io.jobs[j.to_u64()].phase == .Sent && io.jobs[j.to_u64()].retries < 2 {
+        // likely closed it as we sent. Browsers send the request again. One over the limit may be too many for the
+        // server: then the request waits for another one.
+        if was_ready && (used || over) && (io.jobs[j.to_u64()].method == "GET" || io.jobs[j.to_u64()].method == "HEAD") && io.jobs[j.to_u64()].phase == .Sent && io.jobs[j.to_u64()].retries < 2 {
             io.jobs[j.to_u64()].retries += 1
             io.job_queue(j)
+            io.jobs[j.to_u64()].over = over
         } else { io.job_fail(j, kind, message) }
     }
     if g == NONE { return }
+    // A server that refuses one over the limit may still take those within it.
+    if !was_ready && !over { io.groups[g.to_u64()].refused = true }
     if !was_ready && io.groups[g.to_u64()].conns.is_empty() {
         let waiting = std.mem.take(mut io.groups[g.to_u64()].waiting)
         for j in waiting { io.job_fail(j, kind, message) }

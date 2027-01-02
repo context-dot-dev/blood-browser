@@ -29,25 +29,82 @@ test "the tap leaves out files the engine reads for itself" {
     assert h.tap.notes.len() == 1 && h.tap.notes[0] is .Done {bytes,..} && bytes.len()==3
 }
 
-test "the tap keeps the bytes of a frame's answer unless it's a plain page" {
+test "the tap keeps the bytes of an answer that will be saved, and no others" {
     let h = Handle.offline()?
     defer h.close()
     h.tap.mode = .Watch
-    for (dest, kind, kept) in [(Dest.Frame, "application/zip", 3u64), (Dest.Frame, "text/html; charset=utf-8", 0u64), (Dest.Frame, "text/html, application/zip", 3u64), (Dest.Frame, "text/html; charset=utf-8, application/zip", 3u64), (Dest.Image, "image/png", 0u64)] {
+    for (dest, saves, kind, kept) in [
+        (Dest.Frame, true, "application/zip", 3u64)
+        (Dest.Frame, true, "text/html; charset=utf-8", 0u64)
+        (Dest.Frame, true, "text/html, application/zip", 3u64)
+        (Dest.Frame, true, "text/html; charset=utf-8, application/zip", 3u64)
+        (Dest.Frame, false, "application/zip", 0u64)
+        // A frame shows it, unless a client opened it there.
+        (Dest.Frame, true, "video/mp4", 3u64)
+        (Dest.Document, true, "application/zip", 3u64)
+        (Dest.Document, true, "text/html", 0u64)
+        // A link with `download` saves whatever comes.
+        (Dest.Other, true, "text/html", 3u64)
+        (Dest.Image, false, "image/png", 0u64)
+    ] {
         h.tap.notes.clear()
         let id = h.fresh_id()
-        h.tap.start(id, Request { url: "https://a.test/x", dest }, false, 0.0)
+        h.tap.start(id, Request { url: "https://a.test/x", dest, saves }, false, 0.0)
         h.observe_local(.Head { id, head: Head { status: 200, status_text: "", url: "https://a.test/x", redirected: false, protocol: "http/1.1", headers: [Header { name: "content-type", value: own(kind) }] } })
         h.observe_local(.Data { id, bytes: [1, 2, 3] })
         h.observe_local(.Done { id, bytes: [1, 2, 3] })
         assert h.tap.notes[2] is .Data { bytes, .. } && bytes.len() == kept
         assert h.tap.notes[3] is .Done { bytes: last, .. } && last.len() == kept
-        assert h.tap.gate.frames.is_empty()
+        assert h.tap.gate.files.is_empty()
     }
     // A redirect starts again under the same id, and a client may answer in the network's place.
     let id = h.fresh_id()
-    for _ in 0..2 { h.tap.start(id, Request { url: "https://a.test/x", dest: .Frame }, true, 0.0) }
-    assert h.tap.gate.frames.len() == 1
+    for _ in 0..2 { h.tap.start(id, Request { url: "https://a.test/x", dest: .Frame, saves: true }, true, 0.0) }
+    assert h.tap.gate.files.len() == 1
     let _ = h.withhold(id)
-    assert h.tap.gate.frames.is_empty()
+    assert h.tap.gate.files.is_empty()
+}
+
+test "what comes before anyone has read the head of a file is kept" {
+    let h = Handle.offline()?
+    defer h.close()
+    h.tap.mode = .Watch
+    let id = h.fresh_id()
+    h.tap.start(id, Request { url: "https://a.test/x", dest: .Document, saves: true }, false, 0.0)
+    h.observe_local(.Data { id, bytes: [1, 2, 3] })
+    assert h.tap.notes[1] is .Data { bytes, .. } && bytes.len() == 3
+    h.observe_local(.Failed { id, kind: .Connect, message: "gone" })
+    assert h.tap.gate.files.is_empty()
+}
+
+test "which answers are files to save" {
+    // The type, the disposition, the status; then for a page, a frame and a link with `download`.
+    for (kind, disposition, status, page, frame, link) in [
+        ("application/zip", "", 200u16, true, true, true)
+        ("application/zip", "", 206u16, true, true, true)
+        ("application/zip", "", 404u16, false, false, false)
+        ("application/zip", "", 204u16, false, false, false)
+        ("text/html", "", 200u16, false, false, true)
+        ("text/html", "attachment; filename=a.html", 200u16, true, true, true)
+        ("text/html", "ATTACHMENT", 200u16, true, true, true)
+        ("text/html", "inline; filename=attachment", 200u16, false, false, true)
+        ("image/png", "", 200u16, false, false, true)
+        ("application/json", "", 200u16, false, false, true)
+        ("", "", 200u16, false, false, true)
+        ("video/mp4", "", 200u16, true, false, true)
+        ("audio/mpeg", "", 200u16, true, false, true)
+        ("video/mp4", "attachment", 200u16, true, true, true)
+    ] {
+        let headers: Vec<Header> = []
+        if !kind.is_empty() { headers.push(Header { name: "content-type", value: own(kind) }) }
+        if !disposition.is_empty() { headers.push(Header { name: "content-disposition", value: own(disposition) }) }
+        assert saved_answer(.Document, status, headers) == page
+        assert saved_answer(.Frame, status, headers) == frame
+        assert saved_answer(.Other, status, headers) == link
+    }
+    // A redirect goes on elsewhere, whatever it calls its body. One that doesn't say where is an answer like any other.
+    for (status, place, file) in [(302u16, "/next", false), (302u16, "", true), (200u16, "/next", true)] {
+        let headers: Vec<Header> = [Header { name: "content-disposition", value: "attachment" }, Header { name: "location", value: own(place) }]
+        for dest in [Dest.Document, Dest.Frame, Dest.Other] { assert saved_answer(dest, status, headers) == file }
+    }
 }

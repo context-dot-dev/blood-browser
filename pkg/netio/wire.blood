@@ -3,7 +3,7 @@
 namespace net
 
 priv const H2_STREAMS: u64 = 100
-priv const H2_WINDOW: u32 = 6_291_456
+priv const H2_WINDOW: u32 = SAVE_WINDOW.to_u32()
 priv const H2_CONN_WINDOW: u32 = 15_728_640
 
 /// The connection can carry requests.
@@ -22,7 +22,7 @@ pub fn Io.conn_ready(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std
         if g != NONE { io.groups[g.to_u64()].proto = .H2 }
         if !io.conn_flush(ci) { return }
     } else if g != NONE { io.groups[g.to_u64()].proto = .H1 }
-    if g != NONE { io.touch(g) }
+    if g != NONE { io.groups[g.to_u64()].refused = false; io.touch(g) }
 }
 
 /// Hand waiting jobs to connections, and open more connections while they would help.
@@ -35,12 +35,16 @@ pub fn Io.dispatch(mut io: Io, g: u32)
         let rank: u32 = 99
         for i in 0..io.groups[gi].waiting.len() {
             let req: view net.Request = io.jobs[io.groups[gi].waiting[i].to_u64()].req
+            if req.blocking { best = i; break }
             let r = request_rank(req)
             if r < rank { rank = r; best = i }
         }
         let j = io.groups[gi].waiting[best]
+        let most = std.num.max(io.config.max_per_host.to_u64(), 1)
         let connecting: u64 = 0
         let usable: u64 = 0
+        let busy: u64 = 0
+        let free = NONE
         let pick = NONE
         for k in 0..io.groups[gi].conns.len() {
             let ci = io.groups[gi].conns[k]
@@ -52,9 +56,11 @@ pub fn Io.dispatch(mut io: Io, g: u32)
                 if io.conns[c].streams.len() < H2_STREAMS { pick = ci; break }
             } else {
                 usable += 1
-                if io.conns[c].job == NONE && !io.conns[c].drain { pick = ci; break }
+                if io.conns[c].job != NONE || io.conns[c].drain { busy += 1 } else if free == NONE { free = ci }
             }
         }
+        // One over the limit is kept for the next script that waits. Otherwise there would be one more with each.
+        if pick == NONE && (busy < most || io.jobs[j].req.blocking) { pick = free }
         if pick != NONE {
             io.groups[gi].waiting.remove(best) ?? 0
             io.jobs[j.to_u64()].conn = pick
@@ -74,15 +80,24 @@ pub fn Io.dispatch(mut io: Io, g: u32)
         }
         let limit: u64 = if io.groups[gi].proto == .H2 { 1 }
             else if io.groups[gi].proto == .Unknown && io.groups[gi].secure && io.config.http2 { 1 }
-            else { std.num.max(io.config.max_per_host.to_u64(), 1) }
-        if connecting >= io.groups[gi].waiting.len() || usable >= limit { return }
+            else { most }
+        // A script that waits gets one more than that, once.
+        let over = usable >= limit
+        if connecting >= io.groups[gi].waiting.len() || over && (!io.jobs[j].req.blocking || io.jobs[j].over || connecting > 0) { return }
         if io.open >= MAX_SOCKETS {
             if !io.shut_idle() { return }
         }
+        io.jobs[j.to_u64()].over = over
         let host = io.groups[gi].host.clone()
         let secure = io.groups[gi].secure
         if secure || (io.config.proxy_to(secure) is .Some(p) && p.scheme == "https") { io.load_roots() }
-        let _ = io.conn_open(g, host, io.groups[gi].port, secure, NONE)
+        let opened = io.conn_open(g, host, io.groups[gi].port, secure, NONE, over)
+        if io.conns[opened].live { continue }
+        // It failed at once, as without a network, and so would the next. What still waits has the connections that there
+        // are, and its time.
+        io.groups[gi].dirty = false
+        io.dirty.retain({ x => x != g })
+        return
     }
 }
 
@@ -206,6 +221,7 @@ pub fn Io.conn_process(mut io: Io, ci: u32)
     let c = ci.to_u64()
     if !io.conns[c].live || io.conns[c].stage != .Ready { return }
     if io.conns[c].ws != NONE { io.ws_read(ci); return }
+    if !io.conns[c].rx.is_empty() { io.conns[c].over = false }
     if !io.conns[c].h2.is_empty() { io.h2_read(ci) } else { io.h1_read(ci) }
     if io.conns[c].live && !io.conns[c].inner.is_empty() && io.conns[c].inner[0].step == .Closed { io.wire_eof(ci, "") }
 }
@@ -388,13 +404,15 @@ priv fn Io.h2_event(mut io: Io, ci: u32, move ev: H2Event, mut out: std.bytes.By
                 io.h2_forget(c, stream)
                 io.conns[c].h2[0].cancel(stream, mut out)
             } else if end { io.h2_end(c, stream, j) }
+            else if io.jobs[j].paced { io.conns[c].h2[0].hold(stream, true) }
         }
         .Data { stream, bytes, end } => {
             let j = io.h2_job(c, stream)
             if j == NONE { return }
             io.job_body(j, bytes)
             // The body may have been too large, and the job gone.
-            if io.conns[c].live && end && io.h2_job(c, stream) == j { io.h2_end(c, stream, j) }
+            if !io.conns[c].live || io.h2_job(c, stream) != j { return }
+            if end { io.h2_end(c, stream, j) } else if io.jobs[j].paced { io.h2_grant(c, j, mut out) }
         }
         .End { stream } => {
             let j = io.h2_job(c, stream)
@@ -438,6 +456,12 @@ priv fn Io.h2_event(mut io: Io, ci: u32, move ev: H2Event, mut out: std.bytes.By
             }
         }
     }
+}
+
+/// Let the server send as much of a file as there is room for.
+pub fn Io.h2_grant(mut io: Io, c: u64, j: u32, mut out: std.bytes.Bytes) {
+    let room = SAVE_WINDOW.saturating_sub(io.job_waiting(j.to_u64())).to_u32()
+    io.conns[c].h2[0].grant(io.jobs[j].stream, room, mut out)
 }
 
 priv fn Io.h2_end(mut io: Io, c: u64, stream: u32, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {

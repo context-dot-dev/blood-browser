@@ -1,6 +1,6 @@
 // A browser started with Chrome's flags and its BiDi clients: who shares what, and what stays when one leaves.
 //   node tests/webdriver/shared.mjs out/browser
-import assert from 'node:assert/strict'; import {spawn} from 'node:child_process'; import {createServer} from 'node:http'; import {resolve} from 'node:path';
+import assert from 'node:assert/strict'; import {spawn} from 'node:child_process'; import {mkdtempSync, readdirSync, rmSync} from 'node:fs'; import {createServer} from 'node:http'; import {tmpdir} from 'node:os'; import {resolve} from 'node:path';
 const pages = {
   '/outer': `<body><div style="height:3000px">top</div><iframe id=f src="FAR/inner" width=300 height=150></iframe><script>console.log('early')</script>`,
   '/inner': `<button style="position:fixed">b</button><iframe src="/leaf"></iframe>`, '/leaf': '<p>leaf</p>',
@@ -17,6 +17,7 @@ const server = createServer((q, r) => {
   if (q.url === '/never') return; r.setHeader('content-type', 'text/html'); r.end((pages[q.url] ?? '').replace('FAR', far)); }).listen(0, '127.0.0.1');
 await new Promise((ok) => server.once('listening', ok));
 const port = server.address().port, near = `http://localhost:${port}`; far = `http://127.0.0.1:${port}`;
+const folder = mkdtempSync(resolve(tmpdir(), 'shared-'));
 const child = spawn(resolve(process.argv[2]), ['--headless', '--site-per-process', '--remote-debugging-port=0', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
 const guard = setTimeout(() => { console.error('timed out'); child.kill('SIGKILL'); process.exit(1); }, 40000);
 try {
@@ -70,6 +71,8 @@ try {
   assert.ok((await two.send('browsingContext.getTree')).contexts.some((c) => c.context === targetId));
 
   // The download belongs to the child even if it goes away before cancellation.
+  // One that isn't allowed would end at once.
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: folder });
   const downloads = ['browsingContext.downloadWillBegin', 'browsingContext.downloadEnd'];
   await one.send('session.subscribe', { events: downloads, contexts: [targetId] });
   await two.call(context, `()=>{document.querySelector('iframe').src='${far}/attachment'}`);
@@ -88,6 +91,7 @@ try {
   assert.deepEqual(transfers(two).map(e => e.method), downloads);
   assert.deepEqual([end.context, end.download, end.navigation, end.status], [inner, begin.download, begin.navigation, 'canceled']);
   assert.deepEqual(transfers(one), []);
+  assert.deepEqual(readdirSync(folder), []);
 
   // An intercept goes with the client that wanted it.
   await one.send('network.addIntercept', { phases: ['beforeRequestSent'] });
@@ -166,5 +170,5 @@ try {
   const over = new Promise((ok) => child.once('exit', ok));
   await three.send('browser.close'); assert.equal(await over, 0);
   console.log('shared browser: ok');
-} finally { clearTimeout(guard); child.kill('SIGKILL'); server.close(); }
+} finally { clearTimeout(guard); child.kill('SIGKILL'); server.close(); rmSync(folder, { recursive: true }); }
 process.exit(0);

@@ -121,6 +121,9 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
     io.jobs[ji].body = []
     io.jobs[ji].decoding = []
     io.jobs[ji].total = 0
+    io.jobs[ji].paced = false
+    io.jobs[ji].ahead = 0
+    io.jobs[ji].ended = false
     io.jobs[ji].encoded = 0
     io.jobs[ji].extra = []
     io.jobs[ji].keep = []
@@ -149,7 +152,7 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
             probe: .Some(io.jobs[ji].id), probe_dest: .Some(rule_dest)
             method: "OPTIONS", headers: move headers
             url: io.jobs[ji].url.text.clone(), credentials: .Omit, cache: .NoStore, redirect: .Error
-            referrer: io.jobs[ji].req.referrer.clone(), top: io.jobs[ji].req.top.clone()
+            referrer: io.jobs[ji].req.referrer.clone(), top: io.jobs[ji].req.top.clone(), blocking: io.jobs[ji].req.blocking
         }))
         return
     }
@@ -164,14 +167,29 @@ pub fn Io.job_queue(mut io: Io, j: u32) {
     io.soon(io.jobs[j.to_u64()].idle_ns)
     io.jobs[j.to_u64()].phase = .Waiting
     io.jobs[j.to_u64()].conn = NONE
+    io.jobs[j.to_u64()].over = false
     io.groups[g.to_u64()].waiting.push(j)
     io.touch(g)
 }
 
-/// The server showed signs of life.
+/// The server showed signs of life, or the disk did. While part of a file isn't on disk the silence isn't the
+/// server's: the disk may be slow, or a client still looks at the head.
 pub fn Io.job_alive(mut io: Io, ji: u64) {
-    io.jobs[ji].idle_ns = io.now + std.num.min(io.config.timeout_ms, 1u64 << 40) * 1_000_000
+    let most = if io.jobs[ji].ahead > 0 { 1u64 << 40 } else { std.num.min(io.config.timeout_ms, 1u64 << 40) }
+    io.jobs[ji].idle_ns = io.now + most * 1_000_000
     io.soon(io.jobs[ji].idle_ns)
+}
+
+/// Whether job `ji` waits for a connection while files come over those there are. They can take as long as they
+/// like, and say that the server is well, unless it takes no new ones.
+pub fn Io.job_behind_files(io: Io, ji: u64) -> bool {
+    if io.jobs[ji].phase != .Waiting || io.groups[io.jobs[ji].group].refused { return false }
+    for c in io.groups[io.jobs[ji].group].conns {
+        let conn: view Conn = io.conns[c]
+        if conn.job != NONE && io.jobs[conn.job].paced { return true }
+        for s in conn.streams { if io.jobs[s.1].paced { return true } }
+    }
+    false
 }
 
 pub fn Io.job_origin(io: Io, ji: u64) -> str {
@@ -299,6 +317,9 @@ priv fn Io.job_detach(mut io: Io, j: u32) needs { std.sys.Net, std.sys.Poll } {
 pub fn Io.job_free(mut io: Io, j: u32) {
     let ji = j.to_u64()
     let _ = io.ids.remove(io.jobs[ji].id.raw)
+    // What waited behind this file has its time from now on.
+    let g = io.jobs[ji].group
+    if io.jobs[ji].paced && g != NONE { for w in io.groups[g].waiting.clone() { io.job_alive(w.to_u64()) } }
     io.jobs[ji] = Job { req: net.Request { url: "" }, url: blank_url(), method: "" }
     io.free_jobs.push(j)
 }
@@ -418,26 +439,30 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
         if cors_refusal(headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) { io.job_fail(j, .Cors, why); return false }
     }
     io.jobs[ji].keep = []
-    if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && header_get(headers, "content-length") is .Some(n) {
-        if (std.num.parse_u64(n) ?? 0) > io.config.max_body {
-            // Let the inspector see redirects and Retry-After before refusing the document body.
-            if io.jobs[ji].req.inspect && io.jobs[ji].req.dest == .Document { io.emit_head(ji, status, reason, headers, protocol, true) }
-            io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)")
-            return false
-        }
+    let body = status != 204 && status != 304 && io.jobs[ji].method != "HEAD"
+    let paced = body && io.jobs[ji].req.saves && io.jobs[ji].req.stream && net.saved_answer(io.jobs[ji].req.dest, status, headers)
+    io.jobs[ji].paced = paced
+    if body && has_header(headers, "content-encoding") {
+        if move Decoding.from_header(header_all(headers, "content-encoding"), io.config.max_body, paced) is .Some(d) { io.jobs[ji].decoding.push(move d) }
     }
-    if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && has_header(headers, "content-encoding") {
-        if move Decoding.from_header(header_all(headers, "content-encoding"), io.config.max_body) is .Some(d) { io.jobs[ji].decoding.push(move d) }
+    // Most codings are decoded in memory, which limits a file too.
+    let limited = !paced || !io.jobs[ji].decoding.is_empty() && !io.jobs[ji].decoding[0].steps()
+    let length = if body { std.num.parse_u64(header_get(headers, "content-length") ?? "") ?? 0 } else { 0 }
+    let large = limited && length > io.config.max_body
+    if large && !paced {
+        // Let the inspector see redirects and Retry-After before refusing the document body.
+        if io.jobs[ji].req.inspect && io.jobs[ji].req.dest == .Document { io.emit_head(ji, status, reason, headers, protocol, true) }
+        io.job_fail(j, .TooLarge, "the answer is larger than allowed ($length bytes)")
+        return false
     }
     io.jobs[ji].status = status
-    if io.jobs[ji].req.dest is .Document | .Frame {
-        let field = header_get(headers, "content-disposition") ?? ""
-        io.jobs[ji].attachment = net.download_type(headers) || std.text.eq_ignore_ascii_case(field[..field.find(";") ?? field.len()].trim(), "attachment")
-    }
+    if io.jobs[ji].req.dest is .Document | .Frame { io.jobs[ji].attachment = net.is_attachment(headers) || net.download_type(headers) }
     io.jobs[ji].phase = .Body
     if io.jobs[ji].issuer { return true }
     // The cache may take sent headers to key a variant.
     io.emit_head(ji, status, reason, headers, protocol)
+    // Whoever saves a file hears which one failed.
+    if large { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($length bytes)"); return false }
     if !io.jobs[ji].hollow { io.cache_begin(ji, status, reason, headers) }
     true
 }
@@ -504,16 +529,17 @@ pub fn Io.job_body(mut io: Io, j: u32, bytes: [u8]) needs { std.sys.Net, std.sys
     if io.jobs[ji].hollow { return }
     io.jobs[ji].encoded = io.jobs[ji].encoded.saturating_add(bytes.len())
     if io.jobs[ji].decoding.is_empty() {
-        if bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len() { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
+        if !io.jobs[ji].paced && (bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len()) { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
         io.jobs[ji].total += bytes.len()
         io.cache_body(ji, bytes)
         if io.jobs[ji].req.stream {
             let v: Vec<u8> = []
             v.push_bytes(bytes)
-            io.emit(.Data { id: io.jobs[ji].id, bytes: move v })
+            io.job_pass(ji, move v)
         } else { io.jobs[ji].body.push_bytes(bytes) }
         return
     }
+    if io.jobs[ji].decoding[0].steps() { let _ = io.job_unpack(j, bytes); return }
     let out: Vec<u8> = []
     let r = try io.jobs[ji].decoding[0].feed(bytes, mut out)
     if r is .Ok(_) && io.jobs[ji].req.stream { io.jobs[ji].decoding[0].flush(mut out) }
@@ -526,19 +552,101 @@ priv fn Io.job_decoded(mut io: Io, j: u32, move out: Vec<u8>) -> bool needs { st
     if out.is_empty() { return true }
     let ji = j.to_u64()
     io.jobs[ji].total += out.len()
-    if io.jobs[ji].total > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return false }
+    if !io.jobs[ji].paced && io.jobs[ji].total > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return false }
     io.cache_body(ji, out)
-    if io.jobs[ji].req.stream { io.emit(.Data { id: io.jobs[ji].id, bytes: move out }) }
+    if io.jobs[ji].req.stream { io.job_pass(ji, move out) }
     else if io.jobs[ji].body.is_empty() { io.jobs[ji].body = move out }
     else { io.jobs[ji].body.push_bytes(out) }
     true
+}
+
+priv fn Io.job_pass(mut io: Io, ji: u64, move bytes: Vec<u8>) {
+    if io.jobs[ji].paced {
+        io.jobs[ji].ahead += bytes.len()
+        io.job_alive(ji)
+    }
+    io.emit(.Data { id: io.jobs[ji].id, bytes: move bytes })
+}
+
+// ---- Files that are written to disk as they come
+
+/// How much of a file may be here without being on disk. An HTTP/2 server may send a stream's whole window before
+/// anyone knows what it answers, so no less would do.
+pub const SAVE_WINDOW: u64 = 6_291_456
+priv const SAVE_STEP: u64 = 262_144
+
+/// Bytes of a file that are here, decoded or not, and not on disk.
+pub fn Io.job_waiting(io: Io, ji: u64) -> u64 {
+    io.jobs[ji].ahead + if io.jobs[ji].decoding.is_empty() { 0 } else { io.jobs[ji].decoding[0].staged() }
+}
+
+/// Decode `bytes` and what was left before, as far as there is room. `true` when nothing is left, `false` when there
+/// is or the job has failed.
+priv fn Io.job_unpack(mut io: Io, j: u32, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    let from: u64 = 0
+    loop {
+        let room = std.num.min(SAVE_STEP, SAVE_WINDOW.saturating_sub(io.jobs[ji].ahead))
+        if room == 0 && from == bytes.len() { return false }
+        let out: Vec<u8> = []
+        // It can't take bytes without giving any.
+        let r = try io.jobs[ji].decoding[0].step(bytes[from..], io.jobs[ji].ended, std.num.max(room, 1), mut out)
+        from = bytes.len()
+        let made = out.len()
+        if !io.job_decoded(j, move out) { return false }
+        if r is .Err(_) { io.job_fail(j, .Protocol, "the answer could not be decompressed"); return false }
+        if made == 0 { return true }
+    }
+}
+
+/// So much more of the answer to `id` is on disk.
+pub fn Io.job_took(mut io: Io, id: net.ReqId, bytes: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(j) = io.ids.get_cloned(id.raw) else { return }
+    if !io.jobs[j].paced { return }
+    io.jobs[j].ahead = io.jobs[j].ahead.saturating_sub(bytes)
+    io.job_resume(j)
+}
+
+/// Nobody saves the answer to `id`: it is kept in memory like any other, within the same limit.
+pub fn Io.job_whole(mut io: Io, id: net.ReqId) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(j) = io.ids.get_cloned(id.raw) else { return }
+    if !io.jobs[j].paced { return }
+    io.jobs[j].paced = false
+    io.jobs[j].ahead = 0
+    if io.jobs[j].total > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
+    let ci = io.jobs[j].conn
+    if ci != NONE && !io.conns[ci].h2.is_empty() { io.conns[ci].h2[0].hold(io.jobs[j].stream, false) }
+    io.job_resume(j)
+}
+
+/// There is more room for an answer: decode what is here, then let the server go on.
+priv fn Io.job_resume(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let ji = j.to_u64()
+    io.job_alive(ji)
+    if io.jobs[ji].ended { io.job_end(j); return }
+    if !io.jobs[ji].decoding.is_empty() && io.jobs[ji].decoding[0].steps() {
+        let _ = io.job_unpack(j, [])
+        if io.jobs[ji].phase != .Body { return }
+    }
+    let ci = io.jobs[ji].conn
+    if ci == NONE { return }
+    if io.conns[ci].h2.is_empty() { io.conn_wake(ci); return }
+    let out = std.bytes.Bytes.new()
+    io.h2_grant(ci.to_u64(), j, mut out)
+    if out.is_empty() { return }
+    io.conn_put(ci.to_u64(), out)
+    let _ = io.conn_flush(ci)
 }
 
 /// The answer is complete and the job is off its connection.
 pub fn Io.job_end(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
     if io.jobs[ji].phase != .Body { return }
-    if !io.jobs[ji].decoding.is_empty() {
+    if !io.jobs[ji].decoding.is_empty() && io.jobs[ji].decoding[0].steps() {
+        // `job_took` comes back here while some of it has to wait.
+        io.jobs[ji].ended = true
+        if !io.job_unpack(j, []) { return }
+    } else if !io.jobs[ji].decoding.is_empty() {
         let out: Vec<u8> = []
         let r = try io.jobs[ji].decoding[0].finish(mut out)
         if r is .Err(e) {

@@ -141,3 +141,60 @@ test "flush preserves gzip errors and does not duplicate its prefix" {
     let truncated_seen = flushed_at(cut, [cut.len() - 6], 1 << 24)?
     assert truncated_seen[truncated_seen.len() - 1] == text
 }
+
+/// Decode a file `piece` bytes at a time, never more than `most` at once.
+priv fn run_steps(bytes: [u8], piece: u64, most: u64) -> Vec<u8> fails { DecodeError } {
+    let out: Vec<u8> = []
+    // The limit is for what is kept in memory.
+    let .Some(d) = Decoding.from_header("gzip", 10, true) else { return out }
+    let at: u64 = 0
+    while at <= bytes.len() {
+        let to = std.num.min(at + piece, bytes.len())
+        let last = at == bytes.len()
+        let fresh = true
+        loop {
+            let before = out.len()
+            d.step(if fresh { bytes[at..to] } else { bytes[to..to] }, last, most, mut out)?
+            fresh = false
+            if out.len() - before > most { fail DecodeError.TooLarge }
+            if out.len() == before { break }
+        }
+        if d.staged() > 0 && last { fail DecodeError.Corrupt }
+        if last { break }
+        at = to
+    }
+    out
+}
+
+test "the gzip of a file comes in steps of the size that is asked for, and has no limit" {
+    let text: Vec<u8> = []
+    for i in 0..20_000 { text.push_str("$i ") }
+    let gz = std.compress.gzip.compress(text)
+    for (piece, most) in [(1u64, 100_000u64), (700u64, 1000u64), (1_000_000u64, 1000u64), (1_000_000u64, 1_000_000u64), (5000u64, 1u64)] {
+        assert run_steps(gz, piece, most)? == text
+    }
+    let zeros: Vec<u8> = Vec.filled<u8>(1_000_000, 0)
+    assert run_steps(std.compress.gzip.compress(zeros), 100, 4096)? == zeros
+    // Two in a row are one file.
+    let two = std.compress.gzip.compress("hello ")
+    two.push_bytes(std.compress.gzip.compress("world"))
+    assert run_steps(two, 3, 2)? == std.bytes.of_str("hello world")
+}
+
+test "a file's gzip is as forgiving as that of a page" {
+    let gz = std.compress.gzip.compress("hello world")
+    let junk = gz.clone()
+    junk.push_str("trailing junk")
+    let cut = gz.clone()
+    cut.truncate(cut.len() - 6)
+    let wrong = gz.clone()
+    wrong[wrong.len() - 8] ^= 1
+    for bytes in [junk, cut, wrong] {
+        for piece in [1u64, 7, 100] { assert run_steps(bytes, piece, 4)? == std.bytes.of_str("hello world") }
+    }
+    assert (try run_steps("this is not gzip at all", 100, 100)) is .Err(.Corrupt)
+    assert Decoding.from_header("gzip", 10, true) is .Some(d) && d.steps()
+    assert Decoding.from_header("gzip", 10) is .Some(d) && !d.steps()
+    // The others take whole streams, and keep the limit.
+    assert Decoding.from_header("zstd", 10, true) is .Some(d) && !d.steps()
+}

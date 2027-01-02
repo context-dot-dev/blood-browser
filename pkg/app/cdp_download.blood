@@ -1,15 +1,18 @@
-/// Files instead of pages. The page process fetches one and hands its bytes to the front process, which
-/// may write to disk and tells clients of `Browser.downloadWillBegin` and `Browser.downloadProgress`.
+/// Files instead of pages. The page process fetches one and hands its bytes to the front process as they come.
+/// That one may write to disk, and tells clients of `Browser.downloadWillBegin` and `Browser.downloadProgress`.
+/// What it has written it reports back (`saved`), and the network brings no more than `net.SAVE_WINDOW` ahead of
+/// that (`Request.saves`): however large the file, little of it is ever in memory.
 namespace app
 
 priv struct Download {
+    /// The tool call that waits for it, 0 if none does.
     tool_seq: u64 = 0
+    /// The page started it by itself, while that call only loaded or read it.
+    offered: bool = false
     req: u64
     guid: str
-    body: std.bytes.Bytes
     name: str = ""
     url: str = ""
-    total: u64 = 0
     announced: bool = false
 }
 
@@ -113,88 +116,161 @@ priv fn saves_body(head: net.Head) -> bool {
     head.status is 200 | 201 | 202 | 203
 }
 
-pub fn Cdp.begin_download(mut c: Cdp, guid: str, url: str, name: str, frame: u32 = 0) {
-    c.tell_front("{\"op\":\"download\",\"guid\":\"$guid\",\"url\":${q(url)},\"name\":${q(name)},\"frameId\":\"${c.frames[frame].id}\"}")
+/// How long the file will be, 0 when only its end tells: what comes compressed has another length on the way.
+priv fn file_length(head: net.Head) -> u64 {
+    if !(web.header(head, "content-encoding") is "" | "identity") { return 0 }
+    std.num.parse_u64(web.header(head, "content-length")) ?? 0
 }
 
-pub fn Cdp.end_download(mut c: Cdp, guid: str, body: [u8]) {
-    c.tell_front("{\"op\":\"downloaded\",\"guid\":\"$guid\",\"data\":\"${std.enc.base64_str(body, .Standard)}\"}")
+priv fn Cdp.begin_download(mut c: Cdp, d: Download, name: str, frame: u32 = 0, total: u64 = 0) {
+    c.tell_front("{\"op\":\"download\",\"guid\":\"${d.guid}\",\"url\":${q(d.url)},\"name\":${q(name)},\"frameId\":\"${c.frames[frame].id}\",\"total\":$total,\"tool\":${d.tool_seq},\"offered\":${d.offered}}")
 }
 
-/// The navigation `id` turned out to be a file: keep its body for the client.
-priv fn nav_download(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head, url: str, tool_seq: u64 = 0, frame: u32 = 0) {
-    let guid = c.fresh_id()
-    c.begin_download(guid, url, suggested_name(head, url, ""), frame)
-    p.host.io.tap.bodies = true
-    c.downloads.push(Download { tool_seq, req: id, guid: guid.clone(), announced: true, total: std.num.parse_u64(web.header(head, "content-length")) ?? 0, body: std.bytes.Bytes.new() })
-    if !saves_body(head) { refuse_download(mut c, mut p, guid, head.status) }
-}
+/// What the front process gets in one piece: it writes one after the other.
+priv const FILE_PIECE: u64 = 262_144
 
-/// Links with `download` that were followed since the last turn.
-priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
-    let links = std.mem.take(mut p.host.tools.downloads)
-    for l in links {
-        let guid = c.fresh_id()
-        if l.2 is .Some(b) {
-            c.begin_download(guid, l.0, if l.1 == "" { "download" } else { safe_name(l.1) })
-            c.end_download(guid, b)
-            continue
-        }
-        p.host.io.tap.bodies = true
-        let id = p.host.io.start(net.Request { url: l.0.clone(), dest: .Other, stream: true, referrer: p.host.doc.url.clone() })
-        c.downloads.push(Download { tool_seq: c.tools.seq, req: id.raw, guid, name: l.1.clone(), url: l.0.clone(), body: std.bytes.Bytes.new() })
+pub fn Cdp.send_file(mut c: Cdp, guid: str, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + FILE_PIECE, bytes.len())
+        push_file(mut c.tx, c.win, guid, bytes[at..end])
+        at = end
     }
 }
 
-priv fn download_head(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head) {
+pub fn Cdp.end_download(mut c: Cdp, guid: str, failed: bool) {
+    c.tell_front("{\"op\":\"downloaded\",\"guid\":\"$guid\",\"failed\":$failed}")
+}
+
+/// The navigation `id` turned out to be a file: pass its body on.
+priv fn nav_download(mut c: Cdp, mut io: net.Handle, id: u64, head: net.Head, url: str, tool_seq: u64 = 0, frame: u32 = 0, from_page: bool = true) {
+    let d = Download { tool_seq, offered: from_page && !tool_acts(c.tools.name), req: id, guid: c.fresh_id(), url: base.own(url), announced: true }
+    c.begin_download(d, suggested_name(head, url, ""), frame, file_length(head))
+    c.downloads.push(d.clone())
+    if !saves_body(head) { refuse_download(mut c, mut io, d.guid, head.status) }
+}
+
+/// Links with `download` that were followed in this window since the last turn. The first window also takes those of windows
+/// that are gone, and one with a tool call takes all: the call waits for what it sets off.
+priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
+    let i: u64 = 0
+    while i < p.host.tools.downloads.len() {
+        let from = p.host.tools.downloads[i].window
+        let ours = from == c.window || c.tools.seq != 0 || c.lead && p.host.window_doc(from) == web.NO_SLOT
+        if !ours { i += 1; continue }
+        let l = p.host.tools.downloads.remove(i) catch { NotFound {} => break }
+        let d = Download { tool_seq: c.tools.seq, offered: !tool_acts(c.tools.name), req: 0, guid: c.fresh_id(), name: l.name.clone(), url: l.url.clone() }
+        // The bytes of a `blob:` come with its link, unless they are too many: then nobody can send them.
+        if l.bytes.is_some() || l.url.starts_with("blob:") {
+            let bytes: [u8] = if l.bytes is .Some(b) { b } else { [] }
+            c.begin_download(d, safe_name(l.name), 0, bytes.len())
+            c.send_file(d.guid, bytes)
+            c.end_download(d.guid, l.bytes.is_none())
+            continue
+        }
+        // A popup without an address would get no cookies in its own name. As in Chrome, no `Referer` tells whose it uses.
+        let asker = p.host.asking_url()
+        let source = if asker == p.host.doc.url { "about:client" } else { "" }
+        d.req = p.host.io.start(net.Request { url: l.url.clone(), dest: .Other, stream: true, saves: true, referrer: move asker, referer_source: source }).raw
+        c.downloads.push(d)
+    }
+}
+
+/// Window `k` is going. Another one of its process goes on with its downloads: in Chrome they outlive their window.
+priv fn pass_downloads(mut tabs: Vec<Cdp>, k: u64) {
+    let heir: u64 = if k == 0 { 1 } else { 0 }
+    if heir >= tabs.len() { return }
+    let all = std.mem.take(mut tabs[k].downloads)
+    // The tool call that waited for one has ended with the window.
+    for d in mut all { d.tool_seq = 0 }
+    tabs[heir].downloads.append_move(move all)
+    // The network says later that what was canceled has ended.
+    let ended = std.mem.take(mut tabs[k].net.unwanted)
+    for raw in ended.items_view() { let _ = tabs[heir].net.unwanted.insert(raw) }
+}
+
+priv fn download_head(mut c: Cdp, mut io: net.Handle, id: u64, head: net.Head) {
     let i = c.downloads.find_index({ d => d.req == id }) ?? return
     if c.downloads[i].announced { return }
-    let guid = c.downloads[i].guid.clone()
-    let url = c.downloads[i].url.clone()
-    let name = suggested_name(head, head.url, c.downloads[i].name)
     c.downloads[i].announced = true
-    c.downloads[i].total = std.num.parse_u64(web.header(head, "content-length")) ?? 0
-    c.begin_download(guid, url, name)
-    if !saves_body(head) { refuse_download(mut c, mut p, guid, head.status) }
+    let d = c.downloads[i].clone()
+    c.begin_download(d, suggested_name(head, head.url, d.name), 0, file_length(head))
+    if !saves_body(head) { refuse_download(mut c, mut io, d.guid, head.status) }
 }
 
 /// End an announced download without a file, and don't wait for the rest of the error page.
-priv fn refuse_download(mut c: Cdp, mut p: web.Page, guid: str, status: u16) {
-    c.tell_front("{\"op\":\"downloaded\",\"guid\":\"$guid\",\"failed\":true}")
+priv fn refuse_download(mut c: Cdp, mut io: net.Handle, guid: str, status: u16) {
+    c.end_download(guid, true)
     // A late answer must not fail the next tool call.
     let seq = c.tools.seq
     if seq != 0 && c.downloads.any({ d => d.guid == guid && d.tool_seq == seq }) { c.tools.refused = status }
-    cancel_download(mut c, mut p, guid)
+    cancel_download(mut c, mut io, guid)
 }
 
-priv fn cancel_download(mut c: Cdp, mut p: web.Page, guid: str) {
+priv fn cancel_download(mut c: Cdp, mut io: net.Handle, guid: str) {
     let i = c.downloads.find_index({ d => d.guid == guid }) ?? return
-    let id = net.ReqId { raw: c.downloads[i].req }
-    p.host.io.drop_response(id)
-    p.host.io.send(.Cancel(id))
-    let _ = try c.downloads.remove(i)
-    net_modes(mut c, mut p)
+    let d = c.downloads.remove(i) catch { NotFound {} => return }
+    let _ = c.net.unwanted.insert(d.req)
+    io.cancel(net.ReqId { raw: d.req })
+}
+
+/// So much more of a file is on disk: the server may send as much again.
+priv fn download_saved(c: Cdp, io: net.Handle, guid: str, bytes: u64) {
+    let i = c.downloads.find_index({ d => d.guid == guid }) ?? return
+    io.send(.Took { id: net.ReqId { raw: c.downloads[i].req }, bytes })
 }
 
 /// Bytes of a request that may be a download. True when it was one.
-priv fn download_data(mut c: Cdp, mut p: web.Page, id: u64, bytes: [u8], last: bool, failed: bool) -> bool {
+priv fn download_data(mut c: Cdp, id: u64, bytes: [u8], last: bool, failed: bool) -> bool {
     let i = c.downloads.find_index({ d => d.req == id }) ?? return false
-    c.downloads[i].body.push_bytes(bytes)
-    if !last && !failed {
-        c.tell_front("{\"op\":\"progress\",\"guid\":\"${c.downloads[i].guid}\",\"total\":${c.downloads[i].total},\"received\":${c.downloads[i].body.len()}}")
-        return true
-    }
+    let guid = c.downloads[i].guid.clone()
+    c.send_file(guid, bytes)
+    if !last && !failed { return true }
     let d = c.downloads.remove(i) catch { NotFound {} => return true }
     // A user-requested download can fail before the first response
     // (TLS or connection error). Publish the start before canceling, or
     // the front sees an unknown id and silently loses the terminal event.
-    if !d.announced { c.begin_download(d.guid, d.url, safe_name(d.name)) }
-    if failed { c.tell_front("{\"op\":\"downloaded\",\"guid\":\"${d.guid}\",\"failed\":true}") } else { c.end_download(d.guid, d.body) }
-    if c.downloads.is_empty() { net_modes(mut c, mut p) }
+    if !d.announced { c.begin_download(d, safe_name(d.name)) }
+    c.end_download(guid, failed)
     true
 }
 
 // -- In the front process --------------------------------------------------------------------------
+
+/// A file that a page downloads, from its first answer to its last byte.
+priv struct Saving {
+    guid: str
+    /// The target that downloads it, or another one of its process if that has closed (`pass_savings`).
+    t: u64
+    /// The tool call that fails if it comes to nothing, 0 if none does.
+    tool: u64 = 0
+    /// Where it goes, "" if files aren't wanted.
+    dir: str = ""
+    /// What the file will be called, or `name (nth)` if others have that name.
+    name: str = ""
+    nth: u64 = 0
+    /// Where its bytes are until it's complete.
+    part: str = ""
+    /// `part`, open for writing. -1 while it isn't (`make_room`).
+    fd: i32 = -1
+    wrote_at: u64 = 0
+    /// Something that was written may not be there.
+    broken: bool = false
+    /// 0 until somebody knows.
+    total: u64 = 0
+    received: u64 = 0
+    /// Bytes of it that the page doesn't know to be written.
+    owed: u64 = 0
+    /// What clients heard last, and when.
+    told: u64 = 0
+    told_at: u64 = 0
+}
+
+/// Files that are open at once. Pages and clients need descriptors too, and a page can begin any number of downloads.
+priv const OPEN_FILES: u64 = 64
+
+/// Clients hear of a file this often, as from Chrome.
+priv const PROGRESS_NS: u64 = 500_000_000
 
 /// Tell the clients that asked for download events in this context.
 priv fn tell_downloads(mut f: Front, ctx: u64, method: str, params: str) needs { std.sys.Poll, Sys } {
@@ -202,47 +278,271 @@ priv fn tell_downloads(mut f: Front, ctx: u64, method: str, params: str) needs {
     for s in all { if s < f.sessions.len() && f.sessions[s].live { tell(mut f, s, method, params) } }
 }
 
-priv fn front_download(mut f: Front, ctx: u64, v: std.json.Value) needs { std.sys.Host, Sys } {
-    let guid = j_str(v, "guid")
-    let rules = std.json.Value.parse(f.contexts[ctx].downloads) ?? .Null
-    let behavior = j_str(rules, "behavior")
-    if j_str(v, "op") == "download" {
-        f.contexts[ctx].names.insert(guid.clone(), j_str(v, "name"))
-        driver_download_start(mut f,ctx,v)
-        tell_downloads(mut f, ctx, "Browser.downloadWillBegin", "{\"frameId\":${q(j_str(v, "frameId"))},\"guid\":\"$guid\",\"url\":${q(j_str(v, "url"))},\"suggestedFilename\":${q(j_str(v, "name"))}}")
-        return
-    }
-    if !f.contexts[ctx].names.contains(guid) { return }
-    if j_str(v, "op") == "progress" {
-        let total = j_num(v, "total", 0.0).to_u64()
-        let received = j_num(v, "received", 0.0).to_u64()
-        tell_downloads(mut f, ctx, "Browser.downloadProgress", "{\"guid\":\"$guid\",\"totalBytes\":$total,\"receivedBytes\":$received,\"state\":\"inProgress\"}")
-        return
-    }
-    let name = f.contexts[ctx].names.remove(guid) ?? return
-    let state = "canceled"
-    let size: u64 = 0
-    let place = ""
-    if behavior is "allow" | "allowAndName" && (f.cfg.page.files || f.cfg.tool_policy.enabled && f.cfg.tool_policy.downloads != "") && !j_bool(v, "failed", false) {
-        let data = std.enc.base64_decode_vec(j_str(v, "data"), .Standard) ?? []
-        let dir = j_str(rules, "downloadPath")
-        size = data.len()
-        if dir != "" { place = save_download(dir, if behavior == "allow" { name } else { guid }, data) }
-        if place != "" { state = "completed" }
-    }
-    driver_download_end(mut f,ctx,guid,place)
-    let at = if state == "completed" { ",\"filePath\":${q(place)}" } else { "" }
-    tell_downloads(mut f, ctx, "Browser.downloadProgress", "{\"guid\":\"$guid\",\"totalBytes\":$size,\"receivedBytes\":$size,\"state\":\"$state\"$at}")
+priv fn download_state(s: Saving, state: str, place: str = "") -> str {
+    let at = if place == "" { "" } else { ",\"filePath\":${q(place)}" }
+    "{\"guid\":\"${s.guid}\",\"totalBytes\":${s.total},\"receivedBytes\":${s.received},\"state\":\"$state\"$at}"
 }
 
-/// Reserve a new name, never truncate another download or follow a symlink.
+priv fn tell_progress(mut f: Front, i: u64) needs { std.sys.Poll, Sys } {
+    f.saving[i].told = f.saving[i].received
+    f.saving[i].told_at = std.perf.now_ns()
+    let ctx = find_context(f, f.targets[f.saving[i].t].ctx) ?? return
+    let state = download_state(f.saving[i], "inProgress")
+    tell_downloads(mut f, ctx, "Browser.downloadProgress", state)
+}
+
+/// Report the files that have grown for a while.
+priv fn progress_due(mut f: Front) needs { std.sys.Poll, Sys } {
+    for i in 0..f.saving.len() {
+        if f.saving[i].received != f.saving[i].told && std.perf.now_ns() >= f.saving[i].told_at + PROGRESS_NS { tell_progress(mut f, i) }
+    }
+}
+
+/// Where a context saves files, and whether they keep the names that servers give them. None if it may not.
+priv fn download_rule(f: Front, ctx: u64) -> Option<(str, bool)> {
+    if !(f.cfg.page.files || f.cfg.tool_policy.enabled && f.cfg.tool_policy.downloads != "") { return .None }
+    let rules = std.json.Value.parse(f.contexts[ctx].downloads) ?? .Null
+    let behavior = j_str(rules, "behavior")
+    let dir = j_str(rules, "downloadPath")
+    if dir == "" || !(behavior is "allow" | "allowAndName") { return .None }
+    .Some((dir, behavior == "allow"))
+}
+
+/// The id is part of messages and names of files, so take nothing else for one.
+priv fn is_file_id(s: str) -> bool {
+    for c in octets(s) { if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'F') { return false } }
+    s.len() == FILE_ID
+}
+
+/// Files took since `began`. Nobody was heard meanwhile, so no page is late by that.
+priv fn excuse_pages(mut f: Front, began: u64) {
+    let ns = std.perf.now_ns() - began
+    for call in mut f.calls { call.deadline += ns }
+    for browser in mut f.browsers { browser.deadline += ns }
+    f.local_until += ns
+}
+
+/// Target `t` begins or ends a download.
+priv fn front_download(mut f: Front, ctx: u64, t: u64, v: std.json.Value) needs { std.sys.Host, Sys } {
+    let began = std.perf.now_ns()
+    defer excuse_pages(mut f, began)
+    let guid = j_str(v, "guid")
+    if j_str(v, "op") == "downloaded" {
+        let i = f.saving.find_index({ s => s.guid == guid && host_of(f, s.t) == host_of(f, t) }) ?? return
+        if j_bool(v, "failed", false) { lose_saving(mut f, i) } else { finish_saving(mut f, i) }
+        return
+    }
+    if !is_file_id(guid) || f.saving.any({ s => s.guid == guid }) { return }
+    driver_download_start(mut f,ctx,t.to_u32(),v)
+    tell_downloads(mut f, ctx, "Browser.downloadWillBegin", "{\"frameId\":${q(j_str(v, "frameId"))},\"guid\":\"$guid\",\"url\":${q(j_str(v, "url"))},\"suggestedFilename\":${q(j_str(v, "name"))}}")
+    let s = Saving { guid: guid.clone(), t, tool: j_num(v, "tool", 0.0).to_u64(), total: j_num(v, "total", 0.0).to_u64() }
+    let open = false
+    if download_rule(f, ctx) is .Some((dir, named)) {
+        s.dir = dir
+        s.name = safe_name(if named { j_str(v, "name") } else { guid })
+        make_room(mut f.saving)
+        open = open_part(mut s)
+    } else if j_bool(v, "offered", false) {
+        // Without a place for files, no call fails because its page offers one by itself.
+        s.tool = 0
+    }
+    f.saving.push(s)
+    let i = f.saving.len() - 1
+    tell_progress(mut f, i)
+    // Nobody keeps it, so nothing more of it has to come.
+    if !open { cancel_saving(mut f, i) }
+}
+
+/// `a (1).txt` if there is an `a.txt`.
+priv fn numbered(name: str, nth: u64) -> str {
+    if nth == 0 { return base.own(name) }
+    let dot = name.rfind(".") ?? name.len()
+    "${name[..dot]} ($nth)${name[dot..]}"
+}
+
+/// Make the file that a download goes to while it lasts. As in Chrome, its name tells that it isn't complete.
+priv fn open_part(mut s: Saving) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(s.dir) catch { std.sys.IoError { .. } => return false }
+    for nth in 0u64..1000u64 {
+        let leaf = numbered(s.name, nth)
+        if std.sys.Fs.exists(std.path.join(s.dir, leaf)) ?? false { continue }
+        let part = std.path.join(s.dir, "$leaf.crdownload")
+        let fd = std.sys.Fs.open(part, .CreateNew) catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { continue } else { return false }
+        }
+        s.part = part
+        s.nth = nth
+        s.fd = std.os.into_raw(move fd)
+        s.wrote_at = std.perf.now_ns()
+        return true
+    }
+    false
+}
+
+/// Before another file opens, close the one that was written longest ago if many are open. It opens again for its
+/// next bytes.
+priv fn make_room(mut all: Vec<Saving>) needs { std.sys.Fs } {
+    let open: u64 = 0
+    let oldest: u64 = 0
+    for i in 0..all.len() {
+        if all[i].fd < 0 { continue }
+        if open == 0 || all[i].wrote_at < all[oldest].wrote_at { oldest = i }
+        open += 1
+    }
+    if open >= OPEN_FILES { let _ = close_part(mut all[oldest]) }
+}
+
+/// Process `t` sent a piece of a file. Write it, unless the download has ended here.
+priv fn save_piece(mut f: Front, t: u64, from: u64, end: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    if end < from + FILE_ID { return }
+    let guid = std.text.from_utf8_slice(f.targets[t].rx.view_range(from, from + FILE_ID)) ?? return
+    let i = f.saving.find_index({ s => s.guid == guid && host_of(f, s.t) == t }) ?? return
+    let began = std.perf.now_ns()
+    defer excuse_pages(mut f, began)
+    if f.saving[i].fd < 0 { make_room(mut f.saving) }
+    if !write_part(mut f.saving[i], f.targets[t].rx.view_range(from + FILE_ID, end)) { cancel_saving(mut f, i); return }
+    f.saving[i].owed += end - from - FILE_ID
+}
+
+/// False when the disk doesn't take them.
+priv fn write_part(mut s: Saving, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if s.broken { return false }
+    if s.fd < 0 {
+        let again = std.sys.Fs.open(s.part, .WriteOnlyNoFollow) catch { std.sys.IoError { .. } => return false }
+        s.fd = std.os.into_raw(move again)
+    }
+    let fd = std.os.from_raw(s.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, s.received + at, bytes[at..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        at += n
+    }
+    s.received += at
+    s.wrote_at = std.perf.now_ns()
+    true
+}
+
+/// When something was last written for the targets that `those` picks, 0 if they download nothing.
+priv fn last_written(f: Front, those: (u64) -> bool) -> u64 {
+    let last: u64 = 0
+    for s in f.saving { if those(s.t) { last = std.num.max(last, s.wrote_at) } }
+    last
+}
+
+/// False when what was written may not be there.
+priv fn close_part(mut s: Saving) -> bool needs { std.sys.Fs } {
+    if s.fd >= 0 {
+        let fd = std.os.from_raw(s.fd)
+        s.fd = -1
+        if (try std.sys.Fs.close(move fd)).is_err() { s.broken = true }
+    }
+    !s.broken
+}
+
+/// Tell process `t` how much of its files is written, once for all that came together.
+priv fn tell_saved(mut f: Front, t: u64) needs { std.sys.Poll, Sys } {
+    for i in 0..f.saving.len() {
+        if f.saving[i].owed == 0 || host_of(f, f.saving[i].t) != t { continue }
+        let owner = f.saving[i].t
+        let msg = "{\"op\":\"saved\",\"guid\":\"${f.saving[i].guid}\",\"bytes\":${f.saving[i].owed}}"
+        f.saving[i].owed = 0
+        control(mut f, owner, msg)
+    }
+}
+
+/// All of a file has come.
+priv fn finish_saving(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    let place = if close_part(mut f.saving[i]) { place_part(f.saving[i]) } else { "" }
+    if place == "" { lose_saving(mut f, i); return }
+    f.saving[i].total = f.saving[i].received
+    tell_progress(mut f, i)
+    end_saving(mut f, i, place)
+}
+
+/// Give a complete file its name, but never that of another one. Returns where it is, "" when that isn't possible.
+priv fn place_part(s: Saving) -> str needs { std.sys.Fs } {
+    let part = std.path.OsPath.from_str(s.part)
+    for nth in s.nth..1000u64 {
+        let path = std.path.join(s.dir, numbered(s.name, nth))
+        // A link fails if something has the name, and whoever waits for that name finds all of the file.
+        match try std.sys.Fs.link_os(part, std.path.OsPath.from_str(path)) {
+            .Ok(_) => { let _ = try std.sys.Fs.remove(s.part); return path }
+            .Err(e) => if e.kind is .Exists { continue }
+        }
+        // Some disks have no links. Reserve the name there, and never follow a symlink either.
+        let fd = std.sys.Fs.open(path, .CreateNew) catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { continue } else { return "" }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.rename(s.part, path)).is_ok() { return path }
+        let _ = try std.sys.Fs.remove(path)
+        return ""
+    }
+    ""
+}
+
+/// Stop a download that its page would go on with.
+priv fn cancel_saving(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    let owner = f.saving[i].t
+    let msg = "{\"op\":\"cancelDownload\",\"guid\":\"${f.saving[i].guid}\"}"
+    control(mut f, owner, msg)
+    lose_saving(mut f, i)
+}
+
+/// A file came to nothing. The call that asked for it tells so, or `run` and `agent` in the end if it has its answer.
+priv fn lose_saving(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    let (t, tool) = (f.saving[i].t, f.saving[i].tool)
+    f.targets[t].lost_file = std.num.max(f.targets[t].lost_file, tool)
+    if f.saving[i].dir != "" && (tool == 0 || tool != f.local_call || f.local_result.is_some()) { f.lost_files += 1 }
+    drop_saving(mut f, i)
+}
+
+/// End a download that has no file.
+priv fn drop_saving(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    drop_part(mut f.saving[i])
+    f.saving[i].received = 0
+    end_saving(mut f, i, "")
+}
+
+priv fn drop_part(mut s: Saving) needs { std.sys.Fs } {
+    let _ = close_part(mut s)
+    if s.part != "" { let _ = try std.sys.Fs.remove(s.part) }
+}
+
+/// The last that anyone hears of a download.
+priv fn end_saving(mut f: Front, i: u64, place: str) needs { std.sys.Clock, std.sys.Poll, Sys } {
+    let s = f.saving.remove(i) catch { NotFound {} => return }
+    let ctx = find_context(f, f.targets[s.t].ctx) ?? return
+    driver_download_end(mut f,ctx,s.guid,place)
+    tell_downloads(mut f, ctx, "Browser.downloadProgress", download_state(s, if place == "" { "canceled" } else { "completed" }, place))
+}
+
+/// Target `t` closes. Its downloads go on while its process shows another one.
+priv fn pass_savings(mut f: Front, t: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    let .Some(heir) = shown_by(f, host_of(f, t), t) else { drop_savings(mut f, t); return }
+    for s in mut f.saving { if s.t == t { s.t = heir; s.tool = 0 } }
+    for d in mut f.drivers { for x in mut d.transfers { if x.t == t { x.t = heir } } }
+}
+
+/// Target `t` is going, and its downloads with it. Who closes it gives them up. Nobody wants a crash.
+priv fn drop_savings(mut f: Front, t: u64, crashed: bool = false) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    while f.saving.find_index({ s => s.t == t }) is .Some(i) { if crashed { lose_saving(mut f, i) } else { drop_saving(mut f, i) } }
+}
+
+/// Nobody is left to hear of them, but no part of a file stays behind.
+priv fn drop_parts(mut f: Front) needs { std.sys.Fs } {
+    for s in mut f.saving { drop_part(mut s) }
+    f.saving.clear()
+}
+
+/// Reserve a new name, never truncate another file or follow a symlink.
 priv fn save_download(dir: str, suggested: str, data: [u8]) -> str needs { std.sys.Fs } {
     let name = safe_name(suggested)
-    let dot = name.rfind(".") ?? name.len()
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return "" }
-    for i in 0..1000 {
-        let leaf = if i == 0 { name.clone() } else { "${name[..dot]} ($i)${name[dot..]}" }
-        let path = std.path.join(dir, leaf)
+    for i in 0u64..1000u64 {
+        let path = std.path.join(dir, numbered(name, i))
         let fd = std.sys.Fs.open(path, .CreateNew) catch {
             std.sys.IoError { kind, .. } => if kind is .Exists { continue } else { return "" }
         }
@@ -255,12 +555,7 @@ priv fn save_download(dir: str, suggested: str, data: [u8]) -> str needs { std.s
     ""
 }
 
-priv fn front_cancel_download(mut f: Front, ctx: u64, guid: str) needs { std.sys.Clock, std.sys.Poll, Sys } {
-    if f.contexts[ctx].names.remove(guid).is_none() { return }
-    driver_download_end(mut f, ctx, guid, "")
-    let msg = "{\"op\":\"cancelDownload\",\"guid\":${q(guid)}}"
-    for i in 0..f.targets.len() {
-        if f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }
-    }
-    tell_downloads(mut f, ctx, "Browser.downloadProgress", "{\"guid\":${q(guid)},\"totalBytes\":0,\"receivedBytes\":0,\"state\":\"canceled\"}")
+priv fn front_cancel_download(mut f: Front, ctx: u64, guid: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, Sys } {
+    let i = f.saving.find_index({ s => s.guid == guid && f.targets[s.t].ctx == f.contexts[ctx].id }) ?? return
+    cancel_saving(mut f, i)
 }

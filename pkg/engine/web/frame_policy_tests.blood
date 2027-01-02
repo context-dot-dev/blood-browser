@@ -107,3 +107,58 @@ test "a file for a frame is let go of by the page, whatever its server says of f
     }
     }
 }
+
+/// What a page told its network since last time, as in `/a as a file, /b, cancel 7`.
+priv fn network_words(cmds: std.sync.Channel<net.Cmd>) -> str {
+    let out: Vec<str> = []
+    loop {
+        match move cmds.try_recv() {
+            .Ok(.Start { req, .. }) => out.push("${req.url["https://a.test".len()..]}${if req.saves { " as a file" } else { "" }}")
+            .Ok(.Cancel(id)) => out.push("cancel ${id.raw}")
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// A page on `https://a.test/` whose network is the test.
+priv fn networked(content: str, mode: net.TapMode, cmds: std.sync.Channel<net.Cmd>) -> Host {
+    let io = net.Handle.make(cmds.sink(), std.sync.Channel.unbounded<net.Event>(), net.Boot.disabled(0.0, [0u8; 32]))
+    let h = Host.new(move io, PageOptions { visuals: false, scripts: true })
+    h.io.tap.mode = mode
+    h.set_content(content, "https://a.test/")
+    h
+}
+
+test "a frame asks for its document as a file when a client could save one" {
+    for mode in [net.TapMode.Watch, .Off] {
+        let cmds = std.sync.Channel.unbounded<net.Cmd>()
+        defer cmds.release()
+        let h = networked("<iframe src=/a></iframe><iframe sandbox src=/b></iframe><iframe sandbox=allow-downloads src=/c></iframe><object data=/d></object><embed src=/e>", mode, cmds)
+        defer h.close()
+        assert network_words(cmds) == (if mode is .Off { "/a, /b, /c, /d, /e" } else { "/a as a file, /b, /c as a file, /d, /e" })
+        // Only what a navigation gets can be a file of its own.
+        let _ = h.start_control_navigation(net.Request { url: "https://a.test/page", dest: .Document })
+        let _ = h.fetch(net.Request { url: "https://a.test/data", dest: .Fetch }, 0, 0)
+        assert network_words(cmds) == "/page as a file, /data"
+    }
+}
+
+test "a file for a frame that is gone is canceled, and a page for it isn't" {
+    for kind in ["application/zip", "text/html"] {
+        let cmds = std.sync.Channel.unbounded<net.Cmd>()
+        defer cmds.release()
+        let h = networked("<iframe src=/a></iframe>", .Watch, cmds)
+        defer h.close()
+        assert network_words(cmds) == "/a as a file"
+        let id: u64 = 0
+        h.loads.for_each { raw, _ => id = raw }
+        retire_frame(mut h, h.doc.find(h.doc.root, base.atom.IFRAME))
+        h.on_event(.Head { id: net.ReqId { raw: id }, head: answer(200, kind, "") })
+        let file = kind == "application/zip"
+        assert network_words(cmds) == (if file { "cancel $id" } else { "" })
+        assert h.loads.contains(id) != file && h.active == (if file { 0u32 } else { 1 })
+        assert !h.io.tap.notes.any({ n => n is .Head { file_doc: .Some(_), .. } })
+    }
+}

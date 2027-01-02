@@ -20,6 +20,8 @@ priv struct Agent {
     prefix: str = ""
     guard: AgentGuard = AgentGuard {}
     cancelled: bool = false
+    /// The person asked to leave.
+    done: bool = false
     /// Printed on stderr after the next output, where it can still be seen.
     later: str = ""
     /// The tab whose last call was cancelled. A second Ctrl+C closes it.
@@ -71,6 +73,7 @@ priv fn agent_start(args:Vec<str>) -> u8 needs { jsjit.RunGenerated, std.tasks.T
     defer { std.sys.Signals.close(move signals) ?? () }
     let f = Front { cfg:move cfg,poller:std.sys.Poll.open()?,port:0,browser_id:uuid(),by_sid:Map.new(),env:tool_worker_env(),scratch:std.bytes.Bytes.zeroed(262144) }
     defer {
+        drop_parts(mut f)
         for t in 0..f.targets.len() { stop_page(mut f,t) }
         for k in 0..f.dead.len() { let pid = f.dead[k]; let st = std.sys.SpawnStatus { value:0 }; let _ = std.sys.ProcSys.wait(pid,mut st,0) ?? 0 }
         std.sys.Poll.close(mut f.poller) ?? ()
@@ -87,6 +90,8 @@ priv fn agent_start(args:Vec<str>) -> u8 needs { jsjit.RunGenerated, std.tasks.T
         if v != "" && v.len() < 4 { fail bad("${grant.0} is too short to protect. Use at least four characters.") }
         if v != "" && v.len() <= 4096 { a.hidden.push(v) }
     }
+    // Also after a script that failed: its file may be why, and it heard that the download goes on.
+    defer { agent_files(mut f,a,signals) catch { ApiError { message,.. } => agent_error(a,message), _ => {} } }
     if run {
         let source = script_source(args[1])?
         let (state_in,state_out) = (a.opts.state_in.clone(),a.opts.state_out.clone())
@@ -101,15 +106,33 @@ priv fn agent_start(args:Vec<str>) -> u8 needs { jsjit.RunGenerated, std.tasks.T
         agent_later(mut a)
         if state_out != "" { state_save(mut f,a,signals,state_out)? }
         printed?
+        agent_files(mut f,a,signals)?
         return 0
     }
-    agent_session(mut f,mut a,signals)?
+    let code = agent_session(mut f,mut a,signals)?
+    agent_files(mut f,a,signals)?
+    code
+}
 
+/// Downloads end with the browser, so let them end first. Fails if one came to nothing and no call has told so.
+priv fn agent_files(mut f:Front,a:Agent,signals:std.sys.SignalWatcher,quiet:u64 = 60_000_000_000) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    if a.cancelled || f.quit { return }
+    if !f.saving.is_empty() {
+        if a.trace { std.sys.Stdio.eprintln("{\"event\":\"downloads\",\"count\":${f.saving.len()}}") }
+        else if a.opts.verbosity != "quiet" { std.sys.Stdio.eprintln("Waiting for downloads. Ctrl+C gives them up.") }
+    }
+    // A server that says nothing fails them sooner. The minute is for a page that hangs, and nobody listened to
+    // pages while a model was asked.
+    let begun = std.perf.now_ns()
+    while !f.saving.is_empty() && std.perf.now_ns() < std.num.max(begun,last_written(f,{ _ => true })) + quiet {
+        if !agent_poll(mut f,signals,50_000_000)? { f.quit = true; fail bad("Cancelled") }
+    }
+    if f.lost_files != 0 || !f.saving.is_empty() { f.quit = true; fail bad("A download failed and its file was not saved") }
 }
 
 priv fn agent_reply(mut f:Front,t:u64,v:std.json.Value) {
     if f.local_target != f.targets[t].id || j_at(v,"seq").as_u64() != .Some(f.local_call) { return }
-    f.local_result = .Some(ToolResult { text:j_str(v,"text"),failed:j_bool(v,"failed",false),png:j_str(v,"png"),replay:j_str(v,"replay"),next_offset:j_at(v,"nextOffset").as_u64() ?? 0 })
+    f.local_result = .Some(tool_answer(f,t,v))
 }
 
 priv fn agent_poll(mut f:Front,signals:std.sys.SignalWatcher,wait:u64) -> bool needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
@@ -138,7 +161,7 @@ priv fn agent_call(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,name:st
     let start = std.perf.now_ns()
     a.calls += 1
     let seq = a.calls
-    let until = web.deadline_in(std.num.min(j_num(args,"timeoutMs",30000.0).to_u64(),60000)+1000)
+    f.local_until = web.deadline_in(std.num.min(j_num(args,"timeoutMs",30000.0).to_u64(),60000)+1000)
     f.local_call = seq
     // Opening and closing tabs answers at once, without a poll to collect the ended processes.
     reap(mut f)
@@ -154,7 +177,7 @@ priv fn agent_call(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,name:st
         agent_note_tick(mut note)
         let t = find_target(f,f.local_target) ?? std.u32.MAX
         if t >= f.targets.len() { f.local_result = .Some(tool_bad("The tab closed. Use tabs or goto.")); break }
-        if std.perf.now_ns() >= until {
+        if std.perf.now_ns() >= f.local_until {
             close_target(mut f,t)
             f.local_result = .Some(tool_bad("The page stopped responding and its tab was closed."))
         } else if !agent_poll(mut f,signals,50_000_000)? {

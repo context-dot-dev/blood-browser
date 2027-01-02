@@ -13,6 +13,10 @@ pub enum DecodeError { Corrupt, TooLarge }
 pub struct Decoding {
     pub codings: Vec<Coding>
     priv gzip: Vec<std.compress.gzip.Decoder>
+    /// `step` decodes it, for a file that may be larger than `limit`.
+    priv stepped: bool = false
+    /// Nothing more comes out of `step`: what follows the stream, or its broken rest, is ignored.
+    priv over: bool = false
     /// How many bytes `flush` gave out that `gzip` has yet to give.
     priv ahead: u64
     /// Undecoded bytes waiting for the end.
@@ -21,8 +25,8 @@ pub struct Decoding {
 }
 
 /// `None` for a body that needs no decoding. An unknown coding is ignored, as browsers do, and
-/// the body is passed on as it came.
-pub fn Decoding.from_header(value: str, limit: u64) -> Option<Decoding> {
+/// the body is passed on as it came. For a `file` gzip comes in steps and has no limit.
+pub fn Decoding.from_header(value: str, limit: u64, file: bool = false) -> Option<Decoding> {
     let codings: Vec<Coding> = []
     for part in value.split(",") {
         let p = net.lower(part.trim())
@@ -35,13 +39,36 @@ pub fn Decoding.from_header(value: str, limit: u64) -> Option<Decoding> {
     if codings.is_empty() || codings.len() > 4 { return .None }
     let gzip: Vec<std.compress.gzip.Decoder> = []
     if codings.len() == 1 && codings[0] == .Gzip {
-        gzip.push(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: limit }))
+        gzip.push(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: if file { std.u64.MAX } else { limit } }))
     }
-    .Some(Decoding { codings: move codings, gzip: move gzip, ahead: 0, held: [], limit })
+    let stepped = file && !gzip.is_empty()
+    .Some(Decoding { codings: move codings, gzip: move gzip, stepped, ahead: 0, held: [], limit })
 }
 
 /// Whether decoded bytes come out before the end.
 pub fn Decoding.streams(d: Decoding) -> bool { !d.gzip.is_empty() }
+
+/// Whether `step` decodes it rather than `feed` and `finish`.
+pub fn Decoding.steps(d: Decoding) -> bool { d.stepped }
+
+/// Bytes that `step` has taken and not decoded yet.
+pub fn Decoding.staged(d: Decoding) -> u64 { if d.stepped && !d.over { d.gzip[0].staged_input() } else { 0 } }
+
+/// Take all of `bytes`, and give at most `most` decoded ones (at least 1): a few bytes of a file can stand for a
+/// great many. Without more `bytes` it goes on with what it has. When the body is complete (`last`) and it gives
+/// nothing, that was all.
+pub fn Decoding.step(mut d: Decoding, bytes: [u8], last: bool, most: u64, mut out: Vec<u8>) fails { DecodeError } {
+    if d.over { return }
+    let failed = if last { (try d.gzip[0].finish_bounded(most, mut out)).err() } else { (try d.gzip[0].push_bounded(bytes, most, mut out)).err() }
+    let .Some(e) = failed else { return }
+    d.over = true
+    match e {
+        .OutputTooLarge => fail DecodeError.TooLarge
+        // As in `feed` and `finish`.
+        .Truncated | .ChecksumMismatch => {}
+        _ => { if d.gzip[0].members() == 0 { fail DecodeError.Corrupt } }
+    }
+}
 
 pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>) fails { DecodeError } {
     if d.gzip.is_empty() {

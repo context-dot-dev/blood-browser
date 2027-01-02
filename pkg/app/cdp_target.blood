@@ -146,14 +146,14 @@ priv fn close_target(mut f: Front, t: u32) needs { std.sys.Host, std.sys.ProcSys
     f.targets[t].leave_by = 0
     if !f.targets[t].live { return }
     if inspector_of(f,t) is .Some(i) { close_target(mut f,i) }
+    pass_savings(mut f,t.to_u64())
     driver_closed(mut f,t)
     f.targets[t].live = false
     closed_tab(mut f,t)
     f.targets[t].fresh = false
     // The process stays while it shows another window.
     let at = host_of(f, t.to_u64())
-    let shared = false
-    for i in 0..f.targets.len() { if f.targets[i].live && host_of(f, i) == at { shared = true } }
+    let shared = shown_by(f, at).is_some()
     if shared { control(mut f, t.to_u64(), "{\"op\":\"close_window\"}") } else if !park_page(mut f, at, leaving) { stop_page(mut f, at) }
     for w in 0..f.workers.len() { if f.workers[w].live && f.workers[w].target == t { worker_went(mut f, w.to_u32()) } }
     let n = f.sessions.len()
@@ -175,6 +175,7 @@ priv fn close_target(mut f: Front, t: u32) needs { std.sys.Host, std.sys.ProcSys
 /// A page process ended by itself. Its sessions hear of it, what they asked fails, and the target stays
 /// to be closed. One that a driver runs goes at once.
 priv fn page_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    drop_savings(mut f, t, true)
     let id = f.targets[t].id.clone()
     let n = f.sessions.len()
     for s in 1..n {
@@ -274,7 +275,7 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
         "worker" => worker_came(mut f, t.to_u32(), v)
         "worker_info" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_moved(mut f, w, j_str(v, "url")) }
         "worker_gone" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_went(mut f, w) }
-        "download" | "downloaded" | "progress" => front_download(mut f, ctx, v)
+        "download" | "downloaded" => front_download(mut f, ctx, t, v)
         "leaving" => if f.targets[t].leave_by == 0 { f.targets[t].leave_by = std.perf.now_ns() + LEAVE_NS }
         "close" => { f.targets[t].leave_by = 0; close_target(mut f, t.to_u32()) }
         _ => {}
@@ -522,7 +523,7 @@ priv fn front_command(mut f: Front, s: u32, method: str, params: std.json.Value)
             let owner: Option<u64> = if f.cfg.private_clients || j_bool(params, "disposeOnDetach", false) { .Some(f.sessions[s].peer) } else { .None }
             let home = find_context(f, f.peers[f.sessions[s].peer].home)
             let browser_insecure = if home is .Some(i) { f.contexts[i].browser_insecure } else { false }
-            f.contexts.push(Context { id: id.clone(), owner, browser_insecure, proxy: j_str(params, "proxyServer"), no_proxy: j_str(params, "proxyBypassList"), storage: Map.new(), names: Map.new() })
+            f.contexts.push(Context { id: id.clone(), owner, browser_insecure, proxy: j_str(params, "proxyServer"), no_proxy: j_str(params, "proxyBypassList"), storage: Map.new() })
             if shared_driver(f) is .Some(d) { f.drivers[d].contexts.push(id.clone()) }
             "{\"browserContextId\":\"$id\"}"
         }
@@ -618,10 +619,13 @@ priv fn front_command(mut f: Front, s: u32, method: str, params: std.json.Value)
     }
 }
 
-/// A script in the process of target `at` opened a window, number `win` there.
+/// Process `at` speaks for window `win`, which is no target here: a script opened it, or it has closed.
 priv fn window_came(mut f: Front, at: u64, win: u32, body: [u8]) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     let v = std.json.decode_value_bytes(body, 32) catch { std.json.Bad { .. } => return }
-    if j_str(v, "op") != "window" { return }
+    let op = j_str(v, "op")
+    // The page hasn't heard yet that it has closed. Another window goes on with its downloads.
+    if op is "download" | "downloaded" && shown_by(f, at) is .Some(w) { page_control(mut f, w, body); return }
+    if op != "window" || win == 0 { return }
     let n = f.targets.len()
     f.targets.push(Target {
         id: j_str(v, "id"), tab: hex_id(), ctx: f.targets[at].ctx.clone(), opener: j_str(v, "opener"), url: if j_bool(v,"pending",false) { "" } else { "about:blank" }

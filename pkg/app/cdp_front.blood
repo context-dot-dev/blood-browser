@@ -45,9 +45,8 @@ priv struct Context {
     proxy: str = ""
     no_proxy: str = ""
     downloads: str = "{}"
-    /// Sessions that hear of downloads, and names of those that aren't finished, by guid.
+    /// Sessions that hear of downloads.
     watchers: Vec<u32> = []
-    names: Map<str, str> = Map.new()
     grants: str = "[]"
     databases: Vec<web.DatabaseImage> = []
     /// Authoritative `localStorage` contents by origin, updated by page mutations.
@@ -99,6 +98,8 @@ priv struct Target {
     fresh: bool = true
     /// When to close it without the page's word that its `pagehide` handlers ran. 0 while it isn't closing.
     leave_by: u64 = 0
+    /// The newest tool call here whose file came to nothing.
+    lost_file: u64 = 0
 }
 
 priv struct CdpConfig {
@@ -188,6 +189,8 @@ priv struct Front {
     // Interactive agent
     local_input: bool = false
     local_call: u64 = 0
+    /// When the page of this call has had its time.
+    local_until: u64 = 0
     local_target: str = ""
     local_result: Option<ToolResult> = .None
 
@@ -211,6 +214,9 @@ priv struct Front {
     contexts: Vec<Context> = []
     workers: Vec<WorkerRec> = []
     targets: Vec<Target> = []
+    /// Files that pages download, and how many have come to nothing without a call that could tell so.
+    saving: Vec<Saving> = []
+    lost_files: u64 = 0
     /// Places of ended sessions and targets, reused oldest first and only once there are many: a page's
     /// last words to an old session must not reach a new one.
     free_sessions: Vec<u32> = []
@@ -386,7 +392,7 @@ priv fn seen_as(f: Front, host: str) -> str {
 /// A context of its own for client `i`, with the blank page a browser starts with.
 priv fn move_in(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     let id = hex_id()
-    f.contexts.push(Context { id: id.clone(), owner: .Some(i), storage: Map.new(), names: Map.new() })
+    f.contexts.push(Context { id: id.clone(), owner: .Some(i), storage: Map.new() })
     f.peers[i].home = id.clone()
     if f.cfg.first_page { let _ = open_target(mut f, id, "about:blank", "") }
 }
@@ -603,6 +609,12 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
 /// The target whose process shows `t`.
 priv fn host_of(f: Front, t: u64) -> u64 { f.targets[t].host ?? t }
 
+/// A target that process `at` shows, other than `t`.
+priv fn shown_by(f: Front, at: u64, t: u64 = std.u64.MAX) -> Option<u64> {
+    for i in 0..f.targets.len() { if i != t && f.targets[i].live && host_of(f, i) == at { return .Some(i) } }
+    .None
+}
+
 priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs { std.sys.Poll, Sys } {
     let t = host_of(f, at)
     if f.targets[t].fd < 0 && !f.targets[t].waiting { return }
@@ -706,10 +718,11 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
             f.targets[t].rx.consume(end)
             at = 0
             if f.targets.find_index({ x => x.live && (x.host ?? std.u64.MAX) == t && x.win == session }) is .Some(w) { page_control(mut f, w, body) }
-            else if session != 0 { window_came(mut f, t, session, body) }
-            else if f.targets[t].live { page_control(mut f, t, body) }
+            else if session == 0 && f.targets[t].live { page_control(mut f, t, body) }
+            else { window_came(mut f, t, session, body) }
             continue
         }
+        if kind == FRAME_FILE { save_piece(mut f, t, from, end); continue }
         let s = session.to_u64()
         if s < f.sessions.len() && f.sessions[s].live && host_of(f, f.sessions[s].target.to_u64()) == t {
             let peer = f.sessions[s].peer
@@ -727,6 +740,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
     }
     // Closing a peer may have replaced the buffer.
     if at != 0 && at <= f.targets[t].rx.len() { f.targets[t].rx.consume(at) }
+    tell_saved(mut f, t)
     if gone {
         f.targets[t].discard = true
         if f.targets[t].install.is_some() { install_finish(mut f,t,[]); return }
@@ -813,6 +827,7 @@ priv fn front_wait(f: Front) -> Option<u64> {
     for s in f.spares { end = std.num.min(end, s.until) }
     for w in f.queue { end = std.num.min(end, w.until) }
     for t in f.targets { if t.leave_by != 0 { end = std.num.min(end, t.leave_by) } }
+    for s in f.saving { if s.received != s.told { end = std.num.min(end, s.told_at + PROGRESS_NS) } }
     let wait = std.u64.MAX
     if end != std.u64.MAX {
         let now = std.perf.now_ns()
@@ -833,6 +848,7 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
         assign_waiters(mut f)
         reap(mut f)
         if f.cfg.tool_policy.enabled && !f.browsers.is_empty() { mcp_tick(mut f) }
+        progress_due(mut f)
         flush_owed(mut f)
         let wait = front_wait(f)
         if f.unsaved && profile != "" {
@@ -912,6 +928,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
         scratch: std.bytes.Bytes.zeroed(262_144)
     }
     defer {
+        drop_parts(mut f)
         for t in 0..f.targets.len() { stop_page(mut f, t) }
         while !f.spares.is_empty() { discard_spare(mut f,0) }
         stop_launcher(mut f)
@@ -924,7 +941,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
     }
     // Session 0 is nobody, so 0 can mean "none".
     f.sessions.push(Sess { live: false, sid: "", kind: .Browser, peer: std.u64.MAX })
-    f.contexts.push(Context { id: hex_id(), storage: Map.new(), names: Map.new() })
+    f.contexts.push(Context { id: hex_id(), storage: Map.new() })
     profile_load(mut f.contexts[0],profile)
     if listens {
         let listen_fd = listeners[0].borrow().raw_fd()

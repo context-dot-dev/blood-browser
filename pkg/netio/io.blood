@@ -35,6 +35,8 @@ priv struct Job {
     stream: u32 = 0
     hops: u32 = 0
     retries: u32 = 0
+    /// A connection over the limit was opened for it. A server that takes no more isn't asked twice.
+    over: bool = false
     uploaded: u64 = 0
     upload_open: bool = false
     rel: SiteRel = .Same
@@ -56,6 +58,12 @@ priv struct Job {
     body: Vec<u8> = []
     encoded: u64 = 0
     total: u64 = 0
+    /// The answer is a file that is written to disk as it comes (`Request.saves`), no faster than the disk takes it.
+    paced: bool = false
+    /// Bytes of it that were passed on and aren't on disk yet.
+    ahead: u64 = 0
+    /// All of it has come, and the decoder still holds some.
+    ended: bool = false
     /// Silence ends the request at this time.
     idle_ns: u64 = 0
     /// The request ends at this time whatever happens.
@@ -80,6 +88,8 @@ priv struct Group {
     proto: Proto = .Unknown
     waiting: Vec<u32> = []
     conns: Vec<u32> = []
+    /// The last attempt at a new one failed.
+    refused: bool = false
     dirty: bool = false
     /// The server wants HTTP/1.1, whatever its handshake offers.
     old_way: bool = false
@@ -364,7 +374,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
 pub fn Io.soon(mut io: Io, at: u64) { if at < io.next { io.next = at } }
 
 /// Give waiting jobs their connections until nothing changes.
-priv fn Io.settle(mut io: Io)
+pub fn Io.settle(mut io: Io)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
     let rounds: u64 = 0
     while !io.dirty.is_empty() && rounds < 10_000 {
@@ -389,7 +399,7 @@ pub fn Io.emit(io: Io, move e: net.Event) {
 }
 
 /// Everything whose time has come, and when to look next.
-priv fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+pub fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
     io.next = std.u64.MAX
     if !io.font_lock.is_empty_linear() {
         if io.now >= io.font_expiry { io.release_fonts() }
@@ -401,6 +411,11 @@ priv fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
     }
     for i in 0..io.jobs.len() {
         if io.jobs[i].phase is .Free { continue }
+        if io.now >= std.num.min(io.jobs[i].idle_ns, io.jobs[i].end_ns) && io.job_behind_files(i) {
+            io.job_alive(i)
+            // That wait doesn't count, unless the page has set the limit itself.
+            if io.jobs[i].req.timeout_ms == 0 { io.jobs[i].end_ns += io.jobs[i].idle_ns - io.now }
+        }
         if io.now >= io.jobs[i].end_ns { io.job_fail(i.to_u32(), .Timeout, "the request took too long"); continue }
         if io.now >= io.jobs[i].idle_ns {
             let what = if io.jobs[i].phase is .Sent { "no answer from" } else { "the answer stopped coming from" }
@@ -459,7 +474,7 @@ priv fn Io.request_fonts(mut io: Io, id: ReqId, until: u64) needs { std.sys.Fs }
     io.emit(.Fonts { id, files: move files, watch: move w.entries, index: move index })
 }
 
-priv fn Io.command(mut io: Io, move c: net.Cmd)
+pub fn Io.command(mut io: Io, move c: net.Cmd)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
     match move c {
         .ParkPage(ticket) => park_page(mut io,ticket)
@@ -476,6 +491,8 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
             }
         }
         .Upload { id, bytes, last } => io.upload_chunk(id,bytes,last)
+        .Took { id, bytes } => io.job_took(id, bytes)
+        .Whole(id) => io.job_whole(id)
         .Cancel(id) => { if io.ids.get_cloned(id.raw) is .Some(j) { io.job_fail(j, .Aborted, "cancelled") } }
         .Cookie { id, url, set, top, above } => {
             let text = io.document_cookie(url,set,top,above)

@@ -25,7 +25,7 @@ page process
   I/O thread    sockets, TLS, proxies, cookies, cache, files
 ```
 
-The page runs on the main thread because it has the big stack. It waits for events with `Handle.next(timeout)`, where the timeout is its next timer. A synchronous need (sync XHR, a font during forced layout, `document.cookie`) sends a command and waits for the answer, which costs about 20 µs.
+The page runs on the main thread because it has the big stack. It waits for events with `Handle.next(timeout)`, where the timeout is its next timer. A synchronous need (sync XHR, a font during forced layout, `document.cookie`) sends a command and waits for the answer, which costs about 20 µs. Its request doesn't wait for other connections to the host to end (`Request.blocking`): some may hold files that the page would have to write down first.
 
 Two packages share the `net` namespace. The engine depends only on `pkg/net`, whose capability list is empty. The app also depends on `pkg/netio`, which provides `net.run` and `net.with_io`. Only this second package needs authority to open sockets, read files, or get host randomness. The I/O thread sends a poller waker and the initial clock and seed through a boot channel. The page consumes its linear handle with `Handle.close` (which sends `Quit` and wakes the loop) before `with_io` joins the thread.
 

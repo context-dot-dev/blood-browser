@@ -100,7 +100,7 @@ effort, verbosity, streaming and search choices in per-directory files
 under `~/.blood-browser-agent`. They do not persist keys, API addresses,
 prompts, form values or attachments. `/clear` forgets the conversation,
 not the browser. `/reset` discards it, the browser and the recording.
-`/quit` ends the process.
+`/quit` ends the process when downloads are complete.
 
 ## Ask a model
 
@@ -215,7 +215,9 @@ When saving, a read-only sequence is checked once in a new browser; this
 can repeat GET requests. Actions, API searches and arbitrary evaluation
 skip automatic replay. Review before running manually. Keep private
 networks blocked unless required for a trusted site. Downloads require
-a chosen directory and use new files only.
+a chosen directory and use new files only. Before it ends, `run` waits for
+downloads that have begun, and fails if one can't be saved. So does `agent`.
+A file that opens in a new tab can begin later: give it time with `wait`.
 
 ## Verification
 

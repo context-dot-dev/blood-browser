@@ -84,7 +84,12 @@ provider. The tests use a local search endpoint, not a live provider.
   blocked unless the operator chooses `--allow-private-networks`. The
   upload tool takes a filename and base64 bytes, never a path. Downloads
   require an operator-selected `--download-dir`, with a subdirectory per
-  HTTP browser. Files are created exclusively, not overwritten.
+  HTTP browser. Files are created exclusively, not overwritten. They go to
+  disk while they arrive, so memory doesn't limit their size: where that
+  matters, give the directory a volume of its own. A tool call whose time is
+  up before its file is complete says so, and the download goes on while its
+  tab is open. An HTTP browser that saves a file isn't idle. A call fails if
+  the file that it asked for can't be saved.
 - For local stdio only, grant a named environment variable for an exact
   HTTPS origin with `--secret NAME=https://example.org`. On Linux, an
   explicitly opted-in Secret Service item may instead be read with

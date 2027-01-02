@@ -302,7 +302,8 @@ Every remaining miss has its reason in [CONFORMANCE](CONFORMANCE.md) under "Brow
   collector/disown semantics and interception
   overrides have gaps. Downloads support browser.setDownloadBehavior,
   Chrome's default directory preference and begin/end events; default
-  behavior is deny. No BiDi HAR or tracing. Unknown commands return errors.
+  behavior is deny. They go to disk while they arrive,
+  [as over CDP](CDP.md#what-differs-from-chrome). No BiDi HAR or tracing. Unknown commands return errors.
 
 ## Local device and network checks
 

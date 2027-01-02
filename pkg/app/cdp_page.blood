@@ -488,7 +488,15 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             let gone = page.host.window_doc(tabs[k].window) == web.NO_SLOT && !tabs[k].early
             if gone { tabs[k].tell_front("{\"op\":\"close\"}") }
             send_reply(mut tabs[k], page.host.tools)
-            if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); let _ = try tabs.remove(k); continue }
+            if gone {
+                // Another window may keep this process and its connections.
+                drop_requests(mut tabs[k], mut page)
+                pass_downloads(mut tabs, k)
+                damaged = damaged || tabs[k].damaged
+                forget_window(mut tabs,k)
+                let _ = try tabs.remove(k)
+                continue
+            }
             look = std.num.min(look, next_look(tabs[k], page))
             look = std.num.min(look, cast_tick(mut tabs[k], mut page))
             send_reply(mut tabs[k], page.host.tools)
@@ -595,6 +603,8 @@ priv fn other_requests(mut tabs: Vec<Cdp>) {
     for i in 1..tabs.len() {
         if tabs[i].nav is .Some(n) { theirs.push(n.req) }
         for raw in tabs[i].net.reqs.keys_view() { theirs.push(raw) }
+        for d in tabs[i].downloads { theirs.push(d.req) }
+        for f in tabs[i].frames { if f.pending_request != 0 { theirs.push(f.pending_request) } }
     }
     tabs[0].theirs = move theirs
 }
@@ -646,6 +656,11 @@ priv fn tab_for(tabs: Vec<Cdp>, f: [u8]) -> u64 {
     // Worker/frame removal can precede the front's detach message.
     if op == "detach" { return tabs.find_index({ c => has_session(c, n) || c.trace.on && c.trace.session == n }) ?? tabs.len() }
     if op is "cookies" | "database" | "storage_change" | "broadcast" { return 0 }
+    // The front process doesn't know which window goes on with a download once its own has closed.
+    if op is "saved" | "cancelDownload" {
+        let guid = j_str(v, "guid")
+        return tabs.find_index({ c => c.downloads.any({ d => d.guid == guid }) }) ?? tabs.len()
+    }
     let win = if op == "attach" { j_num(v, "win", 0.0).to_u32() } else { n }
     tabs.find_index({ c => c.win == win }) ?? tabs.len()
 }
@@ -798,7 +813,8 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value,
             c.config.browser_insecure = j_bool(v, "ignore", false)
             p.host.io.send(.IgnoreCertificateErrors(c.config.insecure || c.config.browser_insecure || c.target_insecure))
         }
-        "cancelDownload" => cancel_download(mut c, mut p, j_str(v, "guid"))
+        "cancelDownload" => cancel_download(mut c, mut p.host.io, j_str(v, "guid"))
+        "saved" => download_saved(c, p.host.io, j_str(v, "guid"), j_num(v, "bytes", 0.0).to_u64())
         "attach" => {
             if c.asleep.find_index({ a => a.id == j_str(v, "worker") }) is .Some(k) {
                 c.asleep[k].sess.push(PageSess { ix: session, sid: j_str(v, "sid") })

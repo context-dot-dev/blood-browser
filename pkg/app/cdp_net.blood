@@ -37,6 +37,9 @@ priv struct NetLog {
     /// Longer bodies of requests aren't part of the event that tells of the request.
     post_limit: u64 = std.u64.MAX
     sockets: Map<u64, str> = Map.new()
+    /// Files that were canceled here, or that the page won't show. That such a request fails is no reason to give up the
+    /// process (`Cdp.damaged`).
+    unwanted: Set<u64> = Set.new()
     /// Bytes of bodies kept for `Network.getResponseBody`, oldest dropped first.
     kept: u64 = 0
     reads: Vec<BodyRead> = []
@@ -167,7 +170,7 @@ priv fn response_json(h: net.Head, size: u64, started: f64) -> str {
 priv fn net_modes(mut c: Cdp, mut p: web.Page) {
     let hold = c.wanted(.Fetch) || !c.net.blocked.is_empty()
     sync_policy(c, mut p)
-    p.host.tools.watch.insert(c.win, (hold, c.wanted(.Network) || c.wanted(.Fetch) || !c.downloads.is_empty()))
+    p.host.tools.watch.insert(c.win, (hold, c.wanted(.Network) || c.wanted(.Fetch)))
     let any_hold = false
     let bodies = false
     p.host.tools.watch.for_each { _, w => { if w.0 { any_hold = true }; if w.1 { bodies = true } } }
@@ -200,7 +203,7 @@ priv fn note_id(n: net.TapNote) -> u64 {
 
 /// Whether request `raw` is this window's.
 priv fn owns_request(c: Cdp, p: web.Page, raw: u64) -> bool {
-    if c.net.reqs.contains(raw) { return true }
+    if c.net.reqs.contains(raw) || c.downloads.any({ d => d.req == raw }) { return true }
     if p.host.tools.sync_net.reported.lookup(raw) is .Some(pair) { return pair.0 == c.window }
     if c.frames.any({ f => f.live && f.pending_request == raw }) { return true }
     if c.nav is .Some(n) && n.req == raw { return true }
@@ -244,7 +247,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
                 if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
                     p.host.io.send(.PreflightAnswer { parent, status: head.status, headers: head.headers.clone() })
                 }
-                download_head(mut c, mut p, id.raw, head)
+                download_head(mut c, mut p.host.io, id.raw, head)
                 response_came(mut c, id.raw, head, at)
                 if c.nav is .Some(n) && n.req == id.raw { nav_head(mut c, mut p, head) }
                 else if c.net.reqs.get_view(id.raw) is .Some(rec) && rec.req.dest is .Frame {
@@ -253,15 +256,21 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
                         // Local replies can finish the load before we even see Start.
                         let frame = c.request_home(id.raw)
                         if frame == 0 && file_doc is .Some(doc) { frame = c.frame_of_doc(doc) }
-                        nav_download(mut c, mut p, id.raw, head, head.url, 0, frame)
+                        nav_download(mut c, mut p.host.io, id.raw, head, head.url, 0, frame)
                     } else { finish_frame_request(mut c, mut p, id, .Some(head.clone())) }
                 }
+                // A file that nobody saves: nobody would say how much of it is on disk, so it would keep its connection.
+                if p.host.io.tap.waits_for_disk(id, head) && !c.downloads.any({ d => d.req == id.raw }) {
+                    let _ = c.net.unwanted.insert(id.raw)
+                    p.host.io.cancel(id)
+                }
             }
-            .Data { id, bytes, .. } => if download_data(mut c, mut p, id.raw, bytes, false, false) {} else { body_came(mut c, id.raw, move bytes) }
+            // A download can have ended while more of it was under way. Nobody asks for that unless bodies are kept.
+            .Data { id, bytes, .. } => if download_data(mut c, id.raw, bytes, false, false) {} else { body_came(mut c, id.raw, if p.host.io.tap.bodies { move bytes } else { [] }) }
             .Done { id, bytes, .. } => {
                 if previous_nav_hop(c, id.raw) { continue }
-                if download_data(mut c, mut p, id.raw, bytes, true, false) { request_done(mut c, id.raw); continue }
-                if bytes.len() > 0 { body_came(mut c, id.raw, move bytes) }
+                if download_data(mut c, id.raw, bytes, true, false) { request_done(mut c, id.raw); continue }
+                if bytes.len() > 0 && p.host.io.tap.bodies { body_came(mut c, id.raw, move bytes) }
                 request_done(mut c, id.raw)
             }
             .EncodedSize { id, bytes } => encoded_size(mut c,id.raw,bytes)
@@ -300,7 +309,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
                     c.emit(.Network, "Network.webSocketClosed", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())}}")
                     continue
                 }
-                let _ = download_data(mut c, mut p, id.raw, [], true, true)
+                let _ = download_data(mut c, id.raw, [], true, true)
                 if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
                     p.host.io.send(.PreflightAnswer { parent, status: 0, headers: [] })
                 }
@@ -363,7 +372,7 @@ priv fn log_failure(mut c: Cdp, raw: u64, kind: net.ErrorKind, message: str, err
     if r.done || r.failed { return }
     let name = r.id.clone()
     let url = r.url.clone()
-    let page = c.frames[r.frame].url.clone()
+    let page = c.frames[c.request_home(raw)].url.clone()
     if kind is .Cors {
         let what: str = match r.kind { "Fetch" => "fetch", "XHR" => "XMLHttpRequest", "Stylesheet" => "CSS stylesheet", _ => r.kind.ascii_lower_str() }
         let origin = origin_of(page)
@@ -594,7 +603,7 @@ priv fn request_done(mut c: Cdp, raw: u64) {
 
 /// `detail` is ours alone: what really went wrong, where Chrome's names are few and coarse.
 priv fn request_failed(mut c: Cdp, raw: u64, error: str, canceled: bool, detail: str = "") {
-    c.damaged = true
+    if !c.net.unwanted.remove(raw) { c.damaged = true }
     let .Some(r) = c.net.reqs.get_view(raw) else { return }
     if r.done || r.failed { return }
     let name = r.id.clone()

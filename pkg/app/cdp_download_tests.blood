@@ -44,8 +44,8 @@ test "a download link answered with an HTTP error ends without a file and fails 
     let _ = p.set_content("", "https://example.test/")
     tool_enter(mut c, mut p, std.json.Value.parse("{\"seq\":1,\"name\":\"click\"}")?)
     c.tools.acted = true
-    c.downloads.push(Download { tool_seq: 1, req: 5, guid: "one", name: "report.pdf", url: "https://example.test/report.pdf", body: std.bytes.Bytes.new() })
-    download_head(mut c, mut p, 5, file_answer(404, ""))
+    c.downloads.push(Download { tool_seq: 1, req: 5, guid: "one", name: "report.pdf", url: "https://example.test/report.pdf" })
+    download_head(mut c, mut p.host.io, 5, file_answer(404, ""))
     assert c.downloads.is_empty()
     provide { std.tasks.PoolTasks } { tool_turn(mut c, mut p) }
     let ops: Vec<str> = []
@@ -73,6 +73,11 @@ test "a navigation to an attachment with an HTTP error is no download" {
     assert c.nav.is_none() && c.downloads.is_empty()
     assert c.unreached == "https://example.test/report.pdf"
     assert c.frames[0].url == web.REFUSED_URL && p.title() == "example.test"
+    // Without the error it is one. That its document never comes is no reason to give up the process.
+    c.damaged = false
+    c.nav = .Some(Nav { req: 6, url: "https://example.test/report.pdf", frame: 0, referrer: "", loader: "third", session: 0, cmd: 0, start_ns: 0 })
+    nav_head(mut c, mut p, file_answer(200, ""))
+    assert c.nav.is_none() && c.downloads.len() == 1 && !c.damaged
     }
 }
 
@@ -129,12 +134,12 @@ test "late download errors do not fail a different tool call" {
     defer p.close()
     let _ = p.set_content("", "https://example.test/")
     c.tools.seq = 1
-    p.host.tools.downloads.push(("https://example.test/file", "file", .None))
+    p.host.tools.downloads.push(web.FileLink { url: "https://example.test/file", name: "file" })
     link_downloads(mut c, mut p)
     assert c.downloads.len() == 1 && c.downloads[0].tool_seq == 1
     let id = c.downloads[0].req
     c.tools.seq = 2
-    download_head(mut c, mut p, id, file_answer(404, ""))
+    download_head(mut c, mut p.host.io, id, file_answer(404, ""))
     assert c.downloads.is_empty() && c.tools.refused == 0
     }
 }
@@ -156,7 +161,7 @@ test "a frame download belongs to the tool that started its navigation" {
         finish_frame_request(mut c, mut p, id, .Some(file_answer(200, "")))
         assert c.downloads.len() == 1 && c.downloads[0].tool_seq == 1
         assert tool_step(mut c, mut p)?.is_none()
-        assert download_data(mut c, mut p, id.raw, b"abc", true, false)
+        assert download_data(mut c, id.raw, b"abc", true, false)
         assert tool_step(mut c, mut p)?.is_some()
     }
     for owner in [2u64, 1u64] {
@@ -205,5 +210,923 @@ test "download events retain the nested frame id after navigation" {
         }
         assert found
     }
+    }
+}
+
+/// What a page process says of files: `file:window:bytes` for a piece of one.
+priv fn page_words(mut c: Cdp) -> str {
+    let out: Vec<str> = []
+    loop {
+        let frame = take_frame(mut c.tx) ?? return std.text.join(out, " ")
+        if frame.kind == FRAME_FILE { out.push("file:${frame.session}:${frame.body.len() - FILE_ID}"); continue }
+        if frame.kind != FRAME_CTL { continue }
+        let v = std.json.decode_value_bytes(frame.body, 32) ?? .Null
+        match j_str(v, "op") {
+            "download" => out.push("download:${j_num(v, "total", -1.0).to_u64()}")
+            "downloaded" => out.push(if j_bool(v, "failed", false) { "failed" } else { "complete" })
+            _ => {}
+        }
+    }
+}
+
+priv fn file_head(move headers: Vec<net.Header>) -> net.Head {
+    net.Head { status: 200, status_text: "OK", url: "https://example.test/a.bin", redirected: false, protocol: "http/1.1", headers: move headers }
+}
+
+/// A network of which the test reads what it's told.
+priv fn heard_network(commands: std.sync.Channel<net.Cmd>) -> net.Handle {
+    net.Handle.make(commands.sink(), std.sync.Channel.unbounded<net.Event>(), net.Boot.disabled(0.0, [0u8; 32]))
+}
+
+test "a page passes a file on as it comes, and keeps none of it" {
+    let c = download_target()
+    let io = net.Handle.offline()?
+    defer io.close()
+    c.win = 7
+    let length = net.Header { name: "content-length", value: "600000" }
+    nav_download(mut c, mut io, 5, file_head([length.clone()]), "https://example.test/a.bin")
+    let big = std.bytes.Bytes.zeroed(600_000)
+    assert download_data(mut c, 5, b"abc", false, false)
+    assert page_words(mut c) == "download:600000 file:7:3"
+    assert download_data(mut c, 5, big, false, false)
+    assert page_words(mut c) == "file:7:262144 file:7:262144 file:7:75712"
+    assert download_data(mut c, 5, b"end", true, false)
+    assert page_words(mut c) == "file:7:3 complete"
+    assert c.downloads.is_empty() && !download_data(mut c, 5, b"late", false, false)
+    // The length on the way isn't that of the file when it comes compressed.
+    nav_download(mut c, mut io, 6, file_head([length.clone(), net.Header { name: "content-encoding", value: "gzip" }]), "https://example.test/a.bin")
+    nav_download(mut c, mut io, 7, file_head([length, net.Header { name: "content-encoding", value: "identity" }]), "https://example.test/a.bin")
+    nav_download(mut c, mut io, 8, file_head([]), "https://example.test/a.bin")
+    assert download_data(mut c, 6, [], true, true)
+    assert page_words(mut c) == "download:0 download:600000 download:0 failed"
+}
+
+test "a file is the page's own idea if it comes while a call only loads, reads or waits" {
+    let io = net.Handle.offline()?
+    defer io.close()
+    for (name, from_page, offered) in [("goto", true, true), ("wait", true, true), ("goto", false, false), ("click", true, false), ("evaluate", true, false)] {
+        let c = download_target()
+        c.tools.name = base.own(name)
+        nav_download(mut c, mut io, 5, file_head([]), "https://example.test/a.bin", 1, 0, from_page)
+        let v = std.json.Value.Null
+        if take_frame(mut c.tx) is .Some(frame) { v = std.json.decode_value_bytes(frame.body, 32)? }
+        assert j_str(v, "op") == "download" && j_num(v, "tool", 0.0) == 1.0 && j_bool(v, "offered", !offered) == offered
+    }
+}
+
+test "the network hears how much of a file is on disk, and when nobody wants the rest" {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let io = heard_network(commands)
+    defer io.close()
+    let c = download_target()
+    nav_download(mut c, mut io, 5, file_head([]), "https://example.test/a.bin")
+    let guid = c.downloads[0].guid.clone()
+    download_saved(c, io, "other", 9)
+    assert commands.try_recv().is_err()
+    download_saved(c, io, guid, 262_144)
+    let told = match move commands.try_recv() { .Ok(.Took { id, bytes }) => id.raw == 5 && bytes == 262_144, _ => false }
+    assert told
+    cancel_download(mut c, mut io, guid)
+    let ended = match move commands.try_recv() { .Ok(.Cancel(id)) => id.raw == 5, _ => false }
+    assert ended && c.downloads.is_empty()
+    // The front process has ended that one itself. It hears of an error page that nobody saves.
+    assert page_words(mut c) == "download:0"
+    let missing = file_head([])
+    missing.status = 404
+    nav_download(mut c, mut io, 6, missing, "https://example.test/a.bin")
+    let refused = match move commands.try_recv() { .Ok(.Cancel(id)) => id.raw == 6, _ => false }
+    assert refused && c.downloads.is_empty() && page_words(mut c) == "download:0 failed"
+}
+
+test "a process is used again after a download that was canceled, but not after one that broke off" {
+    let io = net.Handle.offline()?
+    defer io.close()
+    let c = download_target()
+    for (id, broke) in [(5u64, false), (6u64, true)] {
+        nav_download(mut c, mut io, id, file_head([]), "https://example.test/a.bin")
+        if !broke { let guid = c.downloads[0].guid.clone(); cancel_download(mut c, mut io, guid) }
+        // What the network says of its end, in both cases.
+        assert download_data(mut c, id, [], true, true) == broke
+        request_failed(mut c, id, if broke { "net::ERR_EMPTY_RESPONSE" } else { "net::ERR_ABORTED" }, !broke)
+        assert c.damaged == broke
+    }
+}
+
+test "a link's bytes are asked for as a file, and those of a blob go out at once" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let c = download_target()
+    let p = web.Page.open(heard_network(commands), web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    p.host.tools.downloads.push(web.FileLink { url: "blob:https://example.test/1", name: "a.bin", bytes: .Some(b"12345".to_vec()) })
+    // One that was too large to take along.
+    p.host.tools.downloads.push(web.FileLink { url: "blob:https://example.test/2", name: "b.bin" })
+    p.host.tools.downloads.push(web.FileLink { url: "https://example.test/a.bin" })
+    link_downloads(mut c, mut p)
+    assert page_words(mut c) == "download:5 file:0:5 complete download:0 failed"
+    assert c.downloads.len() == 1
+    let asked = false
+    while move commands.try_recv() is .Ok(cmd) {
+        if cmd is .Start { id, req } && id.raw == c.downloads[0].req { asked = req.saves && req.stream }
+    }
+    assert asked
+    }
+}
+
+test "what the front process says of a file, and a client that reads it itself, reach the network" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let c = download_target()
+    let p = web.Page.open(heard_network(commands), web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    c.downloads.push(Download { req: 5, guid: "one", announced: true })
+    while commands.try_recv().is_ok() {}
+    front_says(mut c, mut p, 0, std.json.Value.parse("{\"op\":\"saved\",\"guid\":\"one\",\"bytes\":262144}")?)
+    let told = match move commands.try_recv() { .Ok(.Took { id, bytes }) => id.raw == 5 && bytes == 262_144, _ => false }
+    assert told
+    front_says(mut c, mut p, 0, std.json.Value.parse("{\"op\":\"cancelDownload\",\"guid\":\"one\"}")?)
+    let ended = match move commands.try_recv() { .Ok(.Cancel(id)) => id.raw == 5, _ => false }
+    assert ended && c.downloads.is_empty()
+    // `Fetch.getResponseBody` on a paused answer: nobody writes it anywhere, so it must come without that.
+    p.host.io.tap.mode = .Watch
+    let answers = p.host.io.rx.sink()
+    defer answers.release()
+    for file in [false, true] {
+        let raw: u64 = if file { 7 } else { 6 }
+        if file { p.host.io.tap.gate.files.insert(raw, .Other) }
+        p.host.io.tap.gate.armed.insert(raw, false)
+        let _ = answers.send(.Head { id: net.ReqId { raw }, head: file_head([]) })
+        assert p.host.io.next(0).is_none() && p.host.io.tap.gate.paused.contains(raw)
+        let _ = read_paused(mut c, p, BodyRead { raw, session: 0, cmd: 1, stream: false, size: 0 })?
+        let whole = match move commands.try_recv() { .Ok(.Whole(id)) => id.raw == raw, _ => false }
+        assert whole == file
+    }
+    }
+}
+
+test "a tool call that ends before its download says that it goes on" {
+    provide { jsjit.RunGenerated.Off, std.tasks.PoolTasks } {
+    let c = download_target()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    for (owner, offered, loading, says) in [
+        (1u64, false, false, "Check tree"), (2, false, false, "still downloading")
+        // A page that offers a file has loaded all the same, if it has.
+        (2, true, true, "Check tree"), (2, true, false, "also started a download")
+    ] {
+        tool_enter(mut c, mut p, std.json.Value.parse("{\"seq\":2,\"name\":\"goto\",\"timeout\":0}")?)
+        c.tools.acted = true
+        c.frames[0].loading = loading
+        c.downloads.push(Download { tool_seq: owner, offered, req: 5, guid: "one", announced: true })
+        tool_turn(mut c, mut p)
+        let (text, failed) = tool_reply(mut c) ?? ("", false)
+        assert text.contains(says) && failed == (offered == loading)
+        assert c.downloads.len() == 1
+        c.downloads.clear()
+    }
+    }
+}
+
+/// The answer to a call, and whether it failed.
+priv fn tool_reply(mut c: Cdp) -> Option<(str, bool)> {
+    loop {
+        let frame = take_frame(mut c.tx) ?? return .None
+        let v = std.json.decode_value_bytes(frame.body, 32) ?? .Null
+        if j_str(v, "op") == "tool" { return .Some((j_str(v, "text"), j_bool(v, "failed", false))) }
+    }
+}
+
+test "evaluate answers once the file that it asked for has begun" {
+    provide { jsjit.RunGenerated.Off, std.tasks.PoolTasks } {
+    for status in [200u16, 404u16] {
+        let c = download_target()
+        c.worlds.push(World { id: 1, frame: 0, name: "", main: true })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("", "https://example.test/")
+        tool_enter(mut c, mut p, std.json.Value.parse("{\"seq\":1,\"name\":\"evaluate\",\"args\":{\"expression\":\"40+2\"}}")?)
+        p.host.tools.downloads.push(web.FileLink { url: "https://example.test/a.bin" })
+        tool_turn(mut c, mut p)
+        tool_turn(mut c, mut p)
+        assert tool_reply(mut c).is_none() && c.downloads.len() == 1
+        download_head(mut c, mut p.host.io, c.downloads[0].req, file_answer(status, ""))
+        tool_turn(mut c, mut p)
+        let (text, failed) = tool_reply(mut c) ?? ("", false)
+        assert failed == (status == 404) && text.contains(if failed { "HTTP 404" } else { "42" })
+    }
+    }
+}
+
+/// The requests that the network was told to end, as in `5 6`, and to send, as in `+7`.
+priv fn canceled(commands: std.sync.Channel<net.Cmd>) -> str {
+    let out: Vec<str> = []
+    while move commands.try_recv() is .Ok(cmd) { if cmd is .Cancel(id) { out.push("${id.raw}") } else if cmd is .Start { id, .. } { out.push("+${id.raw}") } }
+    std.text.join(out, " ")
+}
+
+test "a file that a popup's link asks for is the popup's" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let p = web.Page.open(heard_network(commands), web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("", "https://example.test/")
+    let _ = p.evaluate("""
+    var w = open(''), a = w.document.createElement('a');
+    a.href = 'https://example.test/a.bin'; a.download = '';
+    a.click()
+    """)?
+    let popup = download_target()
+    popup.window = p.host.tops[1].context
+    popup.lead = false
+    let opener = download_target()
+    opener.started = true
+    page_wishes(mut opener, mut p)
+    // Nobody has let it run yet.
+    page_wishes(mut popup, mut p)
+    assert opener.downloads.is_empty() && popup.downloads.is_empty()
+    popup.started = true
+    p.host.enter(p.host.window_doc(popup.window))
+    page_wishes(mut popup, mut p)
+    p.host.enter(p.top)
+    assert popup.downloads.len() == 1 && p.host.tools.downloads.is_empty()
+    // It has no address, so it uses its creator's. Otherwise the server would get no cookies.
+    let named = false
+    while move commands.try_recv() is .Ok(cmd) { if cmd is .Start { req, .. } { named = req.referrer == "https://example.test/" && req.referer_source == "" } }
+    assert named
+    // A tool call waits for what it sets off, in whichever window that is.
+    let _ = p.evaluate("a.click()")?
+    opener.tools.seq = 4
+    link_downloads(mut opener, mut p)
+    assert opener.downloads.len() == 1 && opener.downloads[0].tool_seq == 4 && popup.downloads.len() == 1
+    opener.tools.seq = 0
+    // It closes at once, so nobody is left who could ask for it there.
+    let _ = p.evaluate("a.click(); w.close()")?
+    link_downloads(mut opener, mut p)
+    assert opener.downloads.len() == 2 && popup.downloads.len() == 1
+    popup.downloads = [Download { req: 5, guid: "one" }]
+    // A frame in it asks for what may be one.
+    popup.frames.push(FrameRec { doc: 0, id: "child", parent: 0, loader: "old", url: "about:blank" })
+    popup.frames[1].pending_request = 7
+    let tabs: Vec<Cdp> = [move opener, move popup]
+    other_requests(mut tabs)
+    for raw in [5u64, 7u64] { assert owns_request(tabs[1], p, raw) && !owns_request(tabs[0], p, raw) }
+    assert owns_request(tabs[0], p, 6) && !owns_request(tabs[1], p, 6)
+    }
+}
+
+test "another window goes on with the downloads of one that closes" {
+    let io = net.Handle.offline()?
+    defer io.close()
+    for k in [1u64, 0u64] {
+        let popup = download_target()
+        popup.win = 3
+        let tabs: Vec<Cdp> = [download_target(), move popup]
+        nav_download(mut tabs[k], mut io, 5, file_head([]), "https://example.test/a.bin", 1)
+        assert page_words(mut tabs[k]) == "download:0"
+        let guid = tabs[k].downloads[0].guid.clone()
+        // One that was canceled just before.
+        nav_download(mut tabs[k], mut io, 6, file_head([]), "https://example.test/b.bin")
+        let other = tabs[k].downloads[1].guid.clone()
+        cancel_download(mut tabs[k], mut io, other)
+        let _ = page_words(mut tabs[k])
+        // The front process may take it for that of the window which has closed.
+        let said = std.bytes.Bytes.new()
+        push_frame(mut said, FRAME_CTL, tabs[k].win, "{\"op\":\"saved\",\"guid\":\"$guid\",\"bytes\":5}")
+        pass_downloads(mut tabs, k)
+        let _ = try tabs.remove(k)
+        assert tab_for(tabs, said.view_range(4, said.len())) == 0
+        assert tabs[0].downloads.len() == 1 && tabs[0].downloads[0].tool_seq == 0
+        assert download_data(mut tabs[0], 5, b"end", true, false)
+        assert page_words(mut tabs[0]) == "file:${tabs[0].win}:3 complete"
+        assert tab_for(tabs, said.view_range(4, said.len())) == tabs.len()
+        request_failed(mut tabs[0], 6, "net::ERR_ABORTED", true)
+        assert !tabs[0].damaged
+    }
+}
+
+test "a window that closes ends what only it waits for, and its clients hold no file back" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let c = download_target()
+    let p = web.Page.open(heard_network(commands), web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    c.sess.push(PageSess { ix: 4, sid: "client", fetch: web.FetchPolicy { enabled: true } })
+    // The client holds a file and what a script has asked for.
+    for (raw, dest) in [(8u64, net.Dest.Other), (9, .Fetch)] {
+        let request = net.Request { url: "https://example.test/a.bin", dest }
+        p.host.io.tap.held.push((net.ReqId { raw }, request.clone()))
+        c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 0, loader: "first", url: request.url.clone(), kind: "Other", req: request
+            body: std.bytes.Bytes.new(), owner: 4, paused: "job $raw", fetch: [FetchMatch { session: 4, auth: false }] })
+    }
+    c.downloads = [Download { req: 5, guid: "one" }, Download { req: 8, guid: "two" }]
+    let _ = canceled(commands)
+    c.nav = .Some(Nav { req: 6, url: "https://example.test/a.bin", frame: 0, referrer: "", loader: "second", session: 0, cmd: 0, start_ns: 0 })
+    c.frames.push(FrameRec { doc: 0, id: "child", parent: 0, loader: "old", url: "about:blank" })
+    c.frames[1].pending_request = 7
+    drop_requests(mut c, mut p)
+    assert canceled(commands) == "6 7 +8" && c.downloads.len() == 2
+    }
+}
+
+test "a file that nobody saves is canceled, and none of it is kept" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let c = download_target()
+    let p = web.Page.open(heard_network(commands), web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    let _ = canceled(commands)
+    let id = net.ReqId { raw: 5 }
+    let film = file_head([net.Header { name: "content-type", value: "video/mp4" }])
+    // A frame shows film, so its bytes come without anyone saying what became of them.
+    for (dest, head, ended) in [(net.Dest.Document, file_answer(200, ""), "5"), (net.Dest.Frame, film.clone(), ""), (net.Dest.Document, film.clone(), "5")] {
+        p.host.io.tap.gate.files.insert(id.raw, dest)
+        p.host.io.tap.notes.push(.Head { id, head: head.clone(), at: 0.0 })
+        net_notes(mut c, mut p)
+        assert canceled(commands) == ended
+        if ended == "" { continue }
+        p.host.io.tap.notes.push(.Failed { id, kind: .Aborted, message: "cancelled", at: 0.0 })
+        net_notes(mut c, mut p)
+        assert !c.damaged
+    }
+    c.net.reqs.insert(id.raw, ReqRec { id: "file", frame: 0, loader: "first", url: "https://example.test/a.bin", kind: "Document"
+        req: net.Request { url: "https://example.test/a.bin", dest: .Document }, body: std.bytes.Bytes.new() })
+    for bodies in [false, true] {
+        p.host.io.tap.bodies = bodies
+        p.host.io.tap.notes.push(.Data { id, bytes: b"late".to_vec(), at: 0.0 })
+        net_notes(mut c, mut p)
+        assert c.net.kept == (if bodies { 4u64 } else { 0u64 })
+    }
+    }
+}
+
+test "the log can tell of a failed file whose frame is gone" {
+    let c = download_target()
+    c.sess.push(PageSess { ix: 1, sid: "s", log: true })
+    c.net.reqs.insert(5, ReqRec { id: "file", frame: 3, loader: "old", url: "https://example.test/a.bin", kind: "Document"
+        req: net.Request { url: "https://example.test/a.bin", dest: .Frame }, body: std.bytes.Bytes.new() })
+    log_failure(mut c, 5, .Connect, "reset", "net::ERR_CONNECTION_RESET", 0.0)
+    let frame = take_frame(mut c.tx)
+    assert frame is .Some(entry) && std.text.from_utf8_lossy(entry.body).contains("Failed to load resource: net::ERR_CONNECTION_RESET")
+}
+
+// -- Files of downloads, on a simulated disk --------------------------------------------------------------
+
+priv const FIRST: str = "0123456789ABCDEF0123456789ABCDEF"
+priv const SECOND: str = "ABCDEF0123456789ABCDEF0123456789"
+
+priv fn part_of(name: str, nth: u64 = 0) -> Saving { Saving { guid: "${FIRST[..29]}${100 + nth}", t: 0, dir: "/new/files", name: base.own(name) } }
+
+/// All of a download at once. Returns where it is.
+priv fn save_whole(name: str, text: str) -> str needs { std.sys.Fs } {
+    let s = part_of(name)
+    if !open_part(mut s) || !write_part(mut s, std.bytes.of_str(text)) || !close_part(mut s) { return "" }
+    place_part(s)
+}
+
+priv fn files_in(dir: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { names.push(e.name.clone()) }
+    names.sort()
+    std.text.join(names, ", ")
+}
+
+test "a file grows next to its name and gets it when it's complete" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        let s = part_of("a.tar.gz")
+        assert open_part(mut s) && files_in("/new/files") == "a.tar.gz.crdownload"
+        assert write_part(mut s, b"one") && write_part(mut s, b"") && write_part(mut s, b"two")
+        assert s.received == 6 && std.sys.Fs.read_text("/new/files/a.tar.gz.crdownload")? == "onetwo"
+        assert close_part(mut s) && s.fd == -1
+        // Closed for a while, it goes on where it was.
+        assert write_part(mut s, b"!") && close_part(mut s)
+        assert place_part(s) == "/new/files/a.tar.gz" && files_in("/new/files") == "a.tar.gz"
+        assert std.sys.Fs.read_text("/new/files/a.tar.gz")? == "onetwo!"
+        assert save_whole("empty", "") == "/new/files/empty" && std.sys.Fs.read_text("/new/files/empty")? == ""
+    } }
+}
+
+test "a file that is saved never takes the place of another" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        assert save_whole("a.txt", "old") == "/new/files/a.txt"
+        // Two at a time, and somebody takes a name that was free when they began.
+        let one = part_of("a.txt")
+        let two = part_of("a.txt")
+        assert open_part(mut one) && open_part(mut two)
+        assert files_in("/new/files") == "a (1).txt.crdownload, a (2).txt.crdownload, a.txt"
+        std.sys.Fs.symlink("a.txt", "/new/files/a (1).txt")?
+        assert write_part(mut two, b"two") && close_part(mut two) && place_part(two) == "/new/files/a (2).txt"
+        assert write_part(mut one, b"one") && close_part(mut one) && place_part(one) == "/new/files/a (3).txt"
+        assert files_in("/new/files") == "a (1).txt, a (2).txt, a (3).txt, a.txt"
+        for file in [("a.txt", "old"), ("a (2).txt", "two"), ("a (3).txt", "one")] { assert std.sys.Fs.read_text("/new/files/${file.0}")? == file.1 }
+        // A file with a name as long as they get still has room for both endings.
+        let long = ""
+        for _ in 0..216 { long.push("a") }
+        assert save_whole("$long.txt", "1") == "/new/files/$long.txt" && save_whole("$long.txt", "2") == "/new/files/$long (1).txt"
+    } }
+}
+
+priv layer NoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: "" } }
+    ..
+}
+
+test "a disk without links gives a file its name too, and takes no other's" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs, NoLinks } {
+        assert save_whole("a.bin", "old") == "/new/files/a.bin"
+        let s = part_of("a.bin")
+        assert open_part(mut s) && write_part(mut s, b"new") && close_part(mut s)
+        // Somebody else has this one meanwhile.
+        std.sys.write_text("/new/files/a (1).bin", "other")?
+        assert place_part(s) == "/new/files/a (2).bin" && files_in("/new/files") == "a (1).bin, a (2).bin, a.bin"
+        assert std.sys.Fs.read_text("/new/files/a (1).bin")? == "other" && std.sys.Fs.read_text("/new/files/a (2).bin")? == "new"
+    } }
+}
+
+test "a full disk, and a folder that can't be made, keep nothing of a file" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        let s = part_of("a.bin")
+        assert open_part(mut s) && write_part(mut s, std.bytes.Bytes.zeroed(3000))
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1000 })
+        assert !write_part(mut s, std.bytes.Bytes.zeroed(6000))
+        drop_part(mut s)
+        assert files_in("/new/files") == "" && s.fd == -1
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 100_000 })
+        std.sys.write_text("/new/file", "")?
+        let lost = part_of("a.bin")
+        lost.dir = "/new/file/in it"
+        assert !open_part(mut lost)
+        drop_part(mut lost)
+    } }
+}
+
+test "many downloads at once keep few files open" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        let all: Vec<Saving> = []
+        for i in 0u64..100u64 {
+            let s = part_of("a.bin", i)
+            make_room(mut all)
+            assert open_part(mut s)
+            all.push(s)
+        }
+        for turn in 0..3 {
+            for i in 0..all.len() {
+                if all[i].fd < 0 { make_room(mut all) }
+                assert write_part(mut all[i], std.bytes.of_str("$turn:$i "))
+                assert all.filter({ s => s.fd >= 0 }).len() <= OPEN_FILES
+            }
+        }
+        for i in 0..all.len() {
+            assert close_part(mut all[i])
+            assert std.sys.Fs.read_text(place_part(all[i]))? == "0:$i 1:$i 2:$i "
+        }
+        assert !files_in("/new/files").contains("crdownload")
+    } }
+}
+
+// -- The front process, with a page and a client that watches -----------------------------------------------
+
+/// Messages to it end with a zero, as on a pipe.
+priv fn test_peer(fd: i32) -> Peer {
+    let p = new_peer(fd, 0)
+    p.pipe = true
+    p
+}
+
+priv fn saving_front(dir: str, behavior: str = "allow") -> Front needs { std.sys.Poll, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let f = Front {
+        cfg: CdpConfig { page: CdpPageConfig { files: true } }, poller: std.sys.Poll.open()?, port: 0, browser_id: "browser"
+        by_sid: Map.new(), env: [], scratch: std.bytes.Bytes.zeroed(262_144)
+    }
+    f.contexts.push(Context { id: "ctx", storage: Map.new(), watchers: [1], downloads: "{\"behavior\":\"$behavior\",\"downloadPath\":${q(dir)}}" })
+    f.sessions.push(Sess { live: false, sid: "", kind: .Browser, peer: std.u64.MAX })
+    f.sessions.push(Sess { sid: "s", kind: .Browser, peer: 0, target: std.u32.MAX })
+    let (client, other) = std.os.unix_pair()?
+    f.peers.push(test_peer(std.os.into_raw(move client)))
+    f.peers.push(test_peer(std.os.into_raw(move other)))
+    add_page(mut f)?
+    f
+}
+
+priv fn add_page(mut f: Front) needs { std.os.Libc } fails { std.os.Errno } {
+    let n = f.targets.len()
+    let (ours, theirs) = std.os.unix_pair()?
+    // Nobody speaks through the page's end. It only has to be open, and is closed with the rest.
+    f.peers.push(test_peer(std.os.into_raw(move theirs)))
+    f.targets.push(Target { id: "t$n", tab: "tab$n", ctx: "ctx", fd: std.os.into_raw(move ours), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+}
+
+priv fn close_front(mut f: Front) needs { std.sys.Poll, std.sys.Fs, Sys } {
+    drop_parts(mut f)
+    for t in f.targets { if t.fd >= 0 { let _ = Sys.close(t.fd) } }
+    for p in f.peers { if p.fd >= 0 { let _ = Sys.close(p.fd) } }
+    std.sys.Poll.close(mut f.poller) ?? ()
+}
+
+priv fn begin_text(guid: str, name: str, total: u64, tool: u64 = 0, offered: bool = false, frame: str = "t0") -> str {
+    "{\"op\":\"download\",\"guid\":\"$guid\",\"url\":\"https://a.test/\",\"name\":${q(name)},\"frameId\":\"$frame\",\"total\":$total,\"tool\":$tool,\"offered\":$offered}"
+}
+
+priv fn end_text(guid: str, failed: bool) -> str { "{\"op\":\"downloaded\",\"guid\":\"$guid\",\"failed\":$failed}" }
+
+priv fn file_begins(mut f: Front, t: u64, guid: str, name: str, total: u64, tool: u64 = 0, offered: bool = false) needs { std.sys.Host, Sys } {
+    front_download(mut f, 0, t, std.json.Value.parse(begin_text(guid, name, total, tool, offered)) ?? .Null)
+}
+
+priv fn file_grows(mut f: Front, t: u64, guid: str, bytes: [u8]) needs { std.sys.Host, Sys } {
+    push_file(mut f.targets[t].rx, 0, guid, bytes)
+    let end = f.targets[t].rx.len()
+    save_piece(mut f, t, FRAME_HEAD, end)
+    f.targets[t].rx.consume(end)
+}
+
+priv fn file_ends(mut f: Front, t: u64, guid: str, failed: bool = false) needs { std.sys.Host, Sys } {
+    front_download(mut f, 0, t, std.json.Value.parse(end_text(guid, failed)) ?? .Null)
+}
+
+/// What the client heard since last time, as in `begin a.bin, inProgress 0/5`. One that speaks BiDi hears `begin in t0`.
+priv fn heard(mut f: Front) -> str {
+    let out: Vec<str> = []
+    let sent = std.text.from_utf8_slice(f.peers[0].tx.view_of()) ?? ""
+    for line in sent.split("\0") {
+        let v = std.json.Value.parse(line) ?? continue
+        let p = j_at(v, "params")
+        match j_str(v, "method") {
+            "Browser.downloadWillBegin" => out.push("begin ${j_str(p, "suggestedFilename")}")
+            "Browser.downloadProgress" => {
+                let path = j_str(p, "filePath")
+                let leaf = if path == "" { "" } else { " ${path[(path.rfind("/") ?? 0) + 1..]}" }
+                out.push("${j_str(p, "state")} ${j_num(p, "receivedBytes", -1.0).to_u64()}/${j_num(p, "totalBytes", -1.0).to_u64()}$leaf")
+            }
+            "browsingContext.downloadWillBegin" => out.push("begin in ${j_str(p, "context")}")
+            "browsingContext.downloadEnd" => out.push("${j_str(p, "status")} in ${j_str(p, "context")}")
+            _ => {}
+        }
+    }
+    f.peers[0].tx = std.bytes.Bytes.new()
+    f.peers[0].sent = 0
+    std.text.join(out, ", ")
+}
+
+/// What page `t` was told since last time, as in `saved 5`, with the number of its window unless that is 0.
+priv fn told(mut f: Front, t: u64) -> str needs { std.sys.Poll, Sys } {
+    tell_saved(mut f, t)
+    let out: Vec<str> = []
+    while take_frame(mut f.targets[t].tx) is .Some(frame) {
+        let v = std.json.decode_value_bytes(frame.body, 32) ?? .Null
+        let win = if frame.session == 0 { "" } else { " in ${frame.session}" }
+        match j_str(v, "op") {
+            "saved" => out.push("saved ${j_num(v, "bytes", 0.0).to_u64()}$win")
+            "cancelDownload" => out.push("cancel$win")
+            op => out.push("$op$win")
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+test "a page's download is written as it comes, and its client and the page hear of it" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("download")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/made/for it"
+        let f = saving_front(dir)?
+        defer close_front(mut f)
+        file_begins(mut f, 0, FIRST, "a.bin", 8)
+        assert heard(mut f) == "begin a.bin, inProgress 0/8" && files_in(dir) == "a.bin.crdownload"
+        // Pieces that came together are answered together.
+        file_grows(mut f, 0, FIRST, b"one")
+        file_grows(mut f, 0, FIRST, b"two")
+        assert told(mut f, 0) == "saved 6" && std.sys.Fs.read_text("$dir/a.bin.crdownload")? == "onetwo"
+        file_grows(mut f, 0, FIRST, b"$!")
+        assert told(mut f, 0) == "saved 2" && told(mut f, 0) == ""
+        file_ends(mut f, 0, FIRST)
+        assert heard(mut f) == "inProgress 8/8, completed 8/8 a.bin" && f.saving.is_empty()
+        assert files_in(dir) == "a.bin" && std.sys.Fs.read_text("$dir/a.bin")? == "onetwo$!"
+        // A length that nobody knew is known at the end.
+        file_begins(mut f, 0, SECOND, "b.bin", 0)
+        file_grows(mut f, 0, SECOND, b"12")
+        file_ends(mut f, 0, SECOND)
+        assert heard(mut f) == "begin b.bin, inProgress 0/0, inProgress 2/2, completed 2/2 b.bin"
+        // A client can have files named by their id instead.
+        f.contexts[0].downloads = "{\"behavior\":\"allowAndName\",\"downloadPath\":${q(dir)}}"
+        file_begins(mut f, 0, FIRST, "a.bin", 0)
+        file_ends(mut f, 0, FIRST)
+        assert heard(mut f) == "begin a.bin, inProgress 0/0, inProgress 0/0, completed 0/0 $FIRST"
+    }
+}
+
+test "a download that ends early leaves nothing behind, and ends once" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        for way in ["failed", "client", "disk", "target", "exit"] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let f = saving_front(dir)?
+            defer close_front(mut f)
+            file_begins(mut f, 0, FIRST, "a.bin", 9)
+            file_grows(mut f, 0, FIRST, b"12345")
+            let _ = (heard(mut f), told(mut f, 0))
+            match way {
+                "failed" => file_ends(mut f, 0, FIRST, true)
+                "client" => front_cancel_download(mut f, 0, FIRST)
+                "disk" => {
+                    f.saving[0].broken = true
+                    file_grows(mut f, 0, FIRST, b"67")
+                }
+                "target" => drop_savings(mut f, 0)
+                _ => drop_parts(mut f)
+            }
+            assert files_in(dir) == "" && f.saving.is_empty()
+            assert heard(mut f) == (if way == "exit" { "" } else { "canceled 0/9" })
+            // The page stops only when somebody else ended it.
+            assert told(mut f, 0) == (if way is "client" | "disk" { "cancel" } else { "" })
+            // What was still on its way changes nothing.
+            file_grows(mut f, 0, FIRST, b"late")
+            file_ends(mut f, 0, FIRST)
+            front_cancel_download(mut f, 0, FIRST)
+            assert heard(mut f) == "" && told(mut f, 0) == "" && files_in(dir) == ""
+        }
+    }
+}
+
+test "a download that nobody keeps ends before its first byte" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        for why in ["deny", "default", "files", "folder", "place"] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            std.sys.write_text("${tmp.path()}/file", "")?
+            let dir = if why == "place" { "" } else if why == "folder" { "${tmp.path()}/file/in it" } else { tmp.path() }
+            let f = saving_front(dir, if why is "deny" | "default" { why } else { "allow" })?
+            defer close_front(mut f)
+            f.cfg.page.files = why != "files"
+            file_begins(mut f, 0, FIRST, "a.bin", 9)
+            assert told(mut f, 0) == "cancel" && heard(mut f) == "begin a.bin, inProgress 0/9, canceled 0/9"
+            file_grows(mut f, 0, FIRST, b"12345")
+            file_ends(mut f, 0, FIRST)
+            assert heard(mut f) == "" && told(mut f, 0) == "" && files_in(tmp.path()) == "file"
+        }
+    }
+}
+
+test "a page writes to its own downloads only" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("download")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let f = saving_front(dir)?
+        defer close_front(mut f)
+        add_page(mut f)?
+        file_begins(mut f, 0, FIRST, "a.bin", 0)
+        file_grows(mut f, 1, FIRST, b"not yours")
+        file_ends(mut f, 1, FIRST)
+        file_begins(mut f, 1, FIRST, "b.bin", 0)
+        // Names of files are made of the id, and a frame can be too short to have one.
+        for bad in ["../../a", "", "0123456789ABCDEF0123456789abcdef"] { file_begins(mut f, 1, bad, "b.bin", 0) }
+        save_piece(mut f, 1, 0, 0)
+        assert told(mut f, 1) == "" && f.saving.len() == 1 && files_in(dir) == "a.bin.crdownload"
+        file_grows(mut f, 0, FIRST, b"mine")
+        assert std.sys.Fs.read_text("$dir/a.bin.crdownload")? == "mine"
+    }
+}
+
+test "clients hear of a file every half second while it grows" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("download")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = saving_front(tmp.path())?
+        defer close_front(mut f)
+        file_begins(mut f, 0, FIRST, "a.bin", 9)
+        assert heard(mut f) == "begin a.bin, inProgress 0/9" && front_wait(f).is_none()
+        file_grows(mut f, 0, FIRST, b"123")
+        // Not yet, but the main loop wakes for it even if nothing else comes. An hour more, as this machine may be slow.
+        let hour: u64 = 3_600_000_000_000
+        f.saving[0].told_at += hour
+        progress_due(mut f)
+        let wait = front_wait(f) ?? std.u64.MAX
+        assert heard(mut f) == "" && wait > 0 && wait <= hour + PROGRESS_NS
+        f.saving[0].told_at -= hour + PROGRESS_NS
+        progress_due(mut f)
+        progress_due(mut f)
+        assert heard(mut f) == "inProgress 3/9" && front_wait(f).is_none()
+    }
+}
+
+priv fn call_answer(f: Front, more: str) -> ToolResult { tool_answer(f, 0, std.json.Value.parse("{\"text\":\"Clicked\",$more}") ?? .Null) }
+
+test "a tool call whose file came to nothing fails, and no other" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        for way in ["saved", "denied", "failed", "disk"] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let f = saving_front(tmp.path(), if way == "denied" { "deny" } else { "allow" })?
+            defer close_front(mut f)
+            file_begins(mut f, 0, SECOND, "b.bin", 0, 6)
+            file_begins(mut f, 0, FIRST, "a.bin", 0, 7)
+            if way == "disk" { f.saving[1].broken = true }
+            file_grows(mut f, 0, FIRST, b"12345")
+            file_ends(mut f, 0, FIRST, way == "failed")
+            // That of an older call comes to nothing meanwhile.
+            file_ends(mut f, 0, SECOND, true)
+            let (lost, other) = (call_answer(f, "\"seq\":7"), call_answer(f, "\"seq\":8"))
+            assert lost.failed == (way != "saved") && lost.text.contains("not saved") == lost.failed
+            assert !other.failed && other.text == "Clicked"
+            // The page knew already, and why.
+            assert call_answer(f, "\"seq\":7,\"failed\":true").text == "Clicked"
+        }
+    }
+}
+
+test "a call doesn't fail because its page offers a file that nobody wants" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        for (behavior, offered, fails) in [("deny", true, false), ("deny", false, true), ("allow", true, true)] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let f = saving_front(tmp.path(), behavior)?
+            defer close_front(mut f)
+            file_begins(mut f, 0, FIRST, "a.bin", 0, 7, offered)
+            file_ends(mut f, 0, FIRST, true)
+            assert call_answer(f, "\"seq\":7").failed == fails && heard(mut f).ends_with("canceled 0/0")
+        }
+    }
+}
+
+test "no page is late for the time that files take, and a browser that saves one isn't idle" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("download")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = saving_front(tmp.path())?
+        defer close_front(mut f)
+        let used = McpSession { key: "key", version: "", browser: ToolBrowser { context: "ctx" }, deadline: 1000, last: 600 }
+        f.browsers.push(used.clone())
+        f.calls.push(DriverCall { peer: 0, tag: 0, target: 0, seq: 1, client: 1, deadline: 1000, timeout: "timeout" })
+        f.local_until = 1000
+        for step in ["begins", "grows", "ends"] {
+            let until = f.local_until
+            match step {
+                "begins" => file_begins(mut f, 0, FIRST, "a.bin", 0)
+                "grows" => file_grows(mut f, 0, FIRST, b"1")
+                _ => file_ends(mut f, 0, FIRST)
+            }
+            assert f.local_until > until && f.calls[0].deadline == f.local_until && f.browsers[0].deadline == f.local_until
+        }
+        assert mcp_used(f, used) == 600
+        file_begins(mut f, 0, SECOND, "b.bin", 0)
+        f.saving[0].wrote_at = 1000
+        assert mcp_used(f, used) == 1000
+        used.browser.context = "other"
+        assert mcp_used(f, used) == 600
+        file_grows(mut f, 0, SECOND, b"1")
+        assert f.saving[0].wrote_at > 1000
+    }
+}
+
+test "a script's browser stays until its downloads have ended" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let signals = std.sys.Signals.open([.Hup])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let a = Agent { browser: ToolBrowser { context: "ctx" } }
+        a.opts.verbosity = "quiet"
+        for way in ["saved", "failed", "told", "late", "silent", "canceled"] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let f = saving_front(tmp.path())?
+            defer close_front(mut f)
+            agent_files(mut f, a, signals)?
+            file_begins(mut f, 0, FIRST, "a.bin", 0, 7)
+            // Nobody has listened for long, as while a model is asked.
+            f.saving[0].wrote_at = 0
+            if way is "told" | "late" { f.local_call = 7 }
+            if way == "late" { f.local_result = .Some(tool_bad("")) }
+            // The rest of it is on its way.
+            f.targets[0].tag = TAG_TARGET
+            std.sys.Poll.register(mut f.poller, f.targets[0].fd, std.sys.Token { raw: TAG_TARGET }, std.sys.Interest.of(.Readable))?
+            let rest = std.bytes.Bytes.new()
+            push_file(mut rest, 0, FIRST, b"rest")
+            push_frame(mut rest, FRAME_CTL, 0, end_text(FIRST, way is "failed" | "told" | "late"))
+            if way != "silent" { assert put(f.peers[2].fd, rest.view_of(), false) == rest.len().to_i64() }
+            a.cancelled = way == "canceled"
+            let ended: Option<()> = try agent_files(mut f, a, signals, if way == "silent" { 200_000_000 } else { 60_000_000_000 })
+            assert ended.is_some() == (way is "saved" | "told" | "canceled")
+            assert files_in(tmp.path()) == (match way { "saved" => "a.bin", "failed" | "told" | "late" => "", _ => "a.bin.crdownload" })
+            // One that came to nothing long before the end is told of too.
+            if way != "failed" { continue }
+            f.quit = false
+            let again: Option<()> = try agent_files(mut f, a, signals)
+            assert again.is_none()
+        }
+    }
+}
+
+test "a page that closes leaves its downloads to another one of its process" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let third = "00000000000000000000000000000003"
+        let readable = std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: true, writable: false, hangup: false, error: false }
+        // First the opener closes, then a popup.
+        for (t, win) in [(0u32, 0u32), (1u32, 3u32)] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let f = saving_front(dir)?
+            defer close_front(mut f)
+            for popup in [3u32, 4u32] {
+                f.targets.push(Target { id: "t$popup", tab: "tab$popup", ctx: "ctx", host: .Some(0), win: popup, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+            }
+            // A call of `agent` asked for the first one.
+            f.local_call = 7
+            push_frame(mut f.targets[0].rx, FRAME_CTL, win, begin_text(FIRST, "first", 0, 7))
+            push_frame(mut f.targets[0].rx, FRAME_CTL, win, begin_text(SECOND, "second", 0))
+            push_file(mut f.targets[0].rx, win, SECOND, b"2")
+            page_event(mut f, 0, readable)
+            close_target(mut f, t)
+            // Its process hears of that later, and may choose another page than we did.
+            push_file(mut f.targets[0].rx, win, SECOND, b"nd")
+            push_frame(mut f.targets[0].rx, FRAME_CTL, win, end_text(SECOND, false))
+            push_frame(mut f.targets[0].rx, FRAME_CTL, win, begin_text(third, "third", 0))
+            push_file(mut f.targets[0].rx, 4, third, b"3rd")
+            push_frame(mut f.targets[0].rx, FRAME_CTL, 4, end_text(third, false))
+            push_frame(mut f.targets[0].rx, FRAME_CTL, 4, end_text(FIRST, true))
+            page_event(mut f, 0, readable)
+            assert files_in(dir) == "second, third" && f.saving.is_empty() && f.targets.len() == 3
+            assert std.sys.Fs.read_text("$dir/second")? == "2nd" && std.sys.Fs.read_text("$dir/third")? == "3rd"
+            // The call ended with its page, so it can't tell of its file.
+            assert f.lost_files == 1
+        }
+    }
+}
+
+test "a BiDi client hears how a popup's download ends, though the popup has closed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let readable = std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: true, writable: false, hangup: false, error: false }
+        // It closes while the file comes, or before its process has said that there is one.
+        for begun in [true, false] {
+            let tmp = std.r#test.TempDir.with_prefix("download")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let f = saving_front(dir)?
+            defer close_front(mut f)
+            f.targets.push(Target { id: "t1", tab: "tab1", ctx: "ctx", host: .Some(0), win: 3, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+            f.contexts[0].watchers = []
+            f.drivers.push(Driver { id: "driver", contexts: ["ctx"], config: CdpPageConfig {} })
+            f.peers[0].bidi = true
+            f.peers[0].driver = "driver"
+            f.peers[0].subscriptions.push(Subscription { id: "all", events: ["browsingContext.downloadWillBegin", "browsingContext.downloadEnd"], contexts: [], users: [] })
+            if !begun { close_target(mut f, 1) }
+            push_frame(mut f.targets[0].rx, FRAME_CTL, 3, begin_text(FIRST, "first", 0, 0, false, "t1"))
+            page_event(mut f, 0, readable)
+            assert heard(mut f) == "begin in t1"
+            if begun { close_target(mut f, 1) }
+            push_frame(mut f.targets[0].rx, FRAME_CTL, 0, end_text(FIRST, false))
+            page_event(mut f, 0, readable)
+            assert heard(mut f) == "complete in t1" && files_in(dir) == "first"
+        }
+    }
+}
+
+test "the pages of one process, its end and that of a target take the right downloads along" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("download")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let f = saving_front(dir)?
+        defer close_front(mut f)
+        add_page(mut f)?
+        // A popup shares its opener's process, and its socket.
+        f.targets.push(Target { id: "t2", tab: "tab2", ctx: "ctx", host: .Some(0), win: 3, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+        let third = "00000000000000000000000000000003"
+        let sent = std.bytes.Bytes.new()
+        push_frame(mut sent, FRAME_CTL, 0, begin_text(FIRST, "opener", 0))
+        push_frame(mut sent, FRAME_CTL, 3, begin_text(SECOND, "popup", 0))
+        push_file(mut sent, 3, SECOND, b"second")
+        push_file(mut sent, 0, FIRST, b"first")
+        push_file(mut sent, 3, SECOND, b"!")
+        f.targets[0].rx = move sent
+        push_frame(mut f.targets[1].rx, FRAME_CTL, 0, begin_text(third, "other", 0))
+        push_file(mut f.targets[1].rx, 0, third, b"third")
+        let readable = std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: true, writable: false, hangup: false, error: false }
+        for t in 0u64..2u64 { page_event(mut f, t, readable) }
+        assert told(mut f, 0) == "saved 5, saved 7 in 3" && told(mut f, 1) == "saved 5"
+        assert std.sys.Fs.read_text("$dir/popup.crdownload")? == "second!" && std.sys.Fs.read_text("$dir/opener.crdownload")? == "first"
+        // The popup's process goes on with its file. Nobody wanted the crash.
+        close_target(mut f, 2)
+        assert files_in(dir) == "opener.crdownload, other.crdownload, popup.crdownload" && f.lost_files == 0
+        page_crashed(mut f, 1)
+        assert files_in(dir) == "opener.crdownload, popup.crdownload" && f.lost_files == 1
+        push_frame(mut f.targets[0].rx, FRAME_CTL, 0, end_text(FIRST, false))
+        page_event(mut f, 0, readable)
+        assert files_in(dir) == "opener, popup.crdownload" && heard(mut f).ends_with("canceled 0/0, inProgress 5/5, completed 5/5 opener")
+        // Who closes the last page of a process gives its files up.
+        close_target(mut f, 0)
+        assert files_in(dir) == "opener" && heard(mut f) == "canceled 0/0" && f.lost_files == 1
     }
 }

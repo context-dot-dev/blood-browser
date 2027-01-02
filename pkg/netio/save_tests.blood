@@ -1,0 +1,646 @@
+/// Files that are written to disk as they come. The loop of the network thread runs here one turn at a time, on a
+/// network that isn't there; the test is the page, the server and the clock.
+namespace net
+
+priv layer SaveHost = {
+    std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore,
+    std.sim.NetEnv, std.sim.SimRandom, std.sys.MemFs, std.sys.Process.Test, std.sys.TlsRoots.Empty
+}
+
+priv linear struct Desk {
+    io: Io
+    events: std.sync.Channel<net.Event>
+    listener: std.os.Fd
+    asked: u64 = 0
+    // What the page has: the status of the last head, the bytes, those it hasn't said are on disk, and how it ended.
+    status: u16 = 0
+    /// That head was only for a client that watches: the body is too long.
+    refused: bool = false
+    body: Vec<u8> = []
+    owed: u64 = 0
+    end: str = ""
+}
+
+priv fn desk(config: net.Config) -> Desk needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8000), std.sys.ListenOptions {})?
+    let events: std.sync.Channel<net.Event> = std.sync.Channel.unbounded()
+    let sink = events.sink()
+    defer sink.release()
+    let boot: std.sync.Channel<net.Boot> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    match move (try io_open(config, sink, boot)) {
+        .Ok(io) => Desk { io: move io, events: move events, listener: move listener }
+        .Err(e) => {
+            events.release()
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+}
+
+priv fn Desk.leave(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Desk { io, events, listener, .. } = move d
+    io.close()
+    events.release()
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Turn the loop until nothing happens any more.
+priv fn Desk.run(mut d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    for _ in 0..1000 {
+        d.io.settle()
+        d.io.now = std.sys.Clock.now()
+        let evs: Vec<std.sys.PollEvent> = []
+        let _ = try std.sys.Poll.wait(mut d.io.poller, mut evs, .Some(0))
+        for e in evs {
+            let t = e.token.raw
+            d.io.conn_event((t & 0xff_ffff).to_u32(), ((t >> 24) & 0xff).to_u32(), ((t >> 32) & 0xff_ffff).to_u32(), e.readable || e.hangup || e.error, e.writable || e.hangup || e.error)
+        }
+        if d.io.now >= d.io.next { d.io.tick() }
+        while move d.events.try_recv().ok() is .Some(e) {
+            match e {
+                .Head { head, .. } => { d.status = head.status; d.refused = head.body_rejected }
+                .Data { bytes, .. } => { d.body.push_bytes(bytes); d.owed += bytes.len() }
+                .Done { bytes, .. } => { d.body.push_bytes(bytes); d.end = "done" }
+                .Failed { kind, .. } => d.end = std.text.show(kind)
+                // A page that is watched sends it itself.
+                .Preflight(req) => { d.asked += 1; d.io.command(.Start { id: net.ReqId { raw: d.asked }, req }) }
+                _ => {}
+            }
+        }
+        if evs.is_empty() && d.io.dirty.is_empty() { return }
+    }
+    d.end = "it never rests"
+}
+
+/// Ask for a file (or whatever comes) that will be saved. What isn't saved isn't a stream either, like a picture,
+/// so it has a time for all of it.
+priv fn Desk.ask(mut d: Desk, dest: net.Dest, saves: bool, limit_ms: u64 = 0, blocking: bool = false, probed: bool = false, watched: bool = false) -> net.ReqId needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    d.asked += 1
+    d.status = 0
+    d.refused = false
+    d.body = []
+    d.owed = 0
+    d.end = ""
+    let id = net.ReqId { raw: d.asked }
+    d.io.command(.Start { id, req: net.Request {
+        url: "http://127.0.0.1:8000/${id.raw}.zip", dest, stream: saves, saves, timeout_ms: limit_ms, blocking
+        mode: if probed { .Cors } else { .NoCors }, referrer: if probed { "http://other.test/" } else { "" }, force_preflight: probed, inspect: probed || watched
+        // A client's navigation follows redirects itself.
+        redirect: if watched { .Manual } else { .Follow }
+    } })
+    d.run()
+    id
+}
+
+/// The page has written `n` bytes, or all it has.
+priv fn Desk.wrote(mut d: Desk, id: net.ReqId, n: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    let some = std.num.min(n, d.owed)
+    d.owed -= some
+    d.io.command(.Took { id, bytes: some })
+    d.run()
+}
+
+/// As if a TLS handshake had agreed on HTTP/2: the only connection changes its language, and job `id` is sent again.
+priv fn Desk.speak_h2(mut d: Desk, id: net.ReqId) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    let .Some(j) = d.io.ids.get_cloned(id.raw) else { return }
+    d.io.conns[0].job = NONE
+    d.io.jobs[j].conn = NONE
+    let hello = std.bytes.Bytes.new()
+    d.io.conns[0].h2.push(H2.open(SAVE_WINDOW.to_u32(), 4 * SAVE_WINDOW.to_u32(), mut hello))
+    d.io.conn_put(0, hello)
+    d.io.job_queue(j)
+    d.run()
+}
+
+/// Bytes that show when a part is missing, comes twice or in the wrong place.
+priv fn sample(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(n, 'x')
+    let i: u64 = 0
+    while i + 8 <= n {
+        let text = std.bytes.of_str("$i ")
+        for k in 0u64..std.num.min(8, text.len()) { v[i + k] = text[k] }
+        i += 1000
+    }
+    move v
+}
+
+priv fn head(kind: str, more: str) -> str { "HTTP/1.1 200 OK\r\ncontent-type: $kind\r\n$more\r\n" }
+
+test "a file larger than the limit comes over HTTP/1.1 no faster than it is written" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true, max_body: 1_000_000 })?
+        defer d.leave()
+        let id = d.ask(.Document, true)
+        let peer = std.sys.Net.accept_nonblocking(d.listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let file = sample(3 * SAVE_WINDOW)
+        std.sys.Net.send(peer, head("application/zip", "content-length: ${file.len()}\r\n"))?
+        std.sys.Net.send(peer, file)?
+        d.run()
+        // It stops at the window, and the socket is left alone.
+        assert d.status == 200 && d.end == ""
+        assert d.body.len() >= SAVE_WINDOW && d.body.len() < SAVE_WINDOW + 262_144
+        let full = d.body.len()
+        // Not every piece that is written starts it again.
+        d.wrote(id, SAVE_WINDOW / 4)
+        assert d.body.len() == full
+        d.wrote(id, SAVE_WINDOW / 2)
+        assert d.body.len() > full && d.owed < SAVE_WINDOW + 262_144
+        while d.end.is_empty() { assert d.owed > 0; d.wrote(id, std.u64.MAX) }
+        assert d.end == "done" && d.body == file
+    }
+}
+
+test "only a file that is saved may be larger than the limit" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true, max_body: 100_000 })?
+        defer d.leave()
+        let body = sample(100_001)
+        for (dest, saves, kind, more, end) in [
+            (net.Dest.Document, true, "application/zip", "content-length: 100001\r\n", "done")
+            (net.Dest.Document, false, "application/zip", "content-length: 100001\r\n", "ErrorKind.TooLarge")
+            (net.Dest.Document, false, "application/zip", "", "ErrorKind.TooLarge")
+            (net.Dest.Document, true, "text/html", "content-length: 100001\r\n", "ErrorKind.TooLarge")
+            (net.Dest.Document, true, "text/html", "", "ErrorKind.TooLarge")
+            (net.Dest.Fetch, false, "application/zip", "", "ErrorKind.TooLarge")
+            (net.Dest.Other, true, "text/html", "content-length: 100001\r\n", "done")
+            // Decoded in memory, so limited even if it's saved. Whoever saves it hears about it first.
+            (net.Dest.Document, true, "application/zip", "content-encoding: zstd\r\ncontent-length: 100001\r\n", "ErrorKind.TooLarge")
+            (net.Dest.Document, true, "application/zip", "content-encoding: zstd\r\n", "ErrorKind.TooLarge")
+        ] {
+            for watched in [false, true] {
+                let _ = d.ask(dest, saves, 0, false, false, watched)
+                let peer = std.sys.Net.accept_nonblocking(d.listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                std.sys.Net.send(peer, head(kind, "connection: close\r\n$more"))?
+                std.sys.Net.send(peer, body)?
+                d.run()
+                assert d.end == end
+                let told = end == "done" || saves && kind == "application/zip" || !more.contains("content-length")
+                // A client that watches sees the headers of a page that is refused for its length.
+                assert d.refused == (watched && !told) && (d.status == 200) == (watched || told)
+                if end == "done" { assert d.body == body }
+            }
+        }
+        // It sees those of a redirect as well, even if its body is called a file: nobody saves that.
+        for more in ["", "content-encoding: br\r\n"] {
+            let _ = d.ask(.Document, true, 0, false, false, true)
+            let peer = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, "HTTP/1.1 302 Found\r\nlocation: /next\r\ncontent-disposition: attachment\r\n${more}content-length: 100001\r\n\r\n")?
+            d.run()
+            assert d.status == 302 && d.refused && d.end == "ErrorKind.TooLarge"
+        }
+    }
+}
+
+test "a small answer that unpacks to a large file waits for the disk" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true, max_body: 1_000_000 })?
+        defer d.leave()
+        let file: Vec<u8> = Vec.filled<u8>(2 * SAVE_WINDOW + 12_345, 'z')
+        let gz = std.compress.gzip.compress(file)
+        assert gz.len() < 100_000
+        let id = d.ask(.Document, true)
+        let peer = std.sys.Net.accept_nonblocking(d.listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.send(peer, head("application/zip", "content-encoding: gzip\r\ncontent-length: ${gz.len()}\r\n"))?
+        std.sys.Net.send(peer, gz)?
+        d.run()
+        // All of it has come, and the connection is free. The rest stays packed.
+        assert d.end.is_empty() && d.body.len() == SAVE_WINDOW
+        assert d.io.conns[0].live && d.io.conns[0].job == NONE
+        d.wrote(id, 1000)
+        assert d.end.is_empty() && d.body.len() == SAVE_WINDOW + 1000
+        while d.end.is_empty() { assert d.owed > 0; d.wrote(id, std.u64.MAX) }
+        assert d.end == "done" && d.body == file
+    }
+}
+
+test "a file that unpacks badly fails" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true })?
+        defer d.leave()
+        for more in ["", "content-length: 5\r\n"] {
+            let _ = d.ask(.Document, true)
+            let peer = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, head("application/zip", "content-encoding: gzip\r\n$more"))?
+            std.sys.Net.send(peer, "hello")?
+            std.sys.Net.shutdown_write(peer)?
+            d.run()
+            assert d.status == 200 && d.end == "ErrorKind.Protocol"
+        }
+    }
+}
+
+/// What a server says that allows one stream at a time and begins to answer the first.
+priv fn one_stream(kind: str) -> Vec<u8> {
+    let fields = std.bytes.Bytes.new()
+    http.hpack_encode_stateless([http.H2Field.new(":status", "200"), http.H2Field.new("content-type", kind)], mut fields)
+    let b = std.bytes.Bytes.new()
+    h2_frame(mut b, 4, 0, 0, [0, 3, 0, 0, 0, 1])
+    h2_frame(mut b, 1, 4, 1, fields)
+    (move b).into_vec()
+}
+
+priv fn one_piece(text: str, last: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    h2_frame(mut b, 0, if last { 1 } else { 0 }, 1, std.bytes.of_str(text))
+    (move b).into_vec()
+}
+
+test "over HTTP/2 the server gets room as the file is written" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true, max_body: 1_000_000 })?
+        defer d.leave()
+        let id = d.ask(.Document, true)
+        let peer = std.sys.Net.accept_nonblocking(d.listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        d.speak_h2(id)
+        let heard = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut heard)?
+
+        let fields = std.bytes.Bytes.new()
+        http.hpack_encode_stateless([http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "application/zip")], mut fields)
+        let b = std.bytes.Bytes.new()
+        h2_frame(mut b, 4, 0, 0, [])
+        h2_frame(mut b, 1, 4, 1, fields)
+        let file = sample(3 * SAVE_WINDOW)
+        let sent: u64 = 0
+        let credit = SAVE_WINDOW
+        let rounds: u64 = 0
+        while d.end.is_empty() && rounds < 100 {
+            rounds += 1
+            // The server sends all it may.
+            while sent < file.len() && credit > 0 {
+                let n = std.num.min(std.num.min(16_384, credit), file.len() - sent)
+                h2_frame(mut b, 0, if sent + n == file.len() { 1 } else { 0 }, 1, file[sent..sent + n])
+                sent += n
+                credit -= n
+            }
+            std.sys.Net.send(peer, b)?
+            b.clear()
+            d.run()
+            if rounds == 1 { assert d.body.len() == SAVE_WINDOW && d.end.is_empty() }
+            d.wrote(id, SAVE_WINDOW / 3)
+            heard.clear()
+            let _ = try std.sys.Net.recv(peer, mut heard)
+            for x in h2_room(heard) { if x.0 == 1 { credit += x.1.to_u64() } }
+            // What may be under way and what waits for the disk are never more than the window.
+            assert credit + d.owed <= SAVE_WINDOW
+        }
+        assert d.end == "done" && d.body == file && rounds > 6
+    }
+}
+
+test "the connection of a saved file carries the next request" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true })?
+        defer d.leave()
+        let first = d.ask(.Document, true)
+        let peer = std.sys.Net.accept_nonblocking(d.listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.send(peer, head("application/zip", "content-length: 5\r\n"))?
+        std.sys.Net.send(peer, "first")?
+        d.run()
+        // It ends when all of it is here. That it isn't on disk yet keeps nobody waiting.
+        assert d.end == "done" && d.owed == 5
+        let second = d.ask(.Document, true)
+        std.sys.Net.send(peer, head("application/zip", "content-length: 6\r\n"))?
+        d.io.command(.Took { id: first, bytes: 5 })
+        std.sys.Net.send(peer, "second")?
+        d.run()
+        assert d.end == "done" && d.body == std.bytes.of_str("second") && d.io.conns.len_linear() == 1
+        d.io.command(.Took { id: second, bytes: 6 })
+        d.io.command(.Whole(second))
+    }
+}
+
+test "a file that is read instead of saved comes at once, within the limit" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let size = SAVE_WINDOW + 2_000_000
+        let d = desk(net.Config { allow_private: true, max_body: size })?
+        defer d.leave()
+        for (more, packed, end) in [(0u64, false, "done"), (1u64, false, "ErrorKind.TooLarge"), (0u64, true, "done"), (1u64, true, "ErrorKind.TooLarge")] {
+            let file = sample(size + more)
+            let body = if packed { std.compress.gzip.compress(file) } else { file.clone() }
+            let id = d.ask(.Document, true)
+            let peer = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, head("application/zip", if packed { "connection: close\r\ncontent-encoding: gzip\r\n" } else { "connection: close\r\n" }))?
+            std.sys.Net.send(peer, body)?
+            std.sys.Net.shutdown_write(peer)?
+            d.run()
+            assert d.end.is_empty() && d.body.len() >= SAVE_WINDOW && d.body.len() < file.len()
+            d.io.command(.Whole(id))
+            d.run()
+            assert d.end == end
+            if end == "done" { assert d.body == file }
+        }
+    }
+}
+
+test "a file that waits for the disk can be given up" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true })?
+        defer d.leave()
+        let id = d.ask(.Document, true)
+        let peer = std.sys.Net.accept_nonblocking(d.listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.send(peer, head("application/zip", ""))?
+        std.sys.Net.send(peer, sample(2 * SAVE_WINDOW))?
+        d.run()
+        assert d.io.conns[0].resting
+        d.io.command(.Cancel(id))
+        d.run()
+        assert d.end == "ErrorKind.Aborted" && !d.io.conns[0].live
+        d.wrote(id, std.u64.MAX)
+        // The next one starts afresh in its place.
+        let _ = d.ask(.Document, true)
+        let other = std.sys.Net.accept_nonblocking(d.listener)?
+        defer std.sys.Net.close_quiet(move other)
+        std.sys.Net.send(other, head("application/zip", "content-length: 5\r\n"))?
+        std.sys.Net.send(other, "hello")?
+        d.run()
+        assert d.end == "done" && d.io.conns.len_linear() == 1
+    }
+}
+
+test "a file whose server goes away early fails, and one that was sent in full doesn't" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true })?
+        defer d.leave()
+        let file = sample(SAVE_WINDOW + 1_000_000)
+        for (missing, end) in [(0u64, "done"), (1u64, "ErrorKind.Protocol")] {
+            let id = d.ask(.Document, true)
+            let peer = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, head("application/zip", "content-length: ${file.len() + missing}\r\n"))?
+            std.sys.Net.send(peer, file)?
+            std.sys.Net.shutdown_write(peer)?
+            d.run()
+            // It hung up while nobody was listening.
+            assert d.end.is_empty() && d.body.len() < file.len()
+            d.wrote(id, std.u64.MAX)
+            assert d.end == end && d.body == file
+        }
+    }
+}
+
+test "a slow disk isn't the server's silence" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true, timeout_ms: 30_000 })?
+        defer d.leave()
+        let file = sample(2 * SAVE_WINDOW)
+        for (written, silence, end) in [(false, 86_400u64, ""), (true, 29u64, ""), (true, 31u64, "ErrorKind.Timeout")] {
+            let id = d.ask(.Document, true)
+            let peer = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, head("application/zip", "content-length: 99999999\r\n"))?
+            std.sys.Net.send(peer, file)?
+            d.run()
+            // A minute for each piece is fine.
+            std.sim.Env.advance_ns(60_000_000_000)
+            d.wrote(id, SAVE_WINDOW)
+            std.sim.Env.advance_ns(60_000_000_000)
+            d.run()
+            if written { while d.owed > 0 { d.wrote(id, std.u64.MAX) } }
+            assert d.body == file && d.end.is_empty()
+            std.sim.Env.advance_ns(silence * 1_000_000_000)
+            d.run()
+            assert d.end == end
+            d.io.command(.Cancel(id))
+            d.run()
+        }
+    }
+}
+
+test "a request waits for its turn as long as files take, and for nothing else" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        // The page has set its own limit, what comes is no file, or the server takes no second connection.
+        for way in ["file", "file over h2", "file that closes", "own limit", "no file", "refused", "unanswered"] {
+            std.sim.Env.seed(1)
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            let most: u32 = if way is "refused" | "unanswered" { 2 } else { 1 }
+            let d = desk(net.Config { allow_private: true, timeout_ms: 30_000, max_time_ms: 300_000, max_per_host: most })?
+            defer d.leave()
+            let (h2, closes, file) = (way == "file over h2", way == "file that closes", way != "no file")
+            let first = d.ask(if file { .Document } else { .Image }, file)
+            let peer = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            if h2 { d.speak_h2(first) }
+            std.sys.Net.send(peer, if h2 { one_stream("application/zip") } else { std.bytes.of_str(head("application/zip", if closes { "content-length: 22\r\nconnection: close\r\n" } else { "content-length: 22\r\n" })) })?
+            std.sys.Net.send(peer, if h2 { one_piece("x", false) } else { std.bytes.of_str("x") })?
+            d.run()
+            std.sim.Env.set_net_faults(match way {
+                "refused" => std.sim.NetFaults { connect_timeout_one_in: 1 }
+                "unanswered" => std.sim.NetFaults { base_delay_ns: 1u64 << 50 }
+                _ => std.sim.NetFaults.none()
+            })
+            let second = d.ask(.Image, false, if way == "own limit" { 100_000 } else { 0 })
+            let waits = way.starts_with("file")
+            for _ in 0u64..(if waits { 20u64 } else { 6u64 }) {
+                std.sim.Env.advance_ns(20_000_000_000)
+                std.sys.Net.send(peer, if h2 { one_piece("x", false) } else { std.bytes.of_str("x") })?
+                d.run()
+            }
+            assert d.end == (if waits { "" } else { "ErrorKind.Timeout" })
+            if !waits { continue }
+            let .Some(j) = d.io.ids.get_cloned(second.raw) else { assert false; return }
+            if closes { std.sim.Env.advance_ns(25_000_000_000); d.run() }
+            assert d.io.jobs[j].phase == .Waiting
+            std.sys.Net.send(peer, if h2 { one_piece("x", true) } else { std.bytes.of_str("x") })?
+            // It takes a while to connect again.
+            if closes { std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 8_000_000_000 }) }
+            d.run()
+            assert d.end == "done" && d.io.jobs[j].phase == (if closes { .Waiting } else { .Sent })
+            if closes { std.sim.Env.advance_ns(8_000_000_000); d.run() }
+            assert d.io.jobs[j].phase == .Sent
+            // Now it has its time, and no more.
+            std.sim.Env.advance_ns(31_000_000_000)
+            d.run()
+            assert d.end == "ErrorKind.Timeout"
+        }
+    }
+}
+
+test "a request that a script waits for has a connection, though files hold as many as there may be" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        for way in ["answered", "asks for permission", "refused", "unanswered", "given up", "hung up on"] {
+            std.sim.Env.seed(1)
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            let d = desk(net.Config { allow_private: true, timeout_ms: 30_000, max_time_ms: 300_000, max_per_host: 2 })?
+            defer d.leave()
+            // The page writes none of it while its script waits.
+            let start = head("application/zip", "content-length: 99999999\r\n")
+            let file = d.ask(.Document, true)
+            let one = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move one)
+            std.sys.Net.send(one, start)?
+            std.sys.Net.send(one, sample(SAVE_WINDOW))?
+            let _ = d.ask(.Document, true)
+            let two = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move two)
+            std.sys.Net.send(two, start)?
+            std.sys.Net.send(two, sample(SAVE_WINDOW))?
+            d.run()
+            assert d.io.conns[0].resting && d.io.conns[1].resting
+            // Usually it goes before what a script asks for.
+            let sheet = d.ask(.Style, false)
+            std.sim.Env.set_net_faults(match way {
+                "refused" => std.sim.NetFaults { connect_timeout_one_in: 1 }
+                "unanswered" | "given up" => std.sim.NetFaults { base_delay_ns: 1u64 << 50 }
+                _ => std.sim.NetFaults.none()
+            })
+            let script = d.ask(.Xhr, false, 0, true, way == "asks for permission")
+            let .Some(other) = d.io.ids.get_cloned(sheet.raw) else { assert false; return }
+            let .Some(mine) = d.io.ids.get_cloned(script.raw) else { assert false; return }
+            assert d.io.jobs[other].phase == .Waiting && d.io.conns.len_linear() == 3
+            if way is "refused" | "unanswered" | "given up" {
+                if way == "given up" { d.io.command(.Cancel(script)) }
+                // The server isn't asked for one again and again, and the sheet waits for the files as before.
+                for _ in 0..4 { std.sim.Env.advance_ns(20_000_000_000); d.run() }
+                assert !d.io.conns[2].live && d.io.jobs[other].phase == .Waiting
+                assert if way == "given up" { d.end == "ErrorKind.Aborted" } else { d.end == "" && d.io.jobs[mine].phase == .Waiting }
+                continue
+            }
+            if way == "hung up on" {
+                std.sys.Net.close_quiet(std.sys.Net.accept_nonblocking(d.listener)?)
+                d.run()
+                assert !d.io.conns[2].live && d.end == "" && d.io.jobs[mine].phase == .Waiting
+                // It has the first one that is free, and asks for no other.
+                d.io.command(.Cancel(file))
+                d.run()
+                assert d.io.jobs[mine].phase == .Sent && d.io.jobs[other].phase == .Waiting
+                continue
+            }
+            let three = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move three)
+            let asked = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(three, mut asked)?
+            if way == "asks for permission" { assert std.bytes.starts_with(asked, "OPTIONS /4.zip "); continue }
+            assert std.bytes.starts_with(asked, "GET /4.zip ")
+            std.sys.Net.send(three, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")?
+            d.run()
+            assert d.end == "done" && d.body == std.bytes.of_str("ok")
+            // The next script that waits gets the same one. The sheet doesn't, or there would be one more with each.
+            let _ = d.ask(.Xhr, false, 0, true)
+            asked.clear()
+            let _ = std.sys.Net.recv(three, mut asked)?
+            assert std.bytes.starts_with(asked, "GET /5.zip ") && d.io.jobs[other].phase == .Waiting
+            std.sys.Net.send(three, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")?
+            d.run()
+            assert d.end == "done" && d.io.jobs[other].phase == .Waiting
+            // It has worked, so when the server closes it as we send, the next one gets another.
+            let _ = d.ask(.Xhr, false, 0, true)
+            std.sys.Net.shutdown_write(three)?
+            d.run()
+            let four = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move four)
+            asked.clear()
+            let _ = std.sys.Net.recv(four, mut asked)?
+            assert std.bytes.starts_with(asked, "GET /6.zip ") && d.io.jobs[other].phase == .Waiting
+            std.sys.Net.send(four, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")?
+            // It has its turn when a file is out of the way.
+            d.io.command(.Cancel(file))
+            d.run()
+            assert d.io.jobs[other].phase == .Sent && d.io.conns.len_linear() == 3
+        }
+    }
+}
+
+test "a large file isn't kept in memory for the cache" {
+    if std.os.target() is .Windows { return }
+    provide { SaveHost } {
+        std.sim.Env.seed(1)
+        let d = desk(net.Config { allow_private: true, cache_bytes: 10 * SAVE_WINDOW })?
+        defer d.leave()
+        for (size, kept) in [(1000u64, true), (SAVE_WINDOW + 1, false)] {
+            let id = d.ask(.Document, true)
+            let peer = std.sys.Net.accept_nonblocking(d.listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, head("application/zip", "cache-control: max-age=1000\r\nconnection: close\r\n"))?
+            std.sys.Net.send(peer, sample(size))?
+            d.run()
+            d.wrote(id, std.u64.MAX)
+            let .Some(j) = d.io.ids.get_cloned(id.raw) else { assert false; return }
+            assert d.body.len() == size && !d.io.jobs[j].keep.is_empty() == kept
+            std.sys.Net.shutdown_write(peer)?
+            d.run()
+            assert d.end == "done"
+        }
+    }
+}
+
+/// Answer one request with `head`, and `file` as fast as it is taken.
+priv fn serve_one(listener: std.os.Fd, head: str, file: [u8]) needs { std.sys.Net } {
+    let .Ok(peer) = move (try std.sys.Net.accept(listener)) else { return }
+    let request = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(peer, mut request)
+    if (try std.sys.Net.send(peer, head)) is .Ok(_) { let _ = try std.sys.Net.send(peer, file) }
+    std.sys.Net.close_quiet(move peer)
+}
+
+test "a real socket is left alone while its file waits, and read on after its server has gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let file = sample(3 * SAVE_WINDOW)
+        let start = head("application/zip", "content-length: ${file.len()}\r\n")
+        let (done, most, body) = scope {
+            let server = fork { serve_one(listener, start, file) }
+            let r = with_io(net.Config { allow_private: true, max_body: 1_000_000 }, { move h =>
+                let id = h.start(net.Request { url: "http://127.0.0.1:$port/", dest: .Document, stream: true, saves: true })
+                let body: Vec<u8> = []
+                let owed: u64 = 0
+                let most: u64 = 0
+                let done = false
+                loop {
+                    // The disk takes what there is once nothing more comes.
+                    match move h.next(if owed < SAVE_WINDOW { 5_000_000_000 } else { 50_000_000 }) {
+                        .Some(.Data { bytes, .. }) => { body.push_bytes(bytes); owed += bytes.len(); most = std.num.max(most, owed) }
+                        .Some(.Done { .. }) => { done = true; break }
+                        .Some(.Failed { .. }) => break
+                        .Some(_) => {}
+                        .None => {
+                            if owed == 0 { break }
+                            h.send(.Took { id, bytes: owed })
+                            owed = 0
+                        }
+                    }
+                }
+                h.close()
+                (done, most, move body)
+            })
+            std.tasks.Task.join_ok(move server)
+            r
+        }
+        assert done && body == file
+        assert most >= SAVE_WINDOW && most < SAVE_WINDOW + 262_144
+    }
+}
