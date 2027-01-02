@@ -165,8 +165,8 @@ to 4,096. Charge the price before a compile attempt. Leave existing
 code in place for an unaffordable refresh. Deferring initial admission
 rechecks after 64 more events; statistics reads don't replenish credit.
 After a chunk, direct-arm refreshes also need evidence from the running
-code since the previous refresh, at least 32 units per priced word. The
-request stays pending and the old target remains valid until then.
+code after the pending request, at the same 128 units per priced word
+as a fresh admission. The old target remains valid until then.
 Like heat, the two saturating counts and sample count live on Func,
 not in a second table of identities. Credit and warmup stay with the
 heap, not the current realm.
@@ -524,9 +524,13 @@ On admission, including the first script observed in a blind generic
 template, the caller sets bit 33 of its trials word. Continue with
 the generic template, without forcing a side exit. At its next eligible
 heat check the caller can be republished for all its new targets at
-once. A further refresh in that cost window waits for at least the caller's
-length in additional work credits. Bits 34–63 remember the last refresh's
-work count (saturated, with zero reserved for no refresh).
+once while the code working set is small. A further early refresh in
+that cost window waits for at least the caller's length in additional
+work. Bits 34–62 remember a saturated work count. Initially this records
+the last refresh (zero if none). Under the late admission policy above,
+the first eligible check instead snapshots work and sets bit 63 to mark
+it as pending. Neither earlier work nor another new target restarts
+that count. Window rollover clears the snapshot, not the request.
 This does not reset its cost window or erase a retirement. The
 request is not a target or return address. The original code remains
 immutable and every continuation still resolves its PC in the current
