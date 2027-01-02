@@ -365,6 +365,93 @@ test "a paused preflight follows the original load's document and keepalive poli
     }
 }
 
+/// The page thread's own way to the client's commands, which it no longer uses once the reader thread has the wire.
+priv layer Replies.Silent: Replies {
+    fn send(bytes: [u8]) -> bool { false }
+    fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) {}
+    fn wait(mut line: Line, rest: std.sync.Channel<Vec<u8>>, io: net.Handle, until: u64, mut wire: Vec<Vec<u8>>) {}
+}
+
+/// One turn after which the client has to hear something. Nothing else is going to happen, so a turn
+/// that sleeps on the news lasts until `by`.
+priv fn turn_with_news(mut c: Cdp, mut p: web.Page, mut line: Line, what: str, mut slept: str) needs { jsjit.RunGenerated, Replies } {
+    let rest = std.sync.Channel.unbounded<Vec<u8>>()
+    defer rest.release()
+    let by = std.perf.now_ns() + 2_000_000_000
+    let served: u64 = 0
+    take_turn(mut line, rest, mut p, by, mut served)
+    if std.perf.now_ns() >= by { slept.push("$what, ") }
+    c.tx.clear()
+    net_notes(mut c, mut p)
+}
+
+test "once the reader thread has the wire, no turn sleeps on what the client hasn't heard yet" {
+    provide { std.sys.Host, jsjit.RunGenerated.Off, Replies.Silent } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = fetch_test_page(commands.sink())
+    defer p.close()
+    let events = p.host.io.rx.sink()
+    defer events.release()
+    p.host.tools.connect(out.sink(), .None)
+    let c = runtime_test_cdp()
+    c.sess.push(PageSess { ix: 1, sid: "" })
+    let both = std.json.Value.parse("{\"patterns\":[{},{\"urlPattern\":\"*/moved\",\"requestStage\":\"Response\"}]}")?
+    let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", both)?
+    // A changed cookie goes to the front process at once. From then on the reader thread has the wire.
+    assert !relayed(p)
+    p.host.tools.send_cookie_changes(0, [net.Cookie { name: "a", value: "1", domain: "127.0.0.1" }])
+    assert relayed(p)
+    // Not `Line.open`, which watches the standard input of this process.
+    let poller = std.sys.Poll.open()?
+    let bell = net.Bell.new(poller.waker(std.sys.Token { raw: LINE_BELL })?)
+    let line = Line { poller: move poller, bell: move bell, events: [], buf: std.bytes.Bytes.new() }
+    defer {
+        let Line { poller, bell, .. } = move line
+        bell.release()
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let slept = ""
+
+    // Drawing asks for pictures that only styles name, right before the turn.
+    let id = p.host.io.start(net.Request { url: "http://127.0.0.1/picture", credentials: .Omit })
+    turn_with_news(mut c, mut p, mut line, "a request", mut slept)
+    assert std.text.from_utf8_lossy(c.tx).contains("Fetch.requestPaused")
+    let .Some(asked) = c.net.reqs.get_view(id.raw) else { assert false; return }
+    let request = std.json.Value.parse("{\"requestId\":${q(asked.paused)}}")?
+    let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.continueRequest", request)?
+    assert commands.try_recv() is .Ok(.Start { .. })
+
+    // The look for a command takes the redirect, and that leaves no task for the page: the client decides first.
+    let found = net.Head { status: 302, status_text: "Found", url: "http://127.0.0.1/picture", headers: [], redirected: false, protocol: "http/1.1",
+        hop: [net.Request { url: "http://127.0.0.1/moved", credentials: .Omit }] }
+    let _ = events.send(.Head { id, head: move found })
+    turn_with_news(mut c, mut p, mut line, "a redirect", mut slept)
+    assert std.text.from_utf8_lossy(c.tx).contains("\"url\":\"http://127.0.0.1/moved\"")
+    let .Some(moved) = c.net.reqs.get_view(id.raw) else { assert false; return }
+    let next = std.json.Value.parse("{\"requestId\":${q(moved.paused)}}")?
+    let _ = fetch_command(mut c, mut p, 1, 3, "Fetch.continueRequest", next)?
+    assert commands.try_recv() is .Ok(.Start { .. })
+
+    // The same with the head of its response.
+    let head = net.Head { status: 200, status_text: "OK", url: "http://127.0.0.1/moved", headers: [], redirected: true, protocol: "http/1.1" }
+    let _ = events.send(.Head { id, head: move head })
+    turn_with_news(mut c, mut p, mut line, "a response", mut slept)
+    assert std.text.from_utf8_lossy(c.tx).contains("\"responseStatusCode\":200")
+
+    // And with the end of a body that the client already waits for.
+    let .Some(answered) = c.net.reqs.get_view(id.raw) else { assert false; return }
+    let response = std.json.Value.parse("{\"requestId\":${q(answered.paused)}}")?
+    assert fetch_command(mut c, mut p, 1, 4, "Fetch.getResponseBody", response)?.is_none()
+    let _ = events.send(.Done { id, bytes: [79, 75] })
+    turn_with_news(mut c, mut p, mut line, "the end of its body", mut slept)
+    assert std.text.from_utf8_lossy(c.tx).contains("\"body\":\"OK\"")
+    assert slept == ""
+    }
+}
+
 test "CDP page memory defaults to 768 MiB and accepts explicit budgets from 256 to 1536 MiB" {
     assert cdp_config(["serve", "--cdp"], "")?.page.memory_limit == 768 * 1_048_576
     for mb in [256u64, 767, 768, 1024, 1536] {
