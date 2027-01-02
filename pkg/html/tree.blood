@@ -119,7 +119,13 @@ priv fn cut_open(mut p: Parser, mut doc: dom.Document, to: u64) {
 @inline
 priv fn pop(mut p: Parser, mut doc: dom.Document) {
     let n = p.open.len()
-    if n > 0 { cut_open(mut p, mut doc, n - 1) }
+    if n == 0 { return }
+    let i = n - 1
+    let e = p.open[i]
+    doc.nodes[e.node.ix].flags = doc.nodes[e.node.ix].flags & ~dom.F_PARSER_OPEN
+    if e.ns is .Html { p.counts[e.name.ix] -= 1 }
+    if e.tag is .Select { finish_select(mut doc, e.node, mut p.clone_budget) }
+    p.open.truncate(i)
 }
 
 /// Take one entry out of the middle.
@@ -190,14 +196,17 @@ priv fn close_p(mut p: Parser, mut doc: dom.Document) {
 }
 
 /// Clear the stack back to a table, table body or table row context.
+@inline
 priv fn clear_to_table(mut p: Parser, mut doc: dom.Document) {
     while !(top(p).tag is .Table | .Template | .Html) { pop(mut p, mut doc) }
 }
 
+@inline
 priv fn clear_to_body(mut p: Parser, mut doc: dom.Document) {
     while !(top(p).tag is .Tbody | .Tfoot | .Thead | .Template | .Html) { pop(mut p, mut doc) }
 }
 
+@inline
 priv fn clear_to_row(mut p: Parser, mut doc: dom.Document) {
     while !(top(p).tag is .Tr | .Template | .Html) { pop(mut p, mut doc) }
 }
@@ -218,10 +227,13 @@ priv fn in_foreign(p: Parser) -> bool { p.open.len() > 0 && !(adjusted(p).ns is 
 priv struct Place { parent: base.NodeId, before: base.NodeId = base.NO_NODE }
 
 /// The appropriate place for inserting a node into `target`, an open element.
+@inline
 priv fn place_in(p: Parser, doc: dom.Document, target: base.NodeId, tag: Tag) -> Place {
     if p.foster && tag is .Table | .Tbody | .Tfoot | .Thead | .Tr { return foster_place(p, doc) }
-    let content = doc.nodes[target.ix].content
-    if content.is_some() { return Place { parent: content } }
+    if tag is .Template {
+        let content = doc.nodes[target.ix].content
+        if content.is_some() { return Place { parent: content } }
+    }
     Place { parent: target }
 }
 
@@ -280,9 +292,22 @@ priv fn holds(doc: dom.Document, n: base.NodeId, target: base.NodeId) -> bool {
     false
 }
 
+/// Drain `p.attrs` into an exact-sized Vec while keeping `p.attrs`'s buffer warm across tags.
+priv fn take_attrs(mut p: Parser) -> Vec<dom.Attr> {
+    let n = p.attrs.len()
+    if n == 0 { return [] }
+    let out: Vec<dom.Attr> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = std.mem.replace(mut p.attrs[i], dom.Attr { name: base.NO_ATOM, value: "" })
+        out.push(move a)
+    }
+    p.attrs.clear()
+    out
+}
+
 /// Insert an element for the current tag and make it the current node.
 priv fn insert_tag(mut p: Parser, mut doc: dom.Document) -> base.NodeId {
-    let attrs = std.mem.take(mut p.attrs)
+    let attrs = take_attrs(mut p)
     let name = p.tag_name
     insert_element(mut p, mut doc, name, .Html, move attrs)
 }
@@ -292,13 +317,24 @@ priv fn insert_plain(mut p: Parser, mut doc: dom.Document, name: base.Atom) -> b
     insert_element(mut p, mut doc, name, .Html, [])
 }
 
-priv fn insert_element(mut p: Parser, mut doc: dom.Document, name: base.Atom, ns: dom.Ns, move attrs: Vec<dom.Attr>) -> base.NodeId {
-    let n = doc.create_element_with(name, ns, base.NO_ATOM, move attrs)
+priv fn has_custom_reg_attr(doc: dom.Document, n: base.NodeId) -> bool {
+    let attrs: [dom.Attr] = doc.nodes[n.ix].attrs
+    for i in 0..attrs.len() {
+        if attrs[i].ns is .None {
+            let t = doc.atoms.text(attrs[i].name)
+            if t.len() == 21 && t == "customelementregistry" { return true }
+        }
+    }
+    false
+}
+
+priv fn place_and_attach(mut p: Parser, mut doc: dom.Document, n: base.NodeId, name: base.Atom, ns: dom.Ns) {
     let at = place(p, doc)
-    if may_insert(doc, at, n) {
-        let parent: view dom.Node = doc.nodes[at.parent.ix]
-        let deferred = !doc.nodes[n.ix].attrs.is_empty() && doc.atoms.find("customelementregistry") is .Some(key) && doc.has_attr(n, key)
-        if deferred || parent.flags & dom.F_NULL_REGISTRY != 0 || (parent.kind is .Fragment && parent.host.is_some() && parent.flags & dom.F_SHADOW_ROOT == 0) {
+    let parent_kind = doc.nodes[at.parent.ix].kind
+    if !(parent_kind is .Document) || may_insert(doc, at, n) {
+        let parent_flags = doc.nodes[at.parent.ix].flags
+        let deferred = !doc.nodes[n.ix].attrs.is_empty() && has_custom_reg_attr(doc, n)
+        if deferred || parent_flags & dom.F_NULL_REGISTRY != 0 || (parent_kind is .Fragment && doc.nodes[at.parent.ix].host.is_some() && parent_flags & dom.F_SHADOW_ROOT == 0) {
             doc.nodes[n.ix].flags |= dom.F_NULL_REGISTRY
         }
         doc.insert(at.parent, n, at.before)
@@ -311,15 +347,27 @@ priv fn insert_element(mut p: Parser, mut doc: dom.Document, name: base.Atom, ns
             doc.parser_forms.insert(n.ix, p.form)
         }
     }
-    let e = describe(doc, n)
+}
+
+priv fn insert_element(mut p: Parser, mut doc: dom.Document, name: base.Atom, ns: dom.Ns, move attrs: Vec<dom.Attr>) -> base.NodeId {
+    let n = doc.create_element_with(name, ns, base.NO_ATOM, move attrs)
+    place_and_attach(mut p, mut doc, n, name, ns)
+    let e = if ns is .Html {
+        let t = tag_info(name)
+        Open { node: n, name, tag: t.tag, ns, flags: t.flags }
+    } else {
+        describe(doc, n)
+    }
     push_open(mut p, mut doc, e)
     n
 }
 
 /// An element that is closed at once.
 priv fn insert_void(mut p: Parser, mut doc: dom.Document) -> base.NodeId {
-    let n = insert_tag(mut p, mut doc)
-    pop(mut p, mut doc)
+    let attrs = take_attrs(mut p)
+    let name = p.tag_name
+    let n = doc.create_element_with(name, .Html, base.NO_ATOM, move attrs)
+    place_and_attach(mut p, mut doc, n, name, .Html)
     n
 }
 
@@ -468,9 +516,18 @@ priv fn keep_fmt_attrs(mut p: Parser, doc: dom.Document) {
 /// The end tag (or a second start tag) of the formatting element `name`.
 priv fn adoption(mut p: Parser, mut doc: dom.Document, name: base.Atom) {
     let tag = tag_info(name).tag
-    if top(p).tag == tag && fmt_index(p, top(p).node).is_none() {
-        pop(mut p, mut doc)
-        return
+    let t = top(p)
+    if t.tag == tag {
+        let fn_len = p.fmt.len()
+        if fn_len > 0 && p.fmt[fn_len - 1].node == t.node {
+            p.fmt.truncate(fn_len - 1)
+            pop(mut p, mut doc)
+            return
+        }
+        if fmt_index(p, t.node).is_none() {
+            pop(mut p, mut doc)
+            return
+        }
     }
     for _ in 0..8 {
         let .Some(fi) = fmt_of_tag(p, tag) else {
