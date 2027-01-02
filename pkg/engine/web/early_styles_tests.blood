@@ -1,0 +1,149 @@
+namespace web
+
+/// A page that a client drives, as it is right before its load event.
+priv fn driven(mut rt: js.Runtime, source: str) needs { jsjit.RunGenerated } {
+    rt.host.o.visuals = true
+    rt.host.o.scripts = true
+    rt.host.tools.on = true
+    lab(mut rt, source)
+}
+
+/// How many style passes `source` takes before load, after `script`, and the pictures asked for.
+priv fn before_load(source: str, script: str = "") -> str needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    driven(mut rt, source)
+    if script != "" { let _ = run(mut rt, script) }
+    let _ = rt.host.start_late_loads()
+    "${rt.host.view.style_pass} ${pictures_named(rt.host)}"
+}
+
+test "a client's page whose styles can ask for nothing isn't styled before load" {
+    provide { jsjit.RunGenerated.Off } {
+    let plain = ["<!doctype html><p>x</p>"
+        "<!doctype html><style>p{color:red;margin:1em} @media print{p{color:blue}}</style><p style='padding:2px'>x</p>"
+        "<style>p::before{content:'x'}</style><p class='container transitions' title='a(b)'>x</p>"
+        "<!doctype html><table bgcolor=red><td width=10>x</table><svg><path fill=red transform='scale(2)' d='M0 0'/></svg>"
+        "<!doctype html><div><template shadowrootmode=open><style>p{color:red}</style><p>x</p></template></div>"]
+    for source in plain { assert "$source: ${before_load(source)?}" == "$source: 0 " }
+    // What a script took away again doesn't count.
+    assert before_load("<!doctype html><style id=s>p{background:url(a)}</style><p>x</p>", "s.remove()")? == "0 "
+    assert before_load("<!doctype html><style id=s>p{background:url(a)}</style><p>x</p>", "s.textContent='p{color:red}'")? == "0 "
+    }
+}
+
+test "load still waits for every picture that a style names" {
+    provide { jsjit.RunGenerated.Off } {
+    assert before_load("<!doctype html><p>x</p>")? == "0 "
+    let named = ["<!doctype html><style>p{background:URL(a)}</style><p>x</p>"
+        "<style>p{background:\\75rl(a)}</style><p>x</p>"
+        "<!doctype html><style>p{background:image-set('a' 1x)}</style><p>x</p>"
+        "<!doctype html><style>:root{--a:url(a)} p{background:var(--a)}</style><p>x</p>"
+        "<!doctype html><style>@media screen{p{&::before{content:url(a)}}}</style><p>x</p>"
+        "<!doctype html><p style='background:url(a)'>x</p>"
+        "<body background=a>x", "<!doctype html><table><td background=a>x</table>"
+        "<!doctype html><div><template shadowrootmode=open><style>p{background:url(a)}</style><p>x</p></template></div>"]
+    for source in named { assert "$source: ${before_load(source)?}" == "$source: 1 a" }
+    let page = "<!doctype html><style id=s>p{color:red}</style><p id=p>x</p><div id=d></div>"
+    for script in ["p.style.background='url(a)'", "p.setAttribute('style','background:url(a)')", "s.textContent='p{background:url(a)}'",
+        "s.sheet.insertRule('p{background:url(a)}')", "s.sheet.cssRules[0].style.background='url(a)'",
+        "d.innerHTML='<p style=\"background:url(a)\">x</p>'",
+        "d.attachShadow({mode:'open'}).innerHTML='<style>p{background:url(a)}</style><p>x</p>'"] {
+        assert "$script: ${before_load(page, script)?}" == "$script: 1 a"
+    }
+    }
+}
+
+test "what else a first style pass starts isn't put off" {
+    provide { jsjit.RunGenerated.Off } {
+    assert before_load("<!doctype html><p>x</p>")? == "0 "
+    for rule in ["@font-face{font-family:f;src:url(f.woff)}", "p{container-type:inline-size}", "p{transition:opacity 1s}",
+        "@keyframes k{from{opacity:0}} p{animation:k 1s}", "p{content-visibility:auto}"] {
+        let source = "<!doctype html><style>$rule</style><p>x</p>"
+        assert "$rule: ${before_load(source)?.starts_with("0")}" == "$rule: false"
+    }
+    assert before_load("<!doctype html><p style='transition:opacity 1s'>x</p>")? == "1 "
+    // A frame finds the sections that are near by their styles.
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    driven(mut rt, "<!doctype html><style>section{content-visibility:auto}p{height:100px;margin:0}</style><section id=a><p></p></section>")
+    let _ = rt.host.start_late_loads()
+    wake_sections(mut rt.host)
+    assert run(mut rt, "a.offsetHeight") == "100"
+    // A page that nobody drives is styled as ever.
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.o.scripts = true
+    h.set_content("<!doctype html><p>x</p>", "https://example.test/")
+    let _ = h.start_late_loads()
+    assert h.view.style_pass == 1
+    }
+}
+
+test "the first reader gets styles, and a picture named after load is found" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    driven(mut rt, "<!doctype html><style>p{color:red;width:50px}</style><p id=p>x</p>")
+    let _ = rt.host.start_late_loads()
+    assert rt.host.view.style_pass == 0 && !rt.host.view.styled
+    rt.host.view.scripts.loaded = true
+    let _ = rt.host.start_late_loads()
+    assert rt.host.view.style_pass == 0
+    let _ = run(mut rt, "p.style.background='url(a)'")
+    assert rt.host.start_late_loads()
+    assert pictures_named(rt.host) == "a"
+    assert run(mut rt, "getComputedStyle(p).color+p.offsetWidth") == "rgb(255, 0, 0)50"
+    }
+}
+
+test "a page that goes on changing is looked through only so often" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    driven(mut rt, "<!doctype html><style>p{color:red}</style><p id=p>x</p>")
+    for i in 0u32..66 {
+        let _ = run(mut rt, "p.title='$i'")
+        let _ = rt.host.start_late_loads()
+        // Without a change there is nothing to read again.
+        let _ = rt.host.start_late_loads()
+        assert "$i: ${rt.host.view.style_pass != 0}" == "$i: ${i >= 64}"
+    }
+    }
+}
+
+test "a client's page loads, runs its handlers and answers without a style pass" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<!doctype html><style>p{color:red}</style><p id=p>x</p><script>var n=0;onload=()=>{n++;addEventListener('transitionend',()=>n++)}</script>", "https://pictures.test/")
+    p.wait(.Load, 5000)?
+    // Waiting for the end of a transition takes no styles either while nothing can start one.
+    assert p.evaluate("new Promise(r=>setTimeout(()=>r(n+p.textContent),50))")? == "\"1x\""
+    let _ = p.present()
+    assert p.host.view.style_pass == 0
+    assert p.evaluate("getComputedStyle(p).color")? == "\"rgb(255, 0, 0)\""
+    assert p.host.view.style_pass == 1
+    }
+}
+
+test "styles are made between tasks once one names a transition or a picture" {
+    provide { jsjit.RunGenerated.Off } {
+    for change in ["p.style.transition='opacity 1s'", "s.sheet.insertRule('p{transition:opacity 1s}')", "s.textContent='p{background:url(a)}'",
+        "let c=new CSSStyleSheet;c.replaceSync('p{transition:opacity 1s}');document.adoptedStyleSheets=[c]"] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true })
+        defer p.close()
+        p.host.tools.on = true
+        let _ = p.set_content("<!doctype html><style id=s>p{color:red}</style><p id=p>x</p>", "https://pictures.test/")
+        p.wait(.Load, 5000)?
+        let _ = p.evaluate("p.title='a';0")?
+        let _ = p.present()
+        assert "$change: ${p.host.view.style_pass}" == "$change: 0"
+        let _ = p.evaluate("$change;0")?
+        let _ = p.present()
+        assert "$change: ${p.host.view.style_pass}" == "$change: 1"
+    }
+    }
+}
