@@ -331,6 +331,12 @@ clang and generates x64.tsv and x64_forms_tests.blood from it.
   give guesses for sites that have seen none and for callees that are
   built-ins; the code compares before relying on one.
 
+Short ropes from generated addition can retain all intermediate strings.
+During ordinary fast tracing a live Latin-1 rope of at most 16 units
+(one cell of bytes) can instead use spare character-buffer capacity.
+No character buffer grows during marking. Wide or longer ropes, a full
+buffer and the slow trace path retain the ordinary tracing rules.
+
 ### Lookup table
 
 lookup.blood keeps facts about pairs of shape and key in a cell of raw words
