@@ -173,7 +173,9 @@ priv const FIND_TEXT:u32 = 32
 /// Math.round of a double in RAX.
 priv const ROUND:u32 = 33
 priv const EXTEND_SITE:u32 = 34
-priv const ROUTINES:u32 = 35
+// Shared epilogues for exits 1..4. Each takes the bytecode PC in EAX.
+priv const FIRST_EXIT:u32 = 35
+priv const ROUTINES:u32 = FIRST_EXIT+4
 
 /// Whether the driver hands over the text of strings: `rt.latin` and
 /// `rt.wide` as the last two slices of `RunGenerated.enter`, which puts
@@ -1036,8 +1038,12 @@ pub fn baseline_routines(rt:Runtime) -> Baseline {
     for _ in 1u32..ROUTINES { let _ = c.m.label() }
     c.pool = c.m.label()
     for _ in 1..POOL.len() { let _ = c.m.label() }
-    for r in 0u32..ROUTINES { if r != EXTEND && r != WRITE_KEYED { c.m.keep(c.routines+r) } }
+    for r in 0u32..FIRST_EXIT { if r != EXTEND && r != WRITE_KEYED { c.m.keep(c.routines+r) } }
     c.write_routines(rt)
+    for reason in 1u32..5 {
+        c.m.bind(c.routines+FIRST_EXIT+(reason-1))
+        c.exit_packet(reason)
+    }
     c.write_pool()
     if !c.m.resolve() || c.beyond { return Baseline {} }
     Baseline { asm64:std.mem.replace(mut c.m,jsjit.X64.new()), instructions:ROUTINES, start:c.routines }
@@ -4116,7 +4122,26 @@ priv fn Lower.sum_up(mut c:Lower, group:u32, first:u32, reason:u32) {
     c.m.bind(group)
     c.m.zero_extend(RAX,RAX)
     c.m.alu_imm(jsjit.ADD,false,RAX,first)
+    c.to_exit(reason)
+}
+
+/// Retarget the existing jump, not a call. No extra jump on a miss.
+/// A profiling plan needs its own stamp, and a stand-alone plan must
+/// still resolve with no addresses. link() checks external reach.
+priv fn Lower.to_exit(mut c:Lower, reason:u32) {
+    if !c.profile && !c.common.is_empty() {
+        let target = c.common[FIRST_EXIT+(reason-1)]
+        if target != 0 { c.m.jump_out(target); return }
+    }
     c.m.jump(ALWAYS,c.shared+reason)
+}
+
+priv fn Lower.exit_packet(mut c:Lower, reason:u32) {
+    c.m.shift(jsjit.SHL,true,RAX,32)
+    c.m.alu(jsjit.OR,true,RAX,R8)
+    c.m.alu_imm(jsjit.OR,true,RAX,reason<<24)
+    if c.profile { c.m.stamp(288) }
+    c.m.ret()
 }
 
 /// The same credit when the caller replays the leading CLEAR and ARGs.
@@ -4201,7 +4226,7 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
         let reason = c.instruction(rt,f,d)
         if reason <= 1 {
             c.m.imm32(RAX,pc)
-            c.m.jump(ALWAYS,c.shared+1)
+            c.to_exit(1)
             reason = 1
         }
         if c.miss != NIL { c.exits.push(c.miss); c.exits.push(pc); c.exits.push(reason) }
@@ -4219,11 +4244,7 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
     for reason in 1u32..5 {
         if !c.m.used(c.shared+reason) { continue }
         c.m.bind(c.shared+reason)
-        c.m.shift(jsjit.SHL,true,RAX,32)
-        c.m.alu(jsjit.OR,true,RAX,R8)
-        c.m.alu_imm(jsjit.OR,true,RAX,reason<<24)
-        if profile { c.m.stamp(288) }
-        c.m.ret()
+        c.exit_packet(reason)
     }
     c.write_routines(rt)
     c.write_pool()
