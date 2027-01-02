@@ -122,8 +122,10 @@ async function invalidate(reset, mode) {
         if (n === 1) {
           for (let i = 0; i < 120; i++) run(0);
         } else if (n === 2) {
-          // More than the 32 MiB arena. Only the early return runs.
-          const src = 'if(!x)return 7;' + 'x=String(x);'.repeat(1000) + 'return ';
+          // Fill 32 MiB before the bytecode ceiling. Calls carry extra
+          // source-position words; use arithmetic with no such trailer.
+          // Only the early return runs.
+          const src = 'if(!x)return 7;' + 'x=x*x+x;'.repeat(1000) + 'return ';
           for (let i = 0; i < 200; i++) {
             const f = Function('x', src + i);
             for (let j = 0; j < 5; j++) if (f(0) !== 7) throw Error('publish');
@@ -147,7 +149,7 @@ async function invalidate(reset, mode) {
     const c = await stats();
     assert.equal(await page.evaluate(() => padCount()), reset ? 10 : 130);
     assert.equal(await page.evaluate(() => padRun(0)), 'a!c');
-    if (required && reset) assert(c.baselineBytes - b.baselineBytes > 32*1024*1024);
+    if (required && reset) assert(c.baselineBytes - b.baselineBytes > 32*1024*1024, `published ${c.baselineBytes-b.baselineBytes} bytes`);
     if (required && !reset) assert(c.baselineRetired > b.baselineRetired);
     console.log(mode, reset ? 'arena rollover' : 'recursive retirement', c.baselineBytes-b.baselineBytes,
       'bytes,', c.baselineRetired-b.baselineRetired, 'retirements');
