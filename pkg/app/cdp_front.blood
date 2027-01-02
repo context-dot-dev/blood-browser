@@ -294,12 +294,12 @@ priv fn queue_message(mut p: Peer, text: [u8]) {
 
 /// `write` on descriptors of any kind. -1 when it would block, -2 when it's broken.
 priv fn put(fd: i32, bytes: [u8], pipe: bool) -> i64 needs { Sys } {
-    if pipe {
-        return try { Sys.write(fd, bytes)? } catch {
+    if !pipe { return chan_send_some(fd, bytes) }
+    if std.os.target() is .Windows { -2 } else {
+        try { Sys.write(fd, bytes)? } catch {
             std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
         }
     }
-    chan_send_some(fd, bytes)
 }
 
 priv fn flush_peer(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.Net, Sys } {
@@ -512,15 +512,20 @@ priv fn http_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
     }
 }
 
+/// One read of a client's pipe. On Windows a thread does that (`win_stdio.blood`).
+priv fn read_client(fd: i32, mut into: [u8]) -> i64 needs { Sys } {
+    if std.os.target() is .Windows { -2 } else {
+        try { Sys.read(fd, mut into)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -1 } else { 0 } }
+    }
+}
+
 priv fn peer_event(mut f: Front, i: u64, ev: std.sys.PollEvent) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     if ev.writable { flush_peer(mut f, i) }
     if ev.readable || ev.hangup || ev.error {
         for _k in 0..16 {
             let fd = f.peers[i].fd
             let pipe = f.peers[i].pipe
-            let n: i64 = if pipe {
-                try { Sys.read(fd, mut f.scratch.slice_mut(0, 262_144))? } catch { std.os.Errno { code } => if code == std.os.EINTR { -1 } else { 0 } }
-            } else { chan_recv_some(fd, mut f.scratch.slice_mut(0, 262_144)) }
+            let n = if pipe { read_client(fd, mut f.scratch.slice_mut(0, 262_144)) } else { chan_recv_some(fd, mut f.scratch.slice_mut(0, 262_144)) }
             if n == -2 { drop_peer(mut f, i); return }
             if n < 0 { break }
             if n == 0 { drop_peer(mut f, i); return }
@@ -824,7 +829,7 @@ priv fn reap(mut f: Front) needs { std.sys.ProcSys } {
     let i: u64 = 0
     while i < f.dead.len() {
         let st = std.sys.SpawnStatus { value: 0 }
-        let r = std.sys.ProcSys.wait(f.dead[i], mut st, 1) ?? -1
+        let r = wait_child(f.dead[i], mut st, 1)
         if r == 0 { i += 1 } else { let _ = try f.dead.swap_remove(i) }
     }
 }
@@ -950,7 +955,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
         for k in 0..f.dead.len() {
             let pid = f.dead[k]
             let st = std.sys.SpawnStatus { value: 0 }
-            let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
+            let _ = wait_child(pid, mut st, 0)
         }
         std.sys.Poll.close(mut f.poller) ?? ()
     }
