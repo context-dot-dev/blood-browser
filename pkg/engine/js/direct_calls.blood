@@ -57,6 +57,7 @@ priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64) {
 // stores (slot + 1, PC); a zero word ends a linear probe.
 priv const ROW_CALLS:u64 = 1
 
+@inline(always)
 @overflow(wrap)
 priv fn probe_call(index:[u64],pc:u32) -> u64 {
     let mask = index.len()-2
@@ -73,11 +74,21 @@ priv fn find_call(rt:Runtime,pc:u32) -> u32 {
     id-1
 }
 
+/// Keep allocation, rehashing and row growth out of repeated
+/// observations. Each index entry is immutable until a rehash.
+@inline(always)
 priv fn reserve_call(mut rt:Runtime,pc:u32) -> u32 {
+    if !rt.tier[ROW_CALLS].is_empty() {
+        let at = probe_call(rt.tier[ROW_CALLS],pc)
+        let id = rt.tier[ROW_CALLS][at]>>32
+        if id != 0 { return id.to_u32()-1 }
+    }
+    insert_call(mut rt,pc)
+}
+
+@inline(never)
+priv fn insert_call(mut rt:Runtime,pc:u32) -> u32 {
     if rt.tier[ROW_CALLS].is_empty() { rt.tier[ROW_CALLS] = Vec.filled(129,0) }
-    let at = probe_call(rt.tier[ROW_CALLS],pc)
-    let id = rt.tier[ROW_CALLS][at]>>32
-    if id != 0 { return id.to_u32()-1 }
     let count = rt.tier[ROW_CALLS][0]
     if count*2 >= rt.tier[ROW_CALLS].len()-1 {
         let bigger = Vec.filled<u64>((rt.tier[ROW_CALLS].len()-1)*2+1,0)
@@ -88,8 +99,8 @@ priv fn reserve_call(mut rt:Runtime,pc:u32) -> u32 {
             bigger[pos] = item
         }
         rt.tier[ROW_CALLS] = move bigger
-        at = probe_call(rt.tier[ROW_CALLS],pc)
     }
+    let at = probe_call(rt.tier[ROW_CALLS],pc)
     if count >= site_words(rt.tier[ROW_CONTROL]) {
         let funcs = rt.tier[ROW_CONTROL][TW_FUNCS]
         grow_sites(mut rt,funcs,count+1)
@@ -112,6 +123,9 @@ priv fn observe_call(mut rt:Runtime, pc:u32, f:Value, construct:bool) {
         CLASS_FUNCTION => {
             let n = rt.hidden(f,0).ix()
             if rt.units[rt.funcs[n].unit].realm != rt.realm { bits |= SEEN_FOREIGN }
+            // The first guess already names this exact script.
+            // Neither a constructor nor a cross-realm veto may be lost.
+            if bits == 0 && old & TARGET_MASK == n.to_u64()+1 { return }
             if n >= 262144 { bits |= SITE_STOP }
             else if old == 0 || tier_callable(rt,n) {
                 // Keep the monomorphic warm-up guess. Only spend the
@@ -197,8 +211,7 @@ fn Lower.extend_site(mut c:Lower) {
 /// for subsequent targets rather than testing forever. As with all
 /// guesses a changed target will fail the guard. Keep RAX and RSI.
 @overflow(wrap)
-fn Lower.learn_target(mut c:Lower,rt:Runtime) {
-    let slot = find_call(rt,c.pc)
+fn Lower.learn_target(mut c:Lower,slot:u32) {
     if slot == NIL { return }
     let disp = 0u32-(slot+2)*8
     let done = c.m.label()
@@ -232,8 +245,7 @@ fn Lower.learn_target(mut c:Lower,rt:Runtime) {
 /// nothing on refusal so the caller can still select a native window.
 /// Every run-time miss preserves RAX and RSI for generic transfer.
 @overflow(wrap)
-fn Lower.direct_call_site(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:u32,argc:u32,parameter:u32,seen:u64,this:u32) -> bool {
-    let slot = find_call(rt,c.pc)
+fn Lower.direct_call_site(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:u32,argc:u32,parameter:u32,seen:u64,this:u32,slot:u32) -> bool {
     if slot == NIL { return false }
     let disp = 0u32-(slot+2)*8
     if seen & SITE_STOP != 0 || caller.regs >= 0x1000000 ||
