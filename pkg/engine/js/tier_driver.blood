@@ -72,7 +72,8 @@ priv const TF_EXTEND:u64 = 0x2_0000_0000
 
 priv const ROW_CONTROL:u64 = 0
 /// After the shared rows each published function owns its own decoded
-/// operands. Word zero is the first PC, so exits need no Func lookup.
+/// operands. Word zero is the bias 1-3*start, so exits can index
+/// directly by absolute PC without another Func lookup.
 priv const ROW_DECODED:u64 = 5
 priv const ROW_TRIAL_NS:u64 = 2
 /// Shared routines by realm: what they hold, then their addresses.
@@ -120,6 +121,7 @@ pub fn init_tier(mut rt:Runtime) {
 /// Room for function `n` and all bytecode there is. Counters stay where the
 /// compiled code finds them; descriptors and targets move behind them, and
 /// their beginnings are control words for that.
+@overflow(wrap)
 priv fn tier_room(mut rt:Runtime,n:u32) {
     let old = rt.tier[ROW_CONTROL][TW_FUNCS]
     if n >= old {
@@ -133,7 +135,7 @@ priv fn tier_room(mut rt:Runtime,n:u32) {
     while rt.tier.len() <= row { rt.tier.push([]) }
     let start = rt.funcs[n].start
     rt.tier[row] = Vec.filled((rt.funcs[n].end-start).to_u64()*3+1,0)
-    rt.tier[row][0] = start.to_u64()
+    rt.tier[row][0] = 1u64-start.to_u64()*3
 }
 
 /// Take back the addresses of one function.
@@ -644,6 +646,8 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                     rt.tier[ROW_CONTROL][TW_STRESS] = count+1
                     if count <= 200 || count%512 == 0 {
                         rt.collect()
+                        // A release hook may have invalidated all operand rows.
+                        if rt.tier.is_empty() || tier_target(rt,at) == 0 { return EMPTY }
                         ran = rt.frames[live].func
                         running_base = rt.frames[live].base
                     }
@@ -665,7 +669,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                 if rt.handlers.len() == rt.frames[fi].handler &&
                     (flags == 0 || (flags == FRAME_CONSTRUCT && !(rt.funcs[func].kind is .DerivedConstructor))) {
                     let row:view Vec<u64> = rt.tier[ROW_DECODED+func.to_u64()]
-                    let dst = row[(at.to_u64()-row[0])*3+1]>>32
+                    let dst = row[at.to_u64()*3+row[0]]>>32
                     let result = rt.stack[base+dst.to_u32()]
                     // A constructor gives its object unless it returns one.
                     if flags != 0 && !result.is_object() { result = rt.stack[base+2] }
@@ -680,22 +684,24 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                     break
                 }
             } else {
-                // Judging can retire this function and drop the operands.
-                let step:Option<Step> = if reason == PAD_REASON { .None } else { .Some(step_at(rt.tier[ROW_DECODED+func.to_u64()],at,fi,base,misses <= window>>2)) }
-                // Judge new code promptly. Once it pays, average over a
-                // longer run so a burst of misses need not sink it.
-                if (misses >> left.settled) >= window { judge_trial(mut rt,func,false) }
-                else if misses == window >> 2 && left.settled == 0 { judge_trial(mut rt,func,true) }
-                // A pad packet is already committed. No decoding,
-                // property lookup or step. A collection, including
-                // exit stress, prevents reusing these loop locals.
+                // Trial retirement can discard the decoded row. Only a
+                // committed native pad must still run after retirement.
+                if (misses >> left.settled) >= window || (misses == window >> 2 && left.settled == 0) {
+                    judge_trial(mut rt,func,misses < window)
+                    if reason != PAD_REASON && rt.tier[ROW_DECODED+func.to_u64()].is_empty() {
+                        rt.frames[fi].pc = at
+                        return EMPTY
+                    }
+                }
                 if reason == PAD_REASON {
                     if !land_native(mut rt,fi)? { return EMPTY }
                     pc = rt.frames[fi].pc
                     hot = false
                     continue
                 }
-                if step is .Some(decoded) { next = tier_step(mut rt,decoded)? }
+                let row = ROW_DECODED+func.to_u64()
+                let step = step_at(rt.tier[row],at,fi,base,misses <= window>>2)
+                next = tier_step(mut rt,step)?
             }
             if next == STEP_OTHER {
                 // The interpreter goes on from here to its next event.
