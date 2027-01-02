@@ -158,9 +158,11 @@ window, judge over eight times as many exits: a burst of misses may be
 only one phase of a function. After retirement, try again with the sites
 as the interpreter has filled them, `trials` times in all, before a
 cooldown. A function refused without publishing a target stops counting
-altogether, as do generators and async functions. One thing else compiles a function again, out of the same trials: a call of which
-nothing was known when it was compiled (`Baseline.blind`) leaves for a built-in that has a form in place
-(`now_known`). Heat (`Func.heat`) and the control words live in the Runtime, not
+altogether, as do generators and async functions. A previously unknown call can also request a refresh
+when the runtime observes a quick target (see below). No address is patched
+into running code. Only if the target cannot be recorded in a slot does
+`now_known` fall back to the old, trial-limited retry.
+Heat (`Func.heat`) and the control words live in the Runtime, not
 in JS objects. Runtime.trade swaps them with their owner; checkpoints start
 empty. Publication is private RW then RX, never RWX. The compiler accepts
 VM-produced code, not arbitrary supplied bytecode. Register slots are
@@ -412,6 +414,28 @@ slot for later compilation. The extra slots are for published links:
 a cold script that cannot answer in generated code takes the ordinary
 path without using up an additional arm. The fourth distinct eligible
 target permanently vetoes all three. No target is evicted or reordered.
+
+A vetoed **native** slot with bit 57 set is a quick hint, never a
+script identity. Bits 0–47 contain the complete native descriptor
+(including the realm; decline descriptors that do not fit), bits 48–55
+the quick number. An ordinary committed call in the step learns it
+only once, when blind, for a same-realm non-projecting descriptor
+with a register form at this arity and receiver. That includes
+loads through mutable storage and calls compiled with an unrelated
+temporary still in the callee register. Use the same deferred refresh
+as a script link. Retain neither the closure nor a heap index.
+
+On recompilation the existing inline and forwarding paths come first.
+A quick hint and script chain are mutually exclusive. Guard the actual
+callee tag, heap range, native class and full descriptor before using the
+same lowering as for a known quick target. A target miss goes to the
+ordinary call template. An operand miss takes the original call PC,
+not a partially charged call. Integer code units use ToUint16 and only
+the preallocated Latin-1 range; square roots use numeric operands and
+the usual boxed result. No native activation or packet on success.
+Number/String conversions retain the checked window and its committed
+fallback. No arbitrary native body can run under the machine borrow.
+Exercise with `node tests/jsjit/quick-window.mjs BIN --require-native`.
 
 The emitted code compares the site word to zero once. If positive, it
 checks the actual closure and tries the Func numbers in order. A match
