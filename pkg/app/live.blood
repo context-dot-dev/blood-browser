@@ -1,0 +1,121 @@
+/// The live window: `serve --cdp --live` serves a page at `/live` where a person watches the tabs that
+/// scripts drive, takes one over and gives it back. It speaks DevTools like any client. The commands
+/// here are the rest: who has a tab, and what waits for them.
+namespace app
+
+/// What a client sent to a tab that a person has, or a script's call for a person.
+priv struct LiveWait {
+    t: u32
+    s: u32
+    id: i64
+    /// The message for the page, empty when the script asked for a person.
+    body: Vec<u8> = []
+    why: str = ""
+}
+
+priv const LIVE_WAITS: u64 = 256
+priv const LIVE_WAIT_BYTES: u64 = 4_194_304
+priv const LIVE_HEAD: str = "Content-Security-Policy: default-src 'none'; img-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+
+/// Answer `GET /live`. Without a token only this machine gets it, as with everything else.
+priv fn live_page(mut f: Front, i: u64, h: ReqHead) -> bool needs { std.sys.Poll, Sys } {
+    if h.method != "GET" || !(h.path is "/live" | "/live/") { return false }
+    if f.cfg.token == "" && !is_loopback_name(h.host) { return false }
+    push_head(mut f.peers[i].tx, 200, "text/html; charset=UTF-8", LIVE_HTML.len(), LIVE_HEAD, true)
+    f.peers[i].tx.push_str(LIVE_HTML)
+    f.peers[i].closing = true
+    flush_peer(mut f, i)
+    true
+}
+
+/// The window's own WebSocket names the very address it connects to. No other web page can.
+priv fn live_origin(origin: str, host: str) -> bool { origin == "http://$host" }
+
+priv fn live_method(method: str) -> bool {
+    method is "Blood.liveTabs" | "Blood.takeOver" | "Blood.giveBack" | "Blood.waitForPerson"
+}
+
+/// Input and navigation of others wait while a person has the tab. Reading goes on.
+priv fn live_holds(f: Front, t: u64, peer: u64, method: str) -> bool {
+    let person = f.targets[t].person
+    person != 0 && f.sessions[person].peer != peer
+        && (method.starts_with("Input.") || method is "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry")
+}
+
+priv fn live_wait(mut f: Front, move w: LiveWait) needs { std.sys.Poll, Sys } {
+    let bytes = w.body.len()
+    for x in f.waits { bytes += x.body.len() }
+    if f.waits.len() >= LIVE_WAITS || bytes > LIVE_WAIT_BYTES {
+        live_answer(mut f, w.s, w.id, .Err(cdp_fail("Too many commands wait for the person who has this tab")))
+        return
+    }
+    f.waits.push(move w)
+}
+
+priv fn live_answer(mut f: Front, s: u32, id: i64, r: Result<str, CdpError>) needs { std.sys.Poll, Sys } {
+    f.sessions[s].asked.retain { x => x != id }
+    let peer = f.sessions[s].peer
+    let sid = f.sessions[s].sid.clone()
+    reply(mut f, peer, id, sid, r)
+}
+
+priv fn live_command(mut f: Front, s: u32, peer: u64, id: i64, sid: str, method: str, params: std.json.Value) needs { std.sys.Poll, Sys } {
+    if method == "Blood.liveTabs" { reply(mut f, peer, id, sid, .Ok(live_tabs(f, peer))); return }
+    let t = f.sessions[s].target
+    if !(f.sessions[s].kind is .Page) { reply(mut f, peer, id, sid, .Err(cdp_fail("$method needs a page session"))); return }
+    if f.targets[t].crashed { reply(mut f, peer, id, sid, .Err(cdp_fail("Target crashed"))); return }
+    if method == "Blood.waitForPerson" {
+        let why = j_str(params, "message")
+        if why.len() > 2000 { reply(mut f, peer, id, sid, .Err(cdp_params("message is limited to 2000 bytes"))); return }
+        f.sessions[s].asked.push(id)
+        live_wait(mut f, LiveWait { t, s, id, why })
+        return
+    }
+    if method == "Blood.takeOver" {
+        // The latest wins: it's usually the same person, now on their phone.
+        f.targets[t].person = s
+        reply(mut f, peer, id, sid, .Ok("{}"))
+        return
+    }
+    let person = f.targets[t].person
+    if person != 0 && f.sessions[person].peer != peer { reply(mut f, peer, id, sid, .Err(cdp_fail("Another window has this tab"))); return }
+    reply(mut f, peer, id, sid, .Ok("{}"))
+    live_release(mut f, t, true)
+}
+
+/// Let what waited go on, in its order. Calls for a person end only when one gives the tab back.
+priv fn live_release(mut f: Front, t: u32, done: bool) needs { std.sys.Poll, Sys } {
+    f.targets[t].person = 0
+    let all = std.mem.take(mut f.waits)
+    for w in move all {
+        if w.t != t || w.body.is_empty() && !done { f.waits.push(move w); continue }
+        if w.body.is_empty() { live_answer(mut f, w.s, w.id, .Ok("{}")) }
+        else { to_page(mut f, t.to_u64(), FRAME_CDP, w.s, w.body) }
+    }
+}
+
+/// A crashed page answers nothing. Its sessions are told elsewhere.
+priv fn live_forget(mut f: Front, t: u32) {
+    f.targets[t].person = 0
+    f.waits.retain { w => w.t != t }
+}
+
+/// Session `s` ended: nobody waits for its commands, and a person who left has no tab.
+priv fn live_leave(mut f: Front, s: u32) needs { std.sys.Poll, Sys } {
+    f.waits.retain { w => w.s != s }
+    for t in 0..f.targets.len() { if f.targets[t].person == s && s != 0 { live_release(mut f, t.to_u32(), false) } }
+}
+
+priv fn live_tabs(f: Front, peer: u64) -> str {
+    let all: Vec<str> = []
+    for t in 0..f.targets.len() {
+        let x: view Target = f.targets[t]
+        if !x.live || x.background || x.inspected != "" || x.addon != "" { continue }
+        let held: u64 = 0
+        let calls: Vec<str> = []
+        for w in f.waits { if w.t == t.to_u32() { if w.body.is_empty() { calls.push(q(w.why)) } else { held += 1 } } }
+        let who = if x.person == 0 { "nobody" } else if f.sessions[x.person].peer == peer { "you" } else { "other" }
+        all.push("{\"targetId\":\"${x.id}\",\"title\":${q(x.title)},\"url\":${q(x.url)},\"crashed\":${x.crashed},\"person\":\"$who\",\"held\":$held,\"calls\":[${std.text.join(calls, ",")}]}")
+    }
+    "{\"tabs\":[${std.text.join(all, ",")}]}"
+}

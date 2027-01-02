@@ -60,6 +60,9 @@ All notable changes to Blood Browser are documented in this file.
   local storage in Playwright's `storageState` form, so that one script can sign in for the next.
 - `--disable-frame-rate-limit` for the DevTools server: pages run up to 1000 frames a
   second instead of 60, so tests that wait for frames wait less.
+- `serve --cdp --live` serves a page at `/live` to watch the tabs that scripts drive,
+  replay what happened, take a tab over from a computer or a phone and give it back.
+  `Blood.waitForPerson` lets a script wait until that happens.
 - `--urls-file` for page commands reads URLs from a text file, one per line, or
   from standard input with `-`.
 - GitHub community files: issue forms for bugs, features, and site
