@@ -148,7 +148,7 @@ priv fn X64.lead(mut m:X64, prefix:u8, wide:bool, escape:bool, code:u8, reg:u8, 
 }
 
 /// op reg,rm with a register operand.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn X64.form(mut m:X64, prefix:u8, wide:bool, escape:bool, code:u8, reg:u8, rm:u8) {
     let (x,n) = m.lead(prefix,wide,escape,code,reg,0,rm)
@@ -193,12 +193,15 @@ priv fn X64.form_mem(mut m:X64, prefix:u8, wide:bool, escape:bool, code:u8, reg:
         n += 8
     }
     if small && !none { x |= (rm.disp&255).to_u64()<<n; n += 8 }
-    m.put(x,n>>3)
-    if !small { m.put32(rm.disp) }
+    // Append the displacement in the same checked store whenever
+    // the prefix, opcode and addressing bytes leave four bytes free.
+    if small { m.put(x,n>>3) }
+    else if n <= 32 { m.put(x | (rm.disp.to_u64()<<n),(n>>3)+4) }
+    else { m.put(x,n>>3); m.put32(rm.disp) }
 }
 
 /// A 32-bit displacement to a label, filled in by `resolve`.
-@inline
+@inline(always)
 priv fn X64.reference(mut m:X64, id:u32, tail:u32 = 0) {
     m.referenced[id] = true
     let p = m.pos.to_u32()
@@ -225,11 +228,11 @@ pub fn X64.imm32(mut m:X64, reg:u8, x:u32) {
 /// mov reg8,x of the first four registers. The rest of the register stays.
 @inline
 pub fn X64.imm8(mut m:X64, reg:u8, x:u8) { m.put((0xb0+reg).to_u64() | (x.to_u64()<<8),2) }
-@inline
+@inline(always)
 pub fn X64.mov(mut m:X64, wide:bool, dst:u8, src:u8) { m.form(0,wide,false,0x89,src,dst) }
-@inline
+@inline(always)
 pub fn X64.load(mut m:X64, wide:bool, dst:u8, from:Mem) { m.form_mem(0,wide,false,0x8b,dst,from) }
-@inline
+@inline(always)
 pub fn X64.store(mut m:X64, wide:bool, to:Mem, src:u8) { m.form_mem(0,wide,false,0x89,src,to) }
 /// mov dword [to],x
 @inline
@@ -255,19 +258,20 @@ pub fn X64.push(mut m:X64, reg:u8) { if reg >= 8 { m.put(0x41 | ((0x48u64+reg.to
 pub fn X64.pop(mut m:X64, reg:u8) { if reg >= 8 { m.put(0x41 | ((0x50u64+reg.to_u64())<<8),2) } else { m.put((0x58+reg).to_u64(),1) } }
 
 /// mov reg,[rdi+slot*8] or its inverse. slot*8 must fit a signed 32-bit displacement.
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn X64.slot(mut m:X64, load:bool, reg:u8, slot:u32) {
     let x = 0x48u64 | ((reg>>3)<<2).to_u64() | (if load { 0x8b00 } else { 0x8900 })
     let reg = reg&7
-    if slot < 16 { m.put(x | ((0x47+reg*8).to_u64()<<16) | ((slot*8).to_u64()<<24),4) }
-    else { m.put(x | ((0x87+reg*8).to_u64()<<16) | ((slot*8).to_u64()<<24),7) }
+    let small = slot < 16
+    let modrm = (if small { 0x47u8 } else { 0x87u8 }) | (reg<<3)
+    m.put(x | (modrm.to_u64()<<16) | (slot.to_u64()<<27),if small { 4 } else { 7 })
 }
 
 // -- Integer arithmetic
 
 /// op dst,src
-@inline
+@inline(always)
 pub fn X64.alu(mut m:X64, op:u8, wide:bool, dst:u8, src:u8) { m.form(0,wide,false,(op<<3)|1,src,dst) }
 /// op dst,[from]
 @inline
@@ -397,8 +401,8 @@ pub fn X64.bind(mut m:X64, id:u32) {
 
 /// Condition 16 denotes an unconditional jump.
 pub fn X64.jump(mut m:X64, cc:u8, id:u32) {
-    if cc == ALWAYS { m.put(0xe9,1) } else { m.put(0x0f | ((0x80|cc).to_u64()<<8),2) }
-    m.reference(id)
+    if cc == ALWAYS { m.put(0xe9,5) } else { m.put(0x0f | ((0x80|cc).to_u64()<<8),6) }
+    m.relative(id)
 }
 
 /// Jump by -128..127 bytes from the end of the instruction; `resolve` checks.
@@ -411,23 +415,33 @@ pub fn X64.hop(mut m:X64, cc:u8, id:u32) {
 
 /// call label in this buffer.
 pub fn X64.call(mut m:X64, id:u32) {
-    m.put(0xe8,1)
-    m.reference(id)
+    m.put(0xe8,5)
+    m.relative(id)
+}
+
+/// The preceding store included the four-byte displacement.
+@inline(always)
+@overflow(wrap)
+priv fn X64.relative(mut m:X64, id:u32) {
+    m.referenced[id] = true
+    let end = m.pos.to_u32()
+    m.patches.push(Patch32 { pos:end-4, label:id, next:end })
 }
 
 /// call or jmp to an absolute target address; `link` fills in the displacement.
 pub fn X64.call_out(mut m:X64, address:u64) {
-    m.put(0xe8,1)
-    m.leave_to(address)
+    m.leave_to(0xe8,address)
 }
 pub fn X64.jump_out(mut m:X64, address:u64) {
-    m.put(0xe9,1)
-    m.leave_to(address)
+    m.leave_to(0xe9,address)
 }
-priv fn X64.leave_to(mut m:X64, address:u64) {
-    m.outside.push(m.pos)
+@inline(always)
+@overflow(wrap)
+priv fn X64.leave_to(mut m:X64, op:u64, address:u64) {
+    // grow() can transfer a raw prefix and change pos.
+    m.put(op,5)
+    m.outside.push(m.pos-4)
     m.outside.push(address)
-    m.put(0,4)
 }
 
 /// After `resolve`, patch external calls and jumps for buffer address `at`.
@@ -528,6 +542,31 @@ pub fn X64.new() -> X64 { X64 {} }
 
 pub fn X64.used(m:X64,id:u32) -> bool { m.referenced[id] }
 
+/// Compare the high half of a slot with an immediate tag. The
+/// disp8 form, including its four-byte immediate, fits in one put.
+@overflow(wrap)
+pub fn X64.compare_tag(mut m:X64, slot:u32, hi:u32) {
+    let d = slot*8+4
+    if d < 128 {
+        m.put(0x7f81 | (d.to_u64()<<16) | (hi.to_u64()<<24),7)
+    } else {
+        m.put(0xbf81 | (d.to_u64()<<16),6)
+        m.put32(hi)
+    }
+}
+
+/// Reserve the initial block of consecutive labels in one operation.
+/// The PC map, common routines and pool have fixed label numbers.
+pub fn X64.plan_labels(mut m:X64, words:u64, count:u64) {
+    m.code = Vec.zeroed_u8(words*88+256)
+    m.labels = Vec.filled(count,0xffff_ffffu32)
+    m.referenced = Vec.filled(count,false)
+    m.labels.reserve(words*2)
+    m.referenced.reserve(words*2)
+    m.patches = Vec.with_capacity(words*4)
+    m.outside = Vec.with_capacity(words*2)
+}
+
 /// Preallocate a fresh assembler for an estimated number of input words.
 pub fn X64.reserve_plan(mut m:X64, words:u64) {
     m.code = Vec.zeroed_u8(words*88+64)
@@ -550,4 +589,16 @@ pub fn X64.stamp(mut m:X64,offset:u32) {
     m.emit([0x50,0x52,0x0f,0xae,0xe8,0x0f,0x31,0x48,0xc1,0xe2,32,0x48,0x09,0xd0,0x49,0x89,0x81])
     m.word(offset)
     m.emit([0x5a,0x58])
+}
+
+
+test "packed tag comparisons match ordinary memory operands at the disp8 boundary" {
+    let a = X64.new()
+    let b = X64.new()
+    for i in [0u32,1,15,16,128,255,256,30000] {
+        a.compare_tag(i,0xfffc_0000)
+        b.cmp_id(at(RDI,i*8+4),0xfffc_0000)
+    }
+    assert a.resolve() && b.resolve() && a.bytes.len() == b.bytes.len()
+    for i in 0..a.bytes.len() { assert a.bytes[i] == b.bytes[i] }
 }
