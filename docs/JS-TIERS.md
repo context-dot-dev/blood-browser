@@ -151,18 +151,18 @@ must first reach heat. Where all possible counters and descriptors
 would take over half a code chunk use its square (capped at 2³¹−1).
 Estimate one more interval of work: per entry up to 256 words of the
 body, per turn up to half the body or 64 words. Compare to the price
-in words (body plus eight for setup). Require 36 units of work per
-word, rising to 256 once a chunk of code has been published: measured
+in words (body plus eight for setup). Require 32 units of work per
+word, rising to 128 once a chunk of code has been published: measured
 cycle payback is longer than instruction payback. These are estimates,
 not a promise to recover an investment in any given call.
 
 Growth is also limited across functions, including direct refreshes.
-Each low-fuel sample with a script frame earns eight words, banked up
+Each low-fuel sample with a script frame earns 32 words, banked up
 to 4,096. Charge the price before a compile attempt. Leave existing
 code in place for an unaffordable refresh. Deferring initial admission
 rechecks after 64 more events; statistics reads don't replenish credit.
 After a chunk, direct-arm refreshes also need evidence from the running
-code since the previous refresh, at least 36 units per priced word. The
+code since the previous refresh, at least 32 units per priced word. The
 request stays pending and the old target remains valid until then.
 Like heat, the two saturating counts and sample count live on Func,
 not in a second table of identities. Credit and warmup stay with the
