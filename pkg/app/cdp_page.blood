@@ -778,13 +778,48 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value,
             if url != "" && url != "about:blank" { let _ = try navigate(mut c, mut p, 0, url, "", 0, 0) }
         }
         "cookies" => {
-            p.load_cookies(cookies_of(j_at(v, "list")))
+            // The pump may have run a writer before settle. Replay only the
+            // unacknowledged batches over each snapshot, so unrelated peer
+            // transitions reach cookieStore even if the final jar omits them.
+            share_page_storage(mut c,mut p)
+            if j_bool(v,"ack",false) && !p.host.tools.pending_cookie_batches.is_empty() {
+                let _ = try p.host.tools.pending_cookie_batches.remove(0)
+            }
+            let list = cookies_of(j_at(v,"list"))
+            let unix = j_num(v,"unix",0.0).to_i64()
+            for batch in p.host.tools.pending_cookie_batches {
+                let changes = std.json.decode<Vec<net.Cookie>>(batch) ?? return
+                list = net.merge_cookie_changes(move list,changes,unix)
+            }
+            p.load_cookies(move list)
         }
         "database" => {
             web.receive_database(mut p.host, database_image(v), j_str(v, "parent"))
         }
         "permissions" => load_grants(mut p, v)
-        "storage_change" => p.host.receive_storage_change(j_str(v,"origin"),storage_change_value(j_at(v,"key")),storage_change_value(j_at(v,"old")),storage_change_value(j_at(v,"value")),j_str(v,"url"),j_bool(v,"notify",true))
+        "storage_change" => {
+            let origin = j_str(v,"origin")
+            let key = storage_change_value(j_at(v,"key"))
+            let notify = j_bool(v,"notify",true)
+            // The pump can run a timer and receive its predecessor's echo
+            // before settle publishes the timer's writes. Count those too.
+            if !notify {
+                if !p.host.tools.storage_changes.is_empty() || !p.host.tools.storage_overflow.is_empty() {
+                    publish_storage(mut c,mut p)
+                }
+                if !current_storage_echo(mut p.host.tools,origin,key.clone()) {
+                    // A queued peer insert can have landed locally between our
+                    // clear and its echo. Keep only post-clear local keys.
+                    if key.is_none() && p.host.tools.storage_echo_clears.lookup(origin).is_none() {
+                        let items = p.host.local_storage(origin)
+                        items.retain { item => p.host.tools.storage_echo_keys.lookup((origin.clone(),item.0.clone())).is_some() }
+                        p.host.set_local_storage(origin,items)
+                    }
+                    return
+                }
+            }
+            p.host.receive_storage_change(origin,move key,storage_change_value(j_at(v,"old")),storage_change_value(j_at(v,"value")),j_str(v,"url"),notify)
+        }
         "broadcast" => {
             p.host.receive_broadcast(j_str(v,"origin"),j_str(v,"name"),j_str(v,"body"))
             c.tell_front("{\"op\":\"broadcast_taken\",\"size\":$frame_size}")
