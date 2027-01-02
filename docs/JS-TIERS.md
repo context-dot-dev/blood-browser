@@ -127,7 +127,18 @@ the start. Neither off mode has a dynamic meter or an enabled check.
 Policy is in jsjit.Tuning, which BLOOD_JS_TIER overrides for experiments
 ("heat=64 exit=448 saves=48 window=1024 trials=2 cooldown=65536"). Normally a function compiles
 after `heat` calls and backedges in the interpreter, including OSR at a loop
-latch, when its inline caches are warm. Every side exit is charged to it in
+latch, when its inline caches are warm. At first use, if a full set of counters and
+descriptors for the functions already present would take more than half a code
+chunk, use the square of that initial heat (capped at 2³¹−1). This gives a
+broad working set more time to distinguish frequently called functions.
+Immediate mode (heat=1) is unchanged.
+
+Publication charges the size of the function's machine code to allocation
+debt and growth once. It is not live JS heap. Once per chunk of published
+function bytes, after dropping the temporary plan, ask the allocator to
+return unused pages. This does not reset or unmap generated code.
+
+Every side exit is charged to it in
 machine instructions: `exit` when the driver runs the operation and goes back
 in, three times that when the interpreter goes on from there. When `window`
 exits' worth have come together it is judged, and given up if they cost more
@@ -179,19 +190,31 @@ remaining fuel below. Debt goes in as zero and is preserved on exit.
 No slice borrow survives a poll, callback, exception or collection.
 
 Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
-control row; decoded instructions (three words each: word and a, b and
-c, opcode and next PC); compile time of the running trial, when profiling.
+control row, the call-slot index, trial times (profiling only), common routines
+and built-ins, then the publication byte count for this generation.
+From row 6 on, only published functions have operand data:
+a bias (1 minus three times the first PC), then three words per position (instruction and a, b and c, opcode
+and next PC). Retirement drops that row; a reset drops them all.
 The control row has the control words, then from word 44 four counters per
 function (native work, avoided boundary credits, side exit costs,
 trials, a settled bit and a request to extend call sites), then eight descriptor words per function (start/regs,
 first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
 object header, flags: 2 for a constructor that is not derived), call feedback growing backwards
-from word 35's origin, a direct-transfer counter, then a native address per bytecode position.
+from word 35's origin, a direct-transfer counter, then the target table.
+
+Up to two chunks of target addresses, this last table is flat. Beyond
+that, word 35 points to a directory indexed by PC >> 6. Adding the PC to
+the directory entry (modulo 2⁶⁴) gives the word index of the target.
+Unpopulated groups share a page of 64 zeros. A control-row resize rebases
+the directory by the change in origin. A switch of format discards the old
+addresses before publishing new stubs. Both forms use the same PC bound
+and return zero for an absent target. Change the templates in bench/js/abi
+and regenerate frames.blood if changing the directory layout.
 The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 
 | Word | Meaning |
 |---|---|
-| 0, 35 | number of native addresses, and the word they begin at |
+| 0, 35 | exclusive PC limit, and origin of the target table |
 | 34, 33 | number of functions, and the word their descriptors begin at |
 | 1, 2 and 42, 43 | inner and outer deferred handler: owner depth and PC+1, saved environment. The outer pair is used only while the inner one is |
 | 3 to 7 | relative frame depth, stack top, stack limit, handler depth, global |
@@ -372,13 +395,14 @@ The runtime emits and publishes code in Blood without an external tool.
 
 The interpreter samples script callees during warmup, by bytecode PC.
 Feedback is a hint, not a proof or a complete census. One word at
-`control[control[35] - 2 - pc]` holds three 19-bit Func numbers plus one
+`control[control[35] - 2 - slot]` holds three 19-bit Func numbers plus one
 (zero means absent), in observation order. The sign bit is a sticky
 veto; the other high bits can distinguish native, bound, foreign and
 construct observations. The counter at `control[35] - 1` counts all
-successful direct transfers, not individual arms. Space doubles up to
-one word per compilable PC (at most 8 MiB), and moves only between
-entries. Arity and construction are fixed by the instruction/site. No
+successful direct transfers, not individual arms. An observed call or a call in a function being
+compiled gets a stable slot. The PC index can rehash without changing
+the displacement embedded in any caller. Both tables grow geometrically
+between entries. Only forget_tier releases slots for reuse. Arity and construction are fixed by the instruction/site. No
 heap object is retained.
 
 The first script can seed the site during interpreter warmup, before
@@ -402,7 +426,10 @@ On admission, including the first script observed in a blind generic
 template, the caller sets bit 33 of its trials word. Continue with
 the generic template, without forcing a side exit. At its next eligible
 heat check the caller can be republished for all its new targets at
-once. This does not reset its cost window or erase a retirement. The
+once. A further refresh in that cost window waits for at least the caller's
+length in additional work credits. Bits 34–63 remember the last refresh's
+work count (saturated, with zero reserved for no refresh).
+This does not reset its cost window or erase a retirement. The
 request is not a target or return address. The original code remains
 immutable and every continuation still resolves its PC in the current
 table. In particular, a caller can be live below a recursive invocation
@@ -466,6 +493,12 @@ clang and generates x64.tsv and x64_forms_tests.blood from it.
   give guesses for sites that have seen none and for callees that are
   built-ins; the code compares before relying on one.
 
+Short ropes from generated addition can retain all intermediate strings.
+During ordinary fast tracing a live Latin-1 rope of at most 16 units
+(one cell of bytes) can instead use spare character-buffer capacity.
+No character buffer grows during marking. Wide or longer ropes, a full
+buffer and the slow trace path retain the ordinary tracing rules.
+
 ### Lookup table
 
 lookup.blood keeps facts about pairs of shape and key in a cell of raw words
@@ -494,7 +527,7 @@ nothing above. `poison=1` in BLOOD_JS_TIER makes the launcher copy the arguments
 addresses, so code that still expects an argument there faults. Both differential harnesses set it, and fail if no
 compiled code ran.
 
-The regions of the control row end where the last compiled function needed them. A function number or bytecode position
+The regions of the control row can be shorter than the full program. A function number or bytecode position
 that does not come from code that just ran is compared with TW_FUNCS or TW_TARGETS before it is an index: `descriptor`
 and `target_word` in the driver, both stubs, and `selfhost_published`.
 

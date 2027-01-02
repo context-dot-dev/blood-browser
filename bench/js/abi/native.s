@@ -60,7 +60,14 @@
 	cmp rax,[r9]
 	jae fail
 	mov [rbp+12],eax
-	add rax,[r9+280]
+	.ifdef PAGED
+mov esi,eax
+	shr esi,6
+	add rsi,[r9+280]
+	add rax,[r9+rsi*8]
+.else
+add rax,[r9+280]
+.endif
 	mov rax,[r9+rax*8]
 	test rax,rax
 	jz fail

@@ -1,0 +1,102 @@
+namespace js
+
+test "tier memory decodes just the published function and drops it on retirement" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("function small(a){return a+1} small(2); small","small.js")?
+    let n = rt.hidden(f,0).ix()
+    let start = rt.funcs[n].start
+    let size = rt.funcs[n].end-start
+    assert size > 0
+    for _ in 0..8192 { rt.code.push(0) }
+    init_tier(mut rt)
+    tier_room(mut rt,n)
+    assert rt.tier[ROW_DECODED+n.to_u64()].len() == size.to_u64()*3+1
+    let op = step_at(rt.tier[ROW_DECODED+n.to_u64()],start,0,0,false)
+    assert op.pc == start && op.ins == 0
+    unpublish(mut rt,n)
+    assert rt.tier[ROW_DECODED+n.to_u64()].is_empty()
+    tier_room(mut rt,n)
+    forget_tier(mut rt)
+    assert rt.tier.len() == ROW_DECODED
+    }
+}
+
+test "tier memory indexes only calls and forgets recycled numbers" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("(()=>42)","first.js")?
+    let g = rt.eval_script("(()=>43)","second.js")?
+    let pc = rt.code.len().to_u32()
+    for _ in 0..32768 { rt.code.push(CALL) }
+    observe_call(mut rt,pc,f,false)
+    let id = rt.hidden(f,0).ix().to_u64()+1
+    for i in 1u32..400 { observe_call(mut rt,pc+i*64,g,false) }
+    assert site_words(rt.tier[ROW_CONTROL]) < 1024
+    assert call_feedback(rt,pc) == id
+    assert call_feedback(rt,pc+1) == 0
+    forget_addresses(mut rt)
+    assert call_feedback(rt,pc) == id
+    forget_tier(mut rt)
+    assert call_feedback(rt,pc) == 0 && site_words(rt.tier[ROW_CONTROL]) == 0
+    observe_call(mut rt,pc,g,false)
+    assert call_feedback(rt,pc) == rt.hidden(g,0).ix().to_u64()+1
+    }
+}
+
+test "tier memory folds a live short rope without keeping its intermediate strings" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let a = rt.str("abcd")
+    let b = rt.str("ef")
+    let c = rt.str("gh")
+    let left = rt.alloc(2)
+    rt.heap[left] = head(KIND_STRING,6,2) | HF_ROPE
+    rt.heap[left+1] = a.ix().to_u64() | (b.ix().to_u64()<<32)
+    let top = rt.alloc(2)
+    rt.heap[top] = head(KIND_STRING,8,2) | HF_ROPE
+    rt.heap[top+1] = left.to_u64() | (c.ix().to_u64()<<32)
+    rt.latin.reserve(32)
+    let _ = rt.root(Value.string(top))
+    rt.collect()
+    assert rt.heap[top] & HF_ROPE == 0
+    assert rt.str_eq(Value.string(top),rt.str("abcdefgh"))
+    }
+}
+
+test "tier memory commits only populated target pages and preserves them across growth" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("function inc(a){return a+1} inc(1); inc","target.js")?
+    let n = rt.hidden(f,0).ix()
+    for _ in 0..524288 { rt.code.push(0) }
+    init_tier(mut rt)
+    tier_room(mut rt,n)
+    assert rt.tier[ROW_CONTROL].len() < 65536
+    let start = rt.funcs[n].start
+    let ix = target_index(rt.tier[ROW_CONTROL],start)
+    rt.tier[ROW_CONTROL][ix] = 123
+    target_room(mut rt.tier[ROW_CONTROL],262079,262081,rt.code.len())
+    let far = target_index(rt.tier[ROW_CONTROL],262080)
+    rt.tier[ROW_CONTROL][far] = 321
+    grow_sites(mut rt,2048,2048)
+    assert tier_target(rt,start) == 123 && tier_target(rt,262080) == 321
+    assert tier_target(rt,262079) == 0 && tier_target(rt,131072) == 0
+    unpublish(mut rt,n)
+    assert tier_target(rt,start) == 0 && tier_target(rt,262080) == 321
+    forget_tier(mut rt)
+    assert tier_target(rt,262080) == 0
+    }
+}
+
+test "wide function spaces need sustained heat but retain immediate mode" {
+    let limit = jsjit.ARENA_CHUNK/(16*(TD_WORDS+TF_WORDS))
+    assert initial_heat(limit,64) == 64
+    assert initial_heat(limit+1,64) == 4096
+    assert initial_heat(limit+1,1) == 1
+    assert initial_heat(limit+1,std.u64.MAX) == 0x7fff_ffff
+}
