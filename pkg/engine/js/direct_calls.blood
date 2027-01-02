@@ -45,7 +45,7 @@ pub fn tier_counter(rt:Runtime,n:u32) -> u64 {
 priv fn reserve_func(mut rt:Runtime,n:u32) {
     if tier_counter(rt,n) != 0 { return }
     let limit = rt.tier[ROW_CONTROL][TW_FUNCS]
-    let dir = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
+    let dir = rt.tier[ROW_CONTROL][TW_DIRECTORY]
     let used = rt.tier[ROW_CONTROL][dir-1]
     let slots = (dir-1-TW_FUNCTIONS)/ENTRY_STRIDE
     if n >= limit || used == slots {
@@ -54,7 +54,7 @@ priv fn reserve_func(mut rt:Runtime,n:u32) {
         grow_sites(mut rt,count,0,room)
     }
     let to = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
-    rt.tier[ROW_CONTROL][to-1] = used+1
+    rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_DIRECTORY]-1] = used+1
     rt.tier[ROW_CONTROL][to+n.to_u64()] = TW_FUNCTIONS+used*ENTRY_STRIDE+TF_WORDS
 }
 
@@ -62,23 +62,25 @@ priv fn reserve_func(mut rt:Runtime,n:u32) {
 /// and rebase the PC directory, never a published code address.
 @cold
 @overflow(wrap)
-priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64, slots:u64=0) {
+priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64, slots:u64=0, pages:u64=0) {
     let old = rt.tier[ROW_CONTROL][TW_FUNCS]
+    let from_dir = rt.tier[ROW_CONTROL][TW_DIRECTORY]
     let from_funcs = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
     let from_targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
     let length = rt.tier[ROW_CONTROL].len()-from_targets
     let had = site_words(rt.tier[ROW_CONTROL])
     let size = had
     if wanted > had { size = std.num.min(SITE_LIMIT,std.num.max(wanted,std.num.max(256u64,had*2))) }
-    let funcs = std.num.max(from_funcs,TW_FUNCTIONS+slots*ENTRY_STRIDE+1)
+    let dir = std.num.max(from_dir,TW_FUNCTIONS+slots*ENTRY_STRIDE+1)
+    let funcs = dir+std.num.max(pages,from_funcs-from_dir)
     let targets = funcs+count+size+1
     let row = Vec.filled<u64>(targets+length,0)
-    std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,from_funcs-1)
-    std.buf.copy_from_slice<u64>(mut row.items,funcs-1,rt.tier[ROW_CONTROL],from_funcs-1,old+1)
+    std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,from_dir-1)
+    std.buf.copy_from_slice<u64>(mut row.items,dir-1,rt.tier[ROW_CONTROL],from_dir-1,1+from_funcs-from_dir)
+    std.buf.copy_from_slice<u64>(mut row.items,funcs,rt.tier[ROW_CONTROL],from_funcs,old)
     std.buf.copy_from_slice<u64>(mut row.items,targets-had-1,rt.tier[ROW_CONTROL],from_targets-had-1,had+1+length)
-    if row[TW_TARGETS] > FLAT_LIMIT {
-        for i in 0..(row[TW_TARGETS]+63)/64 { row[targets+i] += targets-from_targets }
-    }
+    for i in 0..(row[TW_TARGETS]+63)/64 { row[dir+i] += targets-from_targets }
+    row[TW_DIRECTORY] = dir
     row[TW_FUNCS] = count
     row[TW_FUNCS_AT] = funcs
     row[TW_TARGETS_AT] = targets
@@ -381,8 +383,20 @@ priv fn Lower.direct_arm(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:
     if entry >= f.end || copied+5 > f.regs { c.m.jump(ALWAYS,generic); return }
 
     let page = jsjit.indexed(R9,R10,(entry>>TARGET_SHIFT)*8)
-    if rt.code.len() > FLAT_LIMIT { c.m.load(true,R10,page) }
-    let target = jsjit.indexed(R9,R10,entry*8)
+    // Allocated pages retain their index relative to TW_TARGETS_AT
+    // through every growth. Still fetch the live target twice. A
+    // not-yet-allocated page must instead follow the directory.
+    let origin = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
+    let at = if rt.code.len() <= FLAT_LIMIT { origin+TARGET_PAGE+entry.to_u64() }
+    else if entry < rt.tier[ROW_CONTROL][TW_TARGETS] {
+        target_index(rt.tier[ROW_CONTROL],entry)
+    } else { origin }
+    let indirect = at < origin+TARGET_PAGE
+    if indirect {
+        c.m.load(true,R10,control(TW_DIRECTORY.to_u32()))
+        c.m.load(true,R10,page)
+    }
+    let target = jsjit.indexed(R9,R10,if indirect { entry*8 } else { (at-origin).to_u32()*8 })
     c.m.alu_mem(jsjit.CMP,true,target,0)
     c.m.jump(EQUAL,generic)
     c.m.alu_imm(jsjit.CMP,false,R8,1)
@@ -486,6 +500,9 @@ priv fn Lower.direct_arm(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:
     c.m.alu_imm(jsjit.ADD,true,RDI,base*8)
     c.m.load(true,R10,control(TW_TARGETS_AT.to_u32()))
     c.m.inc_mem(true,jsjit.indexed(R9,R10,0u32-8))
-    if rt.code.len() > FLAT_LIMIT { c.m.load(true,R10,page) }
+    if indirect {
+        c.m.load(true,R10,control(TW_DIRECTORY.to_u32()))
+        c.m.load(true,R10,page)
+    }
     c.m.jump_mem(target)
 }
