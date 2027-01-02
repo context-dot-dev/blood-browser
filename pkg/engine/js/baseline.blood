@@ -2252,7 +2252,7 @@ priv fn Lower.emit_arguments(mut c:Lower, rt:Runtime, f:Func, shape:u32, words:u
 
 /// One probe per walk, not per key. A cached cursor is only a template:
 /// never share its receiver or position, even for nested walks.
-priv fn Lower.start_keys(mut c:Lower, rt:Runtime, src:u32, dst:u32) {
+priv fn Lower.start_keys(mut c:Lower, rt:Runtime, f:Func, src:u32, dst:u32) {
     let miss = c.out()
     c.object(src,miss)
     c.m.test_byte(cell(RAX,5),(HF_LAZY>>40).to_u8())
@@ -2270,6 +2270,7 @@ priv fn Lower.start_keys(mut c:Lower, rt:Runtime, src:u32, dst:u32) {
     c.m.alu(jsjit.OR,true,R10,RSI)
     c.m.alu_load(jsjit.CMP,true,R10,guard)
     c.m.jump(NOT_EQUAL,miss)
+    c.first_key(rt,f,dst)
     c.m.load(false,RSI,template)
     c.m.load(false,RAX,control(18))
     c.m.lea(R10,jsjit.at(RAX,8))
@@ -2290,11 +2291,44 @@ priv fn Lower.start_keys(mut c:Lower, rt:Runtime, src:u32, dst:u32) {
     c.m.slot(false,RAX,dst)
 }
 
+/// FOR_KEYS; LOAD undefined into the completion register; ENUM_NEXT.
+/// There is no intervening script. For an empty or singleton snapshot
+/// the first advance leaves no keys to validate on the back edge.
+/// Zero is an exhausted shape cursor (shape zero has no properties),
+/// including on an interpreter continuation. Other entries still run
+/// the original instructions.
+priv fn Lower.first_key(mut c:Lower, rt:Runtime, f:Func, cursor:u32) {
+    if cursor == 0 || c.next+5 >= f.end { return }
+    let load = rt.code[c.next]
+    if load & 0xffff != LOAD || load>>16 >= rt.consts.len() || rt.consts[load>>16] != UNDEFINED { return }
+    let step = decode_base(rt,c.next+1)
+    if step.op != ENUM_NEXT || step.c != cursor || step.a == cursor || step.a >= f.regs ||
+        step.b < step.next || step.b >= f.end { return }
+    let normal = c.m.label()
+    let first = c.looked(rt,20)
+    c.m.load(false,RSI,first)
+    c.m.alu_imm(jsjit.CMP,false,RSI,NIL)
+    c.m.jump(EQUAL,normal)
+    if c.profile { c.count(1); c.count(1) }
+    c.m.alu(jsjit.XOR,false,R10,R10)
+    c.m.slot(false,R10,cursor)
+    c.constant(R10,UNDEFINED.bits)
+    c.m.slot(false,R10,0)
+    c.m.test(false,RSI,RSI)
+    c.m.jump(EQUAL,step.b-f.start)
+    c.m.alu_load(jsjit.OR,true,RSI,c.pooled(POOL_STRING))
+    c.m.slot(false,RSI,step.a)
+    c.m.jump(ALWAYS,step.next-f.start)
+    c.m.bind(normal)
+}
+
 /// Only FOR_KEYS produces the private cursor. Any interpreter-created
 /// object cursor has kind zero, so reject it before the two extra slots.
 priv fn Lower.step_routine(mut c:Lower) {
     let no = c.m.label()
     let done = c.m.label()
+    c.m.test(true,RAX,RAX)
+    c.m.jump(EQUAL,done)
     c.tag(R10,RAX)
     c.m.alu_imm(jsjit.CMP,false,R10,TAG_OBJECT.to_u32())
     c.m.jump(NOT_EQUAL,no)
@@ -4099,7 +4133,7 @@ priv fn Lower.instruction(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> u32 
         }
         FOR_KEYS => {
             if b >= f.regs || rt.lookup == 0 { return 1 }
-            c.start_keys(rt,b,a)
+            c.start_keys(rt,f,b,a)
         }
         ENUM_NEXT => {
             if !inside || c3+1 >= f.regs || rt.lookup == 0 { return 1 }
