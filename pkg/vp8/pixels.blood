@@ -91,21 +91,61 @@ fn v_of(pixels: [u8], width: u32, height: u32, x: u32, y: u32) -> i32 {
     clamp8(((112*r - 94*g - 18*b + 128) >> 8) + 128).to_i32()
 }
 
+@inline
 @overflow(wrap)
-fn encode_one(mut w: BoolWriter, plane: u32, context: u32, src: [i32], pred: i32, dcq: i32, acq: i32, mut recon: Vec<u8>, at: u64, stride: u64) -> u32 {
+fn quant_recip(d: i32) -> i64 { ((1i64 << 24) + d.to_i64() - 1) / d.to_i64() }
+
+@inline
+@overflow(wrap)
+fn fast_qdiv(x: i32, half: i32, inv: i64) -> i32 {
+    if x >= 0 {
+        if x < half { return 0 }
+        (((x + half).to_i64() * inv) >> 24).to_i32()
+    } else {
+        let ax = -x
+        if ax < half { return 0 }
+        -(((ax + half).to_i64() * inv) >> 24).to_i32()
+    }
+}
+
+@overflow(wrap)
+fn encode_one(mut w: BoolWriter, plane: u32, context: u32, src: [i32], pred: i32,
+              dcq: i32, dc_inv: i64, acq: i32, ac_inv: i64, mut recon: Vec<u8>, at: u64, stride: u64) -> u32 {
     let residual: [i32; 16] = [0; 16]
-    for i in 0..16u32 { residual[i.to_u64()] = src[i.to_u64()] - pred }
+    for i in 0u64..16 { residual[i] = src[i] - pred }
     let transformed = fdct4(residual)
     let qcoef: [i32; 16] = [0; 16]
     let deq: [i32; 16] = [0; 16]
-    for i in 0..16u32 {
-        let step = if i == 0 { dcq } else { acq }
-        qcoef[i.to_u64()] = rounded_div(transformed[i.to_u64()], step)
-        deq[i.to_u64()] = qcoef[i.to_u64()] * step
+    let dc_half = dcq >> 1
+    let ac_half = acq >> 1
+    let q0 = fast_qdiv(transformed[0], dc_half, dc_inv)
+    qcoef[0] = q0
+    deq[0] = q0 * dcq
+    let has_ac = false
+    for i in 1u64..16 {
+        let qv = fast_qdiv(transformed[i], ac_half, ac_inv)
+        qcoef[i] = qv
+        deq[i] = qv * acq
+        if qv != 0 { has_ac = true }
     }
     let nz = write_block(mut w, plane, context, qcoef)
+    if !has_ac {
+        let p = clamp8(pred + ((deq[0] + 4) >> 3))
+        for yy in 0u64..4 {
+            let row = at + yy * stride
+            recon[row] = p; recon[row + 1] = p; recon[row + 2] = p; recon[row + 3] = p
+        }
+        return nz
+    }
     let inv = idct4(deq)
-    for yy in 0..4u32 { for xx in 0..4u32 { recon[at + yy.to_u64() * stride + xx.to_u64()] = clamp8(pred + inv[(yy*4+xx).to_u64()]) } }
+    for yy in 0u64..4 {
+        let row = at + yy * stride
+        let ib = yy * 4
+        recon[row] = clamp8(pred + inv[ib])
+        recon[row + 1] = clamp8(pred + inv[ib + 1])
+        recon[row + 2] = clamp8(pred + inv[ib + 2])
+        recon[row + 3] = clamp8(pred + inv[ib + 3])
+    }
     nz
 }
 
@@ -125,16 +165,93 @@ fn chroma(pixels: [u8], width: u32, height: u32, x: u32, y: u32, plane: u32) -> 
     if weight == 0 { 128 } else { (sum + weight/2) / weight }
 }
 
+/// Load a full 16x16 macroblock's Y (256), U (64) and V (64) in one pass
+/// over the RGBA buffer. Interior opaque macroblocks need no bounds checks
+/// or alpha divisions.
+@overflow(wrap)
+fn load_mb_yuv(pixels: [u8], width: u32, height: u32, mx: u32, my: u32, alpha: bool,
+               mut mb_y: [i32], mut mb_u: [i32], mut mb_v: [i32]) {
+    let x0 = mx * 16
+    let y0 = my * 16
+    let interior = x0 + 16 <= width && y0 + 16 <= height
+    let w64 = width.to_u64()
+    if interior && !alpha {
+        for cy in 0u64..8 {
+            let r0 = ((y0.to_u64() + cy * 2) * w64 + x0.to_u64()) * 4
+            let r1 = r0 + w64 * 4
+            let yrow0 = cy * 32
+            let yrow1 = yrow0 + 16
+            let crow = cy * 8
+            for cx in 0u64..8 {
+                let o0 = r0 + cx * 8
+                let o1 = r1 + cx * 8
+                let p00 = std.bytes.load_u32_le(pixels, o0)
+                let p01 = std.bytes.load_u32_le(pixels, o0 + 4)
+                let p10 = std.bytes.load_u32_le(pixels, o1)
+                let p11 = std.bytes.load_u32_le(pixels, o1 + 4)
+                let r00 = (p00 & 255).to_i32(); let g00 = ((p00 >> 8) & 255).to_i32(); let b00 = ((p00 >> 16) & 255).to_i32()
+                let r01 = (p01 & 255).to_i32(); let g01 = ((p01 >> 8) & 255).to_i32(); let b01 = ((p01 >> 16) & 255).to_i32()
+                let r10 = (p10 & 255).to_i32(); let g10 = ((p10 >> 8) & 255).to_i32(); let b10 = ((p10 >> 16) & 255).to_i32()
+                let r11 = (p11 & 255).to_i32(); let g11 = ((p11 >> 8) & 255).to_i32(); let b11 = ((p11 >> 16) & 255).to_i32()
+                mb_y[yrow0 + cx * 2]     = (((66*r00 + 129*g00 + 25*b00 + 128) >> 8) + 16)
+                mb_y[yrow0 + cx * 2 + 1] = (((66*r01 + 129*g01 + 25*b01 + 128) >> 8) + 16)
+                mb_y[yrow1 + cx * 2]     = (((66*r10 + 129*g10 + 25*b10 + 128) >> 8) + 16)
+                mb_y[yrow1 + cx * 2 + 1] = (((66*r11 + 129*g11 + 25*b11 + 128) >> 8) + 16)
+                let u00 = ((-38*r00 - 74*g00 + 112*b00 + 128) >> 8) + 128
+                let u01 = ((-38*r01 - 74*g01 + 112*b01 + 128) >> 8) + 128
+                let u10 = ((-38*r10 - 74*g10 + 112*b10 + 128) >> 8) + 128
+                let u11 = ((-38*r11 - 74*g11 + 112*b11 + 128) >> 8) + 128
+                mb_u[crow + cx] = (u00 + u01 + u10 + u11 + 2) >> 2
+                let v00 = ((112*r00 - 94*g00 - 18*b00 + 128) >> 8) + 128
+                let v01 = ((112*r01 - 94*g01 - 18*b01 + 128) >> 8) + 128
+                let v10 = ((112*r10 - 94*g10 - 18*b10 + 128) >> 8) + 128
+                let v11 = ((112*r11 - 94*g11 - 18*b11 + 128) >> 8) + 128
+                mb_v[crow + cx] = (v00 + v01 + v10 + v11 + 2) >> 2
+            }
+        }
+        return
+    }
+    for cy in 0u32..8 {
+        for cx in 0u32..8 {
+            let su = 0i32; let sv = 0i32; let wt = 0i32
+            for dy in 0u32..2 {
+                let sy = y0 + cy * 2 + dy
+                let yy = if sy < height { sy } else { height - 1 }
+                for dx in 0u32..2 {
+                    let sx = x0 + cx * 2 + dx
+                    let xx = if sx < width { sx } else { width - 1 }
+                    let p = std.bytes.load_u32_le(pixels, ((yy * width + xx) * 4).to_u64())
+                    let r = (p & 255).to_i32()
+                    let g = ((p >> 8) & 255).to_i32()
+                    let b = ((p >> 16) & 255).to_i32()
+                    let a = (p >> 24).to_i32()
+                    mb_y[((cy * 2 + dy) * 16 + cx * 2 + dx).to_u64()] = (((66*r + 129*g + 25*b + 128) >> 8) + 16)
+                    if a != 0 {
+                        let u = ((-38*r - 74*g + 112*b + 128) >> 8) + 128
+                        let v = ((112*r - 94*g - 18*b + 128) >> 8) + 128
+                        su += a * u
+                        sv += a * v
+                        wt += a
+                    }
+                }
+            }
+            let idx = (cy * 8 + cx).to_u64()
+            mb_u[idx] = if wt == 0 { 128 } else { (su + wt / 2) / wt }
+            mb_v[idx] = if wt == 0 { 128 } else { (sv + wt / 2) / wt }
+        }
+    }
+}
+
 /// Reuse one macroblock row per plane. The last scanline still contains
 /// the bottom edge of the preceding row until this column is reconstructed.
-fn plane_mb(mut w: BoolWriter, pixels: [u8], width: u32, height: u32,
-            mx: u32, my: u32, plane: u32, q: u32, mut rec: Vec<u8>, mut nz: Vec<u32>) {
+@overflow(wrap)
+fn plane_mb(mut w: BoolWriter, mb: [i32], cols: u32,
+            mx: u32, my: u32, plane: u32, dc: i32, dc_inv: i64, ac: i32, ac_inv: i64,
+            mut rec: Vec<u8>, mut nz: Vec<u32>) {
     let y = plane == 0
     let size = if y {16u32} else {8u32}
     let blocks = size / 4
-    let stride = ((width + 15) / 16) * size
-    let dc = quant_dc(if !y && q > 117 {117} else {q})
-    let ac = quant_ac(q)
+    let stride = cols * size
     let uv = 128
     if !y && (my != 0 || mx != 0) {
         let sum = 0
@@ -144,6 +261,9 @@ fn plane_mb(mut w: BoolWriter, pixels: [u8], width: u32, height: u32,
         }
         uv = if my != 0 && mx != 0 { (sum+8)>>4 } else { (sum+4)>>3 }
     }
+    let src: [i32; 16] = [0; 16]
+    let pitch = stride / 4
+    let size64 = size.to_u64()
     for by in 0..blocks { for bx in 0..blocks {
         let x = mx*size + bx*4
         let row = by*4
@@ -158,21 +278,20 @@ fn plane_mb(mut w: BoolWriter, pixels: [u8], width: u32, height: u32,
             }
             pred = sum >> 3
         }
-        let src: [i32; 16] = [0;16]
-        for j in 0..4u32 { for i in 0..4u32 {
-            let px = x+i; let py = my*size+row+j
-            if y { src[4*j+i] = y_of(pixels,width,height,px,py) }
-            else { src[4*j+i] = chroma(pixels,width,height,px,py,plane) }
-        } }
-        let pitch = stride/4
+        let mb_base = row.to_u64() * size64 + (bx * 4).to_u64()
+        for j in 0u64..4 {
+            let mr = mb_base + j * size64
+            let sr = j * 4
+            src[sr] = mb[mr]; src[sr + 1] = mb[mr + 1]; src[sr + 2] = mb[mr + 2]; src[sr + 3] = mb[mr + 3]
+        }
         let slot = by*pitch+x/4
         let left = if x == 0 {0u32} else {nz[slot-1]}
         let up = if by != 0 {nz[slot-pitch]} else if my == 0 {0u32} else {nz[slot+(blocks-1)*pitch]}
-        nz[slot] = encode_one(mut w,if y {3} else {2},left+up,src,pred,dc,ac,mut rec,at.to_u64(),stride.to_u64())
+        nz[slot] = encode_one(mut w,if y {3} else {2},left+up,src,pred,dc,dc_inv,ac,ac_inv,mut rec,at.to_u64(),stride.to_u64())
     } }
 }
 
-fn encode_pixels(mut w: BoolWriter, pixels: [u8], width: u32, height: u32, q: u32) {
+fn encode_pixels(mut w: BoolWriter, pixels: [u8], width: u32, height: u32, q: u32, alpha: bool) {
     let cols = (width+15)/16
     let n = cols.to_u64()
     let yr: Vec<u8> = Vec.filled(n*256,0)
@@ -181,9 +300,19 @@ fn encode_pixels(mut w: BoolWriter, pixels: [u8], width: u32, height: u32, q: u3
     let yn: Vec<u32> = Vec.filled(n*16,0)
     let un: Vec<u32> = Vec.filled(n*4,0)
     let vn: Vec<u32> = Vec.filled(n*4,0)
+    let dc_y = quant_dc(q)
+    let dc_uv = quant_dc(if q > 117 { 117 } else { q })
+    let ac = quant_ac(q)
+    let dc_y_inv = quant_recip(dc_y)
+    let dc_uv_inv = quant_recip(dc_uv)
+    let ac_inv = quant_recip(ac)
+    let mb_y: [i32; 256] = [0; 256]
+    let mb_u: [i32; 64] = [0; 64]
+    let mb_v: [i32; 64] = [0; 64]
     for my in 0..((height+15)/16) { for mx in 0..cols {
-        plane_mb(mut w,pixels,width,height,mx,my,0,q,mut yr,mut yn)
-        plane_mb(mut w,pixels,width,height,mx,my,1,q,mut ur,mut un)
-        plane_mb(mut w,pixels,width,height,mx,my,2,q,mut vr,mut vn)
+        load_mb_yuv(pixels, width, height, mx, my, alpha, mut mb_y, mut mb_u, mut mb_v)
+        plane_mb(mut w, mb_y, cols, mx, my, 0, dc_y, dc_y_inv, ac, ac_inv, mut yr, mut yn)
+        plane_mb(mut w, mb_u, cols, mx, my, 1, dc_uv, dc_uv_inv, ac, ac_inv, mut ur, mut un)
+        plane_mb(mut w, mb_v, cols, mx, my, 2, dc_uv, dc_uv_inv, ac, ac_inv, mut vr, mut vn)
     } }
 }
