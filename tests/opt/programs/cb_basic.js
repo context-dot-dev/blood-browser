@@ -1,0 +1,1 @@
+(()=>{const a=Array.from({length:70},(_,i)=>i*3%17);return()=>{let t=0;for(let k=0;k<30;k++){a.forEach((v,i)=>{t+=v*i});t+=a.map(v=>v+k).filter(v=>v&1).reduce((x,y)=>x+y,0);t+=a.find(v=>v>12)+a.findIndex(v=>v===16)+a.findLastIndex(v=>v===16);if(a.some(v=>v===k))t++;if(a.every(v=>v<17))t+=2;t+=a.reduceRight((x,y)=>x-y,0)+a.flatMap(v=>v>14?[v,v]:v).length}return t}})()

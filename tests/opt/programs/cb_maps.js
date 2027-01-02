@@ -1,0 +1,1 @@
+(()=>()=>{const m=new Map(),q=new Set();for(let i=0;i<70;i++){m.set(i,i*2);q.add(i%50)}let t=0;for(let k=0;k<40;k++){m.forEach((v,i,o)=>{t+=typeof i==='number'?v-i:v;if(i===k)o.delete(i+1);if(i===5&&k%9===0)o.set('n'+k,k)});q.forEach(v=>{t+=v;if(v===k)q.delete(v)})}return t+','+m.size+','+q.size})()

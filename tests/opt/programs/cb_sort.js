@@ -1,0 +1,2 @@
+(()=>{const src=Array.from({length:90},(_,i)=>({k:(i*37)%11,i}));return()=>{let s='';for(let r=0;r<12;r++){const a=src.slice();a.sort((x,y)=>{const d=x.k-y.k;return r%3===2?-d:d||0});s+=a.slice(0,7).map(o=>o.k+'/'+o.i)+';'}
+let n=0;const b=[5,3,9,1].concat(Array.from({length:60},(_,i)=>i%13));b.sort((x,y)=>{n++;return x<y?-1:x>y?1:0});try{b.sort(()=>{if(n++>200)throw 7;return 1})}catch(e){s+=e}return s+b.length}})()

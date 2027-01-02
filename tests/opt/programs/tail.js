@@ -1,0 +1,1 @@
+(()=>{'use strict';function c(v,l){if(v<l)return l;return v} function b(a,k){let t=a+k;if(t&1)t+=3;return c(t,5)} function a(x){return b(x,x)+1} return ()=>{let s=0;for(let i=0;i<300;i++)s=(s+a(i))%10007;return s}})()

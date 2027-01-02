@@ -1,0 +1,1 @@
+(()=>()=>{const m=new Map([[1,2]]),old=Map.prototype.get;let t=0;try{for(let i=0;i<500;i++){if(i===300)Map.prototype.get=function(k){return old.call(this,k)+100};t+=m.get(1)}}finally{Map.prototype.get=old}return t})()

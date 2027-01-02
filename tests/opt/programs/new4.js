@@ -1,0 +1,1 @@
+(()=>{function P(a,o){this.a=a;this.v=o.v;this.b=a*2}const q={v:1},z={k:0,v:2};return ()=>{let s=0,l=null;for(let i=0;i<120;i++){const p=new P(i,i===90?z:q);s+=p.a+p.v+p.b;l=p}return s+Object.keys(l).join().length}})()

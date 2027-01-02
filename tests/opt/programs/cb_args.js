@@ -1,0 +1,1 @@
+(()=>()=>{let s='',t=0;for(let k=0;k<200;k++){const a=[3,1,2];t+=a.reduce((p,c,i,o)=>p+c*i+o.length);t+=a.reduce((p,c)=>p+c,k);if(k%60===0)s+=[a.reduce((p,c)=>p+'-'+c),['1','2','3'].map(Number),['1','2','3'].map(parseInt),a.map(function(){return arguments.length})]+';'}try{[].reduce((x,y)=>x)}catch(e){s+=e.name}return s+t+[].reduce((x,y)=>x,undefined)})()

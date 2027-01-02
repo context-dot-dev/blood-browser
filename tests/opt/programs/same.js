@@ -1,0 +1,1 @@
+()=>{const v=[0,1,'x','y',null,undefined,true,{},1.5,1,'xy'.slice(0,1),NaN];let s=0;for(let r=0;r<20;r++)for(let i=0;i<12;i++)for(let j=0;j<12;j++){if(v[i]===v[j])s+=i*j+1;if(v[i]!==v[j])s-=1}return s}

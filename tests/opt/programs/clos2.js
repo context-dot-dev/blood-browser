@@ -1,0 +1,1 @@
+(()=>{function mk(a){let t=a;return x=>{t+=x;return t}}return ()=>{let s=0;const keep=[];for(let i=0;i<100;i++){const f=mk(i);f(1);if(i%20===0)keep.push(f);s+=f(2)}for(let i=0;i<keep.length;i++)s+=keep[i](i);return s}})()

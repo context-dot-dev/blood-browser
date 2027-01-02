@@ -1,0 +1,1 @@
+(()=>{function k(p){return p&&p.key!==undefined?p.key:null} const a=[{key:1},{z:3},null,{key:undefined},{key:7}];return ()=>{let s=0;for(let r=0;r<60;r++)for(let i=0;i<5;i++){const v=k(a[i]);s+=v===null?5:v}return s}})()

@@ -1,0 +1,1 @@
+(()=>{class A{constructor(w,h){this.w=w;this.h=h}area(){return this.w*this.h}grow(k){this.w=this.w*k%97+1;return this}} class B extends A{area(){return this.w+this.h}}return ()=>{const v=[];for(let i=0;i<60;i++)v.push(i%3?new A(i,2):new B(i,3));let s=0;for(let r=0;r<20;r++)for(let i=0;i<v.length;i++)s=(s+v[i].grow(3).area())|0;return s}})()

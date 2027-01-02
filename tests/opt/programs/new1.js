@@ -1,0 +1,1 @@
+(()=>{function P(a,b){this.a=a;this.b=b} P.prototype.s=function(){return this.a+this.b};return ()=>{let s=0;const k=[];for(let i=0;i<200;i++){const p=new P(i,2);s+=p.s();if(i%50===0)k.push(p)}return s+k.length+k[2].a}})()

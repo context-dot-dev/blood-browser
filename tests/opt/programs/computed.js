@@ -1,0 +1,2 @@
+(()=>{const ks=['a','b','c','a','long'+'er',Symbol.iterator,1,'1'];const proto={set zed(v){throw 1}};function mk(i){const k=ks[i%8],j=ks[(i*3+1)%8];return{[k]:i,x:1,[j]:i+1,[String(k)+'z']:2,['ze'+(i%9?'':'d')]:3}}
+return()=>{let t=0,s='';for(let i=0;i<300;i++){const o=mk(i);t+=Object.keys(o).length+(o.a|0)+(o['1']|0);o.b=5;t+=o.b;if(i%70===0)s+=Object.keys(o).join()+';'}Object.setPrototypeOf(Object.prototype,null);return s+t}})()

@@ -1,0 +1,1 @@
+(()=>{const g=[[1,2,3],[4,5],[],[6]];const by=(xs,f)=>xs.map(f);return()=>{let t=0;for(let k=0;k<150;k++){g.forEach((r,i)=>r.forEach((v,j)=>{t+=v*i+j}));t+=by(g,r=>by(r,v=>v+k).length).reduce((a,b)=>a*2+b);const make=n=>x=>x+n;t+=[1,2].map(make(k)).reduce((a,b)=>a+b)}return t}})()

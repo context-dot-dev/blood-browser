@@ -1,0 +1,1 @@
+(()=>{function P(a){this.a=a;this.b=null}return ()=>{const m=new Map(),k=[];let s=0,d=0.5;for(let i=0;i<4000;i++){const p=new P(i);p.b=[i,i+1];d=d*0.99+i;m.set(i&31,p);const q=m.get((i*7)&31);if(q)s=(s+q.a+q.b[1]+(d|0))|0;if(i%97===0)k.push(q);s=(s+(''+i).length)|0}return s+k.length+Math.floor(d)}})()
