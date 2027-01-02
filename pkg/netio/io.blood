@@ -118,6 +118,8 @@ pub linear struct Io {
     roots_insecure: bool = false
     roots_custom_ca: bool = false
     root_checks: Vec<RootCheck>
+    dns_child: bool = false
+    resolvers: Vec<SystemQuery>
     jar: Jar
     cache: Cache
     permissions: Vec<PreflightPermission> = []
@@ -174,13 +176,14 @@ pub fn with_io<R>(config: net.Config, body: (move net.Handle) -> R) -> R
 pub fn with_io_prepared<T,R>(config: net.Config, prepare: () -> T, body: (move net.Handle,move T) -> R) -> R
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.tasks.Tasks, std.sys.Process } {
     let settings = host_paths(config)
+    let child = in_dns_child()
     let cmds: std.sync.Channel<net.Cmd> = std.sync.Channel.unbounded()
     let evs: std.sync.Channel<net.Event> = std.sync.Channel.unbounded()
     let evs_in = evs.sink()
     let boot: std.sync.Channel<net.Boot> = std.sync.Channel.unbounded()
     let tx = cmds.sink()
     let r = scope {
-        let t = fork { run(settings, cmds, evs_in, boot) }
+        let t = fork { run(settings, child, cmds, evs_in, boot) }
         let prepared = prepare()
         // `run` always sends this, whatever went wrong.
         let b = match move (try boot.recv()) { .Ok(b) => b, .Err(_) => net.Boot.disabled(0.0, [0u8; 32]) }
@@ -200,19 +203,20 @@ pub fn with_io_prepared<T,R>(config: net.Config, prepare: () -> T, body: (move n
 }
 
 /// The thread's body: answer commands until `Quit`.
-pub fn run(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>)
+pub fn run(config: net.Config, dns_child: bool, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
-    let _ = run_cycle(config, cmds, events, boot, .None)
+    let _ = run_cycle(config, dns_child, cmds, events, boot, .None)
 }
 
 /// A long-lived thread can run consecutive jobs, never a shared Io.
 /// Report failed boot or poller shutdown to the process supervisor.
 /// `bell` is for a page that waits on a poller of its own.
-pub fn run_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>) -> bool
+pub fn run_cycle(config: net.Config, dns_child: bool, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
     match move (try io_open(config, events, boot)) {
         .Ok(io) => {
             let left = io
+            left.dns_child = dns_child
             net.drop_bell(std.mem.replace(mut left.bell, move bell))
             io_loop(mut left, cmds)
             let stopped = left.quit
@@ -267,7 +271,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         groups: [], group_of: std.SecureMap.with_key(sip), dirty: []
         conns: Vec.new_linear<Conn>(), free_conns: [], open: 0
         dns: blank_dns(sip), lookups: Vec.new_linear<DnsWait>()
-        roots: [], root_checks: Vec.new_linear<RootCheck>()
+        roots: [], root_checks: Vec.new_linear<RootCheck>(), resolvers: Vec.new_linear<SystemQuery>()
         jar: Jar.new(), cache: Cache.new(config.cache_bytes, config.cache_dir), sockets: []
         rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
         net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
@@ -301,8 +305,9 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
 
 pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     for i in 0..io.conns.len_linear() { io.conn_shut(i.to_u32(), true) }
-    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, .. } = move io
+    let Io { events, bell, poller, conns, lookups, root_checks, resolvers, font_lock, .. } = move io
     Vec.drain_with(move font_lock, { move fd => std.sys.Fs.close_quiet(move fd) })
+    close_resolvers(move resolvers)
     Vec.drain_with(move root_checks, { move item => { let RootCheck { child, .. } = move item; child.abort() } })
     Vec.drain_with(move conns, { move c => c.discard() })
     Vec.drain_with(move lookups, { move l => { let DnsWait { fd, .. } = move l; Vec.drain_with(move fd, { move f => std.sys.Net.close_quiet(move f) }) } })
@@ -316,6 +321,8 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
     let evs: Vec<std.sys.PollEvent> = []
     while true {
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
+        // An immediate connect can make a group ready without another poll event.
+        if io.dns.use_system || !io.resolvers.is_empty_linear() { io.poll_resolvers() }
         io.settle()
         io.now = std.sys.Clock.now()
         let wait: Option<u64> = if io.next == std.u64.MAX { .None } else { .Some(if io.next > io.now { io.next - io.now } else { 0 }) }
@@ -479,6 +486,9 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
                 if (try std.url.parse(lines[i].0)).ok() is .Some(u) { io.set_cookie(u, lines[i].1, CookieFrom.Http, .Same, true, io.unix) }
             }
         }
+        .ResponseCookies { url, lines, rel, nav, top, ancestor } => {
+            for line in lines { io.set_cookie(url, line, .Http, rel, nav, io.unix, top, ancestor) }
+        }
         .RestoreHttp(text) => restore_http(mut io.cache, text)
         .SnapshotHttp(id) => {
             let bytes = snapshot_http(io.cache)
@@ -577,7 +587,13 @@ pub fn Io.dns_ask(mut io: Io, host: str, ci: u32) needs { std.sys.Net, std.sys.P
         io.lookups[slot].look = move look
         io.lookups[slot].live = true
     }
-    io.dns_send(slot)
+    if io.dns.use_system {
+        // No datagram or UDP retry timer. poll_resolvers owns the deadline.
+        io.lookups[slot].look.deadline_ns = std.u64.MAX
+        io.lookups[slot].look.ttl = DNS_MIN_TTL
+        io.lookups[slot].look.queued_until = io.now + SYSTEM_DNS_NS
+        io.soon(io.now)
+    } else { io.dns_send(slot) }
 }
 
 pub fn Io.dns_drop_socket(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -619,7 +635,7 @@ priv fn Io.dns_send(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.s
     }
 }
 
-priv fn Io.dns_done(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
+pub fn Io.dns_done(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
     io.dns_drop_socket(i)
     io.lookups[i].live = false
     let host = io.lookups[i].look.host.clone()

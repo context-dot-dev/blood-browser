@@ -385,7 +385,7 @@ priv fn hot_make(mut rt: Runtime, pc: u32, base: u32) -> u32 needs { jsjit.RunGe
                 v
             } else {
                 // The array and its list are two cells, but one allocation.
-                let shape = rt.root_shape(rt.proto(P_ARRAY).ix(), CLASS_ARRAY, 1, 0)
+                let shape = plain_array(mut rt)
                 let room = b | 1
                 let o = rt.alloc(5 + room)
                 rt.heap[o] = head(CLASS_ARRAY, shape, 4)
@@ -401,6 +401,15 @@ priv fn hot_make(mut rt: Runtime, pc: u32, base: u32) -> u32 needs { jsjit.RunGe
         ENV => new_scope(mut rt, rt.stack[base + a], b, c)
         op => {
             let last = rt.frames.len() - 1
+            if op == NAME_VALUE && c == 0 {
+                // `const f = () => ...`: the closure made just before, which has no properties yet.
+                let f = rt.stack[base + a]
+                if f.is_object() && (rt.heap[f.ix()] >> 32).to_u8() == CLASS_FUNCTION && rt.heap[f.ix()] & HF_LAZY != 0 {
+                    let unit = rt.funcs[rt.frames[last].func].unit
+                    rt.heap[f.ix() + 6] = rt.unit_name(unit, b).bits
+                    return size
+                }
+            }
             let frame = rt.frames[last]
             rt.frames[last].pc = pc + size
             slow_op(mut rt, frame, op, base + a, b, c)?
@@ -584,17 +593,41 @@ priv fn hot_call(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u32,
 @overflow(wrap)
 priv fn hot_native(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u32, given: u32, dst: u32, pc: u32) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     let raw = rt.heap[f.ix() + 2]
+    if raw & (NATIVE_NODE_METHOD.to_u64() << 36) != 0 {
+        // A projected method is neither a forwarding call nor a quick-table
+        // intrinsic. It cannot call back. Leave the scratch window untouched
+        // until we know that the original native really needs it.
+        rt.frames[rt.frames.len() - 1].pc = pc + 1
+        rt.fuel -= 1
+        // As in node_call. Blood leaves that helper out of line even with
+        // inline(always), spilling the window and loading the descriptor again.
+        if !rt.worlds && rt.realm == rt.host.bindings.realm && raw >> 40 == rt.realm.to_u64() &&
+            rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit) &&
+            rt.fuel > 4 && !rt.terminated && !rt.out_of_memory && rt.live_bytes + rt.debt <= rt.heap_limit {
+            let args = if given != 0 { given } else { window + 2 }
+            let v = web.node_method(mut rt, this, rt.heap[f.ix() + 4].to_u32(), args, argc)
+            if !v.is_empty() {
+                rt.fuel -= 4
+                if rt.fuel <= 0 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit { rt.poll()? }
+                rt.ret = UNDEFINED
+                rt.stack[dst] = v
+                return CALL_ANSWERED
+            }
+        }
+        rt.stack[window] = f
+        rt.stack[window + 1] = this
+        if given != 0 { rt.stack[window + 2] = rt.stack[given] }
+        let result = native_window(mut rt, f, window + 2, argc)?
+        rt.stack[dst] = result
+        return CALL_ANSWERED
+    }
     let place = ((raw & 4095) << 7) | ((raw >> 12) & 65535)
     let q = if raw & 4095 < 32 && (raw >> 12) & 65535 < 128 { rt.quick[place] } else { 0 }
-    if q == Q_PROJECT || q == Q_FILTER || q == Q_SPLIT { return CALL_LEFT }
-    if q == Q_CALL {
+    if q >= Q_CALL {
+        if q != Q_CALL { return CALL_LEFT }
         // Only a small built-in can be called from here: `hasOwnProperty.call(o, key)`.
-        let inner = if rt.class_of(this) == CLASS_NATIVE { quick_number(rt, this) } else { 0u8 }
-        if inner == 0 || inner == Q_CALL || inner == Q_PROJECT || inner == Q_FILTER || inner == Q_SPLIT { return CALL_LEFT }
-    }
-    if q == 0 {
-        let first = rt.realm * INTRINSICS
-        if f == rt.intrinsics[first + F_FUNCTION_APPLY] || f == rt.intrinsics[first + F_FUNCTION_CALL] { return CALL_LEFT }
+        let inner = quick_number_of(rt, this)
+        if inner == 0 || inner >= Q_CALL { return CALL_LEFT }
     }
     rt.fuel -= 1
     rt.stack[window] = f
@@ -604,18 +637,6 @@ priv fn hot_native(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u3
     if q != 0 {
         let v = quick_call(mut rt, q, window, argc)?
         if !v.is_empty() { rt.stack[dst] = v; return CALL_ANSWERED }
-    } else {
-        if (raw & (NATIVE_NODE_METHOD.to_u64() << 36)) != 0 && !rt.worlds && rt.realm == rt.host.bindings.realm &&
-            (raw >> 40) == rt.realm.to_u64() && rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit) &&
-            rt.fuel > 4 && !rt.terminated && !rt.out_of_memory && rt.live_bytes + rt.debt <= rt.heap_limit {
-            let v = web.node_method(mut rt, this, rt.heap[f.ix() + 4].to_u32(), window + 2, argc)
-            if !v.is_empty() {
-                rt.fuel -= 4
-                rt.ret = UNDEFINED
-                rt.stack[dst] = v
-                return CALL_ANSWERED
-            }
-        }
     }
     let result = native_window(mut rt, f, window + 2, argc)?
     rt.stack[dst] = result
@@ -1242,6 +1263,21 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                     regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
                 }
             }
+            NEW => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                if rt.fuel <= 1 { return pc.to_u32() }
+                let last = rt.frames.len() - 1
+                rt.frames[last].pc = pc.to_u32() + 1
+                if !push_new(mut rt, base + b, ins >> 24, base + a) { return pc.to_u32() }
+                rt.fuel -= 1
+                reach = rt.stack.len()
+                let f: view Frame = rt.frames[last + 1]
+                base = f.base
+                first_site = f.first_site
+                pc = f.pc.to_u64()
+                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+            }
             RET => {
                 let a = (ins >> 8) & 255
                 let last = rt.frames.len() - 1
@@ -1307,6 +1343,15 @@ priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.Ru
                     if next > y.as_int() {
                         pc = to
                     } else { pc += 4 }
+                } else if kind == NATIVE_LOOP || kind == NATIVE_ITER || kind == NATIVE_MASK {
+                    // Between attempts on the numeric worker these instructions only
+                    // count down. Leave publication, retry and changes of owner to the
+                    // full interpreter. No body or back edge is skipped here.
+                    let at = w[2].to_u64() * KERNEL_WORDS
+                    let heat = rt.kernels[at]
+                    if heat == 0 || heat == NIL { return pc.to_u32() }
+                    rt.kernels[at] = heat - 1
+                    pc += 4
                 } else { return pc.to_u32() }
             }
             WIDE_EXIT => {

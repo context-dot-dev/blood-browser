@@ -504,3 +504,101 @@ test "late text compaction matches immediate compaction in full and partial swee
     }
     }
 }
+
+test "computed writes follow changes to the chain and respect non-extensibility" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        function write(o, k, v) { 'use strict'; o[k] = v }
+        const key = Object.keys({value: 1})[0];
+        let p = { value: 1 }, mid = Object.create(p), obj = Object.create(mid);
+        write(obj, key, 2);
+        let first = obj.value;
+        delete obj.value;
+        Object.defineProperty(p, key, { set(v) { this.seen = v }, configurable: true });
+        write(obj, key, 3);
+        Object.defineProperty(p, key, { value: 4, writable: false });
+        let caught = 0;
+        try { write(obj, key, 5) } catch(e) { if (e instanceof TypeError) caught++ }
+        Object.setPrototypeOf(mid, null);
+        write(obj, key, 6);
+        Object.seal(obj);
+        write(obj, key, 7);
+        try { write(obj, 'other', 8) } catch(e) { if (e instanceof TypeError) caught++ }
+        let proxy = Object.create(new Proxy({}, {set(t,k,v,r) { Object.defineProperty(r, k, {value:v+1}); return true }}));
+        write(proxy, key, 9);
+        [first, obj.seen, p.value, obj.value, caught, proxy.value].join(',')
+    """, "2,3,4,7,2,10")?
+    }
+}
+
+test "assign respects inherited restrictions and checks the target again after a getter" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        let p = { shadow: 1 }, dst = Object.create(p), seen = [];
+        Object.defineProperty(p, 'fixed', { value: 42 });
+        Object.defineProperty(dst, 'hidden', { value: 1, writable: true });
+        try { Object.assign(dst, { shadow: 2, hidden: 3, fixed: 4 }) }
+        catch(e) { seen.push(e.name) }
+        let other = {};
+        Object.assign(other, { get x() {
+            Object.setPrototypeOf(other, { set y(v) { seen.push(v) } });
+            return 5;
+        } }, {y: 6});
+        let sealed = Object.seal({ x: 1 });
+        try { Object.assign(sealed, { x: 7, y: 8 }) } catch(e) { seen.push(e.name) }
+        [dst.shadow, dst.hidden, dst.fixed, Object.keys(dst), other.x, sealed.x, seen].join('|')
+    """, "2|3|42|shadow|5|7|TypeError,6,TypeError")?
+    verify_script("""
+        let k = Symbol(), proto = {[k]: 11}, dst = Object.create(proto);
+        Object.defineProperty(dst, 'x', {writable: true});
+        Object.assign(dst, {x: 4, z: 8, [k]: 9});
+        [dst.x, Object.keys(dst), dst[k], proto[k]].join('|')
+    """, "4|z|9|11")?
+    }
+}
+
+test "descriptor fields observe earlier getters and proxy traps in order" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        let log = [], dst = {};
+        let d = { get enumerable() {
+            Object.setPrototypeOf(this, { value: 42, writable: true });
+            return true;
+        } };
+        Object.defineProperty(dst, 'a', d);
+        let proxy = new Proxy({value: undefined}, {
+            has(o, k) { log.push('h:' + k); return k in o },
+            get(o, k) { log.push('g:' + k); return o[k] }
+        });
+        Object.defineProperty(dst, 'b', proxy);
+        [dst.a, Object.keys(dst), log.join(',')].join('|')
+    """, "42|a|h:enumerable,h:configurable,h:value,g:value,h:writable,h:get,h:set")?
+    }
+}
+
+test "descriptor objects have fresh own fields in order even with inherited setters" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        let source = { x: 7, get y() { throw 1 } };
+        Object.defineProperty(Object.prototype, 'enumerable', { set() { throw 2 } });
+        const d = Object.getOwnPropertyDescriptors(source);
+        [Object.keys(d.x), Object.keys(d.y), d.x.value, d.y.enumerable,
+         typeof d.y.get, d.y.set].join('|')
+    """, "value,writable,enumerable,configurable|get,set,enumerable,configurable|7|true|function|")?
+    }
+}
+
+test "symbol enumeration observes the shape prefix, deletions and proxy order" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        const a = Symbol(), b = Symbol(), c = Symbol();
+        const first = {x: 1}, o = {x: 1};
+        o[a] = 2; o[b] = 3; o[10] = 4;
+        Object.defineProperty(o, c, {value: 5});
+        delete o[a]; o[a] = 6;
+        const names = Object.getOwnPropertySymbols;
+        const proxy = new Proxy(o,{ownKeys(){ return [a,c,b,'10','x'] }});
+        [names(first).length, names(o).map(k=>o[k]), names(proxy).map(k=>o[k])].join('|')
+    """, "0|3,5,6|6,5,3")?
+    }
+}

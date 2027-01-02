@@ -2,33 +2,110 @@
 namespace app
 
 priv struct FetchState {
-    patterns: Vec<FetchPattern> = []
-    auth: bool = false
     /// `Authorization` by origin, once a client gave credentials.
     known: Map<str, str> = Map.new()
     next: u64 = 0
 }
 
-priv struct FetchPattern { url: str, kind: str, response: bool }
+/// Match once per session and stage, even when several patterns overlap.
+/// Keep the same audience through edits and retries of this hop.
+priv struct FetchMatch {
+    session: u32
+    request: bool = false
+    response: bool = false
+    auth: bool
+    /// Auth prompts reuse this session's request id, including on retries.
+    job: str = ""
+}
+
+priv fn match_fetch(c: Cdp, mut r: ReqRec, frame: u32, service: bool) {
+    let home = c.home_of(frame)
+    let apart = home != 0 && c.frames[home].remote
+    // The page can intercept a worker before it has its own listener,
+    // except for a service worker whose traffic belongs only to it.
+    if home != 0 && !service && !c.sess.any({ s => s.worker == home && s.fetch.enabled }) { home = 0 }
+    for s in c.sess {
+        if !s.fetch.enabled || s.worker != home && !(apart && s.whole) { continue }
+        let m = FetchMatch { session: s.ix, auth: s.fetch.auth }
+        for x in s.fetch.patterns {
+            if x.kind != "" && x.kind != r.kind || !glob(x.url, r.url) { continue }
+            if x.response { m.response = true } else { m.request = true }
+        }
+        if m.request || m.response || m.auth { r.fetch.push(move m) }
+    }
+}
+
+/// One network hold, one owner at a time. A continue passes the edited
+/// request or response to the next session before it can leave the gate.
+priv fn next_pause(mut c: Cdp, raw: u64, response: bool) -> Option<(u32, str)> {
+    let .Some(r) = c.net.reqs.get_view(raw) else { return .None }
+    // Like Chrome, visit the newest session first on the way out and
+    // unwind on the way back, even when a route supplies the response.
+    let i = r.fetch.len()
+    for k in 0..r.fetch.len() {
+        if response && r.fetch[k].response { i = k; break }
+        if !response && r.fetch[k].request { i = k }
+    }
+    if i == r.fetch.len() { return .None }
+    let session = r.fetch[i].session
+    c.fetch.next += 1
+    let job = "interception-job-${c.fetch.next}.0"
+    edit(mut c.net.reqs, raw, { mut x =>
+        x.owner = session
+        x.paused = job.clone()
+        if response { x.fetch[i].response = false }
+        else {
+            x.fetch[i].request = false
+            if x.fetch[i].auth { x.fetch[i].job = job.clone() }
+        }
+    })
+    .Some((session, job))
+}
+
+/// The tap holds the accepted request through every listener handoff.
+priv fn advance_request(mut c: Cdp, mut p: web.Page, id: net.ReqId) {
+    if hold_expired(p, id) { return }
+    let .Some(rec) = c.net.reqs.get_view(id.raw) else { return }
+    if rec.fetch.any({ m => m.request }) {
+        let request = shown_request(c, mut p, rec.req, true, true)
+        // A cookie lookup can release or fail the hold before we assign it.
+        if !p.host.io.tap.held.any({ r => r.0 == id }) { return }
+        let .Some((session, job)) = next_pause(mut c, id.raw, false) else { return }
+        let .Some(r) = c.net.reqs.get_view(id.raw) else { return }
+        let fid = c.frames[frame_for_clients(c, c.request_home(id.raw))].id.clone()
+        let params = "{\"requestId\":\"$job\",\"request\":$request,\"frameId\":\"$fid\",\"resourceType\":\"${r.kind}\",\"networkId\":\"${r.id}\"}"
+        c.emit_to(session, "Fetch.requestPaused", params)
+        return
+    }
+    arm_response(c, mut p, id.raw)
+    let change: Option<net.Request> = .None
+    if !c.fetch.known.is_empty() && can_auth(rec.req) && c.fetch.known.lookup(origin_of(rec.req.url)) is .Some(a) {
+        let req = rec.req.clone()
+        put_header(mut req.headers, "Authorization", a)
+        change = .Some(move req)
+    }
+    let _ = p.host.io.release(id, change)
+}
 
 priv fn glob(pattern: str, text: str) -> bool { net.route_match(pattern, text) }
 
-/// Send a held request, with credentials when its server is known to want them.
-priv fn go_on(mut c: Cdp, mut p: web.Page, id: net.ReqId, change: Option<net.Request>) {
-    arm_response(c, mut p, id.raw)
-    let r: Option<net.Request> = change.clone()
-    if !c.fetch.known.is_empty() {
-        let now = if r is .Some(x) { x.clone() } else if c.net.reqs.get_view(id.raw) is .Some(rec) { rec.req.clone() } else { return }
-        if can_auth(now) && c.fetch.known.lookup(origin_of(now.url)) is .Some(a) {
-            put_header(mut now.headers, "Authorization", a)
-            r = .Some(now)
+/// Only the final headers count. The network already handled any original
+/// Set-Cookie fields, while a supplied response has no such fields.
+priv fn store_response_cookies(io: net.Handle, req: net.Request, headers: Vec<net.Header>, received: Vec<net.Header> = []) -> bool {
+    let lines: Vec<str> = []
+    for field in headers {
+        if field.name != "set-cookie" { continue }
+        if !received.any({ old => old.name == field.name && old.value == field.value }) {
+            lines.push(field.value.clone())
         }
     }
-    let _ = p.host.io.release(id, r)
+    !lines.is_empty() && net.inspector_cookies(io, req, move lines)
 }
 
 /// Give a held request an answer of our own, as if the network had.
 priv fn answer_with(mut p: web.Page, id: net.ReqId, req: net.Request, move head: net.Head, move body: Vec<u8>) {
+    // As on the network, process accepted cookies before checking script access.
+    if store_response_cookies(p.host.io, req, head.headers) { p.host.tools.cookies_dirty = true }
     let visible = head.clone()
     if !net.inspector_filter(req, mut visible) { answer_failed(mut p, id, "net::ERR_FAILED"); return }
     if mock_redirect(mut p, id, req, head) { return }
@@ -50,20 +127,22 @@ priv fn answer_failed(mut p: web.Page, id: net.ReqId, error: str) {
 }
 
 /// A 401 that a client wants to answer: ask it, and keep the page from seeing the refusal.
-priv fn auth_wanted(mut c: Cdp, id: net.ReqId, head: net.Head) -> bool {
+priv fn auth_wanted(mut c: Cdp, p: web.Page, id: net.ReqId, head: net.Head) -> bool {
     let proxy = head.protocol == "proxy"
-    if !c.fetch.auth || (!proxy && head.status != 401) || !c.wanted(.Fetch) { return false }
+    if !proxy && head.status != 401 { return false }
     let ask = web.header(head, "www-authenticate")
     if ask == "" { return false }
     let .Some(rec) = c.net.reqs.get_view(id.raw) else { return false }
     if rec.req.non_replayable { return false }
+    let i = rec.fetch.find_index({ m => m.auth }) ?? return false
+    let session = rec.fetch[i].session
     if proxy {
         if rec.tried_proxy { return false }
     } else if origin_of(head.url) != origin_of(rec.req.url) || !can_auth(rec.req) { return false }
     let kind = rec.kind.clone()
     let home = c.request_home(id.raw)
     let fid = c.frames[frame_for_clients(c, home)].id.clone()
-    let rj = request_json(c, rec.req, std.u64.MAX, true)
+    let rj = request_json(c, p, rec.req, std.u64.MAX, true)
     let u = origin_of(head.url)
     let space = ask.find(" ") ?? ask.len()
     if !std.text.eq_ignore_ascii_case(ask[..space], "basic") { return false }
@@ -72,10 +151,16 @@ priv fn auth_wanted(mut c: Cdp, id: net.ReqId, head: net.Head) -> bool {
         let from = r + 7
         realm = base.own(ask[from..ask.find_from("\"", from) ?? ask.len()])
     }
-    let job = rec.job.clone()
+    let job = rec.fetch[i].job.clone()
     if job == "" { c.fetch.next += 1; job = "interception-job-${c.fetch.next}.0" }
-    edit(mut c.net.reqs, id.raw, { mut r => r.paused = job.clone(); r.job = job.clone(); r.head = .Some(head.clone()); r.auth_wait = true })
-    c.emit_in(home, .Fetch, "Fetch.authRequired", "{\"requestId\":\"$job\",\"request\":$rj,\"frameId\":\"$fid\",\"resourceType\":\"$kind\",\"authChallenge\":{\"source\":\"${if proxy { "Proxy" } else { "Server" }}\",\"origin\":${q(u)},\"scheme\":${q(lower_ascii(ask[..space]))},\"realm\":${q(realm)}}}")
+    edit(mut c.net.reqs, id.raw, { mut r =>
+        r.owner = session
+        r.paused = job.clone()
+        r.fetch[i].job = job.clone()
+        r.head = .Some(head.clone())
+        r.auth_wait = true
+    })
+    c.emit_to(session, "Fetch.authRequired", "{\"requestId\":\"$job\",\"request\":$rj,\"frameId\":\"$fid\",\"resourceType\":\"$kind\",\"authChallenge\":{\"source\":\"${if proxy { "Proxy" } else { "Server" }}\",\"origin\":${q(u)},\"scheme\":${q(lower_ascii(ask[..space]))},\"realm\":${q(realm)}}}")
     true
 }
 
@@ -120,28 +205,36 @@ priv fn reason_error(reason: str) -> str {
 }
 
 priv fn fetch_command(mut c: Cdp, mut p: web.Page, session: u32, cmd: i64, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
-    if method == "Fetch.enable" || method == "Fetch.disable" {
-        let on = method == "Fetch.enable"
-        for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].fetch = on } }
-        c.fetch.patterns = []
-        c.fetch.auth = on && j_bool(v, "handleAuthRequests", false)
+    if method == "Fetch.disable" {
+        disable_fetch(mut c, mut p, session)
+        net_modes(mut c, mut p)
+        return .Some("{}")
+    }
+    if method == "Fetch.enable" {
+        let policy = web.FetchPolicy { enabled: true, auth: j_bool(v, "handleAuthRequests", false) }
         let list = j_at(v, "patterns")
-        if on && !list.is_array() { c.fetch.patterns.push(FetchPattern { url: "*", kind: "", response: false }) }
+        if !list.is_array() { policy.patterns.push(web.FetchPattern { url: "*", kind: "", response: false }) }
         for i in 0..list.len() {
             if list.at_view(i) is .Some(x) {
-                c.fetch.patterns.push(FetchPattern { url: if j_has(x, "urlPattern") { j_str(x, "urlPattern") } else { "*" }, kind: j_str(x, "resourceType"), response: j_str(x, "requestStage") == "Response" })
+                policy.patterns.push(web.FetchPattern { url: if j_has(x, "urlPattern") { j_str(x, "urlPattern") } else { "*" }, kind: j_str(x, "resourceType"), response: j_str(x, "requestStage") == "Response" })
             }
         }
+        if c.sess.find_index({ s => s.ix == session }) is .Some(i) { c.sess[i].fetch = move policy }
         net_modes(mut c, mut p)
         return .Some("{}")
     }
     let raw = find_paused(c, j_str(v, "requestId"))?
     let id = net.ReqId { raw }
     let .Some(rec) = c.net.reqs.get_view(raw) else { fail cdp_params("Invalid InterceptionId.") }
+    if rec.owner != session { fail cdp_params("Invalid InterceptionId.") }
     let req = rec.req.clone()
     let head = rec.head.clone()
     if rec.auth_wait != (method == "Fetch.continueWithAuth") { fail cdp_params("Invalid interception stage") }
     let paused = p.host.io.tap.gate.paused.contains(raw)
+    // An ordinary synchronous wait can release a request before its owner replies.
+    if !paused && !rec.auth_wait && !p.host.io.tap.held.any({ item => item.0 == id }) {
+        fail cdp_params("Invalid InterceptionId.")
+    }
     let taken = rec.taken
     // Validate before releasing either kind of pause. Only an omitted field keeps the body.
     if method == "Fetch.continueRequest" && v.get_view("postData") is .Some(data) {
@@ -176,12 +269,18 @@ priv fn fetch_command(mut c: Cdp, mut p: web.Page, session: u32, cmd: i64, metho
             let body = from_base64(j_str(v, "body"))?
             let phrase = j_str(v, "responsePhrase")
             if phrase == "" { phrase = reason(status.to_u16()) }
+            let inspect = rec.fetch.any({ m => m.session != session && m.response })
             finish_pause(mut c, raw)
-            for i in 0..list.len() {
-                if list[i].name == "set-cookie" && can_auth(req) { p.host.io.send(.PutCookies([(req.url.clone(), list[i].value.clone())])) }
-            }
             let reply = net.Head { status: status.to_u16(), status_text: phrase, url: req.url.clone(), redirected: req.chain.hops != 0, headers: move list, protocol: "http/1.1" }
-            answer_with(mut p, id, req, move reply, move body)
+            // A client does not inspect its own answer. Other clients
+            // can still read, replace or refuse it before delivery.
+            if !inspect { answer_with(mut p, id, req, move reply, move body) }
+            else if p.host.io.hold_fulfilled(id, reply.clone(), move body) {
+                edit(mut c.net.reqs, raw, { mut r =>
+                    for m in mut r.fetch { if m.session == session { m.response = false } }
+                })
+                let _ = pause_response(mut c, p, id, reply)
+            } else { answer_failed(mut p, id, "net::ERR_FAILED") }
         }
         "Fetch.failRequest" => {
             finish_pause(mut c, raw)
@@ -205,7 +304,7 @@ priv fn fetch_command(mut c: Cdp, mut p: web.Page, session: u32, cmd: i64, metho
                 edit(mut c.net.reqs, raw, { mut r => r.tried_auth = true; r.head = .None; r.req = copy.clone() })
                 arm_response(c, mut p, raw)
                 p.host.io.send(.Start { id, req: move req })
-            } else {
+            } else if !pause_response(mut c, p, id, challenge) {
                 p.host.io.resume_response(id, .None)
             }
         }
@@ -216,7 +315,11 @@ priv fn fetch_command(mut c: Cdp, mut p: web.Page, session: u32, cmd: i64, metho
 
 priv fn continue_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, old: net.Request, v: std.json.Value) fails { CdpError } {
     let req = old.clone()
-    if j_has(v, "url") { req.url = j_str(v, "url") }
+    if j_has(v, "url") {
+        let url = j_str(v, "url")
+        if origin_of(req.url) != origin_of(url) { req.clear_origin_credentials() }
+        req.url = url.clone()
+    }
     if j_has(v, "method") { req.method = j_str(v, "method") }
     if j_has(v, "headers") {
         let fields = j_at(v, "headers")
@@ -233,13 +336,19 @@ priv fn continue_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, old: net.Re
     // The I/O thread adds these itself; a client only sends back what it was shown.
     req.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "referer") && !std.text.eq_ignore_ascii_case(h.name, "content-length") && !std.text.eq_ignore_ascii_case(h.name, "cookie") }
     strip_redirect_fields(mut req)
+    // An ordinary synchronous timeout sends the tap's copy directly.
+    let i = p.host.io.tap.held.find_index({ item => item.0 == id }) ?? fail cdp_params("Invalid InterceptionId.")
+    p.host.io.tap.held[i].1 = req.clone()
     let kept = req.clone()
     edit(mut c.net.reqs, id.raw, { mut r =>
         r.paused = ""
         r.req = kept.clone()
-        r.intercept = j_bool(v, "interceptResponse", r.intercept)
+        for m in mut r.fetch {
+            if m.session == r.owner { m.response = j_bool(v, "interceptResponse", m.response) }
+        }
+        r.owner = NONE_IX
     })
-    go_on(mut c, mut p, id, .Some(req))
+    advance_request(mut c, mut p, id)
 }
 
 priv fn can_auth(r: net.Request) -> bool {
@@ -276,7 +385,7 @@ priv fn mock_redirect(mut p: web.Page, id: net.ReqId, req: net.Request, head: ne
         next.headers.retain { h => !lower_ascii(h.name).starts_with("content-") }
     }
     if origin_of(req.url) != origin_of(next.url) {
-        next.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "authorization") && !std.text.eq_ignore_ascii_case(h.name, "cookie") }
+        next.clear_origin_credentials()
         if origin_of(req.referrer) != origin_of(req.url) { next.chain.tainted = true }
         next.chain.rel = .Cross
     }
@@ -288,7 +397,25 @@ priv fn mock_redirect(mut p: web.Page, id: net.ReqId, req: net.Request, head: ne
     true
 }
 
+priv fn retired_prompt(mut p: web.Page, source: net.ReqId) -> bool {
+    if p.host.network.persistent.contains(source.raw) { return false }
+    let .Some(load) = p.host.loads.get_view(source.raw) else { return false }
+    let doc = load.doc
+    if doc >= p.host.documents() { return false }
+    let retired = false
+    p.host.view_at(doc) { v => retired = v.retired }
+    retired
+}
+
 priv fn proxy_prompt(mut c: Cdp, mut p: web.Page, id: net.ReqId, challenge: str) {
+    // A terminal notice can arrive after retirement or a control cancellation.
+    if c.net.reqs.get_view(id.raw) is .Some(r) {
+        if r.done || r.failed { return }
+        if retired_prompt(mut p, r.req.probe ?? id) {
+            answer_failed(mut p, id, "net::ERR_ABORTED")
+            return
+        }
+    }
     // Pick the same route as the challenged request. A proxy list may begin
     // with `http=direct://` while HTTPS uses a separate authenticated proxy.
     let selected: Option<net.Proxy> = .None
@@ -297,7 +424,7 @@ priv fn proxy_prompt(mut c: Cdp, mut p: web.Page, id: net.ReqId, challenge: str)
         let head = net.Head { status: 407, status_text: "Proxy Authentication Required", protocol: "proxy",
             url: "${proxy.scheme}://${proxy.host}:${proxy.port}", redirected: false,
             headers: [net.Header { name: "www-authenticate", value: base.own(challenge) }] }
-        if auth_wanted(mut c, id, head) { return }
+        if auth_wanted(mut c, p, id, head) { return }
     }
     answer_failed(mut p, id, "net::ERR_PROXY_AUTH_REQUESTED")
 }

@@ -17,6 +17,8 @@ pub struct Func {
     pub first_site: u32 = 0
     pub scalar: u32 = 0
     pub self_name: u32 = 0
+    /// Calls and backedges left until it is compiled (tier_driver.blood); 0 before the first.
+    pub heat: u32 = 0
     /// Of a field initializer: its value takes the field's name, being a function without one.
     pub names_value: bool = false
     /// Names the function sets on `this`: how many properties its instances will have room for.
@@ -59,8 +61,14 @@ pub struct Unit {
     pub origin: str = ""
     /// UTF-16 offsets at 1 KiB boundaries, populated only for long stack locations.
     pub columns: Vec<u32> = []
+    /// Whether it can go when nothing reaches it, as code of `eval` and `Function` can: `LIFE_*`.
+    priv life: u8 = LIFE_KEPT
+    /// This exact script, not just its slot, was in the saved heap.
+    /// Both release and linking a replacement construct a fresh Unit.
+    pub checkpointed: bool = false
+    /// What its compiled functions take in the arenas, if it can go: see `place_function`.
+    priv parts: Vec<u32> = []
 }
-pub struct ScopeInfo { pub names: Vec<Key> }
 pub struct Realm { pub lexical: Value }
 
 priv fn unlazy_closure(mut rt: Runtime, f: Value) {
@@ -227,13 +235,18 @@ pub fn Runtime.set_heap_limit(mut rt: Runtime, bytes: u64) {
     rt.out_of_memory = false
 }
 
+pub fn Runtime.stop_for_memory(mut rt: Runtime, why: str) -> Throw needs { jsjit.RunGenerated } {
+    rt.terminated = true
+    if !rt.asked { web.note_out_of_memory(mut rt.host) }
+    rt.range_error(why)
+}
+
 /// A caller finishing a long operation can ask for a clock read without
 /// also forcing a second RSS sample before a pending collection can run.
 pub fn Runtime.poll(mut rt: Runtime, force_clock: bool = false) needs { jsjit.RunGenerated } fails { Throw } {
     let limit = if rt.asked { rt.read_heap } else { rt.heap_limit }
     if (rt.out_of_memory && !rt.asked) || rt.live_bytes + rt.debt > limit {
-        rt.terminated = true
-        fail rt.range_error("JavaScript heap limit exceeded")
+        fail rt.stop_for_memory("JavaScript heap limit exceeded")
     }
     let made = std.perf.heap_bytes()
     let heavy = rt.unweighed == 0 || made.wrapping_sub(rt.weighed) >= WEIGH_STEP
@@ -355,8 +368,7 @@ priv fn weigh(mut rt: Runtime) needs { jsjit.RunGenerated } fails { Throw } {
         rt.want_gc()
         return
     }
-    rt.terminated = true
-    fail rt.range_error("Page memory limit exceeded")
+    fail rt.stop_for_memory("Page memory limit exceeded")
 }
 
 /// Whether a plain call of script function `f` needs nothing but a window and a frame: it is compiled, of the
@@ -430,6 +442,7 @@ priv fn enter_directly(mut rt: Runtime, f: Value, this: Value, args: [Value], ro
     let result = run_frames(mut rt, depth, handler)?
     // As in execute: even the final instruction may have crossed a limit.
     rt.tick()?
+    if rt.gc_due || (rt.full_due && rt.entry.level == 0) { rt.fuel = 0 }
     result
 }
 

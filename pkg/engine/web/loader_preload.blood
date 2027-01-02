@@ -5,6 +5,8 @@ namespace web
 
 pub struct Speculation {
     pub entries: Vec<Preload> = []
+    pub guessed_files: u64 = 0
+    pub guessed_pictures: u64 = 0
     pub scan: Vec<Ahead> = []
     pub buffered: u64 = 0
     pub scanned: bool = false
@@ -38,34 +40,35 @@ priv fn matches_request(e: Preload, req: net.Request) -> bool {
 }
 
 /// Guessing later requests must not use up the budget for a real link:
-/// its load handler may be what makes a stylesheet apply. Keep both
-/// sources bounded and share the existing cap on buffered response bytes.
+/// its load handler may be what makes a stylesheet apply. Keep speculative
+/// sources bounded; declared links have observable load/error events and
+/// must not be dropped, while buffered bytes share the 16 MiB cap in `on_done`.
 /// Scripts and stylesheets hold up the page, so most of them are asked for ahead; pictures have a smaller limit of their
 /// own, or a gallery would leave nothing for the scripts at the end of the document.
 priv const SCAN_LIMIT: u64 = 256
 priv const PICTURE_LIMIT: u64 = 48
-priv const LINK_LIMIT: u64 = 48
 
-/// Requests made ahead so far: scripts and stylesheets, pictures, and what the document's links declared.
-priv fn spent(spec: Speculation) -> (u64, u64, u64) {
-    let t = (0u64, 0u64, 0u64)
-    for e in spec.entries {
-        if e.owner.is_some() && !(e.dest is .Other) { t.2 += 1 }
-        else if e.dest is .Image { t.1 += 1 }
-        else { t.0 += 1 }
+priv fn preload_index(spec: Speculation, req: net.Request) -> Option<u32> {
+    for i in 0..spec.entries.len() {
+        if matches_request(spec.entries[i], req) { return .Some(i.to_u32()) }
     }
-    t
+    .None
 }
 
 priv fn speculate(mut h: Host, move req: net.Request, declared: bool = false) {
     if req.url.starts_with("blob:") { return }
-    let (files, pictures, links) = spent(h.view.spec)
-    if declared { if links >= LINK_LIMIT { return } }
-    else if req.dest is .Image { if pictures >= PICTURE_LIMIT { return } }
-    else if files >= SCAN_LIMIT { return }
-    for e in h.view.spec.entries { if matches_request(e, req) { return } }
+    // Declared links have already checked for a shared request in preload_link.
+    if !declared {
+        if req.dest is .Image {
+            if h.view.spec.guessed_pictures >= PICTURE_LIMIT { return }
+        } else if h.view.spec.guessed_files >= SCAN_LIMIT { return }
+        if preload_index(h.view.spec, req) is .Some(_) { return }
+        if req.dest is .Image { h.view.spec.guessed_pictures += 1 }
+        else { h.view.spec.guessed_files += 1 }
+    }
     let i = h.view.spec.entries.len().to_u32()
-    let item = Preload { url: req.url.clone(), dest: req.dest, mode: req.mode, credentials: req.credentials, id: net.ReqId { raw: 0 } }
+    let item = Preload { url: req.url.clone(), dest: req.dest, mode: req.mode, credentials: req.credentials,
+        id: net.ReqId { raw: 0 } }
     h.view.spec.entries.push(move item)
     let id = h.request(move req, .Preload(i))
     h.view.spec.entries[i].id = id
@@ -107,7 +110,7 @@ priv fn invalidate_ahead(mut h: Host) {
 priv fn ahead(mut h: Host, more: [u8], finish: bool) {
     let ix = h.view.scripts.blocking
     // Check cumulative input before every clone, including EOF and rebuilds.
-    if h.view.spec.fed > 524288 || spent(h.view.spec).0 >= SCAN_LIMIT { h.view.spec.scan.clear(); return }
+    if h.view.spec.fed > 524288 || h.view.spec.guessed_files >= SCAN_LIMIT { h.view.spec.scan.clear(); return }
     let fresh = h.view.spec.scan.is_empty()
     if fresh {
         if h.view.spec.scanned || ix == NO_SLOT || h.view.parser.is_empty() || h.doc.nodes.len() > 8192 { return }
@@ -247,8 +250,7 @@ priv fn preload_link(mut h: Host, n: base.NodeId) {
         if attr_or_empty(h.doc, n, base.atom.CROSSORIGIN) != "use-credentials" { req.credentials = .SameOrigin }
     }
     // A second link for the same file has a load event of its own: often the first only hurries, the second applies.
-    for i in 0..h.view.spec.entries.len() {
-        if !matches_request(h.view.spec.entries[i], req) { continue }
+    if preload_index(h.view.spec, req) is .Some(i) {
         let id = h.view.spec.entries[i].id.raw
         if h.loads.index_of_opt(id) is .Some(_) { h.view.spec.waiting.push((id, n)) }
         else if h.o.scripts { h.view.scripts.resources.push((n, !h.view.spec.entries[i].failed)) }

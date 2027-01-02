@@ -62,6 +62,34 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(('127.0.0.1',0),Fix
           const heading=await page.extract({name:"h1"});
           return [nav.includes("Navigated"),heading.name];''')
         assert json.loads(leave.stdout)==[True,'Next'],leave.stdout
+        # A previous task's echo must not replace the page's newer write.
+        for cookie in (False,True):
+            r=run('''await page.goto("__url__");
+              return await page.evaluate(async () => {
+                const wait = ms => new Promise(done => setTimeout(done, ms));
+                const read = () => Number(COOKIE ? document.cookie.split("=")[1] : localStorage.n);
+                const write = n => {
+                  if (COOKIE) document.cookie = "n=" + n;
+                  else localStorage.n = n;
+                };
+                write(1);
+                await wait(0);
+                write(2);
+                for (const end = Date.now() + 100; Date.now() < end;);
+                await wait(0);
+                const value = read();
+                write(value + 1);
+                await wait(500);
+                const sum = read();
+                write(0);
+                for (let i = 0; i < 100; i++) {
+                  write(read() + 1);
+                  await wait(0);
+                }
+                await wait(500);
+                return [value, sum, read()];
+              });'''.replace('COOKIE',json.dumps(cookie)))
+            assert json.loads(r.stdout)==[2,3,100],(cookie,r.stdout)
         # Awaiting evaluate must publish the write before closing its tab.
         for overwrite in (False,True):
             r=run('''await page.goto("__url__");

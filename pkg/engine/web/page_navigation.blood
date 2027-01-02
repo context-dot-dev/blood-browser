@@ -61,6 +61,7 @@ priv fn pending_navigation(mut p: Page) -> bool needs { jsjit.RunGenerated } {
         // one. A script that keeps reloading still hits MAX_REFRESHES.
         if p.host.view.refresh is .Some(r) && r.0 <= REFRESH_SECONDS && (r.0 == 0.0 || r.1 != p.host.doc.url) {
             target = .Some((r.1.clone(), r.2.clone()))
+            form = p.host.sends_again(p.host.at, r.1)
         }
     }
     let .Some(nav) = target else { return false }
@@ -79,6 +80,14 @@ priv fn pending_navigation(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     let popup = !frame && p.host.window_of(here) != 0 && p.host.view.creator != NO_SLOT && p.host.view.blank && !nav.0.starts_with("about:") && !nav.0.is_empty()
     if !(p.host.view.arrival is .Traverse) { journal_scroll(mut p.host) }
     let _ = p.may_leave(here)
+    if !frame && p.host.window_of(p.host.at) == 0 && asks_first(p.host, nav.0) {
+        let req = if move form is .Some(f) { move f } else {
+            net.Request { url: nav.0.clone(), dest: .Document, mode: .Navigate, stream: true,
+                referrer: nav.1.url.clone(), referer_policy: nav.1.policy.clone() }
+        }
+        let from = document_referrer_policy(req.referrer, req.url, req.referer_policy)
+        return go_when_answered(mut p, move req, from)
+    }
     let before = p.host.doc.url.clone()
     let referrer = if popup { p.host.view.referrer.clone() } else { "" }
     if frame {
@@ -105,6 +114,57 @@ priv fn pending_navigation(mut p: Page) -> bool needs { jsjit.RunGenerated } {
     true
 }
 
+/// Whether the answer can be awaited here. A service worker needs the page's turns to give one, going
+/// back has moved in the history already, and without an I/O thread none comes.
+priv fn asks_first(h: Host, url: str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://")) && h.io.waker is .Some(_) && h.io.tap.mode is .Off
+        && h.active < MAX_OPEN && h.services.registrations.is_empty() && !(h.view.arrival is .Traverse)
+}
+
+pub const DOWNLOAD_NOTE: str = "stayed on the page instead of opening a download"
+
+/// Ask for the next page while this one is still here, and go when there is one. False when the page
+/// stays. Its own events wait their turn meanwhile. When time is up the new page is what's late.
+priv fn go_when_answered(mut p: Page, move req: net.Request, from: str) -> bool needs { jsjit.RunGenerated } {
+    let start_ns = now()
+    let asked = net.Request { url: req.url.clone(), dest: .Document, mode: .Navigate }
+    // As in Host.request, let on_head bind the upload only on commit.
+    // A download or no-content answer returns before registering the load.
+    let upload: Option<net.Request> = if req.method == "POST" { .Some(req.clone()) } else { .None }
+    let id = p.host.io.start(move req)
+    let answer: Option<net.Event> = .None
+    while answer.is_none() {
+        let t = now()
+        if t >= p.host.deadline { break }
+        let .Some(ev) = p.host.io.next(std.num.min(p.host.deadline - t, 1_000_000_000)) else { continue }
+        if event_id(ev) == id.raw && ev is .Head { .. } | .Failed { .. } { answer = .Some(move ev) } else { p.host.backlog.push(move ev) }
+    }
+    if answer is .Some(ev) && ev is .Head { head, .. } && keeps_page(head) {
+        p.host.io.cancel(id)
+        p.host.view.refresh = .None
+        p.host.view.arrival = .Auto
+        if head.status == 204 || head.status == 205 {
+            p.host.note("stayed on the page: the response has no content")
+        } else {
+            note_once(mut p.host, DOWNLOAD_NOTE)
+        }
+        return false
+    }
+    // Unload handlers can read cookies and queue the document's Data and Done.
+    // Keep the response head ahead of them in the backlog.
+    if move answer is .Some(ev) { p.host.backlog.push(move ev) }
+    p.hops += 1
+    restart_window(mut p, asked.url)
+    p.host.clock.start()
+    p.host.view.phase = .Requested
+    p.host.doc.url = asked.url.clone()
+    p.host.view.referrer = base.own(from)
+    p.host.timing_control_navigation(id.raw, asked, start_ns)
+    p.host.loads.insert(id.raw, Pending { doc: p.host.at, what: .Document, upload: move upload })
+    p.host.active += 1
+    true
+}
+
 /// Commit a popup's first local navigation between tasks, before the parser sees the response.
 priv fn page_event(mut p: Page, move ev: net.Event) needs { jsjit.RunGenerated } {
     if ev is .Head { id, head } && p.host.loads.get_view(id.raw) is .Some(load) && load.what is .Document &&
@@ -115,6 +175,17 @@ priv fn page_event(mut p: Page, move ev: net.Event) needs { jsjit.RunGenerated }
         p.host.view.popup_url = ""
         let hops = p.host.view.redirects
         let from = std.mem.take(mut p.host.view.popup_referrer)
+        // A first navigation that never commits leaves the opener's blank
+        // document and its window intact, ready for another first navigation.
+        if keeps_page(head) {
+            p.host.io.cancel(id)
+            let _ = finish_load(mut p.host, id.raw)
+            p.host.view.phase = .Complete
+            if hops > 0 { p.host.view.redirects = hops - 1 }
+            if head.status != 204 && head.status != 205 { note_once(mut p.host, DOWNLOAD_NOTE) }
+            p.host.enter(back)
+            return
+        }
         // Neither reopening nor retiring the blank document may cancel the new load.
         if p.host.loads.remove(id.raw) is .Some(request) {
             if !p.keep_window(url, head.headers) { p.fresh_document(url) }

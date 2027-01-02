@@ -123,6 +123,11 @@ priv fn document_mime(head: net.Head) -> (str, str) {
     (move kind, move charset)
 }
 
+/// No document commits for a download or a no-content response.
+priv fn keeps_page(head: net.Head) -> bool {
+    head.status == 204 || head.status == 205 || download_answer(head, false)
+}
+
 priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
     let is_doc = false
     if h.loads.get_view(id) is .Some(p) { is_doc = p.what is .Document }
@@ -158,6 +163,20 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
     let url = h.doc.url.clone()
     journal_address(mut h, doc, url)
     let attached = is_attachment(head)
+    // A popup may only now have replaced its blank entry. Bind the POST
+    // to the committed document, never to a download or failed request.
+    if h.loads.index_of_opt(id) is .Some(i) {
+        let upload: Option<net.Request> = .None
+        h.loads.with_value_mut(i, { mut load => std.mem.swap(mut upload, mut load.upload) })
+        if !file && !attached && (!head.redirected || head.redirected_post) && move upload is .Some(req) {
+            // A redirect may narrow the referrer or rewrite POST to GET.
+            if head.redirected_post {
+                req.referer_source = head.navigation_referrer.clone() ?? ""
+                req.referer_policy = head.redirected_post_policy.clone()
+            }
+            h.answers(doc, req)
+        }
+    }
     if head.navigation_referrer is .Some(value) { h.view.referrer = value.clone() }
     // Local documents keep their creator's policy. A new HTTP response
     // replaces it (even with the default) before declaring a refresh.
@@ -421,9 +440,10 @@ priv fn fail_document(mut h: Host, kind: LoadFail, message: str) {
         h.view.error = .Some(LoadError { kind, message: base.own(message) })
         return
     }
+    // Only the top document or a retired frame reaches here. Retirement
+    // has already released the parent's wait for this frame.
     h.view.phase = .Failed
     h.view.error = .Some(LoadError { kind, message: base.own(message) })
-    if h.view.parent != NO_SLOT { left_frame(mut h) }
 }
 
 /// One of the loads that hold back the current document's `load` event ended.
@@ -621,23 +641,31 @@ priv fn image_document(mut h: Host, move body: Vec<u8>) {
 /// `stop()`: nothing more is loaded for this document and its frames.
 pub fn Window_stop(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     stop_navigation(mut rt)
-    let at = rt.host.at
+    rt.host.stop_tree()
+}
+
+/// Stop the active document and descendants, but not sibling windows or API requests.
+pub fn Host.stop_tree(mut h: Host) {
+    let at = h.at
     let docs: Vec<u32> = []
-    for d in 0..rt.host.documents() {
+    for d in 0..h.documents() {
         let up = d
-        for _i in 0..=MAX_FRAME_DEPTH { if up == at { break }; up = frame_parent(rt.host, up) }
+        for _i in 0..=MAX_FRAME_DEPTH { if up == at { break }; up = frame_parent(h, up) }
         if up == at { docs.push(d) }
     }
     for d in docs {
-        rt.host.enter(d)
-        if !rt.host.view.gone && !rt.host.view.retired { stop_document(mut rt.host) }
+        h.enter(d)
+        if !h.view.gone && !h.view.retired { h.stop_document() }
     }
-    rt.host.enter(at)
+    h.enter(at)
 }
 
-priv fn stop_document(mut h: Host) {
+/// Stop the current document's load blockers, preserving API requests and other documents.
+priv fn Host.stop_document(mut h: Host) {
     h.view.refresh = .None
     h.view.declared = .None
+    // Even a complete descendant may be waiting for its next document.
+    h.view.stop_requested = true
     if h.view.phase is .Complete | .Failed | .Empty { return }
     let doc = h.at
     let ids: Vec<u64> = []

@@ -181,7 +181,7 @@ priv fn builtin(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGen
                                 let k = Key { bits: p.key }
                                 if !k.is_string() { continue }
                                 let item = rt.val(rt.slot_at(at, shape, p.slot))
-                                rt.set(o, k, item)?
+                                assign_plain(mut rt, o.ix(), k, item)
                             }
                             if has_symbols {
                                 for j in 0u32..s.count {
@@ -190,7 +190,7 @@ priv fn builtin(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGen
                                     let k = Key { bits: p.key }
                                     if !k.is_symbol() || rt.heap[k.ix()] & HF_PRIVATE != 0 { continue }
                                     let item = rt.val(rt.slot_at(at, shape, p.slot))
-                                    rt.set(o, k, item)?
+                                    assign_plain(mut rt, o.ix(), k, item)
                                 }
                             }
                             continue
@@ -211,10 +211,20 @@ priv fn builtin(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGen
     }
 }
 
-/// True when `o` is a plain object whose own and inherited named properties cannot run JS setters
-/// during `Object.assign` (excluding `Object.prototype.__proto__`, which callers guard separately).
+/// The target is extensible and its chain has only writable data for
+/// these names. An own property keeps its flags; inherited ones are shadowed.
+priv fn assign_plain(mut rt: Runtime, o: u32, key: Key, value: Value) {
+    let shape = rt.shape_of(o)
+    let i = rt.find_prop(shape, key)
+    if i == NIL { rt.add_prop(o, key, PLAIN, value) }
+    else { rt.set_val(rt.slot_at(o, shape, rt.prop_at(shape, i).slot), value) }
+}
+
+/// Validate once for a run of sources that can't call script. Recheck
+/// after a general copy. The source check excludes `__proto__`.
 priv fn plain_assign_target(rt: Runtime, o: Value) -> bool {
     let at = o.ix()
+    if rt.shapes[rt.shape_of(at)].flags & SF_NO_EXTEND != 0 { return false }
     let obj_proto = rt.proto(P_OBJECT).ix()
     for _ in 0..8 {
         if at == 0 { return true }
@@ -222,7 +232,7 @@ priv fn plain_assign_target(rt: Runtime, o: Value) -> bool {
         let s = rt.shapes[rt.shape_of(at)]
         for i in 0u32..s.count {
             let p = rt.tables[s.table].props[i]
-            if p.key != 0 && p.flags & ACCESSOR != 0 {
+            if p.key != 0 && p.flags & (ACCESSOR | WRITABLE) != WRITABLE {
                 if !(at == obj_proto && p.key == js.sym.PROTO.bits) { return false }
             }
         }
@@ -256,6 +266,17 @@ priv fn object_string(mut rt: Runtime, this: Value) -> Value needs { jsjit.RunGe
 }
 
 priv fn object_list(mut rt: Runtime, o: Value, id: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    // Ordinary elements are indexes, never symbols. Visit only this
+    // shape's prefix, in insertion order, including non-enumerable keys.
+    if id == 24 && rt.kind_of(o.ix()) == CLASS_OBJECT && rt.heap[o.ix()] & HF_LAZY == 0 {
+        let s = rt.shapes[rt.shape_of(o.ix())]
+        let result = rt.new_array([])
+        for i in 0u32..s.count {
+            let k = Key { bits: rt.tables[s.table].props[i].key }
+            if k.is_symbol() && rt.heap[k.ix()] & HF_PRIVATE == 0 { rt.array_push(result, rt.key_value(k)) }
+        }
+        return result
+    }
     if id == 20 || id == 21 || id == 22 {
         let at = o.ix()
         let shape = rt.shape_of(at)
@@ -318,22 +339,43 @@ priv fn object_list(mut rt: Runtime, o: Value, id: u32) -> Value needs { jsjit.R
 }
 
 pub fn Runtime.from_descriptor(mut rt: Runtime, d: Desc) -> Value {
+    // The result is fresh, and each field is added once. No own
+    // property can be replaced, even if a prototype has that name.
     let o = rt.new_object()
-    if d.flags & HAS_VALUE != 0 { rt.define(o, js.sym.VALUE, d.value) }
-    if d.flags & HAS_WRITABLE != 0 { rt.define(o, js.sym.WRITABLE, Value.bool(d.flags & WRITABLE != 0)) }
-    if d.flags & HAS_GET != 0 { rt.define(o, js.sym.GET, d.get) }
-    if d.flags & HAS_SET != 0 { rt.define(o, js.sym.SET, d.set) }
-    if d.flags & HAS_ENUMERABLE != 0 { rt.define(o, js.sym.ENUMERABLE, Value.bool(d.flags & ENUMERABLE != 0)) }
-    if d.flags & HAS_CONFIGURABLE != 0 { rt.define(o, js.sym.CONFIGURABLE, Value.bool(d.flags & CONFIGURABLE != 0)) }
+    if d.flags & HAS_VALUE != 0 { rt.add_prop(o.ix(), js.sym.VALUE, PLAIN, d.value) }
+    if d.flags & HAS_WRITABLE != 0 { rt.add_prop(o.ix(), js.sym.WRITABLE, PLAIN, Value.bool(d.flags & WRITABLE != 0)) }
+    if d.flags & HAS_GET != 0 { rt.add_prop(o.ix(), js.sym.GET, PLAIN, d.get) }
+    if d.flags & HAS_SET != 0 { rt.add_prop(o.ix(), js.sym.SET, PLAIN, d.set) }
+    if d.flags & HAS_ENUMERABLE != 0 { rt.add_prop(o.ix(), js.sym.ENUMERABLE, PLAIN, Value.bool(d.flags & ENUMERABLE != 0)) }
+    if d.flags & HAS_CONFIGURABLE != 0 { rt.add_prop(o.ix(), js.sym.CONFIGURABLE, PLAIN, Value.bool(d.flags & CONFIGURABLE != 0)) }
     o
+}
+
+/// HasProperty followed by Get for one descriptor field. Walk ordinary
+/// data properties once. Restart with both operations before any hook
+/// can run; the next field must see any changes made by this one.
+priv fn descriptor_field(mut rt: Runtime, o: Value, k: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let at = o.ix()
+    while rt.kind_of(at) == CLASS_OBJECT && rt.heap[at] & HF_LAZY == 0 {
+        let shape = rt.shape_of(at)
+        let i = rt.find_prop(shape, k)
+        if i != NIL {
+            let p = rt.prop_at(shape, i)
+            if p.flags & ACCESSOR != 0 { break }
+            return rt.val(rt.slot_at(at, shape, p.slot))
+        }
+        at = rt.shapes[shape].proto
+        if at == 0 { return EMPTY }
+    }
+    if rt.has(o, k)? { rt.get(o, k)? } else { EMPTY }
 }
 
 pub fn Runtime.to_descriptor(mut rt: Runtime, o: Value) -> Desc needs { jsjit.RunGenerated } fails { Throw } {
     if !o.is_object() { fail rt.type_error("Property description must be an object") }
     let d = Desc { value: UNDEFINED, get: UNDEFINED, set: UNDEFINED, flags: 0 }
     for k in [js.sym.ENUMERABLE, js.sym.CONFIGURABLE, js.sym.VALUE, js.sym.WRITABLE, js.sym.GET, js.sym.SET] {
-        if !rt.has(o, k)? { continue }
-        let v = rt.get(o, k)?
+        let v = descriptor_field(mut rt, o, k)?
+        if v.is_empty() { continue }
         if k == js.sym.VALUE { d.flags |= HAS_VALUE; d.value = v }
         else if k == js.sym.GET || k == js.sym.SET {
             if !v.is_undefined() && !rt.is_callable(v) { fail rt.type_error("Invalid getter or setter") }
