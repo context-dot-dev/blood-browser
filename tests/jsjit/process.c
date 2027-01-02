@@ -56,6 +56,37 @@ static void *other(void *unused) {
     return NULL;
 }
 
+// A retired body may share both its first and its last page.
+// Verify refusal at the entry gate, at a different address, and
+// after a generation change, without ever making this data executable.
+static void retirement(void) {
+    uint64_t w[WORDS];
+    uint8_t *base = mmap(NULL, CHUNK_SIZE, PROT_READ|PROT_WRITE,
+                         MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    assert(base != MAP_FAILED);
+    memset(base, 42, 3 * PAGE_SIZE_);
+    assert(bb_process_take(w, WORDS));
+    w[1] = 2 * PAGE_SIZE_ + 16;
+    w[2] = 1;
+    w[3] = (uintptr_t)base;
+    bb_process_put(w, WORDS);
+    struct entry e = {w[0], 16, (uintptr_t)base + 16};
+    bb_body_record(&e, 2 * PAGE_SIZE_);
+    assert(!bb_body_discard(e.generation + 1, e.address));
+    assert(!bb_body_discard(e.generation, e.address + 16));
+    assert(bb_process_take(w, WORDS));
+    assert(!bb_body_discard(e.generation, e.address));
+    bb_process_put(w, WORDS);
+    assert(bb_body_discard(e.generation, e.address));
+    assert(!bb_body_discard(e.generation, e.address));
+    assert(base[PAGE_SIZE_-1] == 42 && base[PAGE_SIZE_] == 0 &&
+           base[2*PAGE_SIZE_-1] == 0 && base[2*PAGE_SIZE_] == 42);
+    assert(bb_process_take(w, WORDS));
+    w[1] = w[2] = w[3] = 0;
+    bb_process_put(w, WORDS);
+    munmap(base, CHUNK_SIZE);
+}
+
 int main(void) {
     pthread_t workers[7];
     uint64_t w[WORDS];
@@ -88,6 +119,7 @@ int main(void) {
     assert(!bb_code_invoke(&code).ok);
     assert(!bb_code_install(&start));
     assert(run(1) == UINT64_MAX && run(2) == UINT64_MAX);
+    retirement();
     puts("code arena: one owner, seven threads refused");
 }
 #else
