@@ -111,9 +111,10 @@ batch is ready, or keep the default.
 `blood-browser --help` lists the command-line options.
 
 Hot JavaScript can use a [native execution tier](docs/JS-JIT.md)
-automatically on supported Linux x86-64 hosts. No flags or extra downloads
-are needed. Other environments use the interpreter. Set `BLOOD_JS_JIT=0`
-to opt out or use `--timings` to see which paths actually ran.
+on supported Linux (x86-64 and ARM64) and Apple silicon macOS hosts.
+No flags or extra downloads are needed. Other environments use the
+interpreter. Set `BLOOD_JS_JIT=0` to opt out or use `--timings` to see
+which paths actually ran.
 
 ## Use it with your tools
 

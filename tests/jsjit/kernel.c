@@ -3,19 +3,35 @@
 #include <assert.h>
 #include <stdio.h>
 #include <limits.h>
+#include <unistd.h>
 #if defined(TEST_DENY) && defined(__linux__)
 #include <sys/mman.h>
+#include <errno.h>
 static void *denied;
+// Opening /proc/self/maps can reuse the just-unmapped page on musl.
+static int unmapped(void *p) {
+    unsigned char vec;
+    return mincore(p, 1, &vec) == -1 && errno == ENOMEM;
+}
 static int deny(void *addr, size_t n, int flags) {
-    assert(n == 4096 && flags == (PROT_READ | PROT_EXEC));
+    assert(n == (size_t)sysconf(_SC_PAGESIZE) && flags == (PROT_READ | PROT_EXEC));
     denied = addr;
     return -1;
 }
 #define mprotect deny
+#elif defined(TEST_DENY) && defined(__APPLE__) && defined(__aarch64__)
+#include <sys/mman.h>
+static unsigned attempts;
+static void *deny(void *addr, size_t n, int prot, int flags, int fd, off_t offset) {
+    assert(flags & MAP_JIT);
+    ++attempts;
+    return MAP_FAILED;
+}
+#define mmap deny
 #endif
 #include "../../pkg/jsjit/kernel.c"
 
-#if defined(__linux__) && defined(__x86_64__) && !defined(BB_NO_JIT)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(BB_NO_JIT)
 static int permissions(const void *p) {
     FILE *f = fopen("/proc/self/maps", "r");
     assert(f);
@@ -38,6 +54,23 @@ static uint32_t op(unsigned k, unsigned x, unsigned y) {
     return k | (x << 8) | (y << 16);
 }
 
+#if defined(BB_JIT_ARM64) && defined(__APPLE__) && !defined(TEST_DENY)
+// One thread may publish or release a slot while another executes its own.
+static void *exercise_slots(void *id) {
+    uint64_t packet[4128] = {0};
+    for (unsigned i = 0; i < 128; ++i) {
+        unsigned delta = (i + (uintptr_t)id) % 127 + 1;
+        uint32_t add = op(0, 0, 128 + delta);
+        void *p = bb_kernel_build(&add, 1, 0);
+        packet[0] = 0;
+        assert(p && bb_kernel_run(p, packet, 4128, 256, 0));
+        assert(packet[0] == delta * 256);
+        bb_kernel_free(p);
+    }
+    return NULL;
+}
+#endif
+
 int main(void) {
     uint64_t data[4128] = {0};
     uint32_t ops[21] = {op(0, 0, 1)};
@@ -47,15 +80,22 @@ int main(void) {
     return 0;
 #else
     if (!bb_kernel_supported()) return 0;
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #ifdef TEST_DENY
-    assert(!p && denied && !permissions(denied));
+    assert(!p && denied && unmapped(denied));
     denied = NULL;
-    assert(!bb_kernel_permitted() && denied && !permissions(denied));
+    assert(!bb_kernel_permitted() && denied && unmapped(denied));
     return 0;
 #endif
     assert(bb_kernel_permitted());
     assert(p && permissions(p) == 5);
+#elif defined(BB_JIT_ARM64) && defined(__APPLE__)
+#ifdef TEST_DENY
+    assert(!p && attempts == 1);
+    assert(!bb_kernel_permitted() && attempts == 2);
+    return 0;
+#endif
+    assert(bb_kernel_permitted());
 #endif
     assert(p);
     for (unsigned i = 1; i <= 256; ++i) {
@@ -78,6 +118,23 @@ int main(void) {
     }
     ops[0] = op(5, 0, 1);
     assert(!bb_kernel_build(ops, 1, 0));
+    // Map accepts comparisons as its final op, never flow-only opcodes.
+    for (unsigned k = 20; k <= 255; ++k) {
+        uint32_t bad = op(k, 0, 0);
+        assert(!bb_kernel_build(&bad, 1, 2));
+    }
+    for (unsigned k = 12; k <= 19; ++k) {
+        uint32_t compare = op(k, 2, 128);
+        p = bb_kernel_build(&compare, 1, 2);
+        assert(p);
+        for (int x = -1; x <= 1; ++x) {
+            int expected[] = {x==0,x!=0,x==0,x!=0,x<0,x<=0,x>0,x>=0};
+            data[32] = 0xfff9000000000000ull | (uint32_t)x;
+            assert(bb_kernel_run(p, data, 4128, 1, 0));
+            assert((uint32_t)data[32] == (uint32_t)expected[k-12]);
+        }
+        bb_kernel_free(p);
+    }
     // Multiple uses, captures, checked multiplication, map stores and a hole.
     ops[0] = op(0, 2, 3);
     ops[1] = op(2, 11, 131);
@@ -177,7 +234,7 @@ int main(void) {
     seq[8] = op(10,18,128);
     p = bb_kernel_build(seq,9,5);
     assert(p);
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
     assert(permissions(p)==5);
 #endif
     const uint64_t tag = 0xfff9000000000000ull;
@@ -240,6 +297,14 @@ int main(void) {
         prog[n++] = op(10, 21, 128);      // 22: | 0
         void *np = bb_kernel_build(prog, n, 6);
         assert(np);
+#ifdef BB_JIT_ARM64
+        data[2] = 0;
+        assert(!bb_kernel_run(np, data, 4128, 1, 0));
+        data[2] = 4097;
+        assert(!bb_kernel_run(np, data, 4128, 1, 0));
+        data[2] = 4096;
+        assert(!bb_kernel_run(np, data, 4128, 1, 1));
+#endif
         // Test both in-range (AVX2) and out-of-range (> 2^20, scalar fallback) across lengths 1, 7, 8, 17, 25.
         const unsigned lens[5] = { 1, 7, 8, 17, 25 };
         for (int mode_hi = 0; mode_hi < 2; ++mode_hi) {
@@ -334,6 +399,82 @@ int main(void) {
         assert((int32_t)data[32] == 0 && (int32_t)data[35] == 0);
         bb_kernel_free(kwrap);
     }
+#ifdef BB_JIT_ARM64
+    // Four-wide XOR sum, scalar tails, signed inputs and an overflowing
+    // intermediate prefix whose full mathematical sum would fit.
+    uint32_t xor_ops[] = {
+        1u | (2u << 8) | (1u << 16), 3u,
+        op(11, 0, 2), op(11, 2, 3), op(0, 0, 11)
+    };
+    p = bb_kernel_build(xor_ops, 5, 6);
+    assert(p);
+    for (unsigned len = 1; len <= 17; ++len) {
+        for (unsigned neg = 0; neg < 2; ++neg) {
+            uint32_t result = 0;
+            data[0] = 0; data[1] = 0; data[2] = len;
+            for (unsigned t = 0; t < 7; ++t) {
+                uint32_t sum = 0;
+                for (unsigned i = 0; i < len; ++i) {
+                    uint32_t x = neg && i == 5 ? (uint32_t)-42 : i * 11;
+                    data[32+i] = tag | x;
+                    sum += x ^ t;
+                }
+                result ^= sum;
+            }
+            assert(bb_kernel_run(p, data, 4128, 7, 0));
+            assert(data[0] == result && data[1] == 7);
+        }
+    }
+    data[0] = 17; data[1] = 0; data[2] = 4;
+    data[32] = tag | INT32_MAX; data[33] = tag | 1;
+    data[34] = tag | UINT32_MAX; data[35] = tag;
+    assert(!bb_kernel_run(p, data, 4128, 1, 0) && data[0] == 17);
+    data[32] = tag;
+    data[35] = 0;
+    assert(!bb_kernel_run(p, data, 4128, 1, 0) && data[0] == 17);
+    bb_kernel_free(p);
+
+    // A recycled slot must execute its new instructions, even with other
+    // kernels still live. The 64th publication fits in the Mac arena.
+    void *live[64];
+    for (unsigned i = 0; i < 64; ++i) {
+        uint32_t add = op(0, 0, 128+i);
+        live[i] = bb_kernel_build(&add, 1, 0);
+        assert(live[i]);
+    }
+#ifdef __APPLE__
+    uint32_t extra = op(0, 0, 129);
+    assert(!bb_kernel_build(&extra, 1, 0));
+#endif
+    for (unsigned i = 0; i < 64; ++i) {
+        data[0] = 0;
+        assert(bb_kernel_run(live[i], data, 4128, 1, 0) && data[0] == i);
+        bb_kernel_free(live[i]);
+        uint32_t sub = op(1, 0, 129+i);
+        p = bb_kernel_build(&sub, 1, 1);
+        assert(p && bb_kernel_run(p, data, 4128, 1, 0) && data[0] == UINT32_MAX);
+        bb_kernel_free(p);
+    }
+    // More than four values live at once forces spills. Include a 24-bit
+    // literal, an arithmetic right shift, and a final-lane boundary.
+    uint32_t spill[13];
+    for (unsigned i = 0; i < 6; ++i) spill[i] = 21u | ((65536u+i) << 8);
+    spill[6] = op(7,2,161); // -3 >> 33 == -2
+    for (unsigned i = 0; i < 6; ++i) spill[7+i] = op(0,17+i,11+i);
+    p = bb_kernel_build(spill, 13, 5);
+    data[0] = 0;
+    data[4127] = tag | (uint32_t)-3;
+    assert(p && bb_kernel_run(p, data, 4128, 1, 4095));
+    assert(data[4127] == tag + 6*65536 + 13 && data[0] == 1);
+    bb_kernel_free(p);
+#endif
+#if defined(BB_JIT_ARM64) && defined(__APPLE__) && !defined(TEST_DENY)
+    pthread_t threads[8];
+    for (uintptr_t i = 0; i < 8; ++i)
+        assert(!pthread_create(&threads[i], NULL, exercise_slots, (void *)i));
+    for (unsigned i = 0; i < 8; ++i) assert(!pthread_join(threads[i], NULL));
+    assert(!arena && !occupied);
+#endif
     puts("native integer kernels passed");
     return 0;
 #endif

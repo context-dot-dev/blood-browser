@@ -1,17 +1,166 @@
 // A small, closed instruction set for integer loops. The only ABI exposed
 // to generated code is a private fixed-size packet, never the JS heap.
 // No calls, indirect branches, address literals or variable displacements.
-// Only the counter latch goes backwards. A flow filter can skip ahead
-// to the latch; all other branches target the same side exit.
+// Backedges are bounded counter latches. A flow filter can skip ahead
+// to the latch; numeric guards target the same side exit.
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__) && !defined(BB_NO_JIT)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if !defined(BB_NO_JIT) && !defined(__ILP32__)
+#if defined(__linux__) && defined(__x86_64__)
+#define BB_JIT_X64
+#elif defined(__aarch64__) && defined(__AARCH64EL__) && defined(__ARM_NEON) && \
+      (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX))
+#define BB_JIT_ARM64
+#endif
+#endif
+
+#if defined(BB_JIT_X64) || defined(BB_JIT_ARM64)
 #include <sys/mman.h>
 #include <string.h>
 #include <unistd.h>
 
 enum { PAGE = 4096, MAX_OPS = 20, MAX_FLOW = 56, FIRST = 11, LANES = 4096, HEADER = 32, EXITS_CAP = 2 * MAX_FLOW + 16 };
+
+// A flow is a longer SSA expression with one optional filter, never
+// arbitrary jump offsets. 4 folds into the accumulator, 5 writes to the private
+// input copy. Both use the same lane and packet ABI as ordinary loops.
+enum { FOLD = 4, TRANSFORM = 5, NESTED = 6, MAX_NESTED_OPS = 80, SELECT = 20, LITERAL = 21, KEEP = 22,
+       SLOTS = FIRST + MAX_FLOW };
+
+// Truncating arithmetic is safe only when a value has a single
+// consumer chain ending in ToInt32. In particular int32 * int32 in
+// general is NOT exact in binary64, even immediately before a bit op.
+static int truncates(const uint32_t *ops, size_t count, size_t i) {
+    if ((ops[i] & 255) == 2 && !(ops[i] & 0x808000u)) return 0;
+    for (unsigned depth = 0; depth < 2; ++depth) {
+        unsigned reg = FIRST + i;
+        // Independent instructions may separate the definition from
+        // its only consumer. SSA temporaries have no other observers.
+        size_t use = count;
+        for (size_t j = i + 1; j < count; ++j) {
+            if (((ops[j] >> 8) & 255) != reg && (ops[j] >> 16) != reg) continue;
+            if (use != count) return 0;
+            use = j;
+        }
+        if (use == count) return 0;
+        i = use;
+        unsigned next = ops[i] & 255;
+        if (next == 6 || next == 7 || (next >= 9 && next <= 11)) return 1;
+        // Allow one further add/subtract. Even two copies of a
+        // small-literal product fit within 40 significant bits.
+        if (next > 1) return 0;
+    }
+    return 0;
+}
+
+static int loop_inputs(const uint32_t *ops, size_t count, uint32_t mode, int *lane, unsigned *used) {
+    for (size_t i = 0; i < count; ++i) {
+        unsigned op = ops[i] & 255;
+        if (ops[i] >> 24 || op == 4 || op == 5 || op == 8 || op > 19) return 0;
+        if ((op == 6 || op == 7) && (ops[i] >> 16) < 128) return 0;
+        // Exact integer scale in a factored sum. This is not a JS
+        // multiply: zero has no sign, but overflow still bails out.
+        if (op == 3 &&
+            (i + 1 == count || (ops[i + 1] & 65535) != ((FIRST + i) << 8))) return 0;
+        if (op >= 12 && (mode != 2 || i + 1 != count)) return 0;
+        for (unsigned j = 8; j <= 16; j += 8) {
+            uint8_t src = ops[i] >> j;
+            if (src < 128 && src >= FIRST + i) return 0;
+            if (src == 2) *lane = 1;
+            if (src >= FIRST && src < 128) *used |= 1u << src;
+        }
+    }
+    return 1;
+}
+
+static int flow_inputs(const uint32_t *ops, size_t count, uint8_t *uses, uint8_t *last) {
+    unsigned filters = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t w = ops[i];
+        unsigned op = w & 255;
+        if (op == LITERAL) continue;  // 24-bit nonnegative integer
+        if (op > KEEP || op == 3 || op == 8 || (op != SELECT && w >> 24)) return 0;
+        if (op == KEEP && (++filters > 1 || i + 1 == count || w >> 16)) return 0;
+        if ((op == 4 || op == 5) && (w >> 16) <= 128) return 0;
+        if ((op == 6 || op == 7) && (w >> 16) < 128) return 0;
+        for (unsigned j = 8; j <= (op == SELECT ? 24 : 16); j += 8) {
+            uint8_t src = w >> j;
+            if (src < FIRST || src >= 128) continue;
+            if (src >= FIRST+i || (ops[src-FIRST] & 255) == KEEP) return 0;
+            uses[src]++;
+            last[src] = i;
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    size_t outer_n, inner_n, call_at;
+    uint8_t arg_src, arg_lane, init_src;
+    const uint32_t *outer_ops, *inner_ops;
+    unsigned outer_used;
+} Nested;
+
+static int nested_inputs(const uint32_t *ops, size_t count, Nested *n) {
+    if (count < 4 || count > MAX_NESTED_OPS) return 0;
+    uint32_t h0 = ops[0], h1 = ops[1];
+    size_t outer_n = h0 & 255u;
+    size_t inner_n = (h0 >> 8) & 255u;
+    uint8_t arg_src = (uint8_t)((h0 >> 16) & 255u);
+    size_t call_at = (h0 >> 24) & 255u;
+    uint8_t arg_lane = (uint8_t)(h1 & 255u);
+    uint8_t init_src = (uint8_t)((h1 >> 8) & 255u);
+    if ((h1 >> 16) != 0) return 0;
+    if (outer_n == 0 || outer_n > 7 || inner_n == 0 || inner_n > MAX_FLOW) return 0;
+    if (2 + outer_n + inner_n != count || call_at > outer_n) return 0;
+    if (arg_lane != 0 && (arg_lane < 3 || arg_lane > 10)) return 0;
+    if (init_src != 0 && init_src != 1 && !(init_src >= 3 && init_src <= 10) && init_src < 128) return 0;
+    const uint32_t *outer_ops = ops + 2;
+    const uint32_t *inner_ops = ops + 2 + outer_n;
+    // Validate outer ops.
+    unsigned outer_used = 0;
+    for (size_t i = 0; i < outer_n; ++i) {
+        uint32_t w = outer_ops[i];
+        if (w >> 24) return 0;
+        unsigned op = w & 255u;
+        if (op == 3 || op == 4 || op == 5 || op == 8 || op >= 12) return 0;
+        for (unsigned j = 8; j <= 16; j += 8) {
+            uint8_t src = (uint8_t)(w >> j);
+            if (src == 2 && i < call_at) return 0;
+            if (src > 5 && src < FIRST) return 0;
+            if (src < 128 && src >= FIRST + i) return 0;
+            if (src >= FIRST && src < 128) outer_used |= 1u << src;
+        }
+    }
+    if (arg_src == 2 || (arg_src > 5 && arg_src < FIRST) ||
+        (arg_src < 128 && arg_src >= FIRST + call_at)) return 0;
+    if (arg_src >= FIRST && arg_src < 128) outer_used |= 1u << arg_src;
+    *n = (Nested){outer_n, inner_n, call_at, arg_src, arg_lane, init_src, outer_ops, inner_ops, outer_used};
+    return 1;
+}
+
+// JS addition and multiplication by a small constant can narrow only
+// into an actual int32 consumer. Two full products of int32s are not
+// necessarily representable in binary64, even if later truncated.
+static int flow_truncates(const uint8_t *uses, const uint8_t *last, const uint32_t *ops, size_t i) {
+    unsigned code = ops[i] & 255;
+    if (code == 2 && !(ops[i] & 0x808000u)) return 0;
+    for (unsigned step = 0; step < 2; ++step) {
+        if (uses[FIRST+i] != 1) return 0;
+        i = last[FIRST+i];
+        unsigned op = ops[i] & 255;
+        if (op == 6 || op == 7 || (op >= 9 && op <= 11)) return 1;
+        if (op > 1) return 0;
+    }
+    return 0;
+}
+
+#if defined(BB_JIT_X64)
 typedef struct {
     uint8_t bytes[PAGE];
     size_t len;
@@ -94,32 +243,6 @@ static void load(Assembler *a, uint8_t src, int right) {
         byte(a, 0x8b); byte(a, right ? 0x8f : 0x87);
         word(a, src * 8u);
     }
-}
-
-// Truncating arithmetic is safe only when a value has a single
-// consumer chain ending in ToInt32. In particular int32 * int32 in
-// general is NOT exact in binary64, even immediately before a bit op.
-static int truncates(const uint32_t *ops, size_t count, size_t i) {
-    if ((ops[i] & 255) == 2 && !(ops[i] & 0x808000u)) return 0;
-    for (unsigned depth = 0; depth < 2; ++depth) {
-        unsigned reg = FIRST + i;
-        // Independent instructions may separate the definition from
-        // its only consumer. SSA temporaries have no other observers.
-        size_t use = count;
-        for (size_t j = i + 1; j < count; ++j) {
-            if (((ops[j] >> 8) & 255) != reg && (ops[j] >> 16) != reg) continue;
-            if (use != count) return 0;
-            use = j;
-        }
-        if (use == count) return 0;
-        i = use;
-        unsigned next = ops[i] & 255;
-        if (next == 6 || next == 7 || (next >= 9 && next <= 11)) return 1;
-        // Allow one further add/subtract. Even two copies of a
-        // small-literal product fit within 40 significant bits.
-        if (next > 1) return 0;
-    }
-    return 0;
 }
 
 // JS Number, not C integer arithmetic. Overflow and a possibly signed
@@ -256,12 +379,6 @@ int32_t bb_kernel_permitted(void) {
     return ok;
 }
 
-// A flow is a longer SSA expression with one optional filter, never
-// arbitrary jump offsets. 4 folds into r8d, 5 writes to the private
-// input copy. Both use the same lane and packet ABI as ordinary loops.
-enum { FOLD = 4, TRANSFORM = 5, NESTED = 6, MAX_NESTED_OPS = 80, SELECT = 20, LITERAL = 21, KEEP = 22,
-       SLOTS = FIRST + MAX_FLOW };
-
 typedef struct {
     uint8_t uses[SLOTS], last[SLOTS], slot[SLOTS];
     uint8_t until[HEADER];
@@ -282,23 +399,7 @@ typedef struct {
 static int flow_wrap(const Flow *f, const uint32_t *ops, size_t i);
 
 static int valid_flow_lim(Flow *f, const uint32_t *ops, size_t count, unsigned max_slot, int allow_fold_tail) {
-    unsigned filters = 0;
-    for (size_t i = 0; i < count; ++i) {
-        uint32_t w = ops[i];
-        unsigned op = w & 255;
-        if (op == LITERAL) continue;  // 24-bit nonnegative integer
-        if (op > KEEP || op == 3 || op == 8 || (op != SELECT && w >> 24)) return 0;
-        if (op == KEEP && (++filters > 1 || i + 1 == count || w >> 16)) return 0;
-        if ((op == 4 || op == 5) && (w >> 16) <= 128) return 0;
-        if ((op == 6 || op == 7) && (w >> 16) < 128) return 0;
-        for (unsigned j = 8; j <= (op == SELECT ? 24 : 16); j += 8) {
-            uint8_t src = w >> j;
-            if (src < FIRST || src >= 128) continue;
-            if (src >= FIRST+i || (ops[src-FIRST] & 255) == KEEP) return 0;
-            f->uses[src]++;
-            f->last[src] = i;
-        }
-    }
+    if (!flow_inputs(ops, count, f->uses, f->last)) return 0;
     // Fold LITERAL (24-bit imm) directly into its consumers (zero register/spill slot needed).
     for (size_t i = 0; i + 1 < count; ++i) {
         if ((ops[i] & 255u) != LITERAL) continue;
@@ -566,20 +667,8 @@ static int valid_flow(Flow *f, const uint32_t *ops, size_t count, uint32_t mode)
     return valid_flow_lim(f, ops, count, HEADER-1, mode == FOLD);
 }
 
-// JS addition and multiplication by a small constant can narrow only
-// into an actual int32 consumer. Two full products of int32s are not
-// necessarily representable in binary64, even if later truncated.
 static int flow_wrap(const Flow *f, const uint32_t *ops, size_t i) {
-    unsigned code = ops[i] & 255;
-    if (code == 2 && !(ops[i] & 0x808000u)) return 0;
-    for (unsigned step = 0; step < 2; ++step) {
-        if (f->uses[FIRST+i] != 1) return 0;
-        i = f->last[FIRST+i];
-        unsigned op = ops[i] & 255;
-        if (op == 6 || op == 7 || (op >= 9 && op <= 11)) return 1;
-        if (op > 1) return 0;
-    }
-    return 0;
+    return flow_truncates(f->uses, f->last, ops, i);
 }
 
 static uint8_t reg_of(const Flow *f, uint8_t x) {
@@ -1437,39 +1526,12 @@ static int emit_avx2_flow(Assembler *a, const Flow *f, const uint32_t *ops, size
 }
 
 static void *build_nested_impl(const uint32_t *ops, size_t count, int allow_avx2) {
-    if (count < 4 || count > MAX_NESTED_OPS) return NULL;
-    uint32_t h0 = ops[0], h1 = ops[1];
-    size_t outer_n = h0 & 255u;
-    size_t inner_n = (h0 >> 8) & 255u;
-    uint8_t arg_src = (uint8_t)((h0 >> 16) & 255u);
-    size_t call_at = (h0 >> 24) & 255u;
-    uint8_t arg_lane = (uint8_t)(h1 & 255u);
-    uint8_t init_src = (uint8_t)((h1 >> 8) & 255u);
-    if ((h1 >> 16) != 0) return NULL;
-    if (outer_n == 0 || outer_n > 7 || inner_n == 0 || inner_n > MAX_FLOW) return NULL;
-    if (2 + outer_n + inner_n != count || call_at > outer_n) return NULL;
-    if (arg_lane != 0 && (arg_lane < 3 || arg_lane > 10)) return NULL;
-    if (init_src != 0 && init_src != 1 && !(init_src >= 3 && init_src <= 10) && init_src < 128) return NULL;
-    const uint32_t *outer_ops = ops + 2;
-    const uint32_t *inner_ops = ops + 2 + outer_n;
-    // Validate outer ops.
-    unsigned outer_used = 0;
-    for (size_t i = 0; i < outer_n; ++i) {
-        uint32_t w = outer_ops[i];
-        if (w >> 24) return NULL;
-        unsigned op = w & 255u;
-        if (op == 3 || op == 4 || op == 5 || op == 8 || op >= 12) return NULL;
-        for (unsigned j = 8; j <= 16; j += 8) {
-            uint8_t src = (uint8_t)(w >> j);
-            if (src == 2 && i < call_at) return NULL;
-            if (src > 5 && src < FIRST) return NULL;
-            if (src < 128 && src >= FIRST + i) return NULL;
-            if (src >= FIRST && src < 128) outer_used |= 1u << src;
-        }
-    }
-    if (arg_src == 2 || (arg_src > 5 && arg_src < FIRST) ||
-        (arg_src < 128 && arg_src >= FIRST + call_at)) return NULL;
-    if (arg_src >= FIRST && arg_src < 128) outer_used |= 1u << arg_src;
+    Nested n;
+    if (!nested_inputs(ops, count, &n)) return NULL;
+    size_t outer_n = n.outer_n, inner_n = n.inner_n, call_at = n.call_at;
+    uint8_t arg_src = n.arg_src, arg_lane = n.arg_lane, init_src = n.init_src;
+    const uint32_t *outer_ops = n.outer_ops, *inner_ops = n.inner_ops;
+    unsigned outer_used = n.outer_used;
     Flow inner_plan = {0};
     if (!valid_flow_lim(&inner_plan, inner_ops, inner_n, 21u, 1)) return NULL;
 
@@ -1778,20 +1840,7 @@ void *bb_kernel_build(const uint32_t *ops, size_t count, uint32_t mode) {
     if (flow && !valid_flow(&plan,ops,count,mode)) return NULL;
     int lane = flow;
     unsigned used = 0;
-    for (size_t i = 0; !flow && i < count; ++i) {
-        if (ops[i] >> 24) return NULL;
-        // Exact integer scale in a factored sum. This is not a JS
-        // multiply: zero has no sign, but overflow still bails out.
-        if ((ops[i] & 255) == 3 &&
-            (i + 1 == count || (ops[i + 1] & 65535) != ((FIRST + i) << 8))) return NULL;
-        if ((ops[i] & 255) >= 12 && (mode != 2 || i + 1 != count)) return NULL;
-        for (unsigned j = 8; j <= 16; j += 8) {
-            uint8_t src = ops[i] >> j;
-            if (src < 128 && src >= FIRST + i) return NULL;
-            if (src == 2) lane = 1;
-            if (src >= FIRST && src < 128) used |= 1u << src;
-        }
-    }
+    if (!flow && !loop_inputs(ops, count, mode, &lane, &used)) return NULL;
     Assembler a = {0};
     // SysV AMD64: rdi packet, rsi lane base, edx trip count. Only caller-saved
     // registers. edx is a private countdown, not a JS register.
@@ -1845,12 +1894,16 @@ void *bb_kernel_build(const uint32_t *ops, size_t count, uint32_t mode) {
     return p;
 }
 
+void bb_kernel_free(void *p) { if (p) munmap(p, PAGE); }
+#else
+#include "arm64.h"
+#endif
+
 int32_t bb_kernel_run(void *p, uint64_t *data, size_t size, uint32_t n, uint32_t offset) {
     if (!p || !data || size != HEADER + LANES || !n || n > 256 || offset > LANES - n) return 0;
     return ((int32_t (*)(uint64_t *, uint64_t *, uint32_t))p)(data, data + HEADER + offset, n);
 }
 
-void bb_kernel_free(void *p) { if (p) munmap(p, PAGE); }
 #else
 int32_t bb_kernel_supported(void) { return 0; }
 int32_t bb_kernel_permitted(void) { return 0; }

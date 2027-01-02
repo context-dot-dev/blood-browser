@@ -15,13 +15,15 @@ distinguish pages, exits, refusals, local folds and fused predicates.
 `js compile batches` is the first round trip of each new kernel, summed
 in microseconds, not just compilation. No extra output on ordinary runs.
 
-* Supported: Linux x86-64, 4 KiB pages, executable publication allowed.
+* Supported hosts are Linux x86-64 (4 KiB pages), little-endian Linux
+  ARM64 (4 or 16 KiB), and Apple silicon macOS (16 KiB). All require
+  permission to publish executable code.
   Single and multi-URL CLI jobs and both HTTP service pools use one
   assignment per job. Playwright, CDP and WebDriver use page assignments.
   A warm service may retain a network task but **not** native code between
   jobs. The launcher never starts a compiler worker before forking.
-* The host checks task width and probes a private W→RX transition on an
-  empty page before attaching a worker. No code runs in the probe. Require
+* The host checks task width and probes the platform mapping policy
+  before attaching a worker. No code runs in the probe. Require
   at least four task slots for CDP (reader, writer and network crew), three
   for render jobs with an I/O task, two in standalone JS drivers. Each
   page process has its own pool. Channel waits yield the task slot, including
@@ -87,20 +89,27 @@ or general improvements to built-ins.
   capabilities. No native address enters JS state, no call into JS from
   generated code, no heap pointer or property cache in native code.
   Inputs, including captured values, are read again for every batch.
-* The Linux backend in `pkg/jsjit/kernel.c` validates the whole arithmetic
-  program (at most 20 operations, or 56 for integer flows), emits only fixed instruction forms and
-  resolves bounded internal jumps. No JS bytes are executed. Code is written
-  once into a private non-executable mapping and published read/execute only,
-  never RWX. A failed allocation/protection change leaves the interpreter
-  available. At most 64 pages (256 KiB) per assignment; no eviction of live
-  code. Identical instruction words and mode in one live runtime and realm
+* The shared checks in `pkg/jsjit/kernel.c` validate the whole arithmetic
+  program (at most 20 operations, or 56 for integer flows). Both emitters use
+  fixed instruction forms and bounded internal jumps. No JS bytes are
+  executed. Linux publishes private writable pages as read/execute via
+  `mprotect`. On macOS, `pkg/jsjit/arm64.h` uses one `MAP_JIT` arena and
+  `pthread_jit_write_protect_np`. The publishing thread cannot execute
+  JIT code while writing. Both ARM64 paths synchronize the instruction
+  cache before use. Allocation or protection failure leaves the interpreter
+  available. Each assignment has at most 64 kernels with a 4 KiB code
+  budget each. Linux reserves one system page per kernel. The macOS
+  arena has 64 slots total across concurrent assignments in a process.
+  Full arenas decline new kernels without evicting live code.
+  Identical instruction words and mode in one live runtime and realm
   can reuse a compiled page. Captures, array data and property slots are
   never cached in those pages. Replacing the document or switching history
   or checkpoint hosts invalidates all tickets, including those of parked
-  heaps. The worker releases the old arena before the first new publication,
+  heaps. The worker releases old slots before the first new publication,
   or on shutdown if the new document stays cold. A single generation can
   still fill all 64 slots; additional kernels then interpret. A restored
-  page can recompile. No executable mapping crosses assignments.
+  page can recompile. No live ticket is shared across assignments. On macOS a
+  released slot is cleared before reuse or the last release unmaps the arena.
 * Native work is speculative. The worker checks the absolute deadline between
   tiles of at most 256 iterations, with at most 4,096 iterations per request.
   The interpreter accounts for the original backedges, calls, polls and
@@ -156,15 +165,19 @@ or general improvements to built-ins.
 
 * Nested integer pipelines (mode 6) lower an outer counted loop calling
   a guarded inner flow (`pipeline.fused`, `pipeline.chain`, `array.xor`,
-  `array.filter`) into one x86-64 kernel. When CPUID + XGETBV report
-  AVX2 support and 64-bit interval range analysis proves all inner
+  `array.filter`) into one kernel. ARM64 uses checked scalar code and
+  a four-lane NEON path for `acc += element ^ argument`. A widening
+  unsigned sum proves that every prefix fits in signed int32. Otherwise
+  the same group resumes in scalar order, as do short tails. On x86-64,
+  when CPUID + XGETBV report AVX2 support and 64-bit interval range
+  analysis proves all inner
   operations overflow-free over `[-2^20, 2^20]`, the kernel executes an
   8-wide AVX2 loop with automatic runtime fallback to scalar x86-64 for
   out-of-range inputs and scalar tails.
 
 A small emitter instead of a general compiler such as Cranelift keeps the
 build within the existing toolchain and the input language narrow. The
-trade-offs are a single backend, little control flow, a worker and snapshot
+trade-offs are limited control flow, a worker and snapshot
 cost, and little benefit to cold or highly dynamic code.
 
 ## Standalone x86-64 assembler
