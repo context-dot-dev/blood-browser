@@ -1,0 +1,84 @@
+namespace web
+
+priv fn asked_with_policy(markup: str, page: str) -> Vec<str> fails { std.sys.IoError } {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.o.scripts = true
+    h.io.tap.mode = .Hold
+    h.set_content(markup, page)
+    let out: Vec<str> = []
+    for r in h.io.tap.held { out.push(r.1.url.clone()) }
+    out
+}
+
+/// The addresses a script asks for once the document carries `header` as its Content Security Policy.
+priv fn asked_after_header(header: str, value: str, script: str) -> Vec<str> needs { jsjit.RunGenerated } fails { std.sys.IoError, ScriptError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<p>page</p>", "http://a.test/")
+    let head = net.Head { status: 200, status_text: "OK", url: "http://a.test/", redirected: false, protocol: "http/1.1",
+        headers: [net.Header { name: header.clone(), value: value.clone() }] }
+    csp_document(mut p.host, head)
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate(script)?
+    let out: Vec<str> = []
+    for r in p.host.io.tap.held { out.push(r.1.url.clone()) }
+    for n in p.host.io.tap.notes { if n is .WsOpen { url, .. } { out.push(url.clone()) } }
+    out
+}
+
+priv fn navigated_to(markup: str, action: str) -> str needs { jsjit.RunGenerated } fails { std.sys.IoError, ScriptError, LoadError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content(markup, "http://a.test/")
+    p.wait(.Load, 2000)?
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("$action; 1")?
+    if !pending_navigation(mut p) || p.host.io.tap.held.is_empty() { return "" }
+    p.host.io.tap.held[0].1.url.clone()
+}
+
+test "upgrade-insecure-requests: scripts, styles, pictures and frames are asked for over HTTPS" {
+    let meta = "<meta http-equiv='Content-Security-Policy' content='upgrade-insecure-requests'>"
+    for markup in ["<script src='http://cdn.test/a.js'></script>", "<link rel=stylesheet href='http://cdn.test/a.css'>",
+        "<img src='http://cdn.test/a.png'>", "<iframe src='http://cdn.test/f'></iframe>"] {
+        let asked = asked_with_policy("$meta$markup", "http://a.test/")?
+        assert asked.len() == 1 && asked[0].starts_with("https://cdn.test/")
+        let plain = asked_with_policy(markup, "http://a.test/")?
+        assert plain.len() == 1 && plain[0].starts_with("http://cdn.test/")
+    }
+}
+
+test "upgrade-insecure-requests: loopback hosts keep http, and a report-only header does not upgrade" {
+    provide { jsjit.RunGenerated.Off } {
+    let meta = "<meta http-equiv='Content-Security-Policy' content='upgrade-insecure-requests'>"
+    let local = asked_with_policy("$meta<script src='http://localhost:8080/a.js'></script>", "http://a.test/")?
+    assert local.len() == 1 && local[0] == "http://localhost:8080/a.js"
+    let add = "var s = document.createElement('script'); s.src = 'http://cdn.test/a.js'; document.body.appendChild(s); 1"
+    let enforced = asked_after_header("content-security-policy", "upgrade-insecure-requests", add)?
+    assert enforced.len() == 1 && enforced[0] == "https://cdn.test/a.js"
+    let report = asked_after_header("content-security-policy-report-only", "upgrade-insecure-requests", add)?
+    assert report.len() == 1 && report[0] == "http://cdn.test/a.js"
+    }
+}
+
+test "upgrade-insecure-requests: a top-level form submission is upgraded, a top-level link is not" {
+    provide { jsjit.RunGenerated.Off } {
+    let meta = "<meta http-equiv='Content-Security-Policy' content='upgrade-insecure-requests'>"
+    let form = "<form id=f action='http://other.test/post' method=post><input name=k value=v></form><a id=a href='http://other.test/link'>go</a>"
+    assert navigated_to("$meta$form", "f.submit()")? == "https://other.test/post"
+    assert navigated_to("$meta$form", "a.click()")? == "http://other.test/link"
+    assert navigated_to(form, "f.submit()")? == "http://other.test/post"
+    }
+}
+
+test "upgrade-insecure-requests: ws:// WebSockets are opened over wss://, except on loopback" {
+    provide { jsjit.RunGenerated.Off } {
+    let open = "new WebSocket('ws://cdn.test/s'); new WebSocket('ws://localhost:9/s'); 1"
+    let enforced = asked_after_header("content-security-policy", "upgrade-insecure-requests", open)?
+    assert enforced.len() == 2 && enforced[0] == "wss://cdn.test/s" && enforced[1] == "ws://localhost:9/s"
+    let plain = asked_after_header("content-security-policy", "default-src *", open)?
+    assert plain.len() == 2 && plain[0] == "ws://cdn.test/s"
+    }
+}
