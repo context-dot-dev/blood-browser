@@ -46,6 +46,31 @@ function deletions() {
   }
   return total;
 }
+// The same accesses while warming, in native code and in the fallback
+// loop. Presence must not invoke a getter; reading must keep the receiver.
+function dictionaryNames() {
+  const keys = Array.from({length: 80}, (_, i) => 'slot' + i);
+  let reads = 0, traps = 0, sum = 0;
+  const proto = { get field() { reads++; return this.slot1; } };
+  const obj = Object.create(proto);
+  for (let i=0;i<keys.length;i++) obj[keys[i]]=i;
+  for (let i=0;i<1600;i++) {
+    const k=keys[i%keys.length];
+    if (k in obj) { sum+=obj[k]; delete obj[k]; }
+    else obj[k]=i;
+  }
+  const name=Object.keys(proto)[0];
+  const present=name in obj;
+  const before=reads;
+  const value=obj[name];
+  Object.setPrototypeOf(obj,new Proxy({}, {
+    has() { traps++; return true; },
+    get() { traps++; return 42; }
+  }));
+  const inherited=name in obj && obj[name];
+  Object.setPrototypeOf(obj,null);
+  return [sum,present,before,value,reads,inherited,traps,name in obj,obj[name]===undefined];
+}
 function keys() {
   let total=0, writes=0, reads=0;
   const proto = {set flag(v){ writes++; }, get flag(){reads++; return 71;}};
@@ -102,6 +127,7 @@ for (const mode of ['0','baseline','profile']) {
     await page.goto('data:text/html,<body>');
     assert.deepEqual(await page.evaluate(conversions),conversions());
     assert.deepEqual(await page.evaluate(keys),keys());
+    assert.deepEqual(await page.evaluate(dictionaryNames),dictionaryNames());
     const sum=await page.evaluate(deletions);
     if (mode==='0') removed=sum;
     assert.equal(sum,removed);
@@ -136,6 +162,7 @@ for (const heat of [1024,32768,2000000000]) {
     const hot=await count();
     if(heat===2000000000)assert.equal(hot,cold);
     else if(required) assert(hot>cold, 'never heated: '+heat);
+    assert.deepEqual(await page.evaluate(dictionaryNames),dictionaryNames());
     console.log('heat',heat,'entries',hot-cold);
   } finally { await browser.close(); }
 }
