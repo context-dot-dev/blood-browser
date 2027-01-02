@@ -82,6 +82,16 @@ class BufferedControl(unittest.TestCase):
         self.socket.sendall(frame(2, 1, dict(op='run')))
         self.assertEqual(self.replies(6)[6]['result']['value'], 0)
 
+    def test_register_popup_before_routing_its_buffered_attach(self):
+        self.socket.sendall(command(2, 'window.open(); 0'))
+        while self.read().get('op') != 'window':
+            pass
+        self.socket.sendall(frame(2, 2, dict(op='attach', win=1, sid='cd')) +
+                            frame(2, 1, dict(op='run')))
+        self.replies(2)
+        self.socket.sendall(frame(1, 2, dict(id=3, method='Page.getFrameTree')))
+        self.assertIn('frameTree', self.replies(3)[3])
+
     def test_unload_behind_fifth_command(self):
         self.batch(frame(2, 0, dict(op='unload')), cancel=True)
         self.assertEqual(self.replies(6)[6]['result']['type'], 'number')
