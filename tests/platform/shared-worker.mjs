@@ -74,6 +74,60 @@ try {
     assert.deepEqual(await connect(await tab(origin, browserContextId)), expected(1));
     await send('Target.disposeBrowserContext', { browserContextId });
     assert.equal(await connect(await tab(origin), '/shared.js', { credentials: 'omit' }), 'error');
+    const run = async (sid, expression) => {
+      const { result, exceptionDetails } = await send('Runtime.evaluate', {
+        expression, awaitPromise: true, returnByValue: true
+      }, sid);
+      assert.equal(exceptionDetails, undefined, JSON.stringify(exceptionDetails));
+      return result.value;
+    };
+    // Only the elected worker's primary error endpoint needs a constructor
+    // root. Keep the ports alive independently of their wrappers.
+    for (const sid of [sessionId, second]) {
+      await run(sid, `new Promise(resolve => {
+        const a = new SharedWorker('/roots.js'), b = new SharedWorker('/roots.js');
+        window.refs = [new WeakRef(a), new WeakRef(b)];
+        window.livePorts = [a.port, b.port];
+        b.port.onmessage = () => resolve(true);
+      })`);
+      await send('HeapProfiler.collectGarbage', {}, sid);
+      assert.deepEqual(await run(sid, 'refs.map(r => !!r.deref())'), [sid === sessionId, false]);
+    }
+    // The pending snapshot must keep lone surrogates distinct from U+FFFD
+    // and escape literal strings that start with the storage codec tag.
+    const keys = String.raw`new Promise(resolve => {
+      const port = new SharedWorker('/keys.js').port;
+      const names = ['\uD800', '\uFFFD', '\0u16:QQA='];
+      port.onmessage = e => {
+        if (Array.isArray(e.data)) resolve(names.map(k => e.data[1][k]));
+      };
+      port.postMessage(Object.fromEntries(names.map((k, i) => [k, i])));
+    })`;
+    assert.deepEqual(await run(sessionId, keys), [0, 1, 2]);
+    assert.deepEqual(await run(second, keys), [0, 1, 2]);
+    // A pending Error is valid locally but unsupported by the IPC codec.
+    // Notify only the posting port, never a sibling or a closed port.
+    await connect(sessionId, '/errors-remote.js');
+    assert.deepEqual(await run(second, `new Promise(resolve => {
+      const port = new SharedWorker('/errors-remote.js').port;
+      const closed = new SharedWorker('/errors-remote.js').port;
+      const late = new SharedWorker('/errors-remote.js').port;
+      const events = [];
+      late.postMessage(new Error('before start'));
+      closed.onmessageerror = () => events.push('closed');
+      closed.postMessage(new Error('closed'));
+      closed.close();
+      port.onmessageerror = e => events.push(e.type);
+      port.onmessage = e => {
+        if (!Array.isArray(e.data)) return;
+        late.onmessageerror = () => events.push('late error');
+        late.onmessage = m => { if (Array.isArray(m.data)) resolve(events); };
+        late.start();
+        late.postMessage(2);
+      };
+      port.postMessage(new Error('unsupported'));
+      port.postMessage(1);
+    })`), ['messageerror', 'late error']);
     // A transfer cannot be committed while the destination is unknown.
     const third = await tab(origin);
     const transfer = await send('Runtime.evaluate', { expression: `(() => {
