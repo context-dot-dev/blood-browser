@@ -15,32 +15,50 @@ priv fn svg_top(d: dom.Document, n: base.NodeId) -> base.NodeId {
 }
 
 /// The shapes of `n` in `<svg>` element `top`, or of `top` itself, and how to get from their coordinates
-/// to the viewport's.
-priv fn svg_shapes(mut h: Host, top: base.NodeId, n: base.NodeId) -> (Vec<paint.SvgPlace>, base.Affine) {
-    let b = fresh_box(mut h, top)
+/// to the viewport's. `b` is the box of `top`. Nothing is laid out.
+priv fn svg_shapes(mut h: Host, b: u32, top: base.NodeId, n: base.NodeId) -> (Vec<paint.SvgPlace>, base.Affine) {
     if b == layout.NONE { return ([], base.IDENTITY) }
     let x: view layout.LBox = h.view.tree.boxes[b]
     let area = base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
     (paint.svg_places_in(h.doc, h.view.styles, mut h.db, top, n, area), box_matrix(h, b, layout.NONE))
 }
 
+/// The `<text>` in `<svg>` element `top` that lays out `n`, a part of it. Any other element itself.
+priv fn text_owner(d: dom.Document, top: base.NodeId, n: base.NodeId) -> base.NodeId {
+    if !(d.at(n).ns is .Svg) || !(d.atoms.text(d.at(n).name) is "tspan" | "textPath" | "a") { return n }
+    let up = d.at(n).parent
+    while up.is_some() && up != top && d.at(up).ns is .Svg && d.atoms.text(d.at(up).name) is "tspan" | "textPath" | "a" { up = d.at(up).parent }
+    if up.is_some() && d.at(up).ns is .Svg && d.atoms.text(d.at(up).name) == "text" { up } else { n }
+}
+
+/// The rectangle of what `n` shows in `<svg>` element `top`, whose box is `b`.
+priv fn shape_rect(mut h: Host, b: u32, top: base.NodeId, n: base.NodeId) -> Option<base.Rect> {
+    let (list, m) = svg_shapes(mut h, b, top, n)
+    // Curved runs still use the enclosing text as a fallback.
+    let owner = text_owner(h.doc, top, n)
+    let rects: Vec<base.Rect> = []
+    for s in list { if h.doc.is_inclusive_ancestor(owner, s.node) { rects.push(s.path.transformed(m).bounds()) } }
+    if rects.is_empty() { return .None }
+    let out = rects[0]
+    for r in rects {
+        // A line has no area but counts, as an icon can be a group of lines. A point doesn't.
+        if r.w <= 0.0 && r.h <= 0.0 { continue }
+        if out.w <= 0.0 && out.h <= 0.0 { out = r; continue }
+        let x = std.f32.min(out.x, r.x)
+        let y = std.f32.min(out.y, r.y)
+        out = base.Rect { x, y, w: std.f32.max(out.right(), r.right()) - x, h: std.f32.max(out.bottom(), r.bottom()) - y }
+    }
+    .Some(out)
+}
+
 /// The rectangle of an element that has no box of its own but shows something.
 priv fn inside_rect(mut h: Host, n: base.NodeId) -> Option<base.Rect> {
     let top = svg_top(h.doc, n)
     if top.is_some() {
-        let (list, m) = svg_shapes(mut h, top, n)
-        // Curved runs still use the enclosing text as a fallback.
-        let owner = n
-        if h.doc.at(n).ns is .Svg && h.doc.atoms.text(h.doc.at(n).name) is "tspan" | "textPath" | "a" {
-            let up = h.doc.at(n).parent
-            while up.is_some() && up != top && h.doc.at(up).ns is .Svg && h.doc.atoms.text(h.doc.at(up).name) is "tspan" | "textPath" | "a" { up = h.doc.at(up).parent }
-            if up.is_some() && h.doc.at(up).ns is .Svg && h.doc.atoms.text(h.doc.at(up).name) == "text" { owner = up }
-        }
+        let b = fresh_box(mut h, top)
         // A hidden frame keeps its viewport, but its text runs have no client rects.
-        if owner != n && h.view.parent != NO_SLOT && !frame_has_box(mut h) { return .None }
-        let rects: Vec<base.Rect> = []
-        for s in list { if h.doc.is_inclusive_ancestor(owner, s.node) { rects.push(s.path.transformed(m).bounds()) } }
-        return if rects.is_empty() { .None } else { .Some(bounds_of(rects)) }
+        if text_owner(h.doc, top, n) != n && h.view.parent != NO_SLOT && !frame_has_box(mut h) { return .None }
+        return shape_rect(mut h, b, top, n)
     }
     if !(html_tag(h.doc, n) is "option" | "optgroup") { return .None }
     let list = h.doc.at(n).parent
@@ -83,7 +101,8 @@ priv fn row_hidden(h: Host, n: base.NodeId) -> bool {
 /// The shape of `<svg>` element `n` at a point of the viewport, or the element itself.
 priv fn svg_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
     if !(h.doc.at(n).ns is .Svg) { return n }
-    let (list, m) = svg_shapes(mut h, n, n)
+    let b = fresh_box(mut h, n)
+    let (list, m) = svg_shapes(mut h, b, n, n)
     let i = list.len()
     while i > 0 {
         i -= 1
