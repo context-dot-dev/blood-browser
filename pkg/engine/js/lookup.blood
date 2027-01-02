@@ -32,7 +32,9 @@ priv const LOOK_READ: u32 = 0
 priv const LOOK_WRITE: u32 = 0x1000_0000
 /// Writing adds the property.
 priv const LOOK_ADD: u32 = 0x2000_0000
-/// `delete` finds nothing to delete.
+/// `delete` finds nothing, or a shared shrink transition. For the latter
+/// LOOK_SPILL tags the new shape; word 2 holds the first slot's offset
+/// (including its own spill bit) and the number of slots to slide.
 priv const LOOK_DELETE: u32 = 0x3000_0000
 /// `hasOwnProperty`
 priv const LOOK_OWN: u32 = 0x4000_0000
@@ -267,6 +269,9 @@ priv fn look_chain(mut rt: Runtime, from: u32, k: Key) -> Chain {
         if at == 0 { return Chain { known: true, ..no } }
         let class = rt.kind_of(at)
         if class == CLASS_STATE || (class != CLASS_ARRAY && class != CLASS_STRING && is_exotic(class)) { return no }
+        // A computed addition can also publish a negative presence test.
+        // A late name on the prototype has no shape or epoch witness.
+        if class == CLASS_HOST && web.has_late_names(rt, Value.object(at)) { return no }
         if is_lazy_key(k) && (rt.heap[at] & HF_LAZY != 0 || class != CLASS_OBJECT) { return no }
         let s = rt.shape_of(at)
         let pos = rt.find_prop(s, k)
@@ -347,7 +352,21 @@ priv fn learn_delete(mut rt: Runtime, o: Value, k: Key) {
     let class = rt.kind_of(o.ix())
     if class != CLASS_OBJECT && class != CLASS_HOST && class != CLASS_FUNCTION { return }
     let shape = rt.shape_of(o.ix())
-    if rt.find_prop(shape, k) != NIL { return }
+    let pos = rt.find_prop(shape, k)
+    if pos != NIL {
+        // Only reuse a completed shape_without transition. Its first
+        // observation is a self edge, not a shape with the key removed.
+        let s = rt.shapes[shape]
+        if s.flags & ~SF_TRIMMED != 0 || s.count > MAX_TRIMMED { return }
+        if rt.prop_at(shape, pos).flags & CONFIGURABLE == 0 { return }
+        if pos < s.inline_slots && s.count > s.inline_slots { return }
+        let to = find_transition(rt, shape, k.bits, DROP_KEY)
+        if to == 0 || to == shape || to >= LOOK_WRITE { return }
+        let offset = look_offset(rt, shape, pos)
+        let shift = s.count - pos - 1
+        look_put(mut rt, shape | LOOK_DELETE, k.ix(), LOOK_SPILL | to, offset.to_u64() | (shift.to_u64() << 32))
+        return
+    }
     note_dictionary(mut rt, shape, false)
     look_put(mut rt, shape | LOOK_DELETE, k.ix(), LOOK_VALUE | 1, 0)
 }
@@ -363,8 +382,15 @@ priv fn learn_own(mut rt: Runtime, o: Value, k: Key) {
 priv fn learn_in(mut rt: Runtime, o: Value, k: Key) {
     if !look_object(mut rt, o, k) || (is_lazy_key(k) && rt.kind_of(o.ix()) != CLASS_OBJECT) { return }
     let shape = rt.shape_of(o.ix())
-    if rt.find_prop(shape, k) != NIL {
+    let pos = rt.find_prop(shape,k)
+    if pos != NIL {
         note_dictionary(mut rt, shape, true)
+        // The same lookup already proved the read offset of an own
+        // data property. Publish both facts without another search.
+        let p = rt.prop_at(shape,pos)
+        if p.flags & ACCESSOR == 0 {
+            look_put(mut rt,shape,k.ix(),look_offset(rt,shape,p.slot),0)
+        }
         look_put(mut rt, shape | LOOK_IN, k.ix(), LOOK_VALUE | 1, 0)
         return
     }

@@ -58,6 +58,16 @@ priv fn step_rest(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fai
     match op {
         LOOP_LT | STEP_LOCAL | AWAIT_VALUE | REJECT_ASYNC | PAUSE | PAUSE_DELEGATE | MOV | LOAD | ARG |
         JMP | JF | JT | JNULL | JDEF | JEMPTY | SCOPED | SET_SCOPED | ENUM_NEXT | DIRECT | RET | RESUME | RAISE => { return STEP_OTHER }
+        DEL => {
+            let o = rt.stack[base+b]
+            let key = rt.stack[base+c]
+            if !key.is_string() || rt.class_of(o) != CLASS_OBJECT { return step_slow_op(mut rt,s)? }
+            rt.frames[fi].pc = next
+            let k = rt.key_of(key)
+            let ok = ordinary_delete(mut rt,o.ix(),k)
+            if !ok && rt.funcs[rt.frames[fi].func].strict { fail rt.type_error("Cannot delete property") }
+            rt.stack[dst] = Value.bool(ok)
+        }
         ENV => { rt.stack[dst] = new_scope(mut rt,rt.stack[dst],b,c) }
         LEAVE => { rt.stack[dst] = Value { bits: rt.heap[rt.stack[dst].ix()+2] } }
         CLEAR => { for i in 0u32..b { rt.stack[dst+i] = if c == 0 { UNDEFINED } else { EMPTY } } }
@@ -134,7 +144,10 @@ priv fn step_binary(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } f
     let v = if k >= 12 && k < 16 { quick_equal(rt,k,x,y) } else { EMPTY }
     if v.is_empty() {
         rt.frames[fi].pc = next
-        v = binary(mut rt,k,x,y)?
+        if k == 20 && x.is_string() && y.is_object() {
+            let key = rt.key_of(x)
+            v = Value.bool(rt.has(y,key)?)
+        } else { v = binary(mut rt,k,x,y)? }
     }
     if !branch { rt.stack[dst] = v } else if v == FALSE { return b }
     next
@@ -148,7 +161,35 @@ priv fn step_property(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated }
     if s.learn { learn(mut rt,s) }
     let site = rt.frames[fi].first_site+c
     let o = rt.stack[base+b]
-    let slot = cached_slot(mut rt,site,o,read)
+    // A generated data read has already failed. For an accessor
+    // use its live address once, not cached_slot followed by a second
+    // search for the getter pair. Array length still has precedence.
+    let pair = if read && o.is_object() && rt.sites[site].key != js.sym.LENGTH {
+        accessor_address(rt,site,o)
+    } else { 0u32 }
+    if pair != 0 && (rt.heap[o.ix()] >> 32).to_u8() == CLASS_HOST {
+        // The pair is epoch-checked, not the getter. Read the actual
+        // installed function. Project only under call_accessor's guards.
+        let f = Value { bits:rt.heap[rt.heap[pair].to_u32()+1] }
+        if f.is_object() && rt.kind_of(f.ix()) == CLASS_NATIVE {
+            let raw = rt.heap[f.ix()+2]
+            if raw & (NATIVE_NODE_GETTER.to_u64()<<36) != 0 && raw>>40 == rt.realm.to_u64() &&
+                !rt.worlds && rt.realm == rt.host.bindings.realm && rt.top.to_u64()+2 <= rt.max_stack &&
+                rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit) &&
+                rt.fuel > 4 && !rt.terminated && !rt.out_of_memory && rt.live_bytes+rt.debt <= rt.heap_limit {
+                rt.frames[fi].pc = next
+                let v = web.node_projection(mut rt,o,rt.heap[f.ix()+4].to_u32())
+                if !v.is_empty() {
+                    rt.fuel -= 4
+                    if rt.fuel <= 0 || rt.out_of_memory || rt.live_bytes+rt.debt > rt.heap_limit { rt.poll()? }
+                    rt.ret = UNDEFINED
+                    rt.stack[dst] = v
+                    return next
+                }
+            }
+        }
+    }
+    let slot = if pair != 0 { NIL } else { cached_slot(mut rt,site,o,read) }
     if slot != 0 && slot != NIL {
         if read { rt.stack[dst] = Value { bits: rt.heap[slot] } } else { rt.heap[slot] = rt.stack[dst].bits }
         return next
@@ -161,7 +202,7 @@ priv fn step_property(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated }
     let func = rt.frames[fi].func
     let strict = rt.funcs[func].strict
     if slot == NIL {
-        let at = accessor_address(rt,site,o)
+        let at = if pair != 0 { pair } else { accessor_address(rt,site,o) }
         let v = accessor_hit(mut rt,site,at,o,rt.stack[dst],read,strict,dst)?
         if v.is_empty() {
             note_calls(mut rt.tier[ROW_CONTROL],func)
