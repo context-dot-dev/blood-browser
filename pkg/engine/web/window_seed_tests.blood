@@ -167,3 +167,107 @@ test "a prepared window cannot hide WebMCP from a feature-enabled page" {
     assert tools.len() == 1 && tools[0].name == "lookup"
     }
 }
+
+test "a prepared window has the interfaces most pages use, and no others than their parents" {
+    provide { jsjit.RunGenerated.Off } {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let copy = WindowSeed.empty()
+    source.instantiate(mut copy)
+    defer copy.close()
+    for cls in [CLS_ELEMENT, CLS_HTML_ELEMENT, CLS_EVENT, CLS_PAGE_TRANSITION_EVENT, CLS_PERFORMANCE_ENTRY, CLS_PERFORMANCE_NAVIGATION_TIMING, CLS_VISIBILITY_STATE_ENTRY] {
+        assert copy.ready[0].host.bindings.proto[cls].is_object()
+        assert copy.ready[0].host.bindings.ctor[cls].is_object()
+    }
+    for cls in [CLS_PERFORMANCE, CLS_HTML_IMAGE_ELEMENT, CLS_HTML_INPUT_ELEMENT, CLS_NODE_LIST] {
+        assert copy.ready[0].host.bindings.proto[cls] == js.UNDEFINED
+    }
+    }
+}
+
+/// Every interface of the template as a script sees it: order, flags and functions of its members, and its parents.
+priv const DESCRIBE: str = """
+    (() => {
+        const say = v => typeof v === 'function' ? 'function ' + v.name + '/' + v.length : typeof v === 'object' && v ? 'object' : String(v);
+        const all = o => Reflect.ownKeys(o).map(k => {
+            const d = Object.getOwnPropertyDescriptor(o, k);
+            return [String(k), 'value' in d ? say(d.value) : say(d.get) + ' ' + say(d.set), d.writable, d.enumerable, d.configurable].join();
+        }).join('|');
+        const out = [Object.getOwnPropertyNames(window).join()];
+        for (const name of ['Event','Element','HTMLElement','Performance','PerformanceEntry','PerformanceResourceTiming','PerformanceNavigationTiming','PerformancePaintTiming','VisibilityStateEntry','PageTransitionEvent','Node','EventTarget']) {
+            const g = Object.getOwnPropertyDescriptor(window, name), c = window[name], p = c.prototype;
+            out.push([name, g.writable, g.enumerable, g.configurable, g.value === c, p.constructor === c, Object.prototype.toString.call(p),
+                Object.getPrototypeOf(c).name, Object.getPrototypeOf(p).constructor.name, all(c), all(p)].join(';'));
+        }
+        out.push(Object.keys(Element.prototype[Symbol.unscopables]).join());
+        return out.join(' # ');
+    })()
+    """
+
+test "interfaces from a prepared window look like those a page makes itself" {
+    provide { jsjit.RunGenerated.Off } {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let seen: Vec<str> = []
+    for url in ["https://example.test/", "http://127.0.0.1/"] {
+        for seeded in [false, true] {
+            let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+            defer p.close()
+            p.host.tools.on = true
+            if seeded { p.prepare_navigation(source) }
+            let _ = p.set_content("<p>Text</p>", url)
+            seen.push(p.evaluate(DESCRIBE)?)
+            assert p.seed.ready.is_empty_linear()
+        }
+    }
+    assert seen[0].contains("get innerHTML") && seen[0].contains("get offsetWidth") && seen[0].contains("timeOrigin")
+    assert seen[1] == seen[0]
+    assert seen[3] == seen[2]
+    }
+}
+
+test "what one page does to the prepared interfaces never reaches the next" {
+    provide { jsjit.RunGenerated.Off } {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    for i in 0..3 {
+        p.prepare_navigation(source)
+        let _ = p.set_content("<p id=a class=b>Text</p>", "https://example.test/$i")
+        assert p.evaluate("[a.getAttribute('class'),a.title,a instanceof HTMLElement,new Event('x').type,typeof performance.now(),typeof a.extra,typeof Event.extra,Object.isFrozen(Performance.prototype)]")?
+            == "[\"b\",\"\",true,\"x\",\"number\",\"undefined\",\"undefined\",false]"
+        assert p.evaluate("""
+            (() => {
+                Element.prototype.getAttribute = () => 'changed';
+                Object.defineProperty(HTMLElement.prototype, 'title', {get: () => 'changed'});
+                Element.prototype.extra = Event.extra = 1;
+                Object.freeze(Performance.prototype);
+                Object.setPrototypeOf(HTMLElement.prototype, null);
+                const own = a.title;
+                window.Event = function() {};
+                return [own, typeof a.getAttribute, Event.extra === undefined];
+            })()
+            """)? == "[\"changed\",\"undefined\",true]"
+    }
+    }
+}
+
+test "a page with touch makes its own interfaces, with the members of a touch screen" {
+    provide { jsjit.RunGenerated.Off } {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    p.prepare_navigation(source)
+    p.host.tools.touch = true
+    let _ = p.set_content("<p>Text</p>", "https://example.test/")
+    assert p.evaluate("'ontouchstart' in HTMLElement.prototype")? == "true"
+    p.host.tools.touch = false
+    p.prepare_navigation(source)
+    let _ = p.set_content("<p>Text</p>", "https://example.test/")
+    assert p.evaluate("'ontouchstart' in HTMLElement.prototype")? == "false"
+    }
+}
