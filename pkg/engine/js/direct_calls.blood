@@ -21,14 +21,48 @@ priv const SAMPLE_CALLS:u32 = 64
 
 @inline
 priv fn site_words(row:[u64]) -> u64 {
-    row[TW_TARGETS_AT] - 1 - (row[TW_FUNCS_AT] + row[TW_FUNCS]*TD_WORDS)
+    row[TW_TARGETS_AT] - 1 - (row[TW_FUNCS_AT] + row[TW_FUNCS])
 }
 
-/// Grow counters, descriptors or feedback, retaining both sides of the
-/// target origin. Only called between machine entries.
+// Start with no slots. A directory word per possible function
+// points at a descriptor only after lowering needed its counters.
+// The four counters immediately precede the eight descriptor words.
+// Neither moves when we enlarge a region. The word before the
+// directory counts allocated slots, including retired trials.
+priv const ENTRY_STRIDE:u64 = TF_WORDS+TD_WORDS
+
+@inline(always)
+priv fn counter_index(c:[u64],n:u32) -> u64 {
+    c[c[TW_FUNCS_AT]+n.to_u64()]-TF_WORDS
+}
+
+pub fn tier_counter(rt:Runtime,n:u32) -> u64 {
+    if rt.tier.is_empty() || n >= rt.tier[ROW_CONTROL][TW_FUNCS] { return 0 }
+    let off = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()]
+    if off == 0 { 0 } else { off-TF_WORDS }
+}
+
+priv fn reserve_func(mut rt:Runtime,n:u32) {
+    if tier_counter(rt,n) != 0 { return }
+    let limit = rt.tier[ROW_CONTROL][TW_FUNCS]
+    let dir = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
+    let used = rt.tier[ROW_CONTROL][dir-1]
+    let slots = (dir-1-TW_FUNCTIONS)/ENTRY_STRIDE
+    if n >= limit || used == slots {
+        let count = if n < limit { limit } else { std.num.max(std.num.max(limit*2,64),n.to_u64()+1) }
+        let room = if used < slots { slots } else { std.num.max(slots*2,16) }
+        grow_sites(mut rt,count,0,room)
+    }
+    let to = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
+    rt.tier[ROW_CONTROL][to-1] = used+1
+    rt.tier[ROW_CONTROL][to+n.to_u64()] = TW_FUNCTIONS+used*ENTRY_STRIDE+TF_WORDS
+}
+
+/// Grow any of three independent regions. Preserve the dense prefix
+/// and rebase the PC directory, never a published code address.
 @cold
 @overflow(wrap)
-priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64) {
+priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64, slots:u64=0) {
     let old = rt.tier[ROW_CONTROL][TW_FUNCS]
     let from_funcs = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
     let from_targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
@@ -36,11 +70,11 @@ priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64) {
     let had = site_words(rt.tier[ROW_CONTROL])
     let size = had
     if wanted > had { size = std.num.min(SITE_LIMIT,std.num.max(wanted,std.num.max(256u64,had*2))) }
-    let funcs = TW_FUNCTIONS+count*TF_WORDS
-    let targets = funcs+count*TD_WORDS+size+1
+    let funcs = std.num.max(from_funcs,TW_FUNCTIONS+slots*ENTRY_STRIDE+1)
+    let targets = funcs+count+size+1
     let row = Vec.filled<u64>(targets+length,0)
-    std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,TW_FUNCTIONS+old*TF_WORDS)
-    std.buf.copy_from_slice<u64>(mut row.items,funcs,rt.tier[ROW_CONTROL],from_funcs,old*TD_WORDS)
+    std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,from_funcs-1)
+    std.buf.copy_from_slice<u64>(mut row.items,funcs-1,rt.tier[ROW_CONTROL],from_funcs-1,old+1)
     std.buf.copy_from_slice<u64>(mut row.items,targets-had-1,rt.tier[ROW_CONTROL],from_targets-had-1,had+1+length)
     if row[TW_TARGETS] > FLAT_LIMIT {
         for i in 0..(row[TW_TARGETS]+63)/64 { row[targets+i] += targets-from_targets }
@@ -163,8 +197,10 @@ fn Lower.extend_site(mut c:Lower) {
     c.m.alu_load(jsjit.CMP,true,R11,control(TW_FUNCS.to_u32()))
     c.m.jump(NOT_BELOW,done)
     c.m.mov(true,RAX,R11)
-    c.m.shift(jsjit.SHL,true,RAX,3)
     c.m.alu_load(jsjit.ADD,true,RAX,control(TW_FUNCS_AT.to_u32()))
+    c.m.load(true,RAX,jsjit.indexed(R9,RAX,0))
+    c.m.test(true,RAX,RAX)
+    c.m.jump(EQUAL,done)
     c.m.alu_mem(jsjit.CMP,false,jsjit.indexed(R9,RAX,20),0)
     c.m.jump(EQUAL,done)
     c.m.inc(false,R11)
@@ -299,8 +335,24 @@ fn Lower.direct_call_site(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window
 /// event can build the chain; never interrupt the current transfer.
 /// A veto or duplicate never gets here.
 priv fn Lower.request_chain(mut c:Lower) {
-    let trials = (TW_FUNCTIONS+c.id.to_u64()*TF_WORDS+TF_TRIALS).to_u32()
+    let trials = (c.counter.to_u64()+TF_TRIALS).to_u32()
     c.m.alu_mem(jsjit.OR,false,jsjit.at(R9,trials*8+4),2)
+}
+
+// A warmup identity can predate publication. A nonzero target
+// then proves a live descriptor: fetch its offset at execution.
+// Otherwise embed the stable word index, not a row address.
+// R11 is free after the guards and before the frame copies.
+@overflow(wrap)
+priv fn Lower.credit(mut c:Lower, rt:Runtime, n:u32, field:u64, amount:u32) {
+    let at = tier_counter(rt,n)
+    if at != 0 {
+        c.m.alu_mem(jsjit.ADD,true,control((at+field).to_u32()),amount)
+    } else {
+        c.m.load(true,R11,control(TW_FUNCS_AT.to_u32()))
+        c.m.load(true,R11,jsjit.indexed(R9,R11,n*8))
+        c.m.alu_mem(jsjit.ADD,true,jsjit.indexed(R9,R11,((field-TF_WORDS)*8).to_u32()),amount)
+    }
 }
 
 /// Each matched arm fetches its own live target and commits its own
@@ -398,7 +450,7 @@ priv fn Lower.direct_arm(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:
     if clear_at != 0 {
         for i in 0u32..clear { c.m.slot(false,RAX,base+clear_at+i) }
         // Replace the trial credit at the skipped entry label.
-        c.m.alu_mem(jsjit.ADD,true,control((TW_FUNCTIONS+n.to_u64()*TF_WORDS).to_u32()),entry_weight(rt,f,f.start))
+        c.credit(rt,n,TF_ATTEMPTS,entry_weight(rt,f,f.start))
     }
     for i in 0u32..copied {
         c.m.slot(true,RSI,window+2+i)
@@ -429,7 +481,7 @@ priv fn Lower.direct_arm(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:
     c.m.alu_mem(jsjit.ADD,true,control(TW_TOP.to_u32()),f.regs)
     c.m.inc_mem(true,control(TW_CALLS.to_u32()))
     // Like native_stub: one transfer, two avoided crossings.
-    c.m.alu_mem(jsjit.ADD,true,control((TW_FUNCTIONS+n.to_u64()*TF_WORDS+TF_ENTRIES).to_u32()),2)
+    c.credit(rt,n,TF_ENTRIES,2)
     c.m.dec(false,R8)
     c.m.alu_imm(jsjit.ADD,true,RDI,base*8)
     c.m.load(true,R10,control(TW_TARGETS_AT.to_u32()))
