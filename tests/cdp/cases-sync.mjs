@@ -107,6 +107,46 @@ t('an explicit Referer does not leak through a no-referrer document',async({page
   const request=await observed;
   eq((await request.allHeaders()).referer,undefined);
 });
+t('reloading the answer to a form sends it again, but not behind a redirect',async({page,base,server,eq})=>{
+  const asked=async(path,act)=>{const from=server.seen.length;await act();await new Promise(r=>setTimeout(r,300));return server.seen.slice(from).filter(r=>r.path===path).map(r=>[r.method,r.body,r.headers['content-type']].filter(Boolean).join(' '))};
+  const sent='POST a=1 application/x-www-form-urlencoded',submit=(where,to)=>where.setContent(`<form method=post action="${to}"><input name=a value=1></form>`).then(()=>where.evaluate(()=>document.forms[0].submit()));
+  await page.goto(base+'/');
+  eq(await asked('/headers',()=>submit(page,'/headers')),[sent]);
+  await page.evaluate(()=>addEventListener("beforeunload",()=>history.replaceState(1,"")));
+  eq(await asked('/headers',()=>page.reload()),[sent]);
+  eq(await asked('/headers',()=>page.reload()),[sent]);
+  eq(await asked('/headers',()=>page.evaluate(()=>{location.reload()})),[sent]);
+  eq(await asked('/headers',()=>page.goto(base+'/headers')),['GET']);
+  eq(await asked('/headers',()=>page.reload()),['GET']);
+  eq(await asked('/second',()=>submit(page,'/redirect')),['GET']);
+  eq(await asked('/second',()=>page.reload()),['GET']);
+  await page.goto(base+'/frames');
+  eq(await asked('/headers',()=>submit(page.frames()[1],'/headers')),[sent]);
+  eq(await asked('/headers',()=>page.frames()[1].evaluate(()=>{location.reload()})),[sent]);
+  eq(await asked('/second',()=>submit(page.frames()[1],'/redirect')),['GET']);
+  eq(await asked('/second',()=>page.frames()[1].evaluate(()=>{location.reload()})),['GET']);
+});
+t('a parent form targeting a named frame belongs to the frame on reload',async({page,base,server,eq})=>{
+  await page.goto(base+'/frames');
+  const start=server.seen.length;
+  await page.evaluate(()=>{
+    const form=document.createElement('form');
+    form.method='post';
+    form.action='/headers';
+    form.target='one';
+    form.innerHTML='<input name=q value=1>';
+    document.body.append(form);
+    form.submit();
+  });
+  await page.frame({name:'one'}).waitForURL(base+'/headers');
+  const again=page.waitForRequest(base+'/headers');
+  await page.frame({name:'one'}).evaluate(()=>location.reload());
+  await again;
+  await page.reload();
+  eq(server.seen.slice(start).filter(r=>r.path==='/headers'||r.path==='/frames').map(r=>[r.method,r.path,r.body]),[
+    ['POST','/headers','q=1'],['POST','/headers','q=1'],['GET','/frames','']
+  ]);
+});
 t('window.stop exists in child frames and releases the parent',async({page,base,eq})=>{
   await page.route('**/child-stop',r=>r.fulfill({contentType:'text/html',body:'<script>setTimeout(()=>window.stop(),50)</script><link rel="stylesheet" href="/blocked.css">'}));
   await page.route('**/blocked.css',()=>{});

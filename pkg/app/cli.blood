@@ -204,6 +204,8 @@ priv fn read_urls_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio }
 }
 
 priv struct Batch {
+    proxy_set: bool = false
+    bypass_set: bool = false
     job: Job
     urls: Vec<str>
     output: str
@@ -281,7 +283,7 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.S
     if urls.len() > 1 && output != "-" && !output.contains("{n}") { fail bad("use {n} in --output for multiple URLs") }
     let width = number(m, "concurrency", 4, 1, 64)?
     let json = r.json || r.job.timings || (urls.len() > 1 && output == "-")
-    Batch { job: move r.job, urls, output, synced: has(m, "sync"), fail_http: has(m, "fail"), json, width }
+    Batch { job: move r.job, urls, output, proxy_set: has(m, "proxy"), bypass_set: has(m, "no-proxy"), synced: has(m, "sync"), fail_http: has(m, "fail"), json, width }
 }
 
 priv fn page_exit(kind: FailKind) -> u8 {
@@ -321,7 +323,7 @@ priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.o
     if !b.json {
         if o.status >= 400 && !(o.fail is .HttpStatus) { std.sys.Stdio.eprintln("blood-browser: page $n: ${status_note(o.status)}") }
         for note in o.notes {
-            if note == "page did not settle" { std.sys.Stdio.eprintln("blood-browser: $note") }
+            if note == "page did not settle" || note == web.DOWNLOAD_NOTE { std.sys.Stdio.eprintln("blood-browser: $note") }
         }
         let pending = pending_request_note(o.pending_requests)
         if pending != "" { std.sys.Stdio.eprintln("blood-browser: $pending") }
@@ -486,7 +488,9 @@ priv fn chrome_pdf_args(args: Vec<str>) -> Option<Vec<str>> fails { ApiError } {
 
 /// Only the network flags of a Chrome launch. One for a server must not stop a one-shot PDF,
 /// and Chrome on Linux and macOS leaves `--lang` out of Accept-Language.
-priv fn chrome_network(args: Vec<str>) -> CdpPageConfig fails { ApiError } {
+priv fn chrome_network(args: Vec<str>) -> (CdpPageConfig, bool, bool) fails { ApiError } {
+    let proxy_set = false
+    let bypass_set = false
     let kept: Vec<str> = []
     let i: u64 = 0
     while i < args.len() && args[i] != "--" {
@@ -494,6 +498,8 @@ priv fn chrome_network(args: Vec<str>) -> CdpPageConfig fails { ApiError } {
         i += 1
         let name = base.own(a[..a.find("=") ?? a.len()])
         let network = name is "--user-agent" | "--proxy-server" | "--no-proxy-server" | "--proxy-bypass-list" | "--host-resolver-rules" | "--ignore-certificate-errors"
+        if name is "--proxy-server" | "--no-proxy-server" { proxy_set = true }
+        if name == "--proxy-bypass-list" { bypass_set = true }
         if network { kept.push(a.clone()) }
         if launch_takes_value(a) && i < args.len() {
             if network { kept.push(args[i].clone()) }
@@ -501,16 +507,40 @@ priv fn chrome_network(args: Vec<str>) -> CdpPageConfig fails { ApiError } {
         }
     }
     let c = cdp_config(kept, "")?
-    c.page.clone()
+    (c.page.clone(), proxy_set, bypass_set)
 }
 
-priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
+priv fn proxy_env(lower: str, upper: str) -> str needs { std.sys.Env } {
+    // In CGI a request header can become HTTP_PROXY. Windows folds case.
+    let cgi = upper == "HTTP_PROXY" && std.sys.Env.var("REQUEST_METHOD").is_some()
+    if cgi && std.os.target() is .Windows { return "" }
+    let value = std.sys.Env.var(lower) ?? ""
+    if cgi || !value.trim().is_empty() { return value }
+    std.sys.Env.var(upper) ?? ""
+}
+
+// Keep the inherited URLs separate through the worker pipe. Neither needs
+// to be usable unless the page actually takes that route.
+priv fn page_proxies(mut b: Batch, http: str, https: str, all: str, bypass: str) {
+    if b.proxy_set { return }
+    let plain = if http.trim().is_empty() { all } else { http }
+    let secure = if https.trim().is_empty() { all } else { https }
+    if plain.trim().is_empty() && secure.trim().is_empty() { return }
+    b.job.proxy = base.own(plain.trim())
+    b.job.env_https_proxy = .Some(base.own(secure.trim()))
+    b.job.browser_bypass_set = b.job.browser_proxy && b.bypass_set
+    if !b.bypass_set { b.job.no_proxy = net.parse_no_proxy(bypass) }
+}
+
+priv fn command(args: Vec<str>, entered: u64, denied: bool) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
     let cmd = args.get(0) ?? "help"
     match cmd {
         "version" | "--version" | "-V" => { std.sys.Stdio.write_out("blood-browser $VERSION\n")?; return 0 }
         "serve" => {
             if std.os.target() is .Windows { std.sys.Stdio.eprintln("blood-browser: serve is not available in the experimental Windows build. Use WSL: https://github.com/context-dot-dev/blood-browser/blob/main/docs/WINDOWS.md"); return 2 }
-            return serve(config(cli.matches(service_spec(), args.slice(1, args.len()))?)?)?
+            let cfg = config(cli.matches(service_spec(), args.slice(1, args.len()))?)?
+            if denied { return baseline_unavailable() }
+            return serve(move cfg)?
         }
         "reference" => { std.sys.Stdio.write_out(reference_json())?; return 0 }
         "doctor" => return doctor()?
@@ -520,10 +550,22 @@ priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.RunGenerated, 
     let what = what_of(cmd) ?? fail bad("unknown command: $cmd")
     let batch = parse_batch(what, args)?
     maybe_offer_update(args, !batch.json && batch.urls.len() == 1)
-    run_batch(mut batch, entered)?
+    run_batch(mut batch, entered, denied)?
 }
 
-priv fn run_batch(mut b: Batch, entered: u64) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, std.sys.IoError } {
+/// --no-js disables page scripts, not an explicit expression or action.
+priv fn uses_script(job: Job) -> bool {
+    if job.scripts || job.what is .Evaluate || job.outputs.contains(.Evaluate) || !job.wait_function.is_empty() { return true }
+    for action in job.actions {
+        if action is .Evaluate(_) | .WaitFunction(_) { return true }
+    }
+    false
+}
+
+priv fn run_batch(mut b: Batch, entered: u64, denied: bool) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, std.sys.IoError } {
+    if denied && uses_script(b.job) { return baseline_unavailable() }
+    page_proxies(mut b, proxy_env("http_proxy", "HTTP_PROXY"), proxy_env("https_proxy", "HTTPS_PROXY"),
+        proxy_env("all_proxy", "ALL_PROXY"), proxy_env("no_proxy", "NO_PROXY"))
     if b.urls.len() == 1 {
         let setup_us = (std.perf.now_ns() - entered) / 1000
         let out = render_cli(b.job)

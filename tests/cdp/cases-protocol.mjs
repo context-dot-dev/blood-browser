@@ -731,6 +731,44 @@ for (const caller of ['f.contentWindow', 'window']) t(`${caller}.stop cancels th
   } finally { site.closeAllConnections(); site.close(); }
 });
 
+for (const action of ['stop', 'submit', 'client']) t(`pending frame form: ${action}`, async ({ cdp, eq }) => {
+  let requested;
+  const held = new Promise(resolve => { requested = resolve; });
+  const site = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    if (req.url === '/held') return requested(res);
+    res.end(req.url === '/' ? '<iframe id=f src="/first"></iframe>' : '<form method=post action=/held><input name=q value=1></form>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const p = await cdp.page();
+    const url = 'http://127.0.0.1:' + site.address().port;
+    const evaluate = async expression => (await p.send('Runtime.evaluate', { expression })).result.value;
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url: url + '/' });
+    await p.wait('Page.loadEventFired');
+    if (action === 'client') {
+      const frameId = (await p.send('Page.getFrameTree')).frameTree.childFrames[0].frame.id;
+      await evaluate('f.contentWindow.stop();1');
+      await p.send('Page.navigate', { frameId, url: url + '/held' });
+    } else {
+      await evaluate('f.contentDocument.forms[0].submit();1');
+    }
+    const response = await held;
+    eq(response.req.method, action === 'client' ? 'GET' : 'POST');
+    if (action === 'stop') {
+      await evaluate('f.contentWindow.stop();1');
+      for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
+    }
+    const canceled = response.destroyed;
+    response.end('<title>Replacement</title>');
+    const path = () => evaluate('f.contentWindow.location.pathname');
+    for (let i = 0; i < 50 && !canceled && await path() !== '/held'; i++) await sleep(20);
+    eq(await path(), action === 'stop' ? '/first' : '/held');
+    eq(canceled, action === 'stop');
+  } finally { site.closeAllConnections(); site.close(); }
+});
+
 t('opener and popup have separate focus emulation', async ({ cdp, eq }) => {
   const p = await cdp.page();
   await p.send('Runtime.evaluate', {expression:"window.pop=open('about:blank','sample');true",userGesture:true});

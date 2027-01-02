@@ -4,7 +4,7 @@
 /// Adding a property moves an object to a child shape. Children found once are kept in one table of
 /// transitions. A line of shapes shares one `PropTable`, each seeing the first `count` entries. A
 /// shape with `SF_DICT` belongs to a single object and is changed in place: objects used as maps,
-/// and those that lost a property.
+/// and the first of a kind to lose a property (see `shape_without`).
 ///
 /// ## What an inline cache may rely on
 ///
@@ -32,6 +32,8 @@ pub const SF_INDEXES: u8 = 4
 /// An inline cache relies on a property this dictionary has, or on one it lacks.
 pub const SF_CACHED: u8 = 8
 pub const SF_CACHED_MISS: u8 = 16
+/// What a property was deleted from, shared by the objects that lost the same one. It has no children.
+pub const SF_TRIMMED: u8 = 32
 
 /// More own properties than this and an object becomes a dictionary.
 const MAX_FAST: u32 = 512
@@ -193,7 +195,7 @@ pub fn Runtime.shape_with(mut rt: Runtime, shape: u32, key: Key, flags: u32) -> 
     let known = find_transition(rt, shape, key.bits, flags)
     if known != 0 { return known }
     let s = rt.shapes[shape]
-    if s.count >= MAX_FAST { return 0 }
+    if s.count >= MAX_FAST || s.flags & SF_TRIMMED != 0 { return 0 }
     let p = Prop { key: key.bits, slot: s.count, flags }
     let table = s.table
     if table == 0 || rt.tables[table].props.len() != s.count.to_u64() {
@@ -240,7 +242,7 @@ pub fn Runtime.make_dict(mut rt: Runtime, o: u32) {
     let s = rt.shapes[old]
     if s.flags & SF_DICT != 0 { return }
     let table = copy_table(mut rt, s.table, s.count)
-    let to = add_shape(mut rt, Shape { table, flags: s.flags | SF_DICT, marked: false, ..s })
+    let to = add_shape(mut rt, Shape { table, flags: (s.flags & ~SF_TRIMMED) | SF_DICT, marked: false, ..s })
     rt.set_shape(o, to)
 }
 
@@ -279,8 +281,11 @@ priv fn slot_room(mut rt: Runtime, o: u32, shape: u32, slot: u32) {
 /// Add a property `o` doesn't have. `v` is the value, or the cell of an accessor pair.
 @inline(never)
 pub fn Runtime.add_prop(mut rt: Runtime, o: u32, key: Key, flags: u32, v: Value) {
-    rt.shape_changes(o)
-    let shape = rt.shape_of(o)
+    // Keep the unwatched transition on the short path, including
+    // when the optimizer places the header helpers in another shard.
+    let header = rt.heap[o]
+    if header & HF_WATCHED != 0 { rt.shape_changes(o) }
+    let shape = header.to_u32()
     if rt.shapes[shape].flags & SF_DICT == 0 {
         let to = if key.is_index() { 0 } else { rt.shape_with(shape, key, flags) }
         if to != 0 {
@@ -288,19 +293,19 @@ pub fn Runtime.add_prop(mut rt: Runtime, o: u32, key: Key, flags: u32, v: Value)
             slot_room(mut rt, o, to, slot)
             rt.set_shape(o, to)
             let at = rt.slot_at(o, to, slot)
-            rt.set_val(at, v)
+            rt.heap[at] = v.bits
             return
         }
         rt.make_dict(o)
     } else if rt.shapes[shape].flags & SF_CACHED_MISS != 0 { renew(mut rt, o) }
-    shape = rt.shape_of(o)
+    shape = rt.heap[o].to_u32()
     if key.is_index() {
         rt.shapes[shape].flags |= SF_INDEXES
         if rt.heap[o] & HF_PROTO != 0 { rt.index_protos = true }
     }
     let t = rt.shapes[shape].table
     if rt.tables[t].props.len() > 32 && rt.tables[t].live.to_u64() * 2 < rt.tables[t].props.len() { squeeze(mut rt, o) }
-    shape = rt.shape_of(o)
+    shape = rt.heap[o].to_u32()
     t = rt.shapes[shape].table
     let slot = rt.tables[t].props.len().to_u32()
     push_prop(mut rt.tables[t], Prop { key: key.bits, slot, flags })
@@ -308,7 +313,7 @@ pub fn Runtime.add_prop(mut rt: Runtime, o: u32, key: Key, flags: u32, v: Value)
     charge_metadata(mut rt, 24)
     slot_room(mut rt, o, shape, slot)
     let at = rt.slot_at(o, shape, slot)
-    rt.set_val(at, v)
+    rt.heap[at] = v.bits
 }
 
 /// Drop the deleted entries of a dictionary, moving the values that are left together.
@@ -331,9 +336,53 @@ priv fn squeeze(mut rt: Runtime, o: u32) {
     rt.shapes[shape].count = rt.tables[t].props.len().to_u32()
 }
 
+/// Objects with more properties than this become a dictionary when they lose one.
+priv const MAX_TRIMMED: u32 = 32
+
+/// The shape `o` gets without property `pos`, or 0 if it should become a dictionary. A dictionary has a table of its
+/// own, which stays for good: a page that deletes four properties from each of the 40,000 nodes it removes made as
+/// many. So the second object that loses the same property of the same shape gets a shape that others can have too.
+/// Not the first: in `delete waiting[id]` no shape comes back, and there would be another one for every id. And what
+/// has lost a property becomes a dictionary when it gains one, or a small cache would go through all orders of its keys.
+priv fn shape_without(mut rt: Runtime, o: u32, pos: u32) -> u32 {
+    let from = rt.shape_of(o)
+    let s = rt.shapes[from]
+    if s.flags & ~SF_TRIMMED != 0 || s.count > MAX_TRIMMED || rt.heap[o] & HF_PROTO != 0 { return 0 }
+    let key = rt.prop_at(from, pos).key
+    let mask = rt.transitions.len() - 1
+    let i = transition_hash(from, key, 0x400) & mask
+    while rt.transitions[i].to != 0 && (rt.transitions[i].from != from || rt.transitions[i].key != key || rt.transitions[i].flags != 0x400) { i = (i + 1) & mask }
+    let known = rt.transitions[i].to
+    if known == 0 { add_transition(mut rt, Transition { from, to: from, key, flags: 0x400 }); return 0 }
+    if known != from { return known }
+    let t = PropTable { props: Vec.with_capacity(s.count.to_u64()), index: [], live: 0, marked: false }
+    for k in 0u32..s.count {
+        let p = rt.tables[s.table].props[k]
+        if k != pos { push_prop(mut t, Prop { slot: if k > pos { p.slot - 1 } else { p.slot }, ..p }) }
+    }
+    rt.tables.push(move t)
+    charge_metadata(mut rt, s.count.to_u64() * 16 + 80)
+    let to = add_shape(mut rt, Shape { table: rt.tables.len().to_u32() - 1, count: s.count - 1, flags: s.flags | SF_TRIMMED, marked: false, ..s })
+    rt.transitions[i].to = to
+    to
+}
+
 /// Remove property number `pos` of `o`.
 pub fn Runtime.remove_prop(mut rt: Runtime, o: u32, pos: u32) {
     rt.shape_changes(o)
+    let to = shape_without(mut rt, o, pos)
+    if to != 0 {
+        let shape = rt.shape_of(o)
+        let last = rt.shapes[to].count
+        for i in pos..last {
+            let (a, b) = (rt.slot_at(o, shape, i), rt.slot_at(o, shape, i + 1))
+            rt.heap[a] = rt.heap[b]
+        }
+        let at = rt.slot_at(o, shape, last)
+        rt.set_val(at, UNDEFINED)
+        rt.set_shape(o, to)
+        return
+    }
     rt.make_dict(o)
     if rt.shapes[rt.shape_of(o)].flags & SF_CACHED != 0 { renew(mut rt, o) }
     let shape = rt.shape_of(o)

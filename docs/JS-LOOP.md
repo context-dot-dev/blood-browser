@@ -1,12 +1,13 @@
 # The interpreter loop
 
 `hot_run` in `pkg/engine/js/hot.blood` executes the frequent instructions; `interpret_all` in `interpreter.blood`, the
-one loop there was before, knows every instruction and every case, and executes what `hot_run` hands back. `dispatch`
-starts an activation in the first and goes on in the second.
+one loop there was before, knows every instruction and every case, and executes what `hot_run` hands back. `interpret`
+starts an activation in the first and goes on in the second. The second executes the handed-back instruction
+without first retrying it in the fast loop.
 
 ## Where the instructions went
 
-The one loop spent 88 to 153 machine instructions per bytecode, depending on the kernel, not counting its helpers.
+`dispatch_mode` spent 88 to 153 machine instructions per bytecode, depending on the kernel, not counting its helpers.
 From its machine code, for a MOV of 59:
 
 - 43 before any arm began. Three operands were decoded whether the instruction had them or not, narrow and wide form in
@@ -35,6 +36,8 @@ From its machine code, for a MOV of 59:
 - The usual call is written out in its arm. As a function it was never inlined, and handing it the eleven values cost half
   of the call.
 - Most callbacks end in `hot_run` and never enter `interpret_all`.
+- With the numeric worker, a positive retry countdown only needs a decrement. Its body and back edge still run.
+  A due or invalid slot goes to `interpret_all` for the worker and ownership checks.
 
 ## Named properties
 
@@ -78,3 +81,18 @@ Load a page that prepares the work and one that also runs it N times; the differ
 A native that calls back into a script holds the frames of `interpret_all` (3.3 kB) and `hot_run` (0.6 kB) if an
 instruction of that activation was handed back before. `tests/smoke/smoke.mjs --js` recurses through every kind of native
 with three quarters of the usual stack.
+
+`delete` is in shape.blood: the second object that loses the same property of the same shape shares a shape with the
+ones after it (`shape_without`). Each had a shape and table of its own, and those are never freed.
+
+With the baseline compiler enabled, calls, returns and back edges ask
+`heat_event` and `tier_check` whether to return to the driver. When disabled
+these checks are constant false. See [the tier contract](JS-TIERS.md).
+
+## Making things
+
+`closure`, `push_new` and `plain_array` remember what came out last time: for a function the shape and name of its
+closures and the prototype and shape of its objects (`births`), for a realm the shape of an array. Shapes are never freed
+and keep their prototype alive. Releasing an evaluated unit clears both birth words before the number is reused. `push_new` is the whole of
+`new f(...)` for ordinary functions and classes without fields: it runs no script, collects nothing, and has changed
+nothing when it returns false. `push_frame` tries it before the general constructor path.

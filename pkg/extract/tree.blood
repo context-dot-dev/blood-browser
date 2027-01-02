@@ -160,15 +160,19 @@ priv const CF_HIDDEN: u8 = 1
 priv const CF_ICON: u8 = 2
 priv const CF_MATH_IMG: u8 = 4
 priv const CF_MATH_DISPLAY: u8 = 8
+priv const CF_READER: u8 = 16
 
 @derive(Copy)
 priv struct ClassFlag { atom: base.Atom, flag: u8 }
 
 priv fn class_flags(doc: dom.Document) -> Vec<ClassFlag> {
     let out: Vec<ClassFlag> = []
-    // Text meant only for screen readers, and MathJax output that repeats its source.
+    // Text meant only for screen readers.
+    for n in ["sr-only", "visually-hidden", "visuallyhidden", "screen-reader-text", "screen-reader-only", "a11y-hidden"] {
+        if doc.atoms.find(n) is .Some(a) { out.push(ClassFlag { atom: a, flag: CF_READER }) }
+    }
+    // MathJax output that repeats its source.
     for n in [
-        "sr-only", "visually-hidden", "visuallyhidden", "screen-reader-text", "screen-reader-only", "a11y-hidden"
         "katex-html", "MathJax_Preview", "MathJax", "MathJax_Display", "MathJax_SVG", "MathJax_CHTML", "MathJax_SVG_Display",
     ] {
         if doc.atoms.find(n) is .Some(a) { out.push(ClassFlag { atom: a, flag: CF_HIDDEN }) }
@@ -333,7 +337,8 @@ priv fn shows(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId
     }
     // MathJax 3 has this class on the container that holds the formula itself.
     // Ignore only that token there; other hidden/icon tokens still hide the container.
-    if flags_of(doc, n, known, tag is .Mjx) & (CF_ICON | CF_HIDDEN) != 0 { return .No }
+    let flags = flags_of(doc, n, known, tag is .Mjx)
+    if flags & (CF_ICON | CF_HIDDEN) != 0 || flags & CF_READER != 0 && !reader_label_shown(styles, n) { return .No }
     if styles is .Some(st) && n.ix.to_u64() < st.of_node.len() {
         let ix = st.of_node[n.ix]
         if ix == css.NO_STYLE {
@@ -349,11 +354,52 @@ priv fn shows(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId
         let c: view css.ComputedStyle = st.pool[ix]
         if c.display is .None || c.content_visibility_hidden { return .No }
         // The usual ways to keep text for screen readers only.
-        if c.position is .Absolute && !(c.overflow_x is .Visible) && ((tiny(c.width) || tiny(c.max_width)) && !padded(c,1) || (tiny(c.height) || tiny(c.max_height)) && !padded(c,0)) { return .No }
+        let reader = flags & CF_READER != 0
+        let sized = tag is .Img || !(c.display is .Inline | .Contents)
+        if (c.position is .Absolute || reader && sized) && !(c.overflow_x is .Visible) {
+            let w = axis_bound(c.width, c.max_width, c.min_width)
+            let h = axis_bound(c.height, c.max_height, c.min_height)
+            let narrow = w <= 1.0 && !padded(c, 1)
+            let short_box = h <= 1.0 && !padded(c, 0)
+            // A one-pixel strip can still show an image, but not a line of text.
+            if reader && tag is .Img {
+                if narrow && short_box || w == 0.0 || h == 0.0 { return .No }
+            } else if narrow || short_box { return .No }
+        }
         if !(st.texts[c.text].visibility is .Visible) { return .Invisible }
         return .Yes
     }
     unstyled(doc, n, aria, sty)
+}
+
+/// Without computed styles, fall back to the class convention.
+/// Being in flow alone does not rule out common visually-hidden techniques.
+priv fn reader_label_shown(styles: Option<view css.Styles>, n: base.NodeId) -> bool {
+    let .Some(st) = styles else { return false }
+    if n.ix.to_u64() >= st.of_node.len() || st.of_node[n.ix] == css.NO_STYLE { return false }
+    let c: view css.ComputedStyle = st.pool[st.of_node[n.ix]]
+    if c.opacity == 0.0 { return false }
+    // No layout here: leave auto edges unbounded so only an explicitly empty rect hides a label.
+    if st.position_clip(st.of_node[n.ix], std.f32.INFINITY, std.f32.INFINITY) is .Some(r) && r.is_empty() { return false }
+    if c.clip_path is "inset(50%)" | "inset(100%)" | "inset(50% 0px)" | "inset(0px 50%)" { return false }
+    // Read the computed radius independently of the optional center.
+    if c.clip_path.starts_with("circle(") {
+        let end: u64 = 7
+        while end < c.clip_path.len() && c.clip_path.byte(end) != ')' && c.clip_path.byte(end) != ' ' { end += 1 }
+        if c.clip_path[7..end] is "0px" | "0%" { return false }
+    }
+    if c.position is .Relative | .Absolute | .Fixed {
+        for side in 0..4 {
+            // Insets run clockwise from top. Only shifts up or left suggest a
+            // hidden label; content farther down or right may be scrollable.
+            if c.inset[side] is .Len(l) && l is .Px(x) {
+                let shift = if side == 0 || side == 3 { x } else { -x }
+                if shift <= -999.0 { return false }
+            }
+        }
+    }
+    if st.texts[c.text].indent is .Px(x) && x <= -999.0 { return false }
+    true
 }
 
 priv fn unstyled(doc: dom.Document, n: base.NodeId, aria: bool, sty: Option<u64>) -> Vis {
@@ -378,9 +424,20 @@ priv fn padded(c: css.ComputedStyle, side: u64) -> bool {
     }
     sum > 1.0
 }
+
 priv fn tiny(d: css.Dim) -> bool {
     if d is .Len(l) { if l is .Px(p) { return p <= 1.0 } }
     false
+}
+
+/// Bound a box before layout using only definite sizes. CSS minima win over maxima.
+priv fn axis_bound(size: css.Dim, maximum: css.Dim, minimum: css.Dim) -> f32 {
+    let bound = std.f32.INFINITY
+    if size is .Len(l) && l is .Px(p) { bound = p }
+    if maximum is .Len(l) && l is .Px(p) { bound = std.f32.min(bound, p) }
+    if minimum is .Len(l) && l is .Px(p) { bound = std.f32.max(bound, p) }
+    else if !(minimum is .Auto) { return std.f32.INFINITY }
+    bound
 }
 
 /// How styles place an element, when there are styles.

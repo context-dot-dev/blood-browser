@@ -130,6 +130,18 @@ pub struct Request {
     pub form_origin: str = ""
 }
 
+/// Drop only the previous origin's overrides. The destination still uses
+/// the request's credentials mode and its own cookie jar.
+pub fn Request.clear_origin_credentials(mut req: Request) {
+    req.cookies = .None
+    req.headers.retain { h => !origin_field(h.name) }
+    req.byte_fields.retain { h => !origin_field(h.name) }
+}
+
+priv fn origin_field(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "authorization") || std.text.eq_ignore_ascii_case(name, "cookie")
+}
+
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
     BadUrl, Dns, Connect, Tls, Certificate, Proxy, ProxyAuth, Protocol, Timeout, TooLarge, TooManyRedirects
@@ -177,6 +189,9 @@ pub struct TransferClock {
 pub struct Head {
     /// Final policy-filtered Referer. Synthetic responses may have no transport.
     pub navigation_referrer: Option<str> = .None
+    /// Final method and policy for replay after transport-followed redirects.
+    pub redirected_post: bool = false
+    pub redirected_post_policy: str = ""
     pub timing: Vec<TransferClock> = []
     /// Zero or one sanitized next request. The tap consumes this head,
     /// never the page. A vector keeps the ordinary response small.
@@ -199,6 +214,19 @@ pub struct Head {
     pub cors: bool = false
     /// The jar took cookies from this exchange, though a script's answer doesn't show them.
     pub cookies: bool = false
+    /// Inspector metadata only. The declared length was refused and Failed follows.
+    pub body_rejected: bool = false
+}
+
+pub fn redirect_status(code: u16) -> bool { code is 301 | 302 | 303 | 307 | 308 }
+
+/// A manual redirect can be followed from its headers alone.
+pub fn Head.redirect_location(head: Head) -> view str {
+    if !redirect_status(head.status) { return "" }
+    for i in 0..head.headers.len() {
+        if head.headers[i].name == "location" { return head.headers[i].value }
+    }
+    ""
 }
 
 pub enum Cmd {
@@ -214,6 +242,8 @@ pub enum Cmd {
     Cookie { id: ReqId, url: str, set: str, top: str, above: Vec<str> = [] }
     /// Replace or add cookies from automation: `Set-Cookie` lines with a URL.
     PutCookies(Vec<(str, str)>)
+    /// Final inspector edits carry the same cookie context as a network response.
+    ResponseCookies { url: std.url.Url, lines: Vec<str>, rel: SiteRel, nav: bool, top: str, ancestor: bool }
     AllCookies(ReqId)
     /// Opt in to page-local cookie mutations, excluding replicated updates.
     WatchCookies
@@ -324,6 +354,8 @@ pub struct Cookie {
 }
 
 pub struct Proxy {
+    /// An invalid inherited proxy must fail closed if selected.
+    pub invalid: bool = false
     /// "http", "https", "socks5" (names resolved here) or "socks5h" (names resolved by the proxy).
     pub scheme: str
     pub host: str
@@ -355,6 +387,9 @@ pub struct Config {
     /// Hosts that skip the proxy: `example.com`, `.example.com`, `*`.
     pub no_proxy: Vec<str> = []
     pub browser_proxy: bool = false
+    /// A Chrome PDF can inherit native proxy URLs independently of its bypass rules.
+    pub browser_patterns_only: bool = false
+    pub implicit_loopback: bool = false
     /// `MAP host other[:port]` and `EXCLUDE host`, with commas between: Chromium's `--host-resolver-rules`.
     pub host_rules: str = ""
     /// How long a server may stay silent: before its answer starts, and between pieces of it.
@@ -476,6 +511,8 @@ pub fn Handle.next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
         tapped_event(mut h, ev)
         match move ev {
             .Head { id, head } => {
+                // Rejected heads are for the inspector only, even after a pause.
+                if head.body_rejected { return .None }
                 let clean = head.clone()
                 clean.wire = .None
                 return .Some(.Head { id, head: move clean })

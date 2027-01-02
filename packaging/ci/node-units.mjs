@@ -99,5 +99,6 @@ if (import.meta.main) {
     'packaging/npm/test/check.mjs',            // container driver (test.sh)
     'packaging/windows/test/installed.mjs',    // Windows programs.yml
     'tests/sites/sites.test.mjs',             // needs compiled SITE_BIN; never run partially
+    'bench/js/baseline-test.mjs',             // needs a built jsbench and leave to publish executable code
   ]));
 }

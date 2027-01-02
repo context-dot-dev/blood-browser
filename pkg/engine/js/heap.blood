@@ -114,6 +114,9 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
         if at != 0 {
             rt.free_lists[class] = rt.heap[at + 1].to_u32()
             hand_out(mut rt, at, at + words)
+            // Compiled code allocates from the bump range alone. Without a new one each of its allocations
+            // would leave it and end up here, once for every hole there is of this size.
+            if !rt.tier.is_empty() && rt.bump_end - rt.bump < 64 && (rt.max_run >= 64 || rt.debt + REGION.to_u64() * 8 <= rt.gc_at) { rt.ensure_bump(64) }
             return at
         }
     }
@@ -377,9 +380,13 @@ pub fn Runtime.mark_cell(mut rt: Runtime, cell: u32) {
     let h = rt.heap[cell]
     if h & HF_MARK == 0 {
         rt.heap[cell] = h | HF_MARK
-        rt.marks.push(cell)
+        if !is_flat(h) { rt.marks.push(cell) }
     }
 }
+
+/// A string that isn't a rope refers to nothing. A third of a page's cells are.
+@inline(always)
+priv fn is_flat(h: u64) -> bool { h & (0xFF_0000_0000 | HF_ROPE) == KIND_STRING.to_u64() << 32 }
 
 priv fn mark_words(mut rt: Runtime, from: u32, to: u32) {
     for i in from..to {
@@ -430,14 +437,71 @@ priv fn wake(mut rt: Runtime, mut w: Waiting, key: u32) {
     }
 }
 
+/// `mark_cell` in `trace_cells`.
+@inline(always)
+priv fn reach(mut heap: [u64], mut marks: Vec<u32>, cell: u32) {
+    let h = heap[cell]
+    if h & HF_MARK == 0 {
+        heap[cell] = h | HF_MARK
+        if !is_flat(h) { marks.push(cell) }
+    }
+}
+
+/// Trace what is on the stack of `marks` with no more of the runtime than that and the heap, which is most of the time
+/// a collection takes. Returns the first cell that needs more, which is off the stack then, or 0 when all is done.
+@inline(never)
+@overflow(wrap)
+priv fn trace_cells(mut heap: [u64], mut marks: Vec<u32>) -> u32 {
+    loop {
+        let n = marks.len()
+        if n == 0 { return 0 }
+        let at = marks[n - 1]
+        marks.truncate(n - 1)
+        let h = heap[at]
+        let kind = (h >> 32).to_u8()
+        let from = at + 1
+        let to = at + (h >> 48).to_u32()
+        if kind >= CLASS_OBJECT {
+            if kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL || kind == CLASS_GLOBAL || kind == CLASS_WEAK_REF || kind == CLASS_WEAK_MAP { return at }
+            // Elements and the slots beside the cell.
+            let w = heap[from]
+            if w.to_u32() != 0 { reach(mut heap, mut marks, w.to_u32()) }
+            if w >> 32 != 0 { reach(mut heap, mut marks, (w >> 32).to_u32()) }
+            from += 1
+        } else if kind == KIND_LIST { to = from + h.to_u32() }
+        else if kind == KIND_SCOPE { if h.to_u32() != 0 { reach(mut heap, mut marks, h.to_u32()) } }
+        else if kind == KIND_STRING {
+            let w = heap[from]
+            reach(mut heap, mut marks, w.to_u32())
+            reach(mut heap, mut marks, (w >> 32).to_u32())
+            continue
+        } else if kind == KIND_SYMBOL { to = from + 1 }
+        else if kind == KIND_ACCESSOR { to = from + 2 }
+        else { continue }
+        for i in from..to {
+            let v = heap[i]
+            if v >= OBJECT_BITS { reach(mut heap, mut marks, v.to_u32()) }
+        }
+    }
+    0
+}
+
 /// mark_roots has already traced every shape and property table.
 /// Only the per-instance links and slots remain here.
 priv fn drain_marks(mut rt: Runtime, mut w: Waiting) {
     let waiting = !w.entries.is_empty()
+    let plain = !waiting && rt.private_slots.is_empty()
     while rt.marks.len() > 0 {
-        let n = rt.marks.len() - 1
-        let at = rt.marks[n]
-        rt.marks.truncate(n)
+        let at: u32 = 0
+        if plain {
+            let end = rt.heap.len()
+            at = trace_cells(mut rt.heap.items.slice_mut(0, end), mut rt.marks)
+            if at == 0 { break }
+        } else {
+            let n = rt.marks.len() - 1
+            at = rt.marks[n]
+            rt.marks.truncate(n)
+        }
         if waiting { wake(mut rt, mut w, at) }
         let h = rt.heap[at]
         if !rt.private_slots.is_empty() && (h >> 32).to_u8() >= CLASS_OBJECT {
@@ -681,7 +745,9 @@ priv fn last_chance(mut rt: Runtime, result: Value) needs { jsjit.RunGenerated }
     // A collection further in has been through part of it already. With natives inside natives each would
     // else begin again on the way out.
     let seen = rt.sifted_to.saturating_sub(std.num.max(rt.sifted_from, rt.entry.handed))
-    let words = rt.handed - rt.entry.handed - seen
+    // Restoring a suspended entry can restore a watermark from before a
+    // full collection reset the counter. Never charge wrapped work.
+    let words = rt.handed.saturating_sub(rt.entry.handed).saturating_sub(seen)
     if !worth_collecting(rt, words) { return }
     let top = rt.top
     let _ = rt.push(result)
@@ -829,6 +895,7 @@ priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } 
         let c = rt.atoms[i]
         if c != 0 && rt.heap[c] & HF_MARK == 0 { rt.atoms[i] = DEAD_ATOM }
     }
+    forget_dead_constructors(mut rt)
     sweep(mut rt, partial)
     rt.gc_count += 1
     // I_JSON_* shape caches refer to append-only rt.shapes (permanently marked in mark_roots) and are epoch-guarded.
@@ -841,6 +908,12 @@ priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } 
         rt.gc_at = rt.gc_baseline
     }
     let size = jsjit.RunGenerated.resident_bytes() ?? 0
+    if !partial && size > page_limit(rt) && release_spare_capacity(mut rt) {
+        // weigh may already have trimmed while these stores were live.
+        // Give the allocator a chance to return their pages before sampling.
+        let _ = std.mem.trim_heap()
+        size = jsjit.RunGenerated.resident_bytes() ?? size
+    }
     rt.gc_size = enough(size)
     if !partial { budget_after_growth(mut rt, previous, debt, size) }
     rt.gc_ns += std.perf.now_ns() - t0
@@ -851,6 +924,26 @@ priv fn collection(mut rt: Runtime, partial: bool) needs { jsjit.RunGenerated } 
     if !partial && rt.full_due && rt.live_bytes <= rt.heap_limit { rt.out_of_memory = false }
     rt.full_due = partial && (rt.full_due || heap_pressure(rt) || rt.live_bytes > rt.gc_baseline.saturating_mul(2))
     if rt.live_bytes > rt.heap_limit { rt.out_of_memory = true }
+}
+
+/// Truncation leaves the backing allocation resident, beyond the reach of
+/// allocator trimming. Only relocate after a full sweep, when no native
+/// prefix is pinned. Bound the temporary copy even under live pressure.
+priv fn release_spare_capacity(mut rt: Runtime) -> bool {
+    let released = false
+    if rt.heap.len() <= WEIGH_STEP / 8 && rt.heap.cap() - rt.heap.len() >= WEIGH_STEP / 8 {
+        rt.heap = rt.heap.view_of().to_vec()
+        released = true
+    }
+    if rt.latin.len() <= WEIGH_STEP && rt.latin.cap() - rt.latin.len() >= WEIGH_STEP {
+        rt.latin = rt.latin.view_of().to_vec()
+        released = true
+    }
+    if rt.wide.len() <= WEIGH_STEP / 2 && rt.wide.cap() - rt.wide.len() >= WEIGH_STEP / 2 {
+        rt.wide = rt.wide.view_of().to_vec()
+        released = true
+    }
+    released
 }
 
 priv fn mark_roots(mut rt: Runtime) {
@@ -865,6 +958,7 @@ priv fn mark_roots(mut rt: Runtime) {
     // What is above is left over; wipe it, or it could name a cell that is freed now and marked later.
     for i in top..rt.stack.len() { rt.stack[i] = UNDEFINED }
     for i in 0..rt.roots.len() { rt.mark(rt.roots[i]) }
+    if !rt.tier.is_empty() { for i in 0..rt.tier[ROW_BUILT].len() { rt.mark(Value { bits: rt.tier[ROW_BUILT][i] }) } }
     for i in 0..rt.consts.len() { rt.mark(rt.consts[i]) }
     // Linker strings are already owned by the unit. Do not retain a
     // second vector of identical roots in the LOAD constant arena.
@@ -887,6 +981,34 @@ priv fn mark_roots(mut rt: Runtime) {
     for i in 1..rt.shapes.len() { mark_shape(mut rt, i.to_u32()) }
 }
 
+/// Unmark the cells from `at` on, up to the first that isn't marked.
+@inline(never)
+@overflow(wrap)
+priv fn clear_marks(mut heap: [u64], from: u32, end: u32) -> u32 {
+    let at = from
+    while at < end {
+        let h = heap[at]
+        if h & HF_MARK == 0 { break }
+        heap[at] = h & ~HF_MARK
+        at += cell_words(h)
+    }
+    at
+}
+
+/// The first cell from `at` on that is marked, or that has something outside the heap to let go.
+@inline(never)
+@overflow(wrap)
+priv fn skip_dead(heap: [u64], from: u32, end: u32) -> u32 {
+    let at = from
+    while at < end {
+        let h = heap[at]
+        let kind = (h >> 32).to_u8()
+        if h & HF_MARK != 0 || kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL || kind == CLASS_ARRAY_BUFFER { break }
+        at += cell_words(h)
+    }
+    at
+}
+
 priv fn sweep(mut rt: Runtime, partial: bool) {
     for i in 0..rt.free_lists.len() { rt.free_lists[i] = 0 }
     rt.runs.clear()
@@ -904,24 +1026,36 @@ priv fn sweep(mut rt: Runtime, partial: bool) {
     let end = rt.heap.len().to_u32()
     let run: u32 = 0
     let live: u64 = 0
+    let records = !rt.private_slots.is_empty() || !rt.response_cells.is_empty()
     while at < end {
         let h = rt.heap[at]
         let n = cell_words(h)
         if h & HF_MARK != 0 {
+            if !compact {
+                if run != 0 { rt.retire(run, at); run = 0 }
+                let to = clear_marks(mut rt.heap.items.slice_mut(0, end.to_u64()), at, end)
+                live += (to - at).to_u64()
+                at = to
+                continue
+            }
             rt.heap[at] = h & ~HF_MARK
-            if compact && (h >> 32).to_u8() == KIND_STRING && h & HF_ROPE == 0 { record_text(mut rt, at, h) }
+            if is_flat(h) { record_text(mut rt, at, h) }
             if run != 0 {
                 rt.retire(run, at)
                 run = 0
             }
             live += n.to_u64()
         } else {
+            if run == 0 { run = at }
+            if !records {
+                let to = skip_dead(rt.heap, at, end)
+                if to != at { at = to; continue }
+            }
             let kind = (h >> 32).to_u8()
             if kind == KIND_STRING && !rt.response_cells.is_empty() { let _ = rt.response_cells.remove(at) }
             if kind >= CLASS_OBJECT && !rt.private_slots.is_empty() { let _ = rt.private_slots.remove(at) }
             if kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL { web.free_binding(mut rt, at) }
             if kind == CLASS_ARRAY_BUFFER { finalize_buffer(mut rt, at) }
-            if run == 0 { run = at }
         }
         at += n
     }
