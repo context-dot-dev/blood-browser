@@ -41,7 +41,7 @@ async function start() {
 }
 
 async function open(lib) {
-  if (lib === 'protocol') { const s = await start(); return { b: s.ws, end: async () => { s.child.kill('SIGKILL'); fs.rmSync(s.dir, { recursive: true, force: true, maxRetries: 3 }); } }; }
+  if (lib === 'protocol') { const s = await start(); return { b: s.ws, pid: s.child.pid, end: async () => { s.child.kill('SIGKILL'); fs.rmSync(s.dir, { recursive: true, force: true, maxRetries: 3 }); } }; }
   if (how === 'launch') {
     if (lib === 'puppeteer') { const b = await puppeteer.launch({ executablePath: exe, args: FLAGS }); return { b, end: () => b.close() }; }
     const b = await chromium.launch({ executablePath: exe, args: FLAGS }); return { b, end: () => b.close() };
@@ -72,7 +72,7 @@ async function worker(lib, queue) {
           const cdp = await Cdp.open(session.b);
           cdp.url = session.b;
           cdp.waitAny = test => { const old = cdp.events.find(test); return old ? Promise.resolve(old) : new Promise(yes => cdp.waits.push({ test, yes })); };
-          try { await c.fn({ cdp, base: server.base, server, eq, ok }); } finally { cdp.ws.terminate(); }
+          try { await c.fn({ cdp, pid: session.pid, base: server.base, server, eq, ok }); } finally { cdp.ws.terminate(); }
           return;
         }
         context = lib === 'puppeteer' ? await session.b.createBrowserContext() : await session.b.newContext();

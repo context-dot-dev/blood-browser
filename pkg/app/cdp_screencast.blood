@@ -17,13 +17,14 @@ priv struct Cast {
     seen: u64 = 0
     /// What the last one showed, and when it was taken.
     marks: u64 = 0
+    turns: u64 = 0
     hash: u64 = 0
     at: u64 = 0
 }
 
 /// Pictures are at least this far apart. Slower than a screen, and enough for any video.
 priv const CAST_GAP: u64 = 33_000_000
-/// Drawing on a canvas leaves no trace in the document, so look again this often.
+/// Some changes leave no trace in the document, like drawing on a canvas. Look again this often while the page does anything.
 priv const CAST_LOOK: u64 = 250_000_000
 
 priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -> str fails { CdpError } {
@@ -45,9 +46,10 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
     "{}"
 }
 
-/// A number that changes when a document's content, styles or scroll position do.
-priv fn page_marks(mut p: web.Page) -> u64 {
+/// A number that changes when a document's content, styles or scroll position do or an animation moves on, and whether one runs.
+priv fn page_marks(mut p: web.Page) -> (u64, bool) {
     let back = p.host.at
+    let moving = false
     let h = std.bytes.Bytes.new()
     for d in 0u32..p.host.documents() {
         p.host.enter(d)
@@ -59,10 +61,16 @@ priv fn page_marks(mut p: web.Page) -> u64 {
         h.push_u32_le(p.host.view.size.w.to_bits())
         h.push_u32_le(p.host.view.size.h.to_bits())
         h.push_u32_le(p.host.view.images.len().to_u32())
-        if !p.host.cssom.anims.is_empty() { h.push_u64_le(std.perf.now_ns()) }
+        // Finished and paused animations stay in the list, but change nothing.
+        if web.motion_running(p.host) {
+            moving = true
+            // One that styles began after the last task has no frame yet to start it.
+            web.begin_pending(mut p.host, false)
+            h.push_u64_le(web.timeline_now(p.host).to_bits())
+        }
     }
     p.host.enter(back)
-    std.bytes.load_u64_le(std.hash.blake3(h), 0)
+    (std.bytes.load_u64_le(std.hash.blake3(h), 0), moving)
 }
 
 /// Take the pictures that are due. Returns when to look again, `std.u64.MAX` when nobody watches.
@@ -70,14 +78,23 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } 
     if c.casts.is_empty() { return std.u64.MAX }
     let now = std.perf.now_ns()
     if !c.frames[0].seen.commit { return now + CAST_GAP }
-    let marks = page_marks(mut p)
+    // Without a script that listens the page has no frames of its own, and its animations would stand still here.
+    web.tick(mut p.host, false)
+    let (marks, moving) = page_marks(mut p)
+    let turns = p.host.tools.turns
+    let still = !moving
     for i in 0..c.casts.len() {
         let x: view Cast = c.casts[i]
+        let same = x.sent > 0 && x.marks == marks
+        if same && x.turns == turns { continue }
+        still = false
         if x.waiting >= x.most || now < x.at + CAST_GAP { continue }
-        if x.sent > 0 && x.marks == marks && now < x.at + CAST_LOOK { continue }
+        if same && now < x.at + CAST_LOOK { continue }
         cast_one(mut c, mut p, i, marks)
+        c.casts[i].turns = turns
     }
-    now + CAST_GAP
+    // Whatever happens on the page ends this wait sooner.
+    now + if still { CAST_LOOK } else { CAST_GAP }
 }
 
 priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks } {

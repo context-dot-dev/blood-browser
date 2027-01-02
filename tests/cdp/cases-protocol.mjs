@@ -1,6 +1,8 @@
 // The protocol itself, spoken raw: discovery, sessions, errors, and what happens when things go wrong.
 // `cdp` is a connection to the browser endpoint: cdp.send(method, params, sessionId), cdp.wait(event),
 // cdp.page() for a fresh page with its session.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
 import { WebSocket } from 'ws';
 export const cases = [];
@@ -75,6 +77,55 @@ t('a screencast shows what is drawn on a canvas', async ({ cdp, ok }) => {
   ok(await next(n => n > 200000), 'noise drawn later: ' + pictures);
   await p.send('Runtime.evaluate', { expression: `g.fillRect(0, 0, 400, 300); 1` });
   ok(await next(n => n < 20000), 'and painted over: ' + pictures);
+});
+t('a screencast shows a running CSS animation and its end', async ({ cdp, ok, eq }) => {
+  const p = await cdp.page();
+  await p.send('Page.enable');
+  await p.send('Runtime.evaluate', { expression: `document.body.innerHTML = '<style>@keyframes m { to { margin-left: 300px } } #b { width: 60px; height: 60px; background: red; animation: m 1.5s linear forwards }</style><div id=b></div>'; 1` });
+  await p.send('Page.startScreencast', { format: 'png' });
+  const pictures = async ms => {
+    const seen = [], end = Date.now() + ms;
+    while (Date.now() < end) {
+      for (const e of cdp.events.splice(0)) if (e.method === 'Page.screencastFrame') { seen.push(e.params.data); await p.send('Page.screencastFrameAck', { sessionId: e.params.sessionId }); }
+      await sleep(20);
+    }
+    return seen;
+  };
+  const moving = await pictures(2500);
+  ok(moving.length >= 5, 'pictures while it ran: ' + moving.length);
+  eq((await pictures(600)).length, 0);
+  // It rests where it ended, as a screenshot shows it.
+  await p.send('Page.stopScreencast');
+  await p.send('Page.startScreencast', { format: 'png' });
+  eq((await pictures(500)).at(-1), moving.at(-1));
+});
+// Milliseconds of processor time the browser and its page processes have used.
+const used = pid => {
+  if (process.platform !== 'linux') return execFileSync('ps', ['-axo', 'pid=,ppid=,time='], { encoding: 'utf8' }).trim().split('\n').map(l => l.trim().split(/\s+/))
+    .filter(l => +l[0] === pid || +l[1] === pid).reduce((n, l) => n + 1000 * l[2].split(':').reduce((t, x) => t * 60 + Number(x), 0), 0);
+  let n = 0;
+  for (const d of fs.readdirSync('/proc')) if (/^\d+$/.test(d)) try {
+    const f = fs.readFileSync(`/proc/${d}/stat`, 'utf8').split(') ').at(-1).split(' ');
+    if (+d === pid || +f[1] === pid) n += 10 * (Number(f[11]) + Number(f[12]));
+  } catch {}
+  return n;
+};
+for (const [what, style] of [['still page', ''], ['page whose animations have finished or are paused', '#a { animation: o .1s } #b { animation: o 1s paused }']]) t(`a screencast leaves a ${what} alone`, async ({ cdp, pid, ok }) => {
+  const p = await cdp.page();
+  // So large that each picture costs something.
+  await p.send('Emulation.setDeviceMetricsOverride', { width: 4000, height: 4000, deviceScaleFactor: 1, mobile: false });
+  await p.send('Runtime.evaluate', { expression: `document.body.innerHTML = '<style>@keyframes o { from { opacity: .5 } } ${style}</style><p id=a>a<p id=b>b'; 1` });
+  const cost = async () => { const from = used(pid); await sleep(1500); return used(pid) - from; };
+  await sleep(500);
+  const without = await cost();
+  await p.send('Page.startScreencast', { format: 'jpeg' });
+  // With pictures still to acknowledge it would wait for that.
+  for (let i = 0; i < 20; i++) {
+    for (const e of cdp.events.splice(0)) if (e.method === 'Page.screencastFrame') await p.send('Page.screencastFrameAck', { sessionId: e.params.sessionId });
+    await sleep(50);
+  }
+  const during = await cost();
+  ok(during < without + 60, `${during} ms of processor time in 1500 ms, ${without} without a screencast`);
 });
 t('file chooser observation and interception are independent per session', async ({ cdp, eq }) => {
   const page = await cdp.page();
