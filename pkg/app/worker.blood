@@ -10,9 +10,61 @@ pub const WORKER_ARG: str = "__worker"
 /// descriptor numbers.
 pub shareable extern service Sys {
     @target(os: "windows")
-    fn check_updates() -> i32 = "blood_windows_update";
+    fn win_job(attrs: Option<WinPtr>, name: Option<WinPtr>) -> u64 = "CreateJobObjectW";
     @target(os: "windows")
-    fn resolve_root(der: [u8]) -> i32 = "blood_windows_chain";
+    fn win_limit_job(job: u64, class: u32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject";
+    @target(os: "windows")
+    fn win_join_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    @target(os: "windows")
+    fn win_create(@ptr app: Option<[u16]>, @ptr mut command: [u16], process_attrs: Option<WinPtr>, thread_attrs: Option<WinPtr>, inherit: i32, flags: u32, @ptr env: Option<[u16]>, @ptr dir: Option<[u16]>, @ptr startup: [u64], mut started: WinStarted) -> i32 = "CreateProcessW";
+    @target(os: "windows")
+    fn win_terminate(process: Option<WinPtr>, code: u32) -> i32 = "TerminateProcess";
+    @target(os: "windows")
+    fn win_exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    @target(os: "windows")
+    fn win_wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows")
+    fn win_close(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    fn win_memory(process: u64, mut into: WinMemory, size: u32) -> i32 = "K32GetProcessMemoryInfo";
+    @target(os: "windows")
+    fn win_handles(process: u64, mut count: u32) -> i32 = "GetProcessHandleCount";
+    @target(os: "windows")
+    fn win_thread() -> u32 = "GetCurrentThreadId";
+    @target(os: "windows")
+    fn win_open_thread(access: u32, inherit: i32, id: u32) -> u64 = "OpenThread";
+    @target(os: "windows")
+    fn win_cancel_io(thread: u64) -> i32 = "CancelSynchronousIo";
+    @target(os: "windows")
+    fn win_recv(socket: u64, @ptr mut into: [u8], size: i32, flags: i32) -> i32 = "recv";
+    @target(os: "windows")
+    fn win_send(socket: u64, @ptr bytes: [u8], size: i32, flags: i32) -> i32 = "send";
+    @target(os: "windows")
+    fn win_socket_error() -> i32 = "WSAGetLastError";
+    @target(os: "windows")
+    fn win_system_dir(@ptr mut into: [u16], size: u32) -> u32 = "GetSystemDirectoryW";
+    @target(os: "windows")
+    fn win_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    @target(os: "windows")
+    fn win_token_info(token: u64, class: i32, mut into: u32, size: u32, mut used: u32) -> i32 = "GetTokenInformation";
+    @target(os: "windows")
+    fn win_alloc(flags: u32, size: u64) -> u64 = "LocalAlloc";
+    @target(os: "windows")
+    fn win_free(at: u64) -> u64 = "LocalFree";
+    @target(os: "windows")
+    fn win_cert_store(provider: Option<WinPtr>, encoding: u32, legacy: u64, flags: u32, para: Option<WinPtr>) -> u64 = "CertOpenStore";
+    @target(os: "windows")
+    fn win_cert_store_close(store: u64, flags: u32) -> i32 = "CertCloseStore";
+    @target(os: "windows")
+    fn win_cert(encoding: u32, @ptr der: [u8], size: u32) -> u64 = "CertCreateCertificateContext";
+    @target(os: "windows")
+    fn win_cert_free(cert: u64) -> i32 = "CertFreeCertificateContext";
+    @target(os: "windows")
+    fn win_cert_add(store: u64, encoding: u32, @ptr der: [u8], size: u32, how: u32, added: Option<WinPtr>) -> i32 = "CertAddEncodedCertificateToStore";
+    @target(os: "windows")
+    fn win_cert_chain(engine: Option<WinPtr>, cert: u64, time: Option<WinPtr>, extra: u64, @ptr para: [u64], flags: u32, reserved: Option<WinPtr>, mut chain: u64) -> i32 = "CertGetCertificateChain";
+    @target(os: "windows")
+    fn win_cert_chain_free(chain: u64) = "CertFreeCertificateChain";
     @target(os: "linux")
     fn parent_pid() -> i32 = "getppid";
     @target(os: "linux")
@@ -113,84 +165,76 @@ priv fn watch_parent_fd(fd: i32, wake_r: i32, on_close: () -> ()) needs { std.sy
     }
 }
 
-/// On platforms without PR_SET_PDEATHSIG (macOS), watch descriptor 0 on a background task while a
-/// job runs so the worker exits immediately via `_exit(0)` if the parent dies mid-job.
+/// Darwin has no PR_SET_PDEATHSIG: watch descriptor 0 on a background task while a job runs so the
+/// worker exits immediately via `_exit(0)` if the parent dies mid-job. Windows ends it with the job object.
 priv fn render_worker_watched(job: Job, mut fonts: web.WorkerFonts) -> Output
-    needs { jsjit.RunGenerated, std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Env, Sys, jsjit.Native } {
-    if std.os.target() is .Linux { return render_assigned(job, mut fonts) }
-    let .Ok((wr, ww)) = try std.os.unix_pair() else { return render_assigned(job, mut fonts) }
-    let wake_r = std.os.into_raw(move wr)
-    let wake_w = std.os.into_raw(move ww)
-    let out = scope {
-        let watcher = fork { watch_parent_fd(0, wake_r, { => std.sys.ProcSys._exit(0) }) }
-        let res = render_assigned(job, mut fonts)
-        let _ = Sys.close(wake_w)
-        std.tasks.Task.join_ok(move watcher)
-        move res
+    needs { jsjit.RunGenerated, std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Env, Sys, jsjit.Native, net.WinDir } {
+    if std.os.target() is .MacOs {
+        let .Ok((wr, ww)) = try std.os.unix_pair() else { return render_assigned(job, mut fonts) }
+        let wake_r = std.os.into_raw(move wr)
+        let wake_w = std.os.into_raw(move ww)
+        let out = scope {
+            let watcher = fork { watch_parent_fd(0, wake_r, { => std.sys.ProcSys._exit(0) }) }
+            let res = render_assigned(job, mut fonts)
+            let _ = Sys.close(wake_w)
+            std.tasks.Task.join_ok(move watcher)
+            move res
+        }
+        let _ = Sys.close(wake_r)
+        move out
+    } else {
+        render_assigned(job, mut fonts)
     }
-    let _ = Sys.close(wake_r)
-    move out
 }
 
 priv fn render_pooled_watched(job: Job, zone: str, move io: net.Handle, mut fonts: web.WorkerFonts, mode:str) -> (Output, net.Handle)
     needs { jsjit.RunGenerated, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Stdio, Sys, jsjit.Native } {
-    if std.os.target() is .Linux { return render_pooled(job, zone, move io, mut fonts, mode) }
-    let .Ok((wr, ww)) = try std.os.unix_pair() else { return render_pooled(job, zone, move io, mut fonts, mode) }
-    let wake_r = std.os.into_raw(move wr)
-    let wake_w = std.os.into_raw(move ww)
-    let out = scope {
-        let watcher = fork { watch_parent_fd(0, wake_r, { => std.sys.ProcSys._exit(0) }) }
-        let res = render_pooled(job, zone, move io, mut fonts, mode)
-        let _ = Sys.close(wake_w)
-        std.tasks.Task.join_ok(move watcher)
-        move res
+    if std.os.target() is .MacOs {
+        let .Ok((wr, ww)) = try std.os.unix_pair() else { return render_pooled(job, zone, move io, mut fonts, mode) }
+        let wake_r = std.os.into_raw(move wr)
+        let wake_w = std.os.into_raw(move ww)
+        let out = scope {
+            let watcher = fork { watch_parent_fd(0, wake_r, { => std.sys.ProcSys._exit(0) }) }
+            let res = render_pooled(job, zone, move io, mut fonts, mode)
+            let _ = Sys.close(wake_w)
+            std.tasks.Task.join_ok(move watcher)
+            move res
+        }
+        let _ = Sys.close(wake_r)
+        move out
+    } else {
+        render_pooled(job, zone, move io, mut fonts, mode)
     }
-    let _ = Sys.close(wake_r)
-    move out
 }
 
-/// Fills `into` from descriptor 0. False at end of input or on an error.
-priv fn read_full(mut into: [u8]) -> bool needs { Sys } {
-    let at: u64 = 0
-    while at < into.len() {
-        let n: i64 = try { Sys.read(0, mut into[at..])? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
-        if n == -2 { continue }
-        if n <= 0 { return false }
-        at += n.to_u64()
-    }
-    true
+/// Fills `into` from the link. False at end of input or on an error.
+priv fn read_full(fd: i32, mut into: [u8]) -> bool needs { std.sys.Net, Sys } {
+    chan_read_full(fd, mut into)
 }
 
-priv fn write_full(bytes: [u8]) -> bool needs { Sys } {
-    let at: u64 = 0
-    while at < bytes.len() {
-        let n: i64 = try { Sys.send(0, bytes[at..], MSG_NOSIGNAL)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
-        if n == -2 { continue }
-        if n <= 0 { return false }
-        at += n.to_u64()
-    }
-    true
+priv fn write_full(fd: i32, bytes: [u8]) -> bool needs { std.sys.Net, Sys } {
+    chan_write_all(fd, bytes)
 }
 
-priv fn write_frame(body: [u8]) -> bool needs { Sys } {
+priv fn write_frame(fd: i32, body: [u8]) -> bool needs { Sys, std.sys.Net } {
     // A worker has one writer. The pool already accepts split headers and
     // short reads; don't allocate and copy another entire large PNG merely
     // to prepend four bytes. Coalesce small answers to save a system call.
     if body.len() >= 16_384 {
         let header: [u8; 4] = [0; 4]
         std.bytes.store_u32_le_slice(mut header, 0, body.len().to_u32())
-        return write_full(header) && write_full(body)
+        return write_full(fd, header) && write_full(fd, body)
     }
     let b = std.bytes.Bytes.with_capacity(body.len() + 4)
     b.push_u32_le(body.len().to_u32())
     b.push_bytes(body)
-    write_full(b)
+    write_full(fd, b)
 }
 
 /// Keep the large body in its original allocation. Only the two
 /// length fields and the JSON metadata need to be assembled.
-priv fn write_answer(o:Output) -> bool needs { Sys } {
-    if o.body.len() < 16384 { return write_frame(o.encode()) }
+priv fn write_answer(fd: i32, o:Output) -> bool needs { Sys, std.sys.Net } {
+    if o.body.len() < 16384 { return write_frame(fd, o.encode()) }
     let head = output_head(o)
     let size = 4+head.len()+o.body.len()
     if size > MAX_FRAME { return false }
@@ -198,7 +242,7 @@ priv fn write_answer(o:Output) -> bool needs { Sys } {
     prefix.push_u32_le(size.to_u32())
     prefix.push_u32_le(head.len().to_u32())
     prefix.push_str(head)
-    write_full(prefix) && write_full(o.body)
+    write_full(fd, prefix) && write_full(fd, o.body)
 }
 
 /// The longest frame either side accepts, whatever the limits say: lengths are 32 bits.
@@ -206,7 +250,7 @@ const MAX_FRAME: u64 = 0xF000_0000
 
 /// Serves jobs until the pool closes the other end. `args` are the output limit and the hard memory
 /// limit in bytes.
-pub fn worker_main(args: Vec<str>) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Env, Sys, jsjit.Native } {
+pub fn worker_main(args: Vec<str>) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Env, Sys, jsjit.Native, net.WinDir } {
     let max_output = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
     let hard = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
     if max_output == 0 {
@@ -214,23 +258,25 @@ pub fn worker_main(args: Vec<str>) -> u8 needs { jsjit.RunGenerated, std.sys.Hos
         return 2
     }
     worker_limits(hard)
+    let wire = chan_connect_env()
+    if wire < 0 { return 1 }
     if args.len()>3 && args[3]=="warm" {
         let scripts = std.sys.Env.var("BLOOD_JS_CACHE") != .Some("0")
         let replay = std.sys.Env.var("BLOOD_REPLAY_TASKS") == .Some("1")
         let timezone = std.sys.Env.var("TZ") ?? ""
         let mode = std.sys.Env.var("BLOOD_JS_JIT") ?? ""
-        return net.with_io(net.Config {}, { move io => page_loop(move io,max_output,scripts,replay,timezone,mode) })
+        return net.with_io(net.Config {}, { move io => page_loop(wire, move io,max_output,scripts,replay,timezone,mode) })
     }
     // An empty frame says we are up.
-    if !write_frame([]) { return 0 }
+    if !write_frame(wire, []) { return 0 }
     let head: [u8; 4] = [0; 4]
     let fonts = web.WorkerFonts.new(true)
     loop {
-        if !read_full(mut head) { return 0 }
+        if !read_full(wire, mut head) { return 0 }
         let n = std.bytes.load_u32_le(head, 0).to_u64()
         if n == 0 || n > MAX_FRAME { return 1 }
         let frame = std.bytes.Bytes.zeroed(n)
-        if !read_full(mut frame.slice_mut(0, n)) { return 0 }
+        if !read_full(wire, mut frame.slice_mut(0, n)) { return 0 }
         let out = try {
             let text = std.bytes.Bytes.into_str(move frame)?
             let job = Job.decode(text)?
@@ -240,11 +286,11 @@ pub fn worker_main(args: Vec<str>) -> u8 needs { jsjit.RunGenerated, std.sys.Hos
             let why = "the result is ${out.body.len()} bytes, over the limit of $max_output"
             out.refuse(.TooLarge, why)
         }
-        if !write_answer(out) { return 0 }
+        if !write_answer(wire, out) { return 0 }
     }
 }
 
-priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,timezone:str,mode:str) -> u8 needs { jsjit.RunGenerated, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Stdio, Sys, jsjit.Native } {
+priv fn page_loop(wire: i32, move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,timezone:str,mode:str) -> u8 needs { jsjit.RunGenerated, std.sys.Clock, std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Stdio, Sys, jsjit.Native } {
     let io = move pipe
     let head: [u8; 4] = [0; 4]
     let fonts = web.WorkerFonts.new(true)
@@ -252,13 +298,13 @@ priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,t
     fonts.replay_tasks = replay
     fonts.prime(css.UaCache.parse())
     let code:u8 = 0
-    if write_frame([]) {
+    if write_frame(wire, []) {
         loop {
-            if !read_full(mut head) { break }
+            if !read_full(wire, mut head) { break }
             let n = std.bytes.load_u32_le(head, 0).to_u64()
             if n == 0 || n > MAX_FRAME { code = 1; break }
             let frame = std.bytes.Bytes.zeroed(n)
-            if !read_full(mut frame.slice_mut(0, n)) { break }
+            if !read_full(wire, mut frame.slice_mut(0, n)) { break }
             let parsed: Option<Job> = try {
                 let text = std.bytes.Bytes.into_str(move frame)?
                 Job.decode(text)?
@@ -273,10 +319,11 @@ priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,t
                 let why = "the result is ${out.body.len()} bytes, over the limit of $max_output"
                 out.refuse(.TooLarge, why)
             }
-            if !write_answer(out) { break }
+            if !write_answer(wire, out) { break }
         }
     }
     io.close()
+    chan_close(wire)
     code
 }
 
@@ -284,8 +331,8 @@ priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,t
 /// `watch_parent_fd` monitors descriptor 0 during a job. RSS enforcement stays in the supervisor
 /// on both OSes.
 priv fn worker_limits(hard: u64) needs { Sys } {
-    let _ = Sys.setrlimit(RLIMIT_CORE, Rlimit { cur: 0, max: 0 })
     if std.os.target() is .Linux {
+        let _ = Sys.setrlimit(RLIMIT_CORE, Rlimit { cur: 0, max: 0 })
         // Die with the service even while a script runs, leave no core files with page contents in them,
         // and never gain privileges.
         let _ = Sys.prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0)
@@ -293,5 +340,7 @@ priv fn worker_limits(hard: u64) needs { Sys } {
         // The pool watches resident memory and reports what it kills. This is the backstop for memory
         // that grows faster than it looks.
         if hard > 0 { let _ = Sys.setrlimit(RLIMIT_DATA, Rlimit { cur: hard, max: hard }) }
+    } else if std.os.target() is .MacOs {
+        let _ = Sys.setrlimit(RLIMIT_CORE, Rlimit { cur: 0, max: 0 })
     }
 }

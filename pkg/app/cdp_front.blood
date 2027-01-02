@@ -214,6 +214,7 @@ priv struct Front {
     free_sessions: Vec<u32> = []
     free_targets: Vec<u32> = []
     dead: Vec<i32> = []
+    links: WinLinks = WinLinks {}
     env: Vec<str>
     serial: u64 = 0
     scratch: std.bytes.Bytes
@@ -258,7 +259,7 @@ priv fn add_peer(mut f: Front, move p: Peer) -> u64 {
 }
 
 /// Send `text` to a client as one message.
-priv fn say(mut f: Front, peer: u64, text: [u8]) needs { std.sys.Poll, Sys } {
+priv fn say(mut f: Front, peer: u64, text: [u8]) needs { std.sys.Poll, Sys, std.sys.Net } {
     if peer >= f.peers.len() || f.peers[peer].fd < 0 { return }
     queue_message(mut f.peers[peer], text)
     owe_peer(mut f, peer)
@@ -267,19 +268,19 @@ priv fn say(mut f: Front, peer: u64, text: [u8]) needs { std.sys.Poll, Sys } {
 /// What goes out while a batch of events is handled goes in one write to each client and each page,
 /// just before the front process sleeps. Every write wakes somebody. Order within one stream is that
 /// of its buffer; large output doesn't wait.
-priv fn owe_peer(mut f: Front, i: u64) needs { std.sys.Poll, Sys } {
+priv fn owe_peer(mut f: Front, i: u64) needs { std.sys.Poll, Sys, std.sys.Net } {
     if f.peers[i].tx.len() - f.peers[i].sent >= OWED { flush_peer(mut f, i) }
     else if !f.peers_owed.contains(i) { f.peers_owed.push(i) }
 }
 
-priv fn owe_page(mut f: Front, t: u64) needs { std.sys.Poll, Sys } {
+priv fn owe_page(mut f: Front, t: u64) needs { std.sys.Poll, Sys, std.sys.Net } {
     if f.targets[t].tx.len() - f.targets[t].sent >= OWED { flush_page(mut f, t) }
     else if !f.pages_owed.contains(t) { f.pages_owed.push(t) }
 }
 
 priv const OWED: u64 = 65_536
 
-priv fn flush_owed(mut f: Front) needs { std.sys.Poll, Sys } {
+priv fn flush_owed(mut f: Front) needs { std.sys.Poll, Sys, std.sys.Net } {
     for t in std.mem.take(mut f.pages_owed) { if f.targets[t].fd >= 0 && !f.targets[t].waiting { flush_page(mut f, t) } }
     for i in std.mem.take(mut f.peers_owed) { if f.peers[i].fd >= 0 { flush_peer(mut f, i) } }
 }
@@ -293,12 +294,17 @@ priv fn queue_message(mut p: Peer, text: [u8]) {
 
 /// `write` on descriptors of any kind. -1 when it would block, -2 when it's broken.
 priv fn put(fd: i32, bytes: [u8], pipe: bool) -> i64 needs { Sys } {
-    try { if pipe { Sys.write(fd, bytes)? } else { Sys.send(fd, bytes, MSG_NOSIGNAL | MSG_DONTWAIT)? } } catch {
-        std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+    if !pipe { return chan_send_some(fd, bytes) }
+    if std.os.target() is .Windows { -2 } else {
+        try { Sys.write(fd, bytes)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+        }
     }
 }
 
-priv fn flush_peer(mut f: Front, i: u64) needs { std.sys.Poll, Sys } {
+priv fn flush_peer(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.Net, Sys } {
+    // `stdio_turn` hands the whole buffer to the thread that writes.
+    if std.os.target() is .Windows && f.peers[i].pipe { return }
     let fd = f.peers[i].out
     let all = f.peers[i].tx.len()
     while f.peers[i].sent < all {
@@ -332,8 +338,10 @@ priv fn drop_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
     if fd < 0 { return }
     let pipe = f.peers[i].pipe
     driver_disconnect(mut f, i)
-    std.sys.Poll.deregister(mut f.poller, fd) ?? ()
-    let _ = Sys.close(fd)
+    if !(std.os.target() is .Windows && pipe) {
+        std.sys.Poll.deregister(mut f.poller, fd) ?? ()
+        chan_close(fd)
+    }
     f.peers[i] = new_peer(-1, 0)
     for s in 1..f.sessions.len() {
         if f.sessions[s].live && f.sessions[s].peer == i { end_session(mut f, s.to_u32(), false) }
@@ -347,7 +355,7 @@ priv fn drop_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
     if pipe { f.quit = true }
 }
 
-priv fn http_answer(mut f: Front, i: u64, status: u16, mime: str, body: str) needs { std.sys.Poll, Sys } {
+priv fn http_answer(mut f: Front, i: u64, status: u16, mime: str, body: str) needs { std.sys.Poll, Sys, std.sys.Net } {
     push_head(mut f.peers[i].tx, status, mime, body.len(), "", true)
     f.peers[i].tx.push_str(body)
     f.peers[i].closing = true
@@ -504,15 +512,21 @@ priv fn http_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
     }
 }
 
+/// One read of a client's pipe. On Windows a thread does that (`win_stdio.blood`).
+priv fn read_client(fd: i32, mut into: [u8]) -> i64 needs { Sys } {
+    if std.os.target() is .Windows { -2 } else {
+        try { Sys.read(fd, mut into)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -1 } else { 0 } }
+    }
+}
+
 priv fn peer_event(mut f: Front, i: u64, ev: std.sys.PollEvent) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     if ev.writable { flush_peer(mut f, i) }
     if ev.readable || ev.hangup || ev.error {
         for _k in 0..16 {
             let fd = f.peers[i].fd
             let pipe = f.peers[i].pipe
-            let n: i64 = try { if pipe { Sys.read(fd, mut f.scratch.slice_mut(0, 262_144))? } else { Sys.recv(fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } } catch {
-                std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
-            }
+            let n = if pipe { read_client(fd, mut f.scratch.slice_mut(0, 262_144)) } else { chan_recv_some(fd, mut f.scratch.slice_mut(0, 262_144)) }
+            if n == -2 { drop_peer(mut f, i); return }
             if n < 0 { break }
             if n == 0 { drop_peer(mut f, i); return }
             if f.peers[i].pending { drop_peer(mut f, i); return }
@@ -592,7 +606,7 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
     }
     let prepared: Option<(i32, i32)> = if std.os.target() is .Linux { prepared_page(mut f, tag) } else { .None }
     let mode = if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.starting { CDP_PAGE_ARG } else { POOL_PAGE_ARG }
-    let (pid, fd) = prepared ?? spawn_page("", ["blood-browser", mode], f.env)?
+    let (pid, fd) = prepared ?? spawn_page(mut f.links, "", ["blood-browser", mode], f.env)?
     f.targets[t].pid = pid
     f.targets[t].fd = fd
     std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) ?? ()
@@ -601,7 +615,7 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
 /// The target whose process shows `t`.
 priv fn host_of(f: Front, t: u64) -> u64 { f.targets[t].host ?? t }
 
-priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs { std.sys.Poll, Sys } {
+priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs { std.sys.Poll, Sys, std.sys.Net } {
     let t = host_of(f, at)
     if f.targets[t].fd < 0 && !f.targets[t].waiting { return }
     push_frame(mut f.targets[t].tx, kind, session, body)
@@ -614,10 +628,11 @@ priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs
     }
 }
 
-priv fn control(mut f: Front, t: u64, body: str) needs { std.sys.Poll, Sys } { to_page(mut f, t, FRAME_CTL, f.targets[t].win, body) }
+priv fn control(mut f: Front, t: u64, body: str) needs { std.sys.Poll, Sys, std.sys.Net } { to_page(mut f, t, FRAME_CTL, f.targets[t].win, body) }
 
-priv fn flush_page(mut f: Front, t: u64) needs { std.sys.Poll, Sys } {
+priv fn flush_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.Net, Sys } {
     let fd = f.targets[t].fd
+    if f.links.pending(fd) { return }
     let all = f.targets[t].tx.len()
     while f.targets[t].sent < all {
         let n = put(fd, f.targets[t].tx.view_range(f.targets[t].sent, all), false)
@@ -668,15 +683,21 @@ priv fn answered(mut s: Sess, body: [u8]) {
 }
 
 priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if f.links.pending(f.targets[t].fd) {
+        match f.links.step(mut f.poller, f.targets[t].fd, ev.token) {
+            .Wait => {}
+            .Ready(fd) => { f.targets[t].fd = fd; flush_page(mut f, t) }
+            .Failed => page_gone(mut f, t)
+        }
+        return
+    }
     if ev.writable { flush_page(mut f, t) }
     if !(ev.readable || ev.hangup || ev.error) { return }
     let gone = false
     for _k in 0..16 {
-        let n: i64 = try { Sys.recv(f.targets[t].fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } catch {
-            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
-        }
-        if n < 0 { break }
-        if n == 0 { gone = true; break }
+        let n = chan_recv_some(f.targets[t].fd, mut f.scratch.slice_mut(0, 262_144))
+        if n == -1 { break }
+        if n <= 0 { gone = true; break }
         f.targets[t].rx.push_bytes(f.scratch.view_range(0, n.to_u64()))
         if n < 262_144 { break }
     }
@@ -725,17 +746,29 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
     }
     // Closing a peer may have replaced the buffer.
     if at != 0 && at <= f.targets[t].rx.len() { f.targets[t].rx.consume(at) }
-    if gone {
-        f.targets[t].discard = true
-        if f.targets[t].install.is_some() { install_finish(mut f,t,[]); return }
-        for i in 0..f.targets.len() { if i != t && f.targets[i].live && host_of(f, i) == t { page_crashed(mut f, i) } }
-        if f.targets[t].live { page_crashed(mut f, t) }
-        if f.targets[t].fd >= 0 { stop_page(mut f, t) }
+    if gone { page_gone(mut f, t) }
+}
+
+/// The process behind target `t` has ended by itself.
+priv fn page_gone(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    f.targets[t].discard = true
+    if f.targets[t].install.is_some() { install_finish(mut f,t,[]); return }
+    for i in 0..f.targets.len() { if i != t && f.targets[i].live && host_of(f, i) == t { page_crashed(mut f, i) } }
+    if f.targets[t].live { page_crashed(mut f, t) }
+    if f.targets[t].fd >= 0 { stop_page(mut f, t) }
+}
+
+/// Processes that ended before they were connected. No event tells of them.
+priv fn lost_pages(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    while f.links.lost() is .Some(fd) {
+        if f.targets.find_index({ x => x.fd == fd }) is .Some(t) { page_gone(mut f, t) }
+        else if f.spares.find_index({ s => s.fd == fd }) is .Some(i) { discard_spare(mut f, i) }
+        else { f.links.drop(mut f.poller, fd) }
     }
 }
 
 /// Stop a page process. The dead are collected in the main loop.
-priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, std.sys.Net, std.sys.Process, Sys } {
     if f.targets[t].waiting {
         f.queue.retain { w => w.t != t }
         f.targets[t].waiting = false
@@ -743,8 +776,9 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
     let fd = f.targets[t].fd
     if fd >= 0 {
         if !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
+        f.links.drop(mut f.poller, fd)
         std.sys.Poll.deregister(mut f.poller, fd) ?? ()
-        let _ = Sys.close(fd)
+        chan_close(fd)
         f.targets[t].fd = -1
         if f.targets[t].pid == 0 && f.launcher.fd >= 0 {
             f.launcher.tx.push_u64_le(f.targets[t].tag & ~TAG_TARGET)
@@ -752,8 +786,12 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
         }
     }
     if f.targets[t].pid > 0 {
-        let _ = std.sys.ProcSys.kill(f.targets[t].pid, 9)
-        f.dead.push(f.targets[t].pid)
+        if std.os.target() is .Windows {
+            win_end(f.targets[t].pid)
+        } else {
+            let _ = std.sys.ProcSys.kill(f.targets[t].pid, 9)
+            f.dead.push(f.targets[t].pid)
+        }
         f.targets[t].pid = 0
     }
     f.targets[t].rx = std.bytes.Bytes.new()
@@ -773,7 +811,7 @@ priv fn accept_peers(mut f: Front, listener: std.os.Fd) needs { std.sys.Host, Sy
         if f.cfg.webdriver {
             let open: u64 = 0
             for peer in f.peers { if peer.fd >= 0 { open += 1 } }
-            if open >= f.cfg.max_clients + 32 { let _ = Sys.close(fd); continue }
+            if open >= f.cfg.max_clients + 32 { chan_close(fd); continue }
         }
         f.serial += 1
         let p = new_peer(fd, 0)
@@ -782,7 +820,7 @@ priv fn accept_peers(mut f: Front, listener: std.os.Fd) needs { std.sys.Host, Sy
         let tag = ((f.serial & 0xFFFF_FFFF) << 24) | (i + 16)
         f.peers[i].tag = tag
         std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) catch {
-            std.sys.IoError { .. } => { let _ = Sys.close(fd); f.peers[i] = new_peer(-1, 0) }
+            std.sys.IoError { .. } => { chan_close(fd); f.peers[i] = new_peer(-1, 0) }
         }
     }
 }
@@ -791,7 +829,7 @@ priv fn reap(mut f: Front) needs { std.sys.ProcSys } {
     let i: u64 = 0
     while i < f.dead.len() {
         let st = std.sys.SpawnStatus { value: 0 }
-        let r = std.sys.ProcSys.wait(f.dead[i], mut st, 1) ?? -1
+        let r = wait_child(f.dead[i], mut st, 1)
         if r == 0 { i += 1 } else { let _ = try f.dead.swap_remove(i) }
     }
 }
@@ -817,11 +855,13 @@ priv fn front_wait(f: Front) -> Option<u64> {
         wait = end - std.num.min(now, end)
     }
     if !f.dead.is_empty() { wait = std.num.min(wait, 5_000_000) }
+    if !f.links.idle() { wait = std.num.min(wait, 100_000_000) }
     if wait == std.u64.MAX { .None } else { .Some(wait) }
 }
 
-/// `listeners` is empty when the client is at the other end of a pipe.
-priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher)
+/// `listeners` is empty when the client is at the other end of a pipe. `turn` runs before each sleep,
+/// which it can shorten.
+priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher, turn: (mut Front) -> Option<u64>)
     needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     while !f.quit {
@@ -830,9 +870,12 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
         expire_spares(mut f)
         assign_waiters(mut f)
         reap(mut f)
+        lost_pages(mut f)
         if f.cfg.tool_policy.enabled && !f.browsers.is_empty() { mcp_tick(mut f) }
+        let limit = turn(mut f)
         flush_owed(mut f)
         let wait = front_wait(f)
+        if limit is .Some(ns) { wait = .Some(std.num.min(wait ?? std.u64.MAX, ns)) }
         if f.unsaved && profile != "" {
             if std.perf.now_ns() >= f.saved_at + 1_000_000_000 {
                 f.unsaved = false
@@ -876,7 +919,7 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
 }
 
 /// Serve DevTools until told to stop.
-priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
     // Launchers may close the stderr pipe as soon as they read the DevTools
     // URL. The next write (often the BiDi URL) must not kill the browser.
     let sigpipe = std.sys.ignore_sigpipe_scoped() catch {
@@ -899,12 +942,8 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
     }
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
-    let env: Vec<str> = if cfg.tool_policy.enabled { tool_worker_env() } else { [] }
-    for e in std.sys.inherited_env() {
-        let hide = false
-        for h in HIDDEN_ENV { if e.starts_with(h) { hide = true } }
-        if !hide && !cfg.tool_policy.enabled { env.push(e.clone()) }
-    }
+    win_own_children()
+    let env = if cfg.tool_policy.enabled { tool_worker_env() } else { page_env() }
     let f = Front {
         cfg: move cfg, poller: std.sys.Poll.open()?, port, browser_id: uuid(), by_sid: Map.new(), env
         scratch: std.bytes.Bytes.zeroed(262_144)
@@ -916,7 +955,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
         for k in 0..f.dead.len() {
             let pid = f.dead[k]
             let st = std.sys.SpawnStatus { value: 0 }
-            let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
+            let _ = wait_child(pid, mut st, 0)
         }
         std.sys.Poll.close(mut f.poller) ?? ()
     }
@@ -947,12 +986,19 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
     f.starting = false
     prime_pool(mut f)
     if f.cfg.pipe {
+        // Descriptors 3 and 4 are numbers of the C runtime there, which a program without one can't find.
+        if std.os.target() is .Windows && !f.cfg.tool_policy.enabled {
+            std.sys.Stdio.eprintln("blood-browser: --remote-debugging-pipe is unsupported on Windows; use --remote-debugging-port")
+            return 2
+        }
         let fd: i32 = if f.cfg.tool_policy.enabled { 0 } else { 3 }
         let p = new_peer(fd, 16)
         p.out = if f.cfg.tool_policy.enabled { 1 } else { 4 }
         p.pipe = true
         let i = add_peer(mut f, move p)
-        std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: 16 + i }, std.sys.Interest.of(.Readable))?
+        if !(std.os.target() is .Windows) {
+            std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: 16 + i }, std.sys.Interest.of(.Readable))?
+        }
         f.peers[i].tag = 16 + i
         f.peers[i].home = f.contexts[0].id.clone()
         f.peers[i].root = new_session(mut f, "", .Browser, i, 0, 0)
@@ -974,7 +1020,8 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
             std.sys.Stdio.eprintln("WebDriver listening on http://$host:$port")
         }
     }
-    let end = try front_loop(mut f, profile, listeners, signals)
+    let end = if std.os.target() is .Windows && f.cfg.pipe { try stdio_front(mut f, profile, listeners, signals) }
+        else { try front_loop(mut f, profile, listeners, signals, { _f => .None }) }
     profile_save(f,profile)
     if end is .Err(e) { fail e }
     0

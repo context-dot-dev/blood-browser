@@ -1,0 +1,513 @@
+namespace jsjit
+
+// What a kernel must compute, one operation at a time on exact JS numbers,
+// and random programs to compare it with.
+
+/// A JS number that is an integer, or one too large for that (`lost`).
+@derive(Copy)
+priv struct Num { v: i64 = 0, minus_zero: bool = false, lost: bool = false }
+
+priv fn num(v: i64) -> Num { Num { v } }
+priv fn Num.is_int32(x: Num) -> bool { !x.lost && !x.minus_zero && x.v >= -2147483648 && x.v <= 2147483647 }
+priv fn Num.negative(x: Num) -> bool { x.v < 0 || x.minus_zero }
+
+/// Values by operand number.
+priv struct Model {
+    values: [Num; 128] = [Num {}; 128]
+    /// Something happened that a kernel may leave to the interpreter: an
+    /// overflow or a zero product on the way, or a negative dividend.
+    odd: bool = false
+    /// JS's answer is none that a kernel can give.
+    must_exit: bool = false
+}
+
+priv fn Model.get(m: Model, s: u64) -> Num { if s >= 128 { num(s.to_i64() - 128) } else { m.values[s] } }
+
+priv fn Model.int(mut m: Model, x: Num) -> i32 {
+    if x.lost { m.must_exit = true }
+    x.v.to_i32()
+}
+
+/// Run one operation into value `id`. False if it filters the element out.
+priv fn Model.step(mut m: Model, w: u32, id: u64) -> bool {
+    let op = code_of(w)
+    let x = m.get(left_of(w))
+    let y = m.get(right_of(w))
+    let r = match op {
+        0 => Num { v: x.v + y.v, minus_zero: x.minus_zero && y.minus_zero, lost: x.lost || y.lost }
+        1 => Num { v: x.v - y.v, minus_zero: x.minus_zero && y.v == 0 && !y.minus_zero, lost: x.lost || y.lost }
+        2 | 3 => {
+            let size = (x.v.to_f64() * y.v.to_f64()).abs()
+            if x.lost || y.lost || size > 9007199254740992.0 { Num { lost: true } }
+            else {
+                let v = x.v * y.v
+                if v == 0 { m.odd = true }
+                Num { v, minus_zero: op == 2 && v == 0 && x.negative() != y.negative() }
+            }
+        }
+        4 | 5 => {
+            if !x.is_int32() || x.v < 0 { m.must_exit = true; num(0) }
+            else if op == 4 { num(x.v % y.v) } else { num(x.v / y.v) }
+        }
+        6 => num((m.int(x).to_u32() << (right_of(w) & 31).to_u32()).to_i32().to_i64())
+        7 => num((m.int(x) >> (right_of(w) & 31).to_i32()).to_i64())
+        9 => num((m.int(x) & m.int(y)).to_i64())
+        10 => num((m.int(x) | m.int(y)).to_i64())
+        11 => num((m.int(x) ^ m.int(y)).to_i64())
+        20 => if m.get(flag_of(w)).v != 0 { x } else { y }
+        21 => num((w >> 8).to_i64())
+        22 => return x.v != 0
+        _ => {
+            if x.lost || y.lost { m.must_exit = true }
+            let yes = match op { 12 | 14 => x.v == y.v, 13 | 15 => x.v != y.v, 16 => x.v < y.v, 17 => x.v <= y.v, 18 => x.v > y.v, _ => x.v >= y.v }
+            num(if yes { 1 } else { 0 })
+        }
+    }
+    if !r.is_int32() { m.odd = true }
+    if m.must_exit { m.odd = true }
+    m.values[id] = r
+    true
+}
+
+/// A result that leaves the kernel.
+priv fn Model.settle(mut m: Model, r: Num) -> i32 {
+    if !r.is_int32() { m.must_exit = true; m.odd = true }
+    r.v.to_i32()
+}
+
+/// Operations from..to over the current values. The answer is the last result, or `.None` for a filtered element.
+priv fn Model.sequence(mut m: Model, ops: [u32]) -> Option<Num> {
+    let last = Num {}
+    for i in 0..ops.len() {
+        if !m.step(ops[i], FIRST + i) { return .None }
+        if code_of(ops[i]) != KEEP { last = m.values[FIRST + i] }
+        if m.must_exit { break }
+    }
+    .Some(last)
+}
+
+/// The element of a lane. Anything but an int32 is a side exit.
+priv fn Model.element(mut m: Model, word: u64) {
+    if word >> 32 != INT_TAG.to_u64() { m.must_exit = true; m.odd = true }
+    m.values[2] = num(word.to_u32().to_i32().to_i64())
+}
+
+priv fn reads_element(ops: [u32]) -> bool { for w in ops { if left_of(w) == 2 || right_of(w) == 2 { return true } }; false }
+
+/// n iterations of a plain loop or a flow from lane `at`, as a kernel would leave the packet.
+priv fn Model.loops(mut m: Model, ops: [u32], mode: u32, mut d: [u64], n: u64, at: u64) {
+    for s in 3u64..FIRST { m.values[s] = num(d[s].to_u32().to_i32().to_i64()) }
+    let flow = mode == FOLD || mode == TRANSFORM
+    let element = flow || reads_element(ops)
+    let acc = d[0].to_u32().to_i32()
+    for i in 0..n {
+        let p = LANES.to_u64() + at + i
+        if element { m.element(d[p]) }
+        m.values[0] = num(acc.to_i64())
+        let index = if mode == COUNT_DOWN { d[1].to_u32().wrapping_sub(i.to_u32()) } else { d[1].to_u32().wrapping_add(i.to_u32()) }
+        m.values[1] = num(index.to_i32().to_i64())
+        if m.must_exit { return }
+        let found = m.sequence(ops)
+        if m.must_exit { return }
+        if found is .Some(r) {
+            let v = m.settle(r)
+            if m.must_exit { return }
+            if mode == MAP { d[p] = (d[p] >> 32 << 32) | v.to_u32().to_u64() }
+            if mode == TRANSFORM { d[p] = (d[p] >> 32 << 32) | v.to_u32().to_u64(); acc = acc.wrapping_add(1) } else { acc = v }
+            if mode == FOLD && has_filter(ops) { d[31] = (d[31].to_u32() + 1).to_u64() }
+        } else if mode == TRANSFORM { d[p] = d[p].to_u32().to_u64() }
+    }
+    d[0] = acc.to_u32().to_u64()
+}
+
+priv fn has_filter(ops: [u32]) -> bool { for w in ops { if code_of(w) == KEEP { return true } }; false }
+
+/// n turns of a NESTED program.
+priv fn Model.turns(mut m: Model, ops: [u32], mut d: [u64], n: u64) {
+    let outer = ops[2..2 + operand(ops[0], 0)]
+    let inner = ops[2 + outer.len()..]
+    let call = operand(ops[0], 3)
+    let lane = operand(ops[1], 0)
+    let out = num(d[0].to_u32().to_i32().to_i64())
+    for i in 0..d[2] { m.element(d[LANES.to_u64() + i]) }
+    for turn in 0..n {
+        for s in 3u64..6 { m.values[s] = num(d[18 + s].to_u32().to_i32().to_i64()) }
+        m.values[0] = out
+        m.values[1] = num(d[1].to_i64() + turn.to_i64())
+        for i in 0..call { let _ = m.step(outer[i], FIRST + i) }
+        let arg = m.get(operand(ops[0], 2))
+        if m.must_exit { return }
+        // The inner flow has its own operand numbers.
+        let f = Model {}
+        for s in 3u64..FIRST { f.values[s] = num(d[s].to_u32().to_i32().to_i64()) }
+        if lane != 0 { f.values[lane] = arg }
+        let start = operand(ops[1], 1)
+        let acc = if start == 1 { arg } else if start == 0 { num(0) } else { f.get(start) }
+        for i in 0..d[2] {
+            f.element(d[LANES.to_u64() + i])
+            f.values[0] = acc
+            f.values[1] = num(i.to_i64())
+            let found = f.sequence(inner)
+            if !f.must_exit && found is .Some(r) {
+                let _ = f.settle(r)
+                acc = r
+                if has_filter(inner) { d[31] = (d[31].to_u32() + 1).to_u64() }
+            }
+            if f.must_exit { break }
+        }
+        m.odd = m.odd || f.odd
+        m.must_exit = f.must_exit
+        if m.must_exit { return }
+        m.values[2] = acc
+        for i in call..outer.len() { let _ = m.step(outer[i], FIRST + i) }
+        out = m.values[FIRST + outer.len() - 1]
+        // With no operation after the call the last one before it is the result.
+        let _ = m.settle(out)
+        if m.must_exit { return }
+    }
+    d[0] = out.v.to_i32().to_u32().to_u64()
+    d[1] = (d[1] + n).to_u32().to_u64()
+}
+
+/// Random programs, mostly valid, with the shapes that the planner in
+/// pkg/engine/js emits: clamps, rebates, remainders, filters and narrow folds.
+priv struct Maker {
+    r: std.rand.Rng
+    ops: Vec<u32> = []
+    /// Stay within what AVX2 handles: no index, no accumulator before the fold, small factors.
+    simple: bool = false
+    lanes: u64 = 1
+    filtered: bool = false
+}
+
+priv fn Maker.chance(mut g: Maker, percent: u64) -> bool { g.r.below(100) < percent }
+priv fn Maker.small(mut g: Maker) -> u32 {
+    let common = [0u32, 1, 2, 3, 4, 5, 7, 8, 9, 10, 16, 17, 31, 33, 64, 127]
+    128 + (if g.chance(70) { common[g.r.below(16)] } else { g.r.below(128).to_u32() })
+}
+
+/// The operand number of the latest result.
+priv fn Maker.latest(g: Maker) -> u32 {
+    let i = g.ops.len()
+    while i > 0 {
+        i -= 1
+        if code_of(g.ops[i]) != KEEP { return (FIRST + i).to_u32() }
+    }
+    2
+}
+
+priv fn Maker.pick(mut g: Maker) -> u32 {
+    let k = g.r.below(100)
+    if k < 42 { return g.latest() }
+    if k < 74 { return if k < 60 { 2 } else { 3 + g.r.below(g.lanes).to_u32() } }
+    if k < 84 { return g.small() }
+    if k < 97 && !g.ops.is_empty() {
+        let i = g.r.below(g.ops.len())
+        return if code_of(g.ops[i]) == KEEP { 2 } else { (FIRST + i).to_u32() }
+    }
+    if g.simple { 2 } else { g.r.below(2).to_u32() }
+}
+
+priv fn Maker.value(mut g: Maker) -> u32 {
+    let s = g.pick()
+    if s < 128 { s } else { 2 }
+}
+
+priv fn Maker.add(mut g: Maker, op: u32, x: u32, y: u32) -> u32 {
+    g.ops.push(word3(op, x, y))
+    (FIRST + g.ops.len() - 1).to_u32()
+}
+
+priv fn Maker.number(mut g: Maker) -> u32 {
+    let v = if g.chance(60) { 128 + g.r.below(1000) } else { g.r.below(1 << 24) }
+    g.ops.push(21 | (v.to_u32() << 8))
+    g.latest()
+}
+
+priv fn Maker.right(mut g: Maker) -> u32 { if g.chance(12) { g.number() } else { g.pick() } }
+
+priv fn Maker.idiom(mut g: Maker) {
+    let k = g.r.below(100)
+    if k < 26 {
+        let x = g.pick()
+        let y = g.right()
+        let _ = g.add([0u32, 0, 0, 1, 1, 9, 10, 11][g.r.below(8)], x, y)
+    } else if k < 36 {
+        let x = g.pick()
+        let y = if g.simple || g.chance(60) { g.small() } else { g.right() }
+        let _ = g.add(2, x, y)
+    } else if k < 48 {
+        let x = g.pick()
+        let shift = 128 + g.r.below(if g.chance(90) { 9 } else { 100 }).to_u32()
+        let _ = if k < 40 { g.add(9, x, 255) } else { g.add(if k < 46 { 7 } else { 6 }, x, shift) }
+    } else if k < 59 {
+        let masked = g.pick()
+        // Mostly a dividend that cannot be negative.
+        let x = if g.chance(70) { g.add(9, masked, 255) } else { masked }
+        let by = 129 + g.r.below(if g.chance(60) { 20 } else { 127 }).to_u32()
+        let q = g.add(if k < 53 { 4 } else { 5 }, x, by)
+        if k >= 53 { let _ = g.add(10, q, 128) }
+    } else if k < 64 {
+        let x = g.value()
+        let t = g.add(2, x, 131)
+        let part = g.add(7, t, 133)
+        let _ = g.add(0, x, part)
+    } else if k < 69 {
+        let x = g.value()
+        let part = g.add(7, x, 128 + g.r.below(6).to_u32())
+        let _ = g.add(1, x, part)
+    } else if k < 80 {
+        let x = g.value()
+        let limit = if g.chance(50) { g.small() } else { g.number() }
+        let flag = g.add(16 + g.r.below(4).to_u32(), x, limit)
+        let _ = g.add(SELECT, limit, x)
+        g.ops[g.ops.len() - 1] |= flag << 24
+    } else if k < 92 {
+        let yes = g.pick()
+        let no = g.right()
+        let x = g.pick()
+        let y = g.right()
+        let flag = g.add(12 + g.r.below(8).to_u32(), x, y)
+        if k < 88 {
+            let _ = g.add(SELECT, yes, no)
+            g.ops[g.ops.len() - 1] |= flag << 24
+        }
+    } else if k < 96 && !g.filtered {
+        g.filtered = true
+        let x = g.pick()
+        let y = g.right()
+        let flag = if g.chance(80) { g.add(12 + g.r.below(8).to_u32(), x, y) } else { g.value() }
+        if flag >= FIRST.to_u32() { let _ = g.add(KEEP, flag, 0) }
+        let _ = g.add(0, 2, 128)
+    } else {
+        let x = g.pick()
+        let _ = g.add(10, x, 128)
+    }
+}
+
+priv fn Maker.flow(mut g: Maker, fold: bool) {
+    let n = 1 + g.r.below(if g.chance(75) { 10 } else { 30 })
+    while g.ops.len() < n { g.idiom() }
+    if !fold { return }
+    let t = g.latest()
+    if g.chance(70) {
+        let scaled = g.add(2, 0, 129 + g.r.below(if g.chance(50) { 4 } else { 127 }).to_u32())
+        let sum = g.add(0, scaled, t)
+        let _ = g.add(10, sum, 128)
+    } else {
+        let sum = g.add(0, 0, t)
+        if g.chance(50) { let _ = g.add(10, sum, 128) }
+    }
+}
+
+priv fn Maker.plain(mut g: Maker, mode: u32) {
+    for i in 0..1 + g.r.below(8) {
+        let latest = if i == 0 { 2 } else { 10 + i.to_u32() }
+        let x = if g.chance(60) { latest } else { g.pick() }
+        let k = g.r.below(10)
+        if k < 7 {
+            let y = g.pick()
+            let _ = g.add([0u32, 0, 1, 2, 9, 10, 11][k], x, y)
+        } else if k < 9 { let _ = g.add(6 + g.r.below(2).to_u32(), x, 128 + g.r.below(32).to_u32()) }
+        else {
+            let scaled = g.add(3, x, g.small())
+            let y = g.pick()
+            let _ = g.add(0, scaled, if y < 128 && y.to_u64() >= FIRST { 2 } else { y })
+        }
+    }
+    if mode == MAP && g.chance(25) {
+        let t = g.latest()
+        let _ = g.add(12 + g.r.below(8).to_u32(), t, g.small())
+    }
+}
+
+priv fn Maker.nested(mut g: Maker) {
+    g.flow(true)
+    let inner = std.mem.take(mut g.ops)
+    let lane = if g.chance(75) { 3 + g.r.below(8).to_u32() } else { 0 }
+    let start = if g.chance(70) { 0 } else { [1u32, 4, 133][g.r.below(3)] }
+    let lead = g.r.below(3)
+    let outer: Vec<u32> = if lead == 0 { [word3(0, 0, 2)] }
+        else if lead == 1 { [word3(9, 1, 135), word3(0, 0, 2), word3(10, 12, 128)] }
+        else { [word3(9, 1, 135), word3(2, 0, if g.chance(50) { 145 } else { 161 }), word3(0, 12, 2), word3(10, 13, 128)] }
+    let (call, arg): (u32, u32) = if lead == 0 { (0, if g.chance(50) { 1 } else { 3 }) } else { (1, 11) }
+    g.ops.push(outer.len().to_u32() | (inner.len().to_u32() << 8) | (arg << 16) | (call << 24))
+    g.ops.push(lane | (start << 8))
+    for w in outer { g.ops.push(w) }
+    for w in inner { g.ops.push(w) }
+}
+
+priv fn Maker.input(mut g: Maker) -> i32 {
+    let k = g.r.below(100)
+    if k < 80 { g.r.below(200).to_i32() } else if k < 92 { g.r.below(4000).to_i32() - 2000 }
+    else if k < 96 { (g.r.below(1 << 22).to_i32()) - (1 << 21) } else { g.r.next().to_i32() }
+}
+
+/// How a kernel is called: the real way, or by a caller that watches its registers.
+priv service Caller { fn call(code: std.ffi.Ptr<u8>, mut d: Vec<u64>, n: u32, at: u32) -> i32 }
+priv layer Caller.Host: Caller needs { Native } {
+    fn call(code: std.ffi.Ptr<u8>, mut d: Vec<u64>, n: u32, at: u32) -> i32 { Native.run(code, mut d, n, at) }
+}
+
+/// Runs of one mode. The test checks that both outcomes occur often enough to mean something.
+@derive(Copy)
+priv struct Tally { finished: u64 = 0, left: u64 = 0, vector: u64 = 0 }
+
+/// Compare kernels for random programs in one mode with the model.
+priv fn compare_mode(mode: u32, programs: u64, seed: u64) -> Tally needs { Native, Caller } {
+    let t = Tally {}
+    for i in 0..programs {
+        let g = Maker { r: std.rand.seeded(seed + i * 8 + mode.to_u64()) }
+        g.simple = g.chance(50)
+        g.lanes = 1 + g.r.below(5)
+        if mode == NESTED { g.nested() } else if mode <= MAP { g.plain(mode) } else { g.flow(mode == FOLD) }
+        let .Some(code) = Native.build(g.ops, mode) else { continue }
+        for round in 0u64..4 {
+            let d = packet()
+            d[0] = g.r.below(50)
+            d[1] = g.r.below(50)
+            for s in 3u64..FIRST { d[s] = g.input().to_u32().to_u64() }
+            for s in 21u64..24 { d[s] = g.r.below(50) }
+            // The first rounds use lanes that AVX2 accepts, so that its exits and results both count.
+            for s in LANES.to_u64()..LANES.to_u64() + 320 { d[s] = lane(if round < 2 { g.r.below(1000).to_i32() } else { g.input() }) }
+            let n = 1 + g.r.below(if mode == NESTED { 6 } else { 64 })
+            let at = if mode == NESTED { 0 } else { g.r.below(128) }
+            if mode == NESTED { d[2] = 1 + g.r.below(40) }
+            if round == 3 && g.chance(20) { d[LANES.to_u64() + at + g.r.below(n)] = 0xfffa_0000_0000_0003 }
+            let want = d.clone()
+            let m = Model {}
+            if mode == NESTED { m.turns(g.ops, mut want, n) } else { m.loops(g.ops, mode, mut want, n, at) }
+            let start = d[0]
+            let ok = Caller.call(code, mut d, n.to_u32(), at.to_u32())
+            if ok == 1 {
+                t.finished += 1
+                let same = d[0] == want[0] && d[31] == want[31] && d[LANES.to_u64()..] == want[LANES.to_u64()..] && (mode != NESTED || d[1] == want[1])
+                assert !m.must_exit && same
+            } else {
+                t.left += 1
+                assert ok == 0 && m.odd && d[0] == start
+            }
+        }
+        if compile(g.ops, mode, true) is .Some(k) && k.vector { t.vector += 1 }
+        Native.release(code)
+    }
+    t
+}
+
+priv fn compare_all(programs: u64, seed: u64) needs { Native, Caller } {
+    for mode in [0u32, COUNT_DOWN, MAP, FOLD, TRANSFORM, NESTED] {
+        let t = compare_mode(mode, programs, seed)
+        assert t.finished > programs / 2 && t.left > programs / 10
+        assert mode != NESTED || t.vector > programs / 10
+    }
+}
+
+test "random kernels of every mode compute what JS does, or exit without a commit" {
+    provide { Native } {
+        if !runs_kernels() { return }
+        provide { Caller.Host } { compare_all(1500, 1) }
+    }
+}
+
+test "the longest kernels are built whatever entry the host puts in front" {
+    provide { Native } {
+        if !runs_kernels() { return }
+        let longest = 0u64
+        for n in 16u32..45 {
+            // x % 126 % 125 % 124 ..., then acc = acc * 3 + that | 0.
+            let ops: Vec<u32> = [2 | ((n + 3) << 8) | (1 << 16), 0, word3(0, 0, 2), word3(10, 11, 128)]
+            for i in 0u32..n { ops.push(word3(4, if i == 0 { 2 } else { 10 + i }, 254 - i)) }
+            ops.push(word3(2, 0, 131))
+            ops.push(word3(0, 11 + n, 10 + n))
+            ops.push(word3(10, 12 + n, 128))
+            let .Some(k) = compile(ops, NESTED, true) else { assert false; return }
+            longest = std.num.max(longest, k.bytes.len())
+            let d = packet()
+            d[2] = 20
+            for i in 0u64..20 { d[LANES.to_u64() + i] = lane(i.to_i32() * 977) }
+            let want = d.clone()
+            let m = Model {}
+            m.turns(ops, mut want, 2)
+            let code = built(ops, NESTED)
+            assert Native.run(code, mut d, 2, 0) == 1 && d[0] == want[0]
+            Native.release(code)
+        }
+        assert longest > KERNEL_PAGE - 128
+    }
+}
+
+/// A caller in machine code, since a compiler decides for itself what it keeps
+/// in registers. It fills every register that Win64 preserves, calls the kernel
+/// in r9 and answers -1 if any of them changed.
+@target(os: "windows")
+priv extern service Watched { @indirect fn call(caller: u64, mut d: [u64], n: u32, kernel: std.ffi.Ptr<u8>) -> i32 }
+priv layer Caller.Watching(caller: u64): Caller needs { Watched } {
+    fn call(code: std.ffi.Ptr<u8>, mut d: Vec<u64>, n: u32, at: u32) -> i32 {
+        // It passes lane 0, so move the lanes there and back.
+        let moved = packet()
+        for i in 0u64..LANES.to_u64() { moved[i] = d[i] }
+        for i in LANES.to_u64()..d.len() - at.to_u64() { moved[i] = d[i + at.to_u64()] }
+        let r = Watched.call(caller, mut moved, n, code)
+        for i in 0u64..LANES.to_u64() { d[i] = moved[i] }
+        for i in LANES.to_u64()..d.len() - at.to_u64() { d[i + at.to_u64()] = moved[i] }
+        r
+    }
+}
+
+priv fn pattern(r: u8, half: u8) -> u64 { 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(r.to_u64() * 2 + half.to_u64() + 1) }
+
+priv fn put(mut a: Vec<u8>, x: [u8]) { for b in x { a.push(b) } }
+
+/// mov rax, imm64, or another register
+priv fn put_imm64(mut a: Vec<u8>, r: u8, v: u64) {
+    a.push(0x48 | (r >> 3))
+    a.push(0xb8 | (r & 7))
+    a.push_u64_le(v)
+}
+
+priv fn watching_caller() -> Vec<u8> {
+    let kept = [3u8, 5, 6, 7, 12, 13, 14, 15]
+    let a: Vec<u8> = []
+    put(mut a, [0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]) // push them all
+    put(mut a, [0x48, 0x81, 0xec, 200, 0, 0, 0]) // sub rsp, 200: 32 for the callee, 160 for xmm6..
+    for r in 6u8..16 { frame_xmm(mut a, 0x11, r) }
+    for r in kept { put_imm64(mut a, r, pattern(r, 0)) }
+    for r in 6u8..16 { for half in 0u8..2 {
+        put_imm64(mut a, 0, pattern(r, half))
+        put(mut a, [0x66, 0x48 | ((r >> 3) << 2), 0x0f, 0x3a, 0x22, 0xc0 | ((r & 7) << 3), half]) // pinsrq xmm, rax, half
+    } }
+    put(mut a, [0x48, 0x8d, 0x91, 0, 1, 0, 0]) // lea rdx, [rcx+256]
+    put(mut a, [0x41, 0xff, 0xd1, 0x41, 0x89, 0xc3, 0x45, 0x31, 0xd2]) // call r9; mov r11d, eax; xor r10d, r10d
+    for r in kept {
+        put_imm64(mut a, 0, pattern(r, 0))
+        put(mut a, [0x48 | (r >> 3), 0x33, 0xc0 | (r & 7), 0x49, 0x09, 0xc2]) // xor rax, r; or r10, rax
+    }
+    for r in 6u8..16 { for half in 0u8..2 {
+        put_imm64(mut a, 0, pattern(r, half))
+        put(mut a, [0x66, 0x48 | ((r >> 3) << 2), 0x0f, 0x3a, 0x16, 0xc1 | ((r & 7) << 3), half]) // pextrq rcx, xmm, half
+        put(mut a, [0x48, 0x31, 0xc8, 0x49, 0x09, 0xc2]) // xor rax, rcx; or r10, rax
+    } }
+    put(mut a, [0x44, 0x89, 0xd8, 0x4d, 0x85, 0xd2, 0x74, 5, 0xb8, 0xff, 0xff, 0xff, 0xff]) // eax = r10 ? -1 : r11d
+    for r in 6u8..16 { frame_xmm(mut a, 0x10, r) }
+    put(mut a, [0x48, 0x81, 0xc4, 200, 0, 0, 0, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5f, 0x5e, 0x5d, 0x5b, 0xc3])
+    move a
+}
+
+/// movups between [rsp+32+..] and a register: 0x11 stores, 0x10 loads.
+priv fn frame_xmm(mut a: Vec<u8>, op: u8, r: u8) {
+    put(mut a, [0x40 | ((r >> 3) << 2), 0x0f, op, 0x84 | ((r & 7) << 3), 0x24])
+    a.push_u32_le(32 + (r.to_u32() - 6) * 16)
+}
+
+test "Win64 callers keep their registers through every exit of every mode" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Native, WindowsPages, Watched, Code.Windows } {
+        let .Some(caller) = install([], watching_caller()) else { assert false; return }
+        // Code that returns 1 but clears xmm6 is caught.
+        let .Some(rude) = install([], [0x0f, 0x57, 0xf6, 0xb8, 1, 0, 0, 0, 0xc3]) else { assert false; return }
+        let d = packet()
+        assert Watched.call(caller, mut d, 1, std.ffi.Ptr.from_raw(rude)) == -1
+        provide { Caller.Watching(caller) } { compare_all(600, 1 << 40) }
+        assert Code.release(rude, KERNEL_PAGE) && Code.release(caller, KERNEL_PAGE)
+    } }
+}

@@ -111,7 +111,7 @@ batch is ready, or keep the default.
 `blood-browser --help` lists the command-line options.
 
 Hot JavaScript can use a [native execution tier](docs/JS-JIT.md)
-automatically on supported Linux x86-64 hosts. No flags or extra downloads
+automatically on supported Linux and Windows x86-64 hosts. No flags or extra downloads
 are needed. Other environments use the interpreter. Set `BLOOD_JS_JIT=0`
 to opt out or use `--timings` to see which paths actually ran.
 
@@ -231,7 +231,7 @@ It's early, and it's moving fast. Not there yet:
 - **Audio and video** don't play.
 - **Sites that block bots** will block this one too. It gives its own name and doesn't hide.
 - **Very heavy web apps** can be slow.
-- **Windows x64** has an experimental [native CLI build](#windows-x64). For the full CLI use WSL or Docker. Intel Macs can use Docker.
+- **Windows x64** has a [native CLI build](#windows-x64). Intel Macs can use Docker.
 - **It hasn't had a security audit.** Don't open pages you don't trust on a machine with secrets.
 
 [What works and what doesn't](docs/SUPPORT.md) · [How close it gets to Chrome](docs/CONFORMANCE.md)
@@ -248,8 +248,9 @@ The release workflow cross-compiles the Windows executable on Linux with the pin
 Blood compiler, Clang, LLD and MinGW-w64, then tests it on Windows Server 2025.
 See [build and test instructions](docs/WINDOWS.md#build-and-test).
 
-The [Windows release](docs/WINDOWS.md) processes multiple URLs sequentially. The worker
-pool, servers, MCP, agent and saved scripts still need Unix process support.
+The [Windows release](docs/WINDOWS.md) runs the full CLI, including the worker pool,
+servers, CDP, WebDriver, MCP, agent and saved scripts. Each page has its own
+process, which ends with the program that started it.
 
 ### Linux and macOS
 

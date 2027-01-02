@@ -14,7 +14,7 @@ for member in $members pkg/engine/js pkg/engine/web; do
     mkdir -p "$work/$member"
     cp "$member"/*.blood "$work/$member/"
 done
-cp pkg/jsjit/kernel.c pkg/jsjit/process.c "$work/pkg/jsjit/"
+cp pkg/jsjit/process.c "$work/pkg/jsjit/"
 cp tests/service/renderer.blood "$work/pkg/app/render.blood"
 # Keep the shared helpers used by the CLI and CDP, not the renderer entry points.
 sed -n '/^priv const NATIVE_DEPTH:/,$p' pkg/app/render.blood >> "$work/pkg/app/render.blood"

@@ -1,0 +1,71 @@
+/// Font folders on Windows. One query returns a whole folder with sizes, times and identities.
+/// Asking for each file instead opens it, which takes longer than rendering a small page.
+namespace net
+
+const FILE_LIST_DIRECTORY: u32 = 1
+const SHARE_ALL: u32 = 7
+const OPEN_EXISTING: u32 = 3
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000
+const FILE_ID_BOTH_DIRECTORY_INFO: u32 = 10
+const ATTR_DIRECTORY: u32 = 0x10
+const ATTR_REPARSE_POINT: u32 = 0x400
+const LIST_BYTES: u64 = 65536
+
+/// A front end supplies this with the other system services. Nothing calls it on other systems.
+pub shareable extern service WinDir {
+    @target(os: "windows")
+    fn open(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    @target(os: "windows")
+    fn read(dir: u64, class: u32, @ptr mut into: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx";
+    @target(os: "windows")
+    fn close(handle: u64) -> i32 = "CloseHandle";
+}
+
+/// A Windows time in nanoseconds since 1970, as `std.sys.Stat` has it.
+priv fn win_time(b: [u8], at: u64) -> i64 {
+    let (s, ns) = std.sys.win_filetime_to_timespec(std.bytes.load_u32_le(b, at), std.bytes.load_u32_le(b, at + 4))
+    s * 1_000_000_000 + ns
+}
+
+/// Adds the fonts of `dir`, on volume `dev`, to `files` and its folders to `dirs`. False, with
+/// nothing added, when only the ordinary way can tell: on other systems, in a folder with links,
+/// and where the query fails.
+priv fn win_list_fonts(dir: str, dev: u64, mut files: Vec<FontFile>, mut dirs: Vec<str>) -> bool needs { WinDir } {
+    if std.os.target() is .Windows {
+        let wide = std.sys.utf8_to_utf16_nul(dir)
+        let h = WinDir.open(wide, FILE_LIST_DIRECTORY, SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+        if h == 0xFFFF_FFFF_FFFF_FFFF { return false }
+        let (had_files, had_dirs) = (files.len(), dirs.len())
+        let b = std.bytes.Bytes.zeroed(LIST_BYTES)
+        let (ok, any) = (true, false)
+        while ok && WinDir.read(h, FILE_ID_BOTH_DIRECTORY_INFO, mut b.slice_mut(0, LIST_BYTES), LIST_BYTES.to_u32()) != 0 {
+            any = true
+            ok = win_take_batch(dir, dev, b.view_range(0, LIST_BYTES), mut files, mut dirs)
+        }
+        let _ = WinDir.close(h)
+        if !ok || !any { files.truncate(had_files); dirs.truncate(had_dirs) }
+        ok && any
+    } else { false }
+}
+
+/// One batch of `FILE_ID_BOTH_DIR_INFO`. False for a link, whose target has the facts.
+priv fn win_take_batch(dir: str, dev: u64, b: [u8], mut files: Vec<FontFile>, mut dirs: Vec<str>) -> bool {
+    let at: u64 = 0
+    loop {
+        let next = std.bytes.load_u32_le(b, at).to_u64()
+        let attrs = std.bytes.load_u32_le(b, at + 56)
+        let units: Vec<u16> = Vec.with_capacity(64)
+        for k in 0..std.bytes.load_u32_le(b, at + 60).to_u64() / 2 { units.push(std.bytes.load_u16_le(b, at + 104 + k * 2)) }
+        let .Ok(name) = try std.sys.utf16_slice_to_utf8(units) else { return false }
+        if !name.starts_with(".") {
+            if attrs & ATTR_REPARSE_POINT != 0 { return false }
+            if attrs & ATTR_DIRECTORY != 0 { dirs.push(std.path.join(dir, name)) }
+            else if is_font_name(net.lower(name)) {
+                files.push(FontFile { path: std.path.join(dir, name), size: std.bytes.load_u64_le(b, at + 40), mtime: win_time(b, at + 24),
+                    dev, ino: std.bytes.load_u64_le(b, at + 96), ctime: win_time(b, at + 32) })
+            }
+        }
+        if next == 0 { return true }
+        at += next
+    }
+}

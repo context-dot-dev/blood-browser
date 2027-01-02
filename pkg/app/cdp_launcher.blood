@@ -22,44 +22,54 @@ priv fn page_address(name: str) -> PageAddress {
 }
 
 priv fn from_process(fd: i32, pid: i32) -> bool needs { Sys } {
-    let peer = PagePeer {}
-    let size = PagePeerSize {}
-    // SOL_SOCKET, SO_PEERCRED: both processes verify the other. The
-    // launcher PID cannot be reused until reaped by the front.
-    pid > 0 && Sys.peer_cred(fd, 1, 17, mut peer, mut size) == 0 && size.size == 12 && peer.pid == pid
+    if std.os.target() is .Linux {
+        let peer = PagePeer {}
+        let size = PagePeerSize {}
+        // SOL_SOCKET, SO_PEERCRED: both processes verify the other. The
+        // launcher PID cannot be reused until reaped by the front.
+        pid > 0 && Sys.peer_cred(fd, 1, 17, mut peer, mut size) == 0 && size.size == 12 && peer.pid == pid
+    } else { false }
 }
 
 priv fn page_stream() -> i32 needs { Sys } {
-    // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK
-    Sys.local_stream(1, 1 | 0x80000 | 0x800, 0)
+    if std.os.target() is .Linux {
+        // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK
+        Sys.local_stream(1, 1 | 0x80000 | 0x800, 0)
+    } else { -1 }
 }
 
 /// The listening socket is nonblocking; accepted streams are blocking
 /// like the child's end of spawn_page's socket pair. No read until fork.
 priv fn next_stream(listener: i32, front: i32) -> i32 needs { Sys } {
-    while true {
-        let fd = Sys.local_accept(listener, 0, 0, 0x80000) catch {
-            std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 }
+    if std.os.target() is .Linux {
+        while true {
+            let fd = Sys.local_accept(listener, 0, 0, 0x80000) catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 }
+            }
+            if fd == -2 { continue }
+            if fd < 0 || from_process(fd, front) { return fd }
+            let _ = Sys.close(fd)
         }
-        if fd == -2 { continue }
-        if fd < 0 || from_process(fd, front) { return fd }
-        let _ = Sys.close(fd)
     }
     -1
 }
 
 priv fn finish_child(pid: i32) needs { std.sys.ProcSys } {
-    let _ = std.sys.ProcSys.kill(pid, 9)
-    let st = std.sys.SpawnStatus { value: 0 }
-    while true {
-        let waited = std.sys.ProcSys.wait(pid, mut st, 0) catch {
-            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 }
+    if std.os.target() is .Linux {
+        let _ = std.sys.ProcSys.kill(pid, 9)
+        let st = std.sys.SpawnStatus { value: 0 }
+        while true {
+            let waited = std.sys.ProcSys.wait(pid, mut st, 0) catch {
+                std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 }
+            }
+            if waited != 0 { return }
         }
-        if waited != 0 { return }
     }
 }
 
-priv fn page_launcher(name: str) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, Sys, jsjit.Native } {
+priv fn page_launcher(name: str) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, Sys, jsjit.Native, net.WinDir } {
+    if !(std.os.target() is .Linux) { return 1 }
+    if std.os.target() is .Linux {
     worker_limits(0)
     let front = Sys.parent_pid()
     if name.len() != 32 || !from_process(0, front) { return 1 }
@@ -78,7 +88,7 @@ priv fn page_launcher(name: str) -> u8 needs { jsjit.RunGenerated, std.sys.Host,
     if threads.len() != 1 { seed.close(); return 1 }
     let pages: Map<u64, i32> = Map.new()
     let buf: [u8; 8] = [0; 8]
-    while read_full(mut buf) {
+    while read_full(0, mut buf) {
         let key = std.bytes.load_u64_le(buf, 0)
         if key & TAG_TARGET == 0 {
             if pages.remove(key | TAG_TARGET) is .Some(pid) { finish_child(pid) }
@@ -103,7 +113,9 @@ priv fn page_launcher(name: str) -> u8 needs { jsjit.RunGenerated, std.sys.Host,
     let _ = Sys.close(listener)
     for pid in pages.values_view() { finish_child(pid) }
     seed.close()
-    0
+    0u8
+    }
+    1u8
 }
 
 priv struct PageLauncher {
@@ -118,23 +130,23 @@ priv fn start_launcher(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.
     if !(std.os.target() is .Linux) { return }
     let name = hex_id()
     if name.len() != 32 { return }
-    let (pid, fd) = spawn_page("", ["blood-browser", PAGE_LAUNCHER_ARG, name.clone()], f.env) ?? return
+    let (pid, fd) = spawn_page(mut f.links, "", ["blood-browser", PAGE_LAUNCHER_ARG, name.clone()], f.env) ?? return
     f.launcher = PageLauncher { pid, fd, addr: page_address(name) }
     std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: TAG_LAUNCHER }, std.sys.Interest.of(.Readable)) catch {
         std.sys.IoError { .. } => stop_launcher(mut f)
     }
 }
 
-priv fn stop_launcher(mut f: Front) needs { std.sys.Poll, Sys } {
+priv fn stop_launcher(mut f: Front) needs { std.sys.Poll, std.sys.Net, Sys } {
     let fd = f.launcher.fd
     if fd < 0 { return }
     std.sys.Poll.deregister(mut f.poller, fd) ?? ()
-    let _ = Sys.close(fd)
+    chan_close(fd)
     f.dead.push(f.launcher.pid)
     f.launcher = PageLauncher {}
 }
 
-priv fn flush_launcher(mut f: Front) needs { std.sys.Poll, Sys } {
+priv fn flush_launcher(mut f: Front) needs { std.sys.Poll, Sys, std.sys.Net } {
     let fd = f.launcher.fd
     if fd < 0 { return }
     while !f.launcher.tx.is_empty() {
@@ -155,7 +167,9 @@ priv fn flush_launcher(mut f: Front) needs { std.sys.Poll, Sys } {
 
 /// No blocking on a fork. If the launcher isn't ready or is backlogged,
 /// use the ordinary clean exec. No page data is sent until the PID matches.
-priv fn prepared_page(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.sys.Poll, Sys } {
+priv fn prepared_page(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.sys.Poll, Sys, std.sys.Net } {
+    if !(std.os.target() is .Linux) { return .None }
+    if std.os.target() is .Linux {
     if f.launcher.fd < 0 || !f.launcher.tx.is_empty() { return .None }
     let fd = page_stream()
     if fd < 0 { return .None }
@@ -167,4 +181,5 @@ priv fn prepared_page(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.
     flush_launcher(mut f)
     if f.launcher.fd < 0 { let _ = Sys.close(fd); return .None }
     .Some((0, fd))
+    } else { .None }
 }

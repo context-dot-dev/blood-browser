@@ -111,7 +111,7 @@ priv fn drop_client(mut s: Server, i: u64) needs { std.sys.Host, std.sys.ProcSys
     }
     if s.clients[i].phase is .Queued { unlink(mut s,i); record(mut s, i, 499) }
     std.sys.Poll.deregister(mut s.poller, fd) ?? ()
-    let _ = Sys.close(fd)
+    chan_close(fd)
     s.retained -= s.clients[i].charge
     release_relay(mut s.clients[i].relay)
     s.clients[i] = empty_client()
@@ -284,7 +284,8 @@ priv fn parse_client(mut s: Server, i: u64) needs { std.sys.Host, std.sys.ProcSy
     } else {
         let n = h.length ?? 0
         if s.clients[i].rx.len() < n { return }
-        s.clients[i].body.push_bytes(s.clients[i].rx.view_range(0, n))
+        let view = if n == s.clients[i].rx.len() { s.clients[i].rx.view_of() } else { s.clients[i].rx.view_range(0, n) }
+        s.clients[i].body.push_bytes(view)
         s.clients[i].rx.consume(n)
     }
     if s.clients[i].rx.len() == 0 { s.clients[i].rx = std.bytes.Bytes.new() }
@@ -297,10 +298,8 @@ priv fn client_event(mut s: Server, i: u64, e: std.sys.PollEvent) needs { std.sy
     defer account(mut s,i)
     if e.error || e.hangup { drop_client(mut s, i); return }
     if e.readable {
-        let n: i64 = try { Sys.recv(fd, mut s.scratch.slice_mut(0, 65536), MSG_DONTWAIT)? } catch {
-            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
-        }
-        if n == 0 { drop_client(mut s, i); return }
+        let n = chan_recv_some(fd, mut s.scratch.slice_mut(0, 65536))
+        if n == 0 || n == -2 { drop_client(mut s, i); return }
         if n > 0 {
             if s.clients[i].phase is .Reading && s.clients[i].scanned == 0 && s.clients[i].head.is_none() {
                 s.clients[i].started = std.perf.now_ns()
@@ -316,11 +315,9 @@ priv fn client_event(mut s: Server, i: u64, e: std.sys.PollEvent) needs { std.sy
     let end = s.clients[i].tx.len()
     if at == end && s.clients[i].relay.file < 0 { return }
     if at < end {
-        let n: i64 = try { Sys.send(fd, s.clients[i].tx.view_range(at, end), MSG_NOSIGNAL | MSG_DONTWAIT)? } catch {
-            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
-        }
-        if n < 0 { return }
-        if n == 0 { drop_client(mut s, i); return }
+        let n = chan_send_some(fd, s.clients[i].tx.view_range(at, end))
+        if n == -1 || n == 0 { return }
+        if n < 0 { drop_client(mut s, i); return }
         s.clients[i].sent += n.to_u64()
         if s.clients[i].sent < end { return }
     }
@@ -353,13 +350,13 @@ priv fn accept_clients(mut s: Server, listener: std.os.Fd) needs { std.sys.Host,
     for _k in 0..64 {
         let conn = std.sys.Net.accept_nonblocking(listener) ?? return
         let fd = std.os.into_raw(move conn)
-        if s.connections >= s.cfg.connections { let _ = Sys.close(fd); continue }
+        if s.connections >= s.cfg.connections { chan_close(fd); continue }
         let i = s.clients.find_index({ c => c.fd < 0 }) ?? s.clients.len()
         if i == s.clients.len() { s.clients.push(empty_client()) }
         s.serial += 1
         let tag = (s.serial << 16) | i
         std.sys.Poll.register(mut s.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) catch {
-            std.sys.IoError { .. } => { let _ = Sys.close(fd); continue }
+            std.sys.IoError { .. } => { chan_close(fd); continue }
         }
         s.clients[i].tag = tag
         s.clients[i].id = s.serial
@@ -458,7 +455,7 @@ priv fn serve(move cfg: ServerConfig) -> u8 needs { std.sys.Host, std.os.Libc, s
 /// slot has exactly the same process, memory and time isolation as the
 /// original ones. Retain the slot generation when shrinking to prevent
 /// late epoll events from being delivered to a replacement worker.
-priv fn adjust_capacity(mut s:Server,now:u64) needs { std.sys.Poll,std.sys.ProcSys,Sys } {
+priv fn adjust_capacity(mut s:Server,now:u64) needs { std.sys.Poll,std.sys.ProcSys,Sys, std.sys.Process, std.sys.Net } {
     if s.cfg.in_flight == s.cfg.pool.size { return }
     if s.queued>0 { sample_pressure(mut s,now) }
     else if now>=s.next_sample { s.spare=0 }

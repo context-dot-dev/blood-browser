@@ -50,6 +50,7 @@ pub struct Cdp {
     saved_checkpoint: Option<CheckpointRefs> = .None
     model:ModelWatch = ModelWatch {}
     damaged: bool = false
+    wire: i32 = 0
 
     addon_scripts:Vec<AddonScript> = []
     extension_worker: bool = false
@@ -310,20 +311,22 @@ priv fn page_options_of(c: CdpPageConfig) -> web.PageOptions {
 }
 
 /// Run a page for the front process at descriptor 0 until it goes away.
-pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
-    let code = page_with_seed(mut seed)
+pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native, net.WinDir } {
+    let wire = chan_connect_env()
+    if wire < 0 { seed.close(); return 1 }
+    let code = page_with_seed(mut seed, wire)
     seed.close()
     code
 }
 
-priv fn wire_writer(out: std.sync.Channel<Vec<u8>>) needs { Sys } {
-    while move (try out.recv()) is .Ok(b) { if !write_full(b) { return } }
+priv fn wire_writer(out: std.sync.Channel<Vec<u8>>, wire: i32) needs { Sys, std.sys.Net } {
+    while move (try out.recv()) is .Ok(b) { if !write_full(wire, b) { return } }
 }
 
 /// The controller may send complete replies on the existing private wire.
 /// No general syscall or file descriptor authority enters the page loop.
 priv service Replies {
-    fn send(bytes: [u8]) -> bool;
+    fn send(wire: i32, bytes: [u8]) -> bool;
     /// Take the commands that have come.
     fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>);
     /// Wait until `until` for a command, which goes to `wire`, or for something on `io`'s channel.
@@ -375,6 +378,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
     page.host.io.tap.mode = .Watch
     page.host.io.tap.strict_interception = config.strict_interception
     let c = Cdp {
+        wire: line.wire,
         id: j_str(open, "id"), ctx: j_str(open, "context"), config: config.clone(), objects: Map.new(), functions: Map.new()
         net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }, trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: seed, first_url: j_str(open, "url")
     }
@@ -556,7 +560,7 @@ priv fn send_out(mut c: Cdp, out: web.ToolWriter) {
 priv fn send_reply(mut c: Cdp, tools: web.Tools) needs { Replies } {
     if c.tx.len() == 0 { return }
     if tools.out is .Some(s) && s.tx.used() { send_out(mut c, s.tx); return }
-    if !Replies.send(c.tx) { c.damaged = true }
+    if !Replies.send(c.wire, c.tx) { c.damaged = true }
     if c.tx.len() > 65536 { c.tx = std.bytes.Bytes.new() } else { c.tx.clear() }
 }
 
@@ -611,6 +615,7 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
             p.host.tops[i].number = win
         }
         let c = Cdp {
+            wire: tabs[by].wire,
             id: if known == "" { reserved_window(mut tabs[by], context) } else { known.clone() }, ctx: tabs[by].ctx.clone(), config: tabs[by].config.clone(), objects: Map.new(), functions: Map.new()
             net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }, trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: tabs[by].rng ^ context.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15)
             win, window: context, lead: false

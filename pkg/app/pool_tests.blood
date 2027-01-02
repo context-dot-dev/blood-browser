@@ -31,6 +31,56 @@ test "a late answer is a timeout, and keeps its console while there is grace" {
     }
 }
 
+test "hidden environment names are matched without regard to case" {
+    assert env_hidden("BLOOD_BROWSER_TOKEN=secret")
+    assert env_hidden("Blood_Browser_Token=secret")
+    assert env_hidden("credentials_directory=/private")
+    assert !env_hidden("PATH=/usr/bin")
+    assert !env_hidden("BLOOD_BROWSER_TOKEN_EXTRA=secret")
+}
+
+priv fn turned_away(caller: std.os.Fd) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    let n: u64 = std.sys.Net.recv_upto(caller, mut b, 1) catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { 1 } else { 0 } }
+    n == 0
+}
+
+test "a caller without the token doesn't take a starting process's place" {
+    provide { std.sys.Host, Sys } {
+        let links = WinLinks {}
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let tag = std.sys.Token { raw: 9 }
+        let (listener, port) = links.listen("0123456789abcdef0123456789abcdef", 0)?
+        std.sys.Poll.register(mut poller, listener, tag, std.sys.Interest.of(.Readable))?
+        let to = std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+        let events: Vec<std.sys.PollEvent> = []
+        let took: i32 = -1
+        for said in ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "short", "0123456789abcdef0123456789abcdef"] {
+            let caller = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+            defer std.sys.Net.close_quiet(move caller)
+            std.sys.Net.send(caller, said)?
+            std.sys.Net.set_nonblocking(caller, true)?
+            let until = std.perf.now_ns() + 5_000_000_000
+            let served = false
+            while !served && std.perf.now_ns() < until {
+                events.clear()
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))?
+                if events.is_empty() { continue }
+                match links.step(mut poller, listener, tag) {
+                    .Ready(fd) => { took = fd; served = true }
+                    .Wait => served = turned_away(caller)
+                    .Failed => { assert false }
+                }
+            }
+            assert served
+            assert (took >= 0) == (said.byte(0) == '0')
+        }
+        assert links.idle()
+        std.sys.Net.close_quiet(std.os.from_raw(took))
+    }
+}
+
 test "bytes from an idle worker end it without a second result for its last job" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
         let p = Pool.new(PoolConfig { size: 1 })
@@ -64,4 +114,26 @@ test "only a successful partial page inside the batch handoff window survives" {
     assert !late_snapshot(Output { body: b"B" }, 1, 50_000_000)
     o.fail = .Timeout
     assert !late_snapshot(o, 1, 50_000_000)
+}
+
+test "a permanent worker receive error is not retried as would-block" {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+            let p = Pool.new(PoolConfig { size: 1 })
+            let poller = std.sys.Poll.open()?
+            defer { p.stop(mut poller); std.sys.Poll.close(mut poller) ?? () }
+            // A readable pipe makes recv fail deterministically with ENOTSOCK.
+            let pipe = RawPipe {}
+            let _ = Sys.relay_pipe(mut pipe, 0x80800)?
+            defer { let _ = Sys.close(pipe.output) }
+            p.workers[0] = Worker { state: .Busy, ticket: 7, fd: pipe.input, gen: 1, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+            std.sys.Poll.register(mut poller, pipe.input, token_of(0, 1), std.sys.Interest.of(.Readable))?
+            let _ = Sys.write(pipe.output, b"x")?
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))?
+            for e in events { p.on_event(mut poller, e) }
+            assert p.workers[0].fd == -1
+            assert p.finished.len() == 1 && p.finished[0].ticket == 7
+        }
+    }
 }

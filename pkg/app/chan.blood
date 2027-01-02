@@ -1,0 +1,107 @@
+/// Byte streams between processes: a socket pair on Unix, where descriptor 0 is the page's end, and a
+/// loopback connection on Windows (`win_process.blood`). There a socket has one mode for every call:
+/// the supervisor's never block, a page's always do.
+namespace app
+
+/// The page's end, or -1.
+pub fn chan_connect_env() -> i32 needs { std.sys.Env, std.sys.Net } {
+    if std.os.target() is .Windows { win_link() } else { 0 }
+}
+
+priv fn win_socket(fd: i32) -> u64 {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    std.os.with_win32_socket(f.borrow(), { s => s }) ?? std.u64.MAX
+}
+
+/// -1 when the call would block, -2 when the connection is broken, `None` to call again.
+priv fn win_fault() -> Option<i64> needs { Sys } {
+    if std.os.target() is .Windows {
+        // WSAEINTR, WSAEWOULDBLOCK
+        match Sys.win_socket_error() { 10004 => .None, 10035 => .Some(-1), _ => .Some(-2) }
+    } else { .Some(-2) }
+}
+
+/// Reads until `into` is full. False at end of input or on error.
+pub fn chan_read_full(fd: i32, mut into: [u8]) -> bool needs { Sys } {
+    let at: u64 = 0
+    while at < into.len() {
+        let n = chan_recv_block(fd, mut into[at..])
+        if n == -2 { continue }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Writes all of `bytes`. False on error.
+pub fn chan_write_all(fd: i32, bytes: [u8]) -> bool needs { Sys } {
+    let at: u64 = 0
+    if std.os.target() is .Windows {
+        let s = win_socket(fd)
+        while at < bytes.len() {
+            let n = Sys.win_send(s, bytes[at..], std.sys.wsa_chunk_len(bytes.len() - at), 0)
+            if n >= 0 { at += n.to_u64() } else if win_fault().is_some() { return false }
+        }
+        return true
+    } else {
+        while at < bytes.len() {
+            let n: i64 = try { Sys.send(fd, bytes[at..], MSG_NOSIGNAL)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+            if n == -2 { continue }
+            if n <= 0 { return false }
+            at += n.to_u64()
+        }
+        true
+    }
+}
+
+/// One read into `out`, for the supervisor: bytes read (> 0), 0 at end, -1 would block, -2 error.
+pub fn chan_recv_some(fd: i32, mut out: [u8]) -> i64 needs { Sys } {
+    if std.os.target() is .Windows {
+        let s = win_socket(fd)
+        loop {
+            let n = Sys.win_recv(s, mut out, std.sys.wsa_chunk_len(out.len()), 0)
+            if n >= 0 { return n.to_i64() }
+            if win_fault() is .Some(code) { return code }
+        }
+    } else {
+        try { Sys.recv(fd, mut out, MSG_DONTWAIT)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1 } else { -2 }
+        }
+    }
+}
+
+/// One read into `out`, for a page, which waits: bytes read (> 0), 0 at end, -1 error, -2 interrupted.
+pub fn chan_recv_block(fd: i32, mut out: [u8]) -> i64 needs { Sys } {
+    if std.os.target() is .Windows {
+        let n = Sys.win_recv(win_socket(fd), mut out, std.sys.wsa_chunk_len(out.len()), 0)
+        if n >= 0 { n.to_i64() } else if win_fault().is_none() { -2 } else { -1 }
+    } else {
+        try { Sys.read(fd, mut out)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+    }
+}
+
+/// One send of `bytes`, for the supervisor: bytes sent, 0 if interrupted, -1 would block, -2 error.
+pub fn chan_send_some(fd: i32, bytes: [u8]) -> i64 needs { Sys } {
+    if std.os.target() is .Windows {
+        let n = Sys.win_send(win_socket(fd), bytes, std.sys.wsa_chunk_len(bytes.len()), 0)
+        if n >= 0 { n.to_i64() } else { win_fault() ?? 0 }
+    } else {
+        try { Sys.send(fd, bytes, MSG_NOSIGNAL | MSG_DONTWAIT)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+        }
+    }
+}
+
+pub fn chan_close(fd: i32) needs { std.sys.Net, Sys } {
+    if fd < 0 { return }
+    if std.os.target() is .Windows { std.sys.Net.close_quiet(std.os.from_raw(fd)) } else { let _ = Sys.close(fd) }
+}
+
+pub fn chan_shutdown(fd: i32) needs { std.sys.Net, Sys } {
+    if std.os.target() is .Windows {
+        let f: std.os.Fd = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move f) }
+        let _ = try std.sys.Net.shutdown_write(f)
+    } else { let _ = Sys.shutdown(fd, 2) }
+}

@@ -1,0 +1,241 @@
+namespace jsjit
+
+/// The native side of `Native` (tier.blood): the operating system's pages and
+/// the entry to a finished kernel. The `@c_fn`s below define the C symbols that
+/// `Native` and process.c name, so a program provides `Native` without holding
+/// raw memory itself. Nothing in Blood calls them: a build keeps them because
+/// this package links C code.
+@target(os: "linux")
+priv shareable extern service LinuxPages {
+    fn map(at: u64, size: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn protect(at: u64, size: u64, protection: i32) -> i32 = "mprotect"
+    fn unmap(at: u64, size: u64) -> i32 = "munmap"
+    fn copy(at: u64, bytes: [u8]) -> u64 = "memcpy"
+    fn page_size() -> i32 = "getpagesize"
+}
+
+@target(os: "windows")
+priv shareable extern service WindowsPages {
+    fn alloc(at: u64, size: u64, kind: u32, protection: u32) -> u64 = "VirtualAlloc"
+    fn protect(at: u64, size: u64, protection: u32, mut old: u32) -> i32 = "VirtualProtect"
+    fn free(at: u64, size: u64, kind: u32) -> i32 = "VirtualFree"
+    fn copy(at: u64, bytes: [u8]) -> u64 = "memcpy"
+    fn flush(process: u64, at: u64, size: u64) -> i32 = "FlushInstructionCache"
+    fn system_info(mut info: SystemInfo) = "GetSystemInfo"
+    fn has_feature(feature: u32) -> i32 = "IsProcessorFeaturePresent"
+}
+
+/// SYSTEM_INFO: the first word is the architecture and, above it, the page size.
+@repr(C) @derive(Copy)
+priv struct SystemInfo { words: [u64; 6] = [0; 6] }
+
+priv const PROT_READ: i32 = 1
+priv const PROT_WRITE: i32 = 2
+priv const PROT_EXEC: i32 = 4
+/// MAP_PRIVATE | MAP_ANONYMOUS
+priv const PRIVATE_PAGES: i32 = 0x22
+
+/// MEM_COMMIT | MEM_RESERVE
+priv const COMMIT: u32 = 0x3000
+priv const MEM_RELEASE: u32 = 0x8000
+priv const PAGE_READWRITE: u32 = 0x04
+priv const PAGE_EXECUTE_READ: u32 = 0x20
+priv const THIS_PROCESS: u64 = std.u64.MAX
+priv const PF_AVX2: u32 = 40
+priv const AMD64: u64 = 9
+
+/// A kernel's own mapping. Unlike the arena's chunks it starts writable.
+layer Code.Linux: Code needs { LinuxPages } {
+    fn map(size: u64) -> u64 { LinuxPages.map(0, size, PROT_WRITE, PRIVATE_PAGES, -1, 0) }
+    fn writable(at: u64, size: u64) -> bool { LinuxPages.protect(at, size, PROT_WRITE) == 0 }
+    fn copy(at: u64, bytes: [u8]) { let _ = LinuxPages.copy(at, bytes) }
+    fn executable(at: u64, size: u64) -> bool { LinuxPages.protect(at, size, PROT_READ | PROT_EXEC) == 0 }
+    fn release(at: u64, size: u64) -> bool { LinuxPages.unmap(at, size) == 0 }
+}
+
+layer Code.Windows: Code needs { WindowsPages } {
+    fn map(size: u64) -> u64 {
+        let at = WindowsPages.alloc(0, size, COMMIT, PAGE_READWRITE)
+        if at == 0 { std.u64.MAX } else { at }
+    }
+    fn writable(at: u64, size: u64) -> bool {
+        let old = 0u32
+        WindowsPages.protect(at, size, PAGE_READWRITE, mut old) != 0
+    }
+    fn copy(at: u64, bytes: [u8]) { let _ = WindowsPages.copy(at, bytes) }
+    fn executable(at: u64, size: u64) -> bool {
+        let old = 0u32
+        WindowsPages.protect(at, size, PAGE_EXECUTE_READ, mut old) != 0 && WindowsPages.flush(THIS_PROCESS, at, size) != 0
+    }
+    fn release(at: u64, size: u64) -> bool { WindowsPages.free(at, 0, MEM_RELEASE) != 0 }
+}
+
+/// A call of generated code with the host's C calling convention.
+priv shareable extern service KernelEntry {
+    @indirect fn enter(code: u64, packet: std.ffi.MutPtr<u64>, lanes: std.ffi.MutPtr<u64>, n: u32) -> i32
+    @indirect fn ask(code: u64) -> i32
+}
+
+service Cpu { fn avx2() -> bool }
+layer Cpu.Windows: Cpu needs { WindowsPages } { fn avx2() -> bool { WindowsPages.has_feature(PF_AVX2) != 0 } }
+
+/// Blood has no probe for AVX2 and Linux no call for it, but this package can
+/// run CPUID itself. The leaf takes no arguments, so it suits any convention.
+layer Cpu.Generated: Cpu needs { Code, KernelEntry } {
+    fn avx2() -> bool {
+        let code = install([], AVX2_PROBE) ?? return false
+        defer { let _ = Code.release(code, KERNEL_PAGE) }
+        KernelEntry.ask(code) == 1
+    }
+}
+
+/// eax = 1 if the CPU has AVX2 and the system saves its registers.
+priv const AVX2_PROBE: [u8; 73] = [
+    0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+    0x53, // push rbx
+    0xb8, 1, 0, 0, 0, 0x31, 0xc9, 0x0f, 0xa2, // cpuid(1)
+    0x81, 0xe1, 0, 0, 0, 0x18, // and ecx, OSXSAVE | AVX
+    0x81, 0xf9, 0, 0, 0, 0x18, 0x75, 0x29, // cmp ecx, OSXSAVE | AVX; jne no
+    0x31, 0xc9, 0x0f, 0x01, 0xd0, // xgetbv(0)
+    0x83, 0xe0, 6, 0x83, 0xf8, 6, 0x75, 0x1c, // and eax, XMM | YMM; cmp eax, XMM | YMM; jne no
+    0x31, 0xc0, 0x0f, 0xa2, // cpuid(0)
+    0x83, 0xf8, 7, 0x72, 0x13, // cmp eax, 7; jb no
+    0xb8, 7, 0, 0, 0, 0x31, 0xc9, 0x0f, 0xa2, // cpuid(7, 0)
+    0xc1, 0xeb, 5, 0x83, 0xe3, 1, 0x89, 0xd8, // eax = ebx >> 5 & 1
+    0x5b, 0xc3, // pop rbx; ret
+    0x31, 0xc0, 0x5b, 0xc3, // no: xor eax, eax; pop rbx; ret
+]
+
+/// Win64 callers pass rcx, rdx and r8 and keep rdi, rsi and xmm6..xmm15; the
+/// kernels follow SysV, which has rdi, rsi and edx for the same arguments and
+/// lets a callee change all of those. This goes in front of the kernel and calls
+/// it, so that its every exit comes back here. The other callee-saved registers
+/// are the same in both conventions, and the upper halves of ymm6..ymm15 are
+/// nobody's. `clobbers` has a bit for each xmm register to keep.
+priv fn win64_entry(clobbers: u32) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.with_capacity(256)
+    // Eight more bytes align the stack: two pushes follow the return address.
+    let frame: u32 = 8 + 16 * clobbers.popcount()
+    a.push_bytes([0x57, 0x56, 0x48, 0x81, 0xec]) // push rdi; push rsi; sub rsp, frame
+    a.push_u32_le(frame)
+    move_saved(mut a, clobbers, 0x29)
+    a.push_bytes([0x48, 0x89, 0xcf, 0x48, 0x89, 0xd6, 0x44, 0x89, 0xc2]) // mov rdi, rcx; mov rsi, rdx; mov edx, r8d
+    a.push_byte(0xe8)
+    let call = a.len()
+    a.push_u32_le(0)
+    move_saved(mut a, clobbers, 0x28)
+    a.push_bytes([0x48, 0x81, 0xc4]) // add rsp, frame; pop rsi; pop rdi; ret
+    a.push_u32_le(frame)
+    a.push_bytes([0x5e, 0x5f, 0xc3])
+    while a.len() % 64 != 0 { a.push_byte(0xcc) }
+    a.put_u32_le(call, (a.len() - call - 4).to_u32())
+    move a
+}
+
+/// movaps between [rsp+..] and each register to keep: 0x29 stores, 0x28 loads.
+priv fn move_saved(mut a: std.bytes.Bytes, clobbers: u32, op: u8) {
+    let at = 0u32
+    for r in 0u8..16 {
+        if clobbers & (1 << r.to_u32()) == 0 { continue }
+        if r >= 8 { a.push_byte(0x44) }
+        a.push_bytes([0x0f, op, 0x84 | ((r & 7) << 3), 0x24])
+        a.push_u32_le(at)
+        at += 16
+    }
+}
+
+priv fn code_size(head: u64, body: u64) -> u64 { (head + body + KERNEL_PAGE - 1) / KERNEL_PAGE * KERNEL_PAGE }
+
+/// Publish code in pages of its own. Never request write and execute
+/// together. A published page is immutable and has no writable alias. Policy
+/// failure is a normal miss.
+fn install(head: [u8], body: [u8]) -> Option<u64> needs { Code } {
+    let size = code_size(head.len(), body.len())
+    let at = Code.map(size)
+    if at == std.u64.MAX { return .None }
+    if at != 0 {
+        if !head.is_empty() { Code.copy(at, head) }
+        Code.copy(at + head.len(), body)
+        if Code.executable(at, size) { return .Some(at) }
+    }
+    let _ = Code.release(at, size)
+    .None
+}
+
+/// Fail closed before reserving a worker. Probe only the same private
+/// W -> RX transition used above. There is no code and nothing is run.
+priv fn publishes() -> bool needs { Code } {
+    let at = Code.map(KERNEL_PAGE)
+    if at == std.u64.MAX { return false }
+    let ok = at != 0 && Code.executable(at, KERNEL_PAGE)
+    let _ = Code.release(at, KERNEL_PAGE)
+    ok
+}
+
+/// Ask the CPU only about a kernel that would use AVX2.
+priv fn kernel_for_host(ops: [u32], mode: u32) -> Option<Kernel> needs { Cpu } {
+    let k = compile(ops, mode, true)?
+    if k.vector && !Cpu.avx2() { compile(ops, mode, false) } else { .Some(move k) }
+}
+
+priv fn linux_host() -> bool needs { LinuxPages } {
+    LinuxPages.page_size().to_u64() == KERNEL_PAGE && std.os.host_arch_raw() == .Some(.X86_64)
+}
+
+priv fn windows_host() -> bool needs { WindowsPages } {
+    let info = SystemInfo {}
+    WindowsPages.system_info(mut info)
+    info.words[0] & 0xffff == AMD64 && info.words[0] >> 32 == KERNEL_PAGE
+}
+
+@c_fn("bb_kernel_supported")
+priv fn kernel_supported() -> i32 {
+    let ok = if std.os.target() is .Windows { provide { WindowsPages } { windows_host() } }
+        else if std.os.target() is .Linux { provide { LinuxPages } { linux_host() } }
+        else { false }
+    if ok { 1 } else { 0 }
+}
+
+/// process.c asks this too, for the arena of `GeneratedABI`.
+@c_fn("bb_kernel_permitted")
+priv fn kernel_permitted() -> i32 {
+    let ok = if std.os.target() is .Windows { provide { WindowsPages, Code.Windows } { windows_host() && publishes() } }
+        else if std.os.target() is .Linux { provide { LinuxPages, Code.Linux } { linux_host() && publishes() } }
+        else { false }
+    if ok { 1 } else { 0 }
+}
+
+@c_fn("bb_kernel_build")
+priv fn kernel_build(ops: [u32], mode: u32) -> Option<std.ffi.Ptr<u8>> {
+    provide { std.Unsafe } {
+        if std.os.target() is .Windows {
+            provide { WindowsPages, Code.Windows, Cpu.Windows } {
+                if !windows_host() { return .None }
+                let k = kernel_for_host(ops, mode)?
+                .Some(std.ffi.Ptr.from_raw(install(win64_entry(k.clobbers), k.bytes)?))
+            }
+        } else if std.os.target() is .Linux {
+            provide { LinuxPages, KernelEntry, Code.Linux, Cpu.Generated } {
+                if !linux_host() { return .None }
+                let k = kernel_for_host(ops, mode)?
+                .Some(std.ffi.Ptr.from_raw(install([], k.bytes)?))
+            }
+        } else { .None }
+    }
+}
+
+/// `words` is the packet and its lanes, `size` of them. Run n iterations from lane `offset`.
+@c_fn("bb_kernel_run")
+priv fn kernel_run(code: std.ffi.Ptr<u8>, words: Option<std.ffi.MutPtr<u64>>, size: u64, n: u32, offset: u32) -> i32 {
+    let .Some(data) = words else { return 0 }
+    if size != WORDS.to_u64() || n == 0 || n > 256 || offset > BATCH - n { return 0 }
+    provide { std.Unsafe } { provide { KernelEntry } {
+        KernelEntry.enter(code.raw(), data, data.add((LANES + offset).to_u64()), n)
+    } }
+}
+
+@c_fn("bb_kernel_free")
+priv fn kernel_free(code: std.ffi.Ptr<u8>) {
+    if std.os.target() is .Windows { provide { WindowsPages, Code.Windows } { let _ = Code.release(code.raw(), 0) } }
+    else if std.os.target() is .Linux { provide { LinuxPages, Code.Linux } { let _ = Code.release(code.raw(), KERNEL_PAGE) } }
+}

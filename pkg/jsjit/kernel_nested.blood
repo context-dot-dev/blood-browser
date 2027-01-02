@@ -1,0 +1,747 @@
+namespace jsjit
+
+/// An outer counted loop around a guarded inner FOLD. Two header words, the
+/// outer operations, then the inner flow:
+/// outer count | inner count << 8 | argument << 16 | call position << 24, and
+/// argument lane | initial accumulator << 8.
+///
+/// An outer operand is 0 the outer accumulator (r12d), 1 the outer index
+/// (r13d), 2 the inner result (r10d), 3..5 packet words 21..23, or an
+/// earlier outer result in words 24..30.
+///
+/// Stack frame, 104 bytes: +0 element count, +8 lane base, +16 r12d, +20 r13d,
+/// +24 r14d while the inner loop owns those registers; for AVX2 also +28 a
+/// flag for elements out of range, +32 eight powers of the fold's factor and
+/// +64 eight scratch lanes.
+@derive(Copy)
+priv struct Nest {
+    outer: u64
+    arg: u64
+    call: u64
+    lane: u64
+    start: u64
+    /// A bit for each outer result that is read.
+    used: u32 = 0
+}
+
+priv const INNER_SLOTS: u64 = 21
+priv const AVX_SLOTS: u64 = FIRST + 5
+/// AVX2 lanes and elements lie within [-AVX_BOUND, AVX_BOUND].
+priv const AVX_BOUND: i64 = 1 << 20
+
+priv fn nest_of(ops: [u32]) -> Option<Nest> {
+    if ops.len() < 4 || ops.len() > MAX_NESTED_OPS { return .None }
+    let n = Nest { outer: operand(ops[0], 0), arg: operand(ops[0], 2), call: operand(ops[0], 3), lane: operand(ops[1], 0), start: operand(ops[1], 1) }
+    let inner = operand(ops[0], 1)
+    if ops[1] >> 16 != 0 || n.outer == 0 || n.outer > 7 || inner == 0 || inner > MAX_FLOW { return .None }
+    if 2 + n.outer + inner != ops.len() || n.call > n.outer { return .None }
+    if n.lane != 0 && (n.lane < 3 || n.lane >= FIRST) { return .None }
+    if n.start == 2 || n.start >= FIRST && n.start < 128 { return .None }
+    for i in 0..n.outer {
+        let w = ops[2 + i]
+        let op = code_of(w)
+        if w >> 24 != 0 || op >= 3 && op <= 5 || op == 8 || op >= 12 { return .None }
+        for src in [left_of(w), right_of(w)] {
+            if src == 2 && i < n.call || !outer_source(src, i) { return .None }
+            if is_temp(src) { n.used |= 1 << src.to_u32() }
+        }
+    }
+    if n.arg == 2 || !outer_source(n.arg, n.call) { return .None }
+    if is_temp(n.arg) { n.used |= 1 << n.arg.to_u32() }
+    .Some(n)
+}
+
+priv fn outer_source(src: u64, at: u64) -> bool { src <= 5 || src >= FIRST && src < FIRST + at || src >= 128 }
+
+@inline priv fn outer_reg(src: u64) -> u8 { match src { 0 => 12, 1 => 13, 2 => 10, _ => 9 } }
+
+/// Load an outer operand into eax or r9d.
+priv fn Emit.load_outer(mut a: Emit, src: u64, right: bool) {
+    if src >= 128 { a.load_literal((src - 128).to_u32(), right) }
+    else if src < 3 { a.mov(if right { 9 } else { 0 }, outer_reg(src)) }
+    else {
+        if right { a.byte(0x44) }
+        a.raw([0x8b, if right { 0x8f } else { 0x87 }])
+        a.word((src + (if src < FIRST { 18 } else { 13 })).to_u32() * 8)
+    }
+}
+
+/// Outer operations from..to, each on eax.
+priv fn Emit.outer(mut a: Emit, n: Nest, ops: [u32], from: u64, to: u64) -> bool {
+    let outer = ops[2..2 + n.outer]
+    for i in from..to {
+        let x = left_of(outer[i])
+        let y = right_of(outer[i])
+        let op = code_of(outer[i])
+        let loss = checked_loss(outer, i)
+        if i == from || x != FIRST + i - 1 { a.load_outer(x, false) }
+        let known = if op == 6 || op == 7 { a.shift(op, y) }
+            else if y >= 128 { a.with_small(op, (y - 128).to_u8(), loss, true) }
+            else {
+                if y > 2 { a.load_outer(y, true) }
+                a.with_reg(op, outer_reg(y), loss)
+            }
+        if !known { return false }
+        if n.used & (1 << (FIRST + i).to_u32()) != 0 { a.spill((13 + FIRST + i).to_u32()) }
+    }
+    true
+}
+
+/// Registers for an inner loop: `slots` scratch values, then input lanes.
+@derive(Copy)
+priv struct Hoist {
+    slots: u64
+    lanes: [u8; 6] = [0; 6]
+    count: u64 = 0
+}
+
+/// add rsp,104; restore the callee-saved registers; eax = result; ret
+priv fn Emit.leave(mut a: Emit, vector: bool, ok: bool) {
+    if vector { a.raw([0xc5, 0xf8, 0x77]) } // vzeroupper
+    a.raw([0x48, 0x83, 0xc4, 104])
+    a.raw([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b])
+    if ok {
+        a.byte(0xb8)
+        a.word(1)
+    } else { a.raw([0x31, 0xc0]) }
+    a.byte(0xc3)
+}
+
+/// Saves and restores of a dword at [rsp+disp]: mov [rsp+disp],r or back.
+@inline priv fn Emit.frame(mut a: Emit, store: bool, reg: u8, disp: u8) {
+    if reg >= 8 { a.byte(0x44) }
+    a.raw([if store { 0x89 } else { 0x8b }, 0x44 | ((reg & 7) << 3), 0x24, disp])
+}
+
+/// Free r12d..r14d for the inner loop, as far as it needs them, or restore them.
+priv fn Emit.yield_outer(mut a: Emit, store: bool, regs: u64) {
+    for i in 2..std.num.min(regs, 5) { a.frame(store, POOL[i], (8 + 4 * i).to_u8()) }
+}
+
+/// The biased range check of eax: above afterwards if it is outside [-2^20, 2^20].
+priv fn Emit.check_bound(mut a: Emit) {
+    a.byte(0x05) // add eax, 0x100000
+    a.word(0x0010_0000)
+    a.byte(0x3d) // cmp eax, 0x200000
+    a.word(0x0020_0000)
+}
+
+/// Prefer AVX2, but a kernel that is too long with it may still fit without.
+fn compile_nested(ops: [u32], vectors: bool) -> Option<Kernel> {
+    let n = nest_of(ops)?
+    let inner = ops[2 + n.outer..]
+    let plan = Flow {}
+    if !plan.fit(inner, INNER_SLOTS, true) { return .None }
+    let wide = if vectors { Wide.plan(inner) } else { Option<Wide>.None }
+    if wide is .Some && nested_kernel(ops, n, plan, wide) is .Some(k) { return .Some(move k) }
+    nested_kernel(ops, n, plan, .None)
+}
+
+priv fn nested_kernel(ops: [u32], n: Nest, plan: Flow, wide: Option<Wide>) -> Option<Kernel> {
+    let inner = ops[2 + n.outer..]
+    let vector = wide.is_some()
+    // What the inner flow reads: up to 6 callee-saved registers hold its scratch values, then its lanes 3..10.
+    let slots = FIRST
+    let has_keep = false
+    let reads = [0u8; 11]
+    for i in 0..inner.len() {
+        let op = code_of(inner[i])
+        slots = std.num.max(slots, plan.slot[FIRST + i].to_u64() + 1)
+        if op == KEEP { has_keep = true }
+        if op == LITERAL { continue }
+        for k in 1..=arity(op) {
+            let src = operand(inner[i], k)
+            if src < FIRST { reads[src] = std.num.min(reads[src], 2) + 1 }
+        }
+    }
+    let uses_index = reads[1] != 0
+    let a = Emit.new()
+    let h = Hoist { slots: std.num.min(slots - FIRST, 6) }
+    a.kept_in_ecx = !uses_index && has_keep
+    a.ecx_lane = if !uses_index && !has_keep { n.lane } else { 0 }
+    // Assign the other registers to hot input lanes (the argument first, then the rest of 3..10).
+    for i in 2..FIRST {
+        let lane = if i == 2 { n.lane } else { i }
+        if lane == 0 || lane == a.ecx_lane || reads[lane] == 0 || a.lanes[lane] != 0 || h.slots + h.count == 6 { continue }
+        a.lanes[lane] = POOL[h.slots + h.count]
+        h.lanes[h.count] = lane.to_u8()
+        h.count += 1
+    }
+    let regs = h.slots + h.count
+    a.elem_in_eax = reads[2] == 1 && !has(plan.compares | plan.literals, 0) &&
+        code_of(inner[0]) != LITERAL && code_of(inner[0]) != KEEP && left_of(inner[0]) == 2
+
+    a.raw([0xf3, 0x0f, 0x1e, 0xfa]) // endbr64
+    // Save callee-saved rbx, rbp, r12, r13, r14, r15 + scratch frame (16-byte aligned).
+    a.raw([0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57])
+    a.raw([0x48, 0x83, 0xec, 104]) // sub rsp, 104
+    // ebx = inner length; r15 = rsi (base of elements)
+    a.raw([0x8b, 0x5f, 16]) // mov ebx, [rdi+16]
+    a.raw([0x85, 0xdb]) // test ebx,ebx; jz exit
+    a.exit_if(ZERO)
+    a.raw([0x81, 0xfb]) // cmp ebx,BATCH; ja exit
+    a.word(BATCH)
+    a.exit_if(0x87)
+    a.raw([0x49, 0x89, 0xf7]) // mov r15, rsi
+    if regs >= 2 { a.raw([0x89, 0x1c, 0x24]) } // mov [rsp], ebx
+    if regs >= 6 { a.raw([0x4c, 0x89, 0x7c, 0x24, 8]) } // mov [rsp+8], r15
+    a.check_elements(vector)
+    if wide is .Some(w) { a.frame(true, 9, 28); a.powers(w.plan.tail) }
+    // Outer state: r12d = [rdi] (out), r13d = [rdi+8] (turn), r14d = edx (turns)
+    a.raw([0x44, 0x8b, 0x27])
+    a.raw([0x44, 0x8b, 0x6f, 8])
+    a.raw([0x41, 0x89, 0xd6])
+    let turn = a.at()
+    if !a.outer(n, ops, 0, n.call) { return .None }
+    // Load the argument into eax
+    if n.call == 0 || n.arg != FIRST + n.call - 1 { a.load_outer(n.arg, false) }
+    if n.lane != 0 { a.spill(n.lane.to_u32()) }
+    // Initialize inner acc r8d
+    if n.start == 0 { a.raw([0x45, 0x31, 0xc0]) } // xor r8d, r8d
+    else if n.start == 1 { a.raw([0x41, 0x89, 0xc0]) } // mov r8d, eax
+    else if n.start >= 128 {
+        a.raw([0x41, 0xb8]) // mov r8d, imm
+        a.word((n.start - 128).to_u32())
+    } else {
+        a.raw([0x44, 0x8b, 0x87]) // mov r8d, [rdi+off]
+        a.word(n.start.to_u32() * 8)
+    }
+    // Inner loop setup: rsi = base, edx = inner length
+    if regs >= 6 { a.raw([0x48, 0x8b, 0x74, 0x24, 8]) } else { a.raw([0x4c, 0x89, 0xfe]) }
+    if regs >= 2 { a.raw([0x8b, 0x14, 0x24]) } else { a.raw([0x89, 0xda]) }
+    if inner.len() == 2 && n.lane != 0 && inner[0] == 11 | (2 << 8) | (n.lane.to_u32() << 16) && inner[1] == 11 << 16 {
+        a.sum_xor(n.lane.to_u32())
+    } else if !a.inner_loop(h, n, inner, plan, wide, uses_index) { return .None }
+    // Inner result r8d -> r10d (src 2 for outer post-call ops)
+    a.raw([0x45, 0x89, 0xc2])
+    if !a.outer(n, ops, n.call, n.outer) { return .None }
+    a.raw([0x41, 0x89, 0xc4]) // mov r12d, eax
+    a.raw([0x41, 0xff, 0xc5]) // inc r13d
+    a.raw([0x41, 0xff, 0xce]) // dec r14d
+    a.back(NONZERO, turn)
+    a.raw([0x44, 0x89, 0x27]) // mov [rdi], r12d
+    a.raw([0x44, 0x89, 0x6f, 8]) // mov [rdi+8], r13d
+    a.leave(vector, true)
+    if a.full || a.at() >= KERNEL_PAGE - 24 { return .None }
+    a.land_exits()
+    a.leave(vector, false)
+    let clobbers = if wide is .Some(w) { w.clobbers() } else { 0 }
+    .Some(Kernel { bytes: std.bytes.Bytes.into_vec(move a.out), vector, clobbers })
+}
+
+/// Check once, before the outer loop, that all elements are tagged ints.
+/// For AVX2 r9d is nonzero afterwards if any lies outside [-2^20, 2^20].
+priv fn Emit.check_elements(mut a: Emit, vector: bool) {
+    a.raw([0x89, 0xd9]) // mov ecx, ebx
+    if vector { a.raw([0x45, 0x31, 0xc9]) } // xor r9d, r9d
+    let next = a.at()
+    a.raw([0x81, 0x7e, 4]) // cmp dword [rsi+4], tag
+    a.word(INT_TAG)
+    a.exit_if(NONZERO)
+    if vector {
+        a.raw([0x8b, 0x06]) // mov eax, [rsi]
+        a.check_bound()
+        a.raw([0x41, 0x0f, 0x97, 0xc2]) // seta r10b
+        a.raw([0x45, 0x08, 0xd1]) // or r9b, r10b
+    }
+    a.raw([0x48, 0x83, 0xc6, 8]) // add rsi, 8
+    a.raw([0xff, 0xc9]) // dec ecx
+    a.back(NONZERO, next)
+}
+
+/// Ultra-fast 4x-unrolled `acc += a[i] ^ s` (r9d = s, r8d = acc)
+priv fn Emit.sum_xor(mut a: Emit, lane: u32) {
+    a.raw([0x44, 0x8b, 0x8f]) // mov r9d, [rdi+lane*8]
+    a.word(lane * 8)
+    a.raw([0x83, 0xfa, 4]) // cmp edx, 4
+    let few = a.branch(0x82) // jb tail
+    let four = a.at()
+    for k in 0u8..4 {
+        a.raw([0x8b, 0x46, k * 8]) // mov eax, [rsi + k*8]
+        a.add_xor()
+    }
+    a.raw([0x48, 0x83, 0xc6, 32]) // add rsi, 32
+    a.raw([0x83, 0xea, 4]) // sub edx, 4
+    a.raw([0x83, 0xfa, 4]) // cmp edx, 4
+    a.back(0x83, four) // jae
+    a.land(few)
+    a.raw([0x85, 0xd2]) // test edx, edx
+    let done = a.branch(ZERO)
+    let one = a.at()
+    a.raw([0x8b, 0x06]) // mov eax, [rsi]
+    a.add_xor()
+    a.raw([0x48, 0x83, 0xc6, 8]) // add rsi, 8
+    a.raw([0xff, 0xca]) // dec edx
+    a.back(NONZERO, one)
+    a.land(done)
+}
+
+priv fn Emit.add_xor(mut a: Emit) {
+    a.raw([0x44, 0x31, 0xc8]) // xor eax, r9d
+    a.raw([0x41, 0x01, 0xc0]) // add r8d, eax
+    a.exit_if(OVERFLOWED)
+}
+
+priv fn Emit.inner_loop(mut a: Emit, h: Hoist, n: Nest, inner: [u32], plan: Flow, wide: Option<Wide>, uses_index: bool) -> bool {
+    let regs = h.slots + h.count
+    a.yield_outer(true, regs)
+    if uses_index || a.kept_in_ecx { a.raw([0x31, 0xc9]) } // xor ecx, ecx
+    else if a.ecx_lane != 0 {
+        a.raw([0x8b, 0x8f]) // mov ecx, [rdi + lane*8]
+        a.word(a.ecx_lane.to_u32() * 8)
+    }
+    // Hoist inner input lanes 3..10 into free callee-saved GPRs once per outer turn!
+    for k in 0..h.count {
+        let lane = h.lanes[k]
+        let r = a.lanes[lane.to_u64()]
+        if r >= 8 { a.byte(0x44) }
+        a.raw([0x8b, 0x87 | ((r & 7) << 3)])
+        a.word(lane.to_u32() * 8)
+    }
+    let skip_scalar = if wide is .Some(w) { a.wide_loop(w, inner) ?? return false } else { 0 }
+    let body = a.at()
+    if a.elem_in_eax { a.raw([0x8b, 0x06]) } // mov eax, [rsi]
+    else { a.raw([0x44, 0x8b, 0x16]) } // mov r10d, [rsi]
+    a.pool = h.slots
+    if !a.flow(plan, inner, FOLD) { return false }
+    a.raw([0x48, 0x83, 0xc6, 8]) // add rsi, 8
+    if uses_index { a.raw([0xff, 0xc1]) } // inc ecx
+    a.raw([0xff, 0xca]) // dec edx
+    a.back(NONZERO, body)
+    if skip_scalar != 0 { a.land(skip_scalar) }
+    if a.kept_in_ecx {
+        a.raw([0x01, 0x8f]) // add [rdi + 31*8], ecx
+        a.word(KEPT * 8)
+    }
+    a.yield_outer(false, regs)
+    true
+}
+
+/// --- AVX2 8-wide SIMD auto-vectorization for Mode 6 NESTED pipelines ---
+/// Soundly proves overflow-freedom via 64-bit interval range analysis on bounded inputs
+/// (|elem| <= 2^20, |lane| <= 2^20), with automatic runtime fallback to scalar x86-64
+/// when any input is out of range, plus scalar tail for inner_len & 7 elements.
+///
+/// ymm0 is the scalar code's eax, ymm1 and ymm2 are scratch, ymm3 holds the
+/// powers of the fold's factor and ymm4 the filter's mask. Lanes start at
+/// ymm5, scratch values at ymm11.
+priv struct Wide {
+    /// The flow's plan, with ranges that assume the bound.
+    plan: Flow = Flow {}
+    lanes: [u8; 6] = [0; 6]
+    count: u64 = 0
+    /// The register of each input lane.
+    reg: [u8; 11] = [0; 11]
+    /// The register with the element once ymm0 has changed, or 0.
+    elem: u8 = 0
+    /// Scratch registers in use, with that one.
+    pool: u8 = 0
+    filtered: bool = false
+}
+
+priv const LANE_REG: u8 = 5
+priv const POOL_REG: u8 = 11
+
+/// The registers xmm6..xmm15 a wide loop writes.
+priv fn Wide.clobbers(w: Wide) -> u32 {
+    let lanes = ((1u32 << w.count.to_u32()) - 1) << LANE_REG.to_u32()
+    let pool = ((1u32 << w.pool.to_u32()) - 1) << POOL_REG.to_u32()
+    (lanes | pool) & 0xffc0
+}
+
+/// Check whether a flow can run in 8-wide AVX2 with bounded inputs |x| <= 2^20:
+/// every add/sub/mul is overflow-free and every live value fits in 5 ymm pool
+/// regs + 6 ymm hoisted lanes.
+priv fn Wide.plan(ops: [u32]) -> Option<Wide> {
+    let w = Wide {}
+    if !w.plan.fit(ops, AVX_SLOTS, true) || w.plan.tail == 0 { return .None }
+    let count = ops.len()
+    for i in 0..count {
+        let op = code_of(ops[i])
+        if op == KEEP { w.filtered = true }
+        w.pool = std.num.max(w.pool, (std.num.max(w.plan.slot[FIRST + i].to_u64() + 1, FIRST) - FIRST).to_u8())
+        if op == LITERAL { continue }
+        for k in 1..=arity(op) {
+            let src = operand(ops[i], k)
+            // No index, and the accumulator only in the fold.
+            if src == 1 || src == 0 && i < count - 3 { return .None }
+            if src >= 3 && src < FIRST { w.reg[src] = 1 }
+        }
+    }
+    for lane in 3..FIRST {
+        if w.reg[lane] == 0 { continue }
+        if w.count == 6 { return .None }
+        w.reg[lane] = LANE_REG + w.count.to_u8()
+        w.lanes[w.count] = lane.to_u8()
+        w.count += 1
+    }
+    for s in 0..FIRST { w.plan.lo[s] = -AVX_BOUND; w.plan.hi[s] = AVX_BOUND }
+    // Every op before the fold must be provably overflow-free (or wrap).
+    for i in 0..count - 3 {
+        if has(w.plan.dead, i) { continue }
+        if code_of(ops[i]) == 5 && !w.plan.narrowed(ops, i) { return .None }
+        if !w.plan.bound(ops, i, true) { return .None }
+    }
+    if w.reloads_element(ops)? {
+        if w.pool >= 5 { return .None }
+        w.elem = POOL_REG + w.pool
+        w.pool += 1
+    }
+    .Some(w)
+}
+
+/// Whether the element is read after ymm0 changed. Nothing if a value is
+/// in neither ymm0 nor a pool register where it is read.
+priv fn Wide.reloads_element(w: Wide, ops: [u32]) -> Option<bool> {
+    let f = w.plan
+    let save = false
+    let live = 0u64
+    for i in 0..ops.len() - 3 {
+        if f.folded(i) { continue }
+        let v = ops[i]
+        let op = code_of(v)
+        let x = left_of(v)
+        let y = right_of(v)
+        let reads = [0u64; 4]
+        if op == SELECT && has(f.always | f.never, i) { reads[0] = if has(f.always, i) { x } else { y } }
+        else if op != LITERAL {
+            let flag = if op == SELECT { flag_of(v) } else if op == KEEP { x } else { 0 }
+            if op != KEEP { reads[0] = x }
+            if op == SELECT || op != KEEP && !(op >= 4 && op <= 7) && !(op == 10 && y == 128) { reads[1] = y }
+            if f.compared(flag) {
+                reads[2] = left_of(ops[flag - FIRST])
+                reads[3] = right_of(ops[flag - FIRST])
+            } else { reads[2] = flag }
+        }
+        for s in reads {
+            if s == 2 && live != 0 { save = true }
+            if is_temp(s) && !f.literal(s) && s != live && f.slot[s] == 0 { return .None }
+        }
+        if op != KEEP { live = FIRST + i }
+    }
+    .Some(save)
+}
+
+/// A wide operand: a literal to broadcast, or a register.
+@derive(Copy)
+priv struct Lane { literal: bool, value: u32, reg: u8 }
+
+priv fn Wide.operand(w: Wide, ops: [u32], s: u64, live: u64) -> Lane {
+    if s >= 128 { return Lane { literal: true, value: (s - 128).to_u32(), reg: 0 } }
+    if w.plan.literal(s) { return Lane { literal: true, value: ops[s - FIRST] >> 8, reg: 0 } }
+    let reg = if s < FIRST { if s >= 3 { w.reg[s] } else { w.elem } }
+        else if s == live { 0 } // live in ymm0!
+        else { w.plan.slot[s] - FIRST.to_u8() + POOL_REG }
+    Lane { literal: false, value: 0, reg }
+}
+
+/// A three-byte VEX instruction between registers. `map` is 1 for 0f, 2 for
+/// 0f38, 3 for 0f3a; `pp` 1 for 66 and 0 for none.
+priv fn Emit.vex(mut a: Emit, map: u8, wide: bool, vvvv: u8, ymm: bool, pp: u8, reg: u8, rm: u8, op: u8) {
+    let b1 = (if reg & 8 != 0 { 0 } else { 0x80 }) | 0x40 | (if rm & 8 != 0 { 0 } else { 0x20 }) | map
+    let b2 = (if wide { 0x80 } else { 0 }) | ((vvvv ^ 15) << 3) | (if ymm { 4 } else { 0 }) | pp
+    a.raw([0xc4, b1, b2, op, 0xc0 | ((reg & 7) << 3) | (rm & 7)])
+}
+
+/// dst = x op y on eight dwords, in the 0f, 0f38 and 0f3a opcode maps.
+@inline priv fn Emit.v0f(mut a: Emit, op: u8, dst: u8, x: u8, y: u8) { a.vex(1, false, x, true, 1, dst, y, op) }
+@inline priv fn Emit.v38(mut a: Emit, op: u8, dst: u8, x: u8, y: u8) { a.vex(2, false, x, true, 1, dst, y, op) }
+@inline priv fn Emit.v3a(mut a: Emit, op: u8, dst: u8, x: u8, y: u8, imm: u8) {
+    a.vex(3, false, x, true, 1, dst, y, op)
+    a.byte(imm)
+}
+/// Shift by an immediate: group 0x72 for dwords, 0x73 for qwords.
+@inline priv fn Emit.vshift(mut a: Emit, group: u8, kind: u8, dst: u8, src: u8, by: u8) {
+    a.vex(1, false, dst, true, 1, kind, src, group)
+    a.byte(by)
+}
+/// The same on four dwords.
+@inline priv fn Emit.v128(mut a: Emit, op: u8, dst: u8, x: u8, y: u8) { a.vex(1, false, x, false, 1, dst, y, op) }
+
+priv const PAND: u8 = 0xdb
+priv const POR: u8 = 0xeb
+priv const PXOR: u8 = 0xef
+priv const PADDD: u8 = 0xfe
+priv const PSUBD: u8 = 0xfa
+priv const PCMPEQD: u8 = 0x76
+priv const PCMPGTD: u8 = 0x66
+/// In the 0f38 map.
+priv const PMULLD: u8 = 0x40
+priv const PMINSD: u8 = 0x39
+priv const PMAXSD: u8 = 0x3d
+
+@inline priv fn Emit.vmov(mut a: Emit, dst: u8, src: u8) { if dst != src { a.v0f(0x6f, dst, 0, src) } }
+
+/// Eight copies of a 32-bit register.
+priv fn Emit.broadcast(mut a: Emit, dst: u8, gpr: u8) {
+    a.v128(0x6e, dst, 0, gpr) // vmovd
+    a.v38(0x58, dst, 0, dst) // vpbroadcastd
+}
+
+priv fn Emit.broadcast_literal(mut a: Emit, dst: u8, v: u32) {
+    a.load_literal(v, true)
+    a.broadcast(dst, 9)
+}
+
+/// A register holding the operand, `spare` if it is a literal.
+priv fn Emit.lane_reg(mut a: Emit, s: Lane, spare: u8) -> u8 {
+    if !s.literal { return s.reg }
+    a.broadcast_literal(spare, s.value)
+    spare
+}
+
+priv fn Emit.lane_move(mut a: Emit, dst: u8, s: Lane) {
+    let r = a.lane_reg(s, dst)
+    a.vmov(dst, r)
+}
+
+/// vmovdqu between a register and [rsp + disp]
+priv fn Emit.vframe(mut a: Emit, store: bool, reg: u8, disp: u8) {
+    a.raw([0xc4, (if reg & 8 != 0 { 0 } else { 0x80 }) | 0x61, 0x7e, if store { 0x7f } else { 0x6f }, 0x44 | ((reg & 7) << 3), 0x24, disp])
+}
+
+/// Store [c^7, c^6, ..., c, 1] at [rsp+32..63] and load into ymm3!
+priv fn Emit.powers(mut a: Emit, c: u8) {
+    let power: [u32; 8] = [1; 8]
+    for k in 1u64..8 { power[7 - k] = power[8 - k].wrapping_mul(c.to_u32()) }
+    for k in 0u64..8 {
+        a.raw([0xc7, 0x44, 0x24, (32 + k * 4).to_u8()])
+        a.word(power[k])
+    }
+    a.vframe(false, 3, 32)
+}
+
+/// Eight elements at a time while the inputs are in range. The answer is a
+/// jump over the scalar loop for when no elements are left.
+priv fn Emit.wide_loop(mut a: Emit, w: Wide, ops: [u32]) -> Option<u64> {
+    let to_scalar: [u64; 8] = [0; 8]
+    a.raw([0x83, 0x7c, 0x24, 28, 0]) // cmp dword [rsp+28], 0
+    to_scalar[0] = a.branch(NONZERO)
+    a.raw([0x83, 0xfa, 8]) // cmp edx, 8
+    to_scalar[1] = a.branch(0x82)
+    // Broadcast all hoisted input lanes into ymm5..ymm10 and verify each is in [-2^20, 2^20].
+    for k in 0..w.count {
+        let lane = w.lanes[k]
+        a.raw([0x8b, 0x87]) // mov eax, [rdi + lane*8]
+        a.word(lane.to_u32() * 8)
+        a.broadcast(w.reg[lane.to_u64()], 0)
+        a.check_bound()
+        to_scalar[2 + k] = a.branch(0x87) // ja scalar
+    }
+    let next = a.at()
+    // Load 8 NaN-boxed int32 elements from [rsi..rsi+64] into ymm0!
+    a.raw([0xc5, 0xfe, 0x6f, 0x06]) // vmovdqu ymm0, [rsi]
+    a.raw([0xc5, 0xfe, 0x6f, 0x4e, 32]) // vmovdqu ymm1, [rsi+32]
+    a.vex(1, false, 0, true, 0, 0, 1, 0xc6) // vshufps ymm0, ymm0, ymm1, 0x88
+    a.byte(0x88)
+    a.vex(3, true, 0, true, 1, 0, 0, 0x00) // vpermq ymm0, ymm0, 0xD8
+    a.byte(0xd8)
+    a.wide_flow(w, ops)?
+    a.raw([0x48, 0x83, 0xc6, 64]) // add rsi, 64
+    a.raw([0x83, 0xea, 8]) // sub edx, 8
+    a.raw([0x83, 0xfa, 8]) // cmp edx, 8
+    a.back(0x83, next) // jae
+    for k in 0..2 + w.count { a.land(to_scalar[k]) }
+    // If edx == 0 (multiple of 8), skip scalar tail!
+    a.raw([0x85, 0xd2]) // test edx, edx
+    .Some(a.branch(ZERO))
+}
+
+/// Compute an 8-wide comparison mask into `dst` (all-1s where x <rel> y is TRUE, all-0s where FALSE).
+/// Uses ymm1 if needed (does not clobber dst/x/y unless equal).
+priv fn Emit.wide_test(mut a: Emit, w: Wide, ops: [u32], cmp: u32, live: u64, dst: u8) {
+    let x = w.operand(ops, left_of(cmp), live)
+    let y = w.operand(ops, right_of(cmp), live)
+    let rx = a.lane_reg(x, if !y.literal && y.reg == dst { 1 } else { dst })
+    let ry = a.lane_reg(y, 1)
+    let invert = true
+    match code_of(cmp) {
+        12 | 14 => { a.v0f(PCMPEQD, dst, rx, ry); invert = false }
+        13 | 15 => a.v0f(PCMPEQD, dst, rx, ry)
+        18 => { a.v0f(PCMPGTD, dst, rx, ry); invert = false }
+        16 => { a.v0f(PCMPGTD, dst, ry, rx); invert = false } // x < y  <=>  y > x
+        17 => a.v0f(PCMPGTD, dst, rx, ry) // x <= y <=> !(x > y)
+        _ => a.v0f(PCMPGTD, dst, ry, rx) // x >= y <=> !(y > x)
+    }
+    if invert {
+        a.v0f(PCMPEQD, 1, 1, 1) // all-1s
+        a.v0f(PXOR, dst, dst, 1)
+    }
+}
+
+/// The mask of a flag: its folded comparison, or whether a value is not 0.
+priv fn Emit.wide_flag(mut a: Emit, w: Wide, ops: [u32], flag: u64, live: u64, dst: u8) {
+    if w.plan.compared(flag) { return a.wide_test(w, ops, ops[flag - FIRST], live, dst) }
+    let r = a.lane_reg(w.operand(ops, flag, live), dst)
+    a.v0f(PXOR, 1, 1, 1)
+    a.v0f(PCMPEQD, dst, r, 1)
+    a.v0f(PCMPEQD, 1, 1, 1)
+    a.v0f(PXOR, dst, dst, 1)
+}
+
+/// Nonnegative ymm0 % d or ymm0 / d for a literal divisor 1..127.
+priv fn Emit.wide_divide(mut a: Emit, d: u32, remainder: bool) {
+    if d == 1 {
+        if remainder { a.v0f(PXOR, 0, 0, 0) }
+        return
+    }
+    if d & (d - 1) == 0 {
+        if remainder {
+            a.broadcast_literal(1, d - 1)
+            a.v0f(PAND, 0, 0, 1)
+        } else { a.vshift(0x72, 2, 0, 0, log2(d)) } // vpsrld
+        return
+    }
+    let (m, n) = reciprocal(d)
+    if remainder { a.vframe(true, 0, 64) } // save orig ymm0 to [rsp+64]
+    a.broadcast_literal(1, m)
+    // Even lanes -> ymm2: vpmuludq ymm2, ymm0, ymm1; vpsrlq ymm2, ymm2, 32+n
+    a.v0f(0xf4, 2, 0, 1)
+    a.vshift(0x73, 2, 2, 2, 32 + n)
+    // Odd lanes -> ymm0: vpsrlq ymm0, ymm0, 32; vpmuludq ymm0, ymm0, ymm1; vpsrlq ymm0, ymm0, n
+    a.vshift(0x73, 2, 0, 0, 32)
+    a.v0f(0xf4, 0, 0, 1)
+    if n > 0 { a.vshift(0x73, 2, 0, 0, n) }
+    // Combine even (ymm2) + odd (ymm0) via vpblendd ymm0, ymm2, ymm0, 0xAA!
+    a.v3a(0x02, 0, 2, 0, 0xaa)
+    if remainder {
+        a.broadcast_literal(1, d)
+        a.v38(PMULLD, 0, 0, 1)
+        a.vframe(false, 2, 64) // reload orig into ymm2
+        a.v0f(PSUBD, 0, 2, 0)
+    }
+}
+
+/// A SELECT that ranges do not decide, into ymm0.
+priv fn Emit.wide_select(mut a: Emit, w: Wide, ops: [u32], v: u32, live: u64) {
+    let flag = flag_of(v)
+    let x = w.operand(ops, left_of(v), live)
+    let y = w.operand(ops, right_of(v), live)
+    if w.plan.compared(flag) {
+        // Fast 1-instruction vpminsd / vpmaxsd for cap (y > C ? C : y) and low (y < C ? C : y)!
+        let cmp = ops[flag - FIRST]
+        let op = code_of(cmp)
+        if op >= 16 && left_of(cmp) == right_of(v) && right_of(cmp) == left_of(v) {
+            let rx = a.lane_reg(x, 1)
+            let ry = a.lane_reg(y, 2)
+            a.v38(if op >= 18 { PMINSD } else { PMAXSD }, 0, ry, rx)
+            return
+        }
+    }
+    a.wide_flag(w, ops, flag, live, 2)
+    let ry = if y.literal { a.lane_reg(y, 1) } else { y.reg }
+    let rx = a.lane_reg(x, if ry == 1 { 0 } else { 1 })
+    a.v3a(0x4c, 0, ry, rx, 2 << 4) // vpblendvb ymm0, ry (no), rx (yes), ymm2 (mask)
+}
+
+priv fn Emit.wide_arithmetic(mut a: Emit, op: u32, x: Lane, y: Lane) -> Option<()> {
+    if op == 2 && y.literal && y.value == 3 {
+        // Fast x * 3 -> (x << 1) + x (vpaddd + vpaddd: 2x 1-cycle vs 1x 3-cycle vpmulld!)
+        let rx = a.lane_reg(x, 0)
+        a.v0f(PADDD, 1, rx, rx)
+        a.v0f(PADDD, 0, rx, 1)
+        return .Some(())
+    }
+    let rx = a.lane_reg(x, 1)
+    let ry = a.lane_reg(y, if rx == 1 { 2 } else { 1 })
+    match op {
+        0 => a.v0f(PADDD, 0, rx, ry)
+        1 => a.v0f(PSUBD, 0, rx, ry)
+        2 => a.v38(PMULLD, 0, rx, ry)
+        9 => a.v0f(PAND, 0, rx, ry)
+        10 => a.v0f(POR, 0, rx, ry)
+        11 => a.v0f(PXOR, 0, rx, ry)
+        _ => return .None
+    }
+    .Some(())
+}
+
+/// Emit the AVX2 8-wide body of a flow and its fold.
+priv fn Emit.wide_flow(mut a: Emit, w: Wide, ops: [u32]) -> Option<()> {
+    let f = w.plan
+    if w.elem != 0 { a.vmov(w.elem, 0) }
+    let skip = 0u64
+    let live = 0u64
+    for i in 0..ops.len() - 3 {
+        if f.folded(i) { continue }
+        let v = ops[i]
+        let op = code_of(v)
+        let x = left_of(v)
+        let y = right_of(v)
+        if op == KEEP {
+            a.wide_flag(w, ops, x, live, 4) // ymm4 = mask
+            a.vex(1, false, 0, true, 0, 11, 4, 0x50) // vmovmskps r11d, ymm4
+            a.raw([0x45, 0x85, 0xdb]) // test r11d, r11d
+            skip = a.branch(ZERO)
+            continue // KEEP does not change ymm0
+        }
+        if op == LITERAL { a.broadcast_literal(0, v >> 8) }
+        else if has(f.always | f.never, i) {
+            a.lane_move(0, w.operand(ops, if has(f.always, i) { x } else { y }, live))
+        } else if op == SELECT { a.wide_select(w, ops, v, live) }
+        else if op == 4 || op == 5 {
+            a.lane_move(0, w.operand(ops, x, live))
+            // Zero out skipped lanes so they never trigger a false negative-dividend exit!
+            if skip != 0 { a.v0f(PAND, 0, 0, 4) }
+            if x < 128 && !f.nonneg(x) {
+                a.vex(1, false, 0, true, 0, 9, 0, 0x50) // vmovmskps r9d, ymm0
+                a.raw([0x45, 0x85, 0xc9]) // test r9d, r9d
+                a.exit_if(NONZERO) // some lane negative!
+            }
+            a.wide_divide((y - 128).to_u32(), op == 4)
+        } else if op == 6 || op == 7 {
+            let r = a.lane_reg(w.operand(ops, x, live), 0)
+            a.vshift(0x72, if op == 6 { 6 } else { 4 }, 0, r, ((y - 128) & 31).to_u8()) // vpslld / vpsrad
+        } else if op == 10 && y == 128 { a.lane_move(0, w.operand(ops, x, live)) }
+        else if is_compare(op) {
+            a.wide_test(w, ops, v, live, 0)
+            a.vshift(0x72, 2, 0, 0, 31) // vpsrld ymm0, ymm0, 31 (0 or 1)
+        } else { a.wide_arithmetic(op, w.operand(ops, x, live), w.operand(ops, y, live))? }
+        live = FIRST + i
+        if f.slot[live] != 0 { a.vmov(f.slot[live] - FIRST.to_u8() + POOL_REG, 0) }
+    }
+    a.wide_fold(f.tail.to_u32(), w.filtered)
+    if skip != 0 { a.land(skip) }
+    .Some(())
+}
+
+/// Fold 8 results in ymm0 into r8d using `acc = acc * c + x`! r11d has a bit for each kept lane.
+priv fn Emit.wide_fold(mut a: Emit, c: u32, filtered: bool) {
+    let c2 = c * c
+    let c4 = c2.wrapping_mul(c2)
+    let partial = 0u64
+    if filtered {
+        a.raw([0x41, 0x81, 0xfb]) // cmp r11d, 0xff
+        a.word(0xff)
+        partial = a.branch(NONZERO)
+    }
+    // Full 8-lane AVX2 fold: r8d = r8d * c^8 + dot(ymm0, ymm3)
+    a.v38(PMULLD, 0, 0, 3)
+    a.v3a(0x39, 0, 0, 1, 1) // vextracti128 xmm1, ymm0, 1
+    a.v128(PADDD, 0, 0, 1)
+    a.v128(0x70, 1, 0, 0) // vpshufd xmm1, xmm0, 0xEE
+    a.byte(0xee)
+    a.v128(PADDD, 0, 0, 1)
+    a.v128(0x70, 1, 0, 0) // vpshufd xmm1, xmm0, 0x55
+    a.byte(0x55)
+    a.v128(PADDD, 0, 0, 1)
+    a.v128(0x7e, 0, 0, 0) // vmovd eax, xmm0
+    a.raw([0x45, 0x69, 0xc0]) // imul r8d, r8d, c^8
+    a.word(c4.wrapping_mul(c4))
+    a.raw([0x41, 0x01, 0xc0]) // add r8d, eax
+    if !filtered { return }
+    a.raw([0x83, 0xc1, 8]) // add ecx, 8
+    a.byte(0xe9) // jmp done
+    let done = a.hole()
+    a.land(partial)
+    a.vframe(true, 0, 64) // vmovdqu [rsp+64], ymm0
+    let next = a.at()
+    a.raw([0x41, 0x0f, 0xbc, 0xc3]) // bsf eax, r11d
+    a.raw([0x45, 0x6b, 0xc0, c.to_u8()]) // imul r8d, r8d, c
+    a.raw([0x44, 0x03, 0x44, 0x84, 0x40]) // add r8d, [rsp+rax*4+64]
+    a.raw([0xff, 0xc1]) // inc ecx
+    a.raw([0x45, 0x8d, 0x4b, 0xff]) // lea r9d, [r11-1]
+    a.raw([0x45, 0x21, 0xcb]) // and r11d, r9d
+    a.back(NONZERO, next)
+    a.land(done)
+}

@@ -7,9 +7,19 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-// Works on both Linux and macOS. A zombie has already exited, even if the
-// system hasn't yet reaped it after an uncatchable parent signal.
+const windows = process.platform === 'win32';
+
+// A zombie has already exited, even if the system hasn't yet reaped it after
+// an uncatchable parent signal. Windows has no zombies.
 function processes() {
+  if (windows) {
+    const rows = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'], { encoding: 'utf8', timeout: 15000 });
+    return rows.trim().split(/\r?\n/).map(row => {
+      const [pid, ppid] = row.split(' ').map(Number);
+      return { pid, ppid, zombie: false };
+    });
+  }
   const rows = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,state='], { encoding: 'utf8', timeout: 2000 });
   return rows.trim().split('\n').map(row => {
     const [pid, ppid, state] = row.trim().split(/\s+/);
@@ -62,7 +72,8 @@ async function interrupt(bin, signal, code, blocked) {
       assert(parent.stdout.readableLength > 0, 'batch produced no output');
     }
 
-    const deadline = AbortSignal.timeout(5000);
+    // Listing processes takes about a second on Windows.
+    const deadline = AbortSignal.timeout(windows ? 15000 : 5000);
     assert(parent.kill(signal));
     await waitFor(parent, 'exit', deadline, `batch did not exit within 5s of ${signal}`);
     for (;;) {
@@ -81,9 +92,9 @@ async function interrupt(bin, signal, code, blocked) {
 }
 
 export async function workerCleanup(bin, check) {
-  if (process.platform === 'win32') return; // Windows processes URLs sequentially.
   // A null code means the OS terminated the parent directly, not the poll loop.
-  for (const [signal, code, blocked] of [
+  // On Windows every signal from Node does that.
+  for (const [signal, code, blocked] of windows ? [['SIGKILL', null], ['SIGKILL', null, true]] : [
     ['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129], ['SIGKILL', null],
     ['SIGTERM', null, true],
   ]) {
