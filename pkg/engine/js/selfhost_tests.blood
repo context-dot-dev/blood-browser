@@ -1,0 +1,162 @@
+/// The internal texts in the interpreter. Running them as compiled code needs a program that may:
+/// bench/js/selfhost-test.mjs.
+namespace js
+
+priv fn told(mut rt: Runtime, code: str) -> str needs { jsjit.RunGenerated } {
+    let v = rt.eval_script(code, "test.js") catch { Throw { v } => return "threw ${rt.format_uncaught(v)}" }
+    rt.to_text(v) ?? "?"
+}
+
+test "every internal text compiles and becomes the function that its native was" {
+    provide { Willing } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let before = rt.funcs.len()
+    for x in SELFHOSTED {
+        let key = rt.key(x.name)
+        let f = rt.get(rt.proto(x.on), key) ?? UNDEFINED
+        assert rt.class_of(f) == CLASS_NATIVE
+        // Some have a property of their own first, some none.
+        if x.name == "map" { let extra = rt.key("extra"); rt.define(f, extra, Value.int(7)) }
+        let ok = try selfhost(mut rt, f, UNDEFINED)
+        assert ok is .Ok(false)
+        let _ = try selfhost(mut rt, f, UNDEFINED)
+        let done = try selfhost(mut rt, f, UNDEFINED)
+        assert done is .Ok(true)
+        assert rt.class_of(f) == CLASS_FUNCTION
+        let n = rt.hidden(f, 0).ix()
+        assert is_selfhosted(rt, n) && rt.funcs[n].start != NIL && !rt.is_constructor(f)
+        assert rt.funcs[n].leaf == 0 && rt.funcs[n].scalar == 0 && !rt.funcs[n].callback && rt.funcs[n].expression.op == 0
+        // The other functions of a text are compiled on their first call. Do it now: a slip shows here.
+        for i in n..rt.units[rt.funcs[n].unit].first + rt.units[rt.funcs[n].unit].tree.funcs.len().to_u32() {
+            let compiled = try compile(mut rt, i)
+            assert compiled is .Ok(_)
+        }
+        assert rt.selfhosted_unit(rt.funcs[n].unit)
+        // A second time there's nothing to do.
+        let again = try selfhost(mut rt, f, UNDEFINED)
+        assert again is .Ok(false)
+    }
+    assert rt.funcs.len() > before
+    for i in 0..SELFHOSTED.len() { assert SELFHOSTED[i].name == SELFHOST_NAMES[i].0 && SELFHOSTED[i].on == SELFHOST_NAMES[i].1 }
+    assert SELFHOSTED[Q_PROJECT - Q_SELFHOSTED].name == "map" && SELFHOSTED[Q_FILTER - Q_SELFHOSTED].name == "filter" && SELFHOSTED[Q_REDUCE - Q_SELFHOSTED].name == "reduce"
+    assert SELFHOSTED[Q_FOR_EACH - Q_SELFHOSTED].name == "forEach" && SELFHOSTED[Q_ARRAY_SORT - Q_SELFHOSTED].name == "sort"
+    assert told(mut rt, "Array.prototype.map.extra + String(Array.prototype.map) + Array.prototype.map.name + Array.prototype.map.length + Object.getOwnPropertyNames(Array.prototype.some)") == "7function map() { [native code] }map1length,name"
+    }
+}
+
+test "without the tier the natives stay" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // Called themselves and through `call`, with a number (forEach, sort, slice, reduce, map) and without one.
+    assert told(mut rt, "function f() { return Array.prototype.slice.call(arguments).length } let n = 0; for (let i = 0; i < 9; i++) { [1, 2, 3].forEach(x => n += x); n += f(1, 2, 3) + [3, 1, 2].sort()[0] + [1, 2, 3].slice(1).length + [1, 2].reduce((a, b) => a + b, 0) + Array.prototype.reduce.call([1, 2], (a, b) => a + b, 0) + [4, 5].includes(5) + [1, 2].map(x => x).length } n") == "189"
+    let f = rt.get(rt.proto(P_ARRAY), js.sym.FOR_EACH) ?? UNDEFINED
+    assert rt.class_of(f) == CLASS_NATIVE
+    let numbered: u32 = 0
+    for x in SELFHOSTED {
+        let k = rt.key(x.name)
+        let native = rt.get(rt.proto(x.on), k) ?? UNDEFINED
+        assert rt.class_of(native) == CLASS_NATIVE
+        assert rt.shapes[rt.shape_of(native.ix())].hidden == 2
+        // Only the six that the older tiers know by name have a number here, as before there were texts.
+        let q = quick_number(rt, native)
+        assert q == 0 || q is Q_FOR_EACH | Q_PROJECT | Q_FILTER | Q_REDUCE | Q_ARRAY_SORT | Q_ARRAY_SLICE
+        if q != 0 { numbered += 1 }
+    }
+    assert numbered == 6
+    assert rt.units.len() == 1
+    }
+}
+
+test "internal functions are in no stack, are nobody's caller and can't be reached by patches" {
+    provide { Willing } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let text = told(mut rt, r#"
+        const a = Array.from({ length: 80 }, (_, i) => i), out = [];
+        for (let i = 0; i < 4; i++) a.forEach(() => {});
+        function named() { return a.map(function inner() { return new Error('x').stack; })[0]; }
+        const lines = named().split('\n').map((l) => l.trim().split(' ')[1]);
+        out.push(lines[1].endsWith('inner'), lines[2], lines.length);
+        function outer() { return a.filter(function f() { out.length < 5 && out.push(f.caller === outer); return false; }).length; }
+        out.push(outer());
+        const is = Array.isArray, call = Function.prototype.call;
+        Function.prototype.call = Array.isArray = Object.defineProperty = () => { throw 1; };
+        try { out.push(a.map((x) => x + 1).filter((x) => x > 78).join('-')); } finally { Function.prototype.call = call; Array.isArray = is; }
+        const e = {}; try { a.reduce(5); } catch (x) { out.push(x instanceof TypeError, /reduce/.test(x.stack)); }
+        out.join('|')
+    "#)
+    assert text == "true|named|4|true|true|0|79-80|true|false"
+    }
+}
+
+test "a page's own patch of an iterated prototype still counts" {
+    provide { Willing } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let text = told(mut rt, r#"
+        const a = Array.from({ length: 70 }, (_, i) => i); a.map((x) => x); a.filter((x) => x); delete a[3];
+        Object.defineProperty(Array.prototype, 3, { get() { return 'p'; }, set() { throw 2; }, configurable: true });
+        const r = a.map((x) => x), f = a.filter((x) => x === 'p' || x === 69 || x === 68 || x === 67);
+        delete Array.prototype[3];
+        [r[3], Object.hasOwn(r, 3), f.join('-'), f.length].join('|')
+    "#)
+    assert text == "p|true|p-67-68-69|4"
+    }
+}
+
+test "a sort goes on in the native from any state between runs" {
+    provide { Willing } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // Nothing is ever published here, so `$$going` says no as soon as the comparator has been seen three times.
+    let text = told(mut rt, r#"
+        const out = [];
+        for (const n of [40, 100, 1000]) {
+            const make = () => Array.from({ length: n }, (_, i) => ({ k: (i * 7919) % 211, i }));
+            const seen = [], f = (x, y) => { seen.push(x.i * 1e4 + y.i); return x.k - y.k || 0; };
+            const one = make().sort(f), log = seen.join(); seen.length = 0;
+            const two = make().sort(f); out.push(log === seen.join(), one.every((x, i) => i === 0 || one[i - 1].k < x.k || (one[i - 1].k === x.k && one[i - 1].i < x.i)));
+        }
+        out.join()
+    "#)
+    assert text == "true,true,true,true,true,true"
+    }
+}
+
+test "break and continue need the general way out only past handlers and scopes" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let text = told(mut rt, r#"(() => { const out = [], fs = [];
+        for (let i = 0; i < 6; i++) { if (i === 1) continue; if (i === 4) break; out.push(i); }
+        outer: for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { if (j === 2) continue outer; if (i === 2) break outer; out.push(i * 10 + j); }
+        for (let i = 0; i < 4; i++) { let k = i; fs.push(() => k + i); if (i === 1) continue; if (i === 2) break; }
+        for (let i = 0; i < 4; i++) try { if (i === 1) continue; if (i === 2) break; out.push('t' + i); } finally { out.push('f' + i); }
+        for (const x of [1, 2, 3]) { if (x === 2) continue; try { if (x === 3) break; } catch { } out.push('o' + x); }
+        let n = 0; do { n++; if (n === 2) continue; if (n > 4) break; } while (true); for (const k in { a: 1, b: 2 }) { if (k === 'a') continue; out.push(k); }
+        switch (n) { case 5: { let q = n; fs.push(() => q); break; } default: out.push('no'); }
+        return out.concat(fs.map((f) => f())).join(); })()"#)
+    assert text == "0,2,3,0,1,10,11,t0,f0,f1,f2,o1,b,0,2,4,5"
+    }
+}
+
+test "what a callback is entered with survives a collection at every call" {
+    for on in [false, true] {
+        let code = r#"(() => { const out = [], fresh = (i) => ({ k: 'k' + i, i: 40 - i });
+            const a = Array.from({ length: 41 }, (_, i) => fresh(i));
+            out.push(a.map((x) => ({ s: x.k + '!' })).map((o) => o.s).join('').length, a.filter(function (x) { return this.min < x.i; }, { min: 30 }).length);
+            out.push(a.reduce((t, x) => t + x.k, '').length, a.slice().sort((x, y) => { const d = { v: x.i - y.i }; return d.v; })[3].k);
+            out.push('a-b-c'.replace(/[a-c]/g, (c) => [c, c].join('')), JSON.stringify(JSON.parse('[1,{"b":[2]}]', (k, v) => typeof v === 'number' ? { v } : v)));
+            const m = new Map(a.map((x) => [x.k, { n: x.i }])); let t = ''; m.forEach((v, k) => { t += k + v.n; }); out.push(t.length);
+            const o = { get g() { return [1, 2].map((x) => 'g' + x).join(); }, toString() { return 'o' + this.g; } }; out.push(`${o}`, [3, 1, 2].flatMap((x) => [x, 'x' + x]).join(''));
+            return out.join('|'); })()"#
+        let text = if on {
+            provide { Willing } { let rt = Runtime.new()?; defer rt.close(); rt.gc_stress = true; told(mut rt, code) }
+        } else {
+            provide { jsjit.RunGenerated.Off } { let rt = Runtime.new()?; defer rt.close(); rt.gc_stress = true; told(mut rt, code) }
+        }
+        assert text == "154|10|113|k37|aa-bb-cc|[{\"v\":1},{\"b\":[{\"v\":2}]}]|185|og1,g2|3x31x12x2"
+    }
+}

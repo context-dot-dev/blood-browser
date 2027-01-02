@@ -583,7 +583,10 @@ priv fn hot_call(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u32,
     let next = rt.code[pc + 1] & 127
     if next == RET || next == JMP {
         let frame = rt.frames[last]
-        if frame.flags == 0 && rt.handlers.len() == frame.handler && rt.funcs[frame.func].strict && tail_return(rt.code, pc + 1, result - frame.base) {
+        // A text never takes its caller's place (docs/JS-SELFHOST.md). `is_selfhosted`, written out: Blood
+        // leaves that helper out of line, and this is every strict call that is returned at once.
+        if frame.flags == 0 && rt.handlers.len() == frame.handler && rt.funcs[frame.func].strict && rt.funcs[number].first_site != NIL &&
+            tail_return(rt.code, pc + 1, result - frame.base) {
             owned = if frame.window == NIL { frame.base } else { frame.window }
             for i in 0u32..argc + 2 { rt.stack[owned + i] = rt.stack[window + i] }
             rt.frames.truncate(last)
@@ -628,17 +631,25 @@ priv fn hot_native(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u3
         rt.stack[window] = f
         rt.stack[window + 1] = this
         if given != 0 { rt.stack[window + 2] = rt.stack[given] }
-        let result = native_window(mut rt, f, window + 2, argc)?
+        let result = native_window(mut rt, rt.heap[f.ix() + 2], window + 2, argc)?
         rt.stack[dst] = result
         return CALL_ANSWERED
     }
     let place = ((raw & 4095) << 7) | ((raw >> 12) & 65535)
     let q = if raw & 4095 < 32 && (raw >> 12) & 65535 < 128 { rt.quick[place] } else { 0 }
     if q >= Q_CALL {
-        if q != Q_CALL { return CALL_LEFT }
+        // Split, apply, the two projections and whatever has no number need the full interpreter. A built-in
+        // that has a text goes to `hot_text`. Both exits stay out of the way of the calls answered below.
+        if q != Q_CALL {
+            if q < Q_SELFHOSTED || q == Q_PROJECT || q == Q_FILTER { return CALL_LEFT }
+            return hot_text(mut rt, f, this, window, argc, given, dst, pc)?
+        }
         // Only a small built-in can be called from here: `hasOwnProperty.call(o, key)`.
         let inner = quick_number_of(rt, this)
-        if inner == 0 || inner >= Q_CALL { return CALL_LEFT }
+        if inner == 0 || inner >= Q_CALL {
+            if inner < Q_SELFHOSTED || inner == Q_PROJECT || inner == Q_FILTER { return CALL_LEFT }
+            return hot_text(mut rt, f, this, window, argc, given, dst, pc)?
+        }
     }
     rt.fuel -= 1
     {
@@ -652,7 +663,23 @@ priv fn hot_native(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u3
         let v = quick_call(mut rt, q, window, argc)?
         if !v.is_empty() { rt.stack[dst] = v; return CALL_ANSWERED }
     }
-    let result = native_window(mut rt, f, window + 2, argc)?
+    let result = native_window(mut rt, rt.heap[f.ix() + 2], window + 2, argc)?
+    rt.stack[dst] = result
+    CALL_ANSWERED
+}
+
+/// The rest of `hot_native`, kept out of its way: `f` is a built-in that has a text, or `call` of one. With
+/// the tier on its text runs, which needs the full interpreter. With the tier off it is an ordinary native.
+@inline(never)
+@overflow(wrap)
+priv fn hot_text(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u32, given: u32, dst: u32, pc: u32) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    if jsjit.RunGenerated.enabled() { return CALL_LEFT }
+    rt.fuel -= 1
+    rt.stack[window] = f
+    rt.stack[window + 1] = this
+    if given != 0 { rt.stack[window + 2] = rt.stack[given] }
+    rt.frames[rt.frames.len() - 1].pc = pc + 1
+    let result = native_window(mut rt, rt.heap[f.ix() + 2], window + 2, argc)?
     rt.stack[dst] = result
     CALL_ANSWERED
 }

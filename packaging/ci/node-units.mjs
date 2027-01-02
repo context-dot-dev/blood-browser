@@ -100,5 +100,6 @@ if (import.meta.main) {
     'packaging/windows/test/installed.mjs',    // Windows programs.yml
     'tests/sites/sites.test.mjs',             // needs compiled SITE_BIN; never run partially
     'bench/js/baseline-test.mjs',             // needs a built jsbench and leave to publish executable code
+    'bench/js/selfhost-test.mjs',             // the same
   ]));
 }
