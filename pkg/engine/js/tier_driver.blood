@@ -560,19 +560,64 @@ priv fn renew_tier(mut rt:Runtime,now:u64,policy:u64) {
 /// the whole runtime outside both loops. A return only requests a check
 /// for DONE, never advances a countdown.
 @inline(always)
-priv fn tier_event(mut frame:Frame,mut funcs:Vec<Func>,pc:u32,heat:bool) -> bool {
-    if !heat_event(mut funcs[frame.func],heat) { return false }
+priv fn tier_event(mut frame:Frame,mut funcs:Vec<Func>,pc:u32,heat:bool,turn:bool=false) -> bool {
+    if !heat_event(mut funcs[frame.func],heat,turn) { return false }
     frame.pc = pc
     true
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn heat_event(mut f:Func,heat:bool) -> bool {
+priv fn heat_event(mut f:Func,heat:bool,turn:bool=false) -> bool {
     let left = f.heat
     if !heat { return left >= HEAT_SPARES }
-    if left-2 < HEAT_NEVER-2 { f.heat = left-1; return false }
-    left != HEAT_NEVER
+    if left >= HEAT_NEVER { return left != HEAT_NEVER }
+    if turn {
+        if f.turns < 65535 { f.turns += 1 }
+    } else if f.starts < 65535 { f.starts += 1 }
+    if left > 1 { f.heat = left-1; return false }
+    true
+}
+
+/// One low-fuel poll is a sample, not a second tick. Meter the whole
+/// runtime: at most 8 code words per sample, at most 4096 in a burst.
+/// No time measurement is involved, and no code identity leaves Func.
+@inline(never)
+priv fn note_slice(mut rt:Runtime) {
+    if rt.frames.is_empty() { return }
+    rt.compile_credit = std.num.min(rt.compile_credit+8,4096)
+    if rt.warmup == 0 { return }
+    let n = rt.frames[rt.frames.len()-1].func
+    if n >= rt.funcs.len() || rt.funcs[n].generator || rt.funcs[n].async_fn { return }
+    if rt.warm_slices != NIL { rt.warm_slices += 1 }
+    rt.funcs[n].samples += 1
+    let seen = rt.funcs[n].samples
+    // Estimate concentration over a complete initial window. Charge
+    // an extra sample per 16 KiB of potential counter/descriptor space
+    // before enabling full tracking on a short burst. At long requested
+    // warmups require a sustained share, not just aggregate page work.
+    let pressure = rt.funcs.len() * (TD_WORDS+TF_WORDS) * 8 / 16384
+    // A long cold body can produce many samples during a single
+    // activation. Require enough accumulated work to pay for that
+    // whole body before starting detailed observation of its peers.
+    let f = rt.funcs[n]
+    let words = if f.end > f.start { f.end-f.start } else { 0 }
+    let dense = seen > (rt.warm_slices-1)/4 && seen.to_u64() > pressure &&
+        seen > words/64
+    if rt.warm_slices >= rt.warmup && (dense || seen >= rt.warmup*16) {
+        rt.warmup = 0
+    }
+}
+
+/// An entry usually runs more of a function than a backedge. Estimate
+/// future work with another interval like the one already observed.
+/// Cap estimates for long bodies: branching or wide operands need not
+/// mean a correspondingly expensive activation. Charge a fixed setup
+/// cost as well as a per-word price for lowering the whole body.
+priv fn earned(f:Func,price:u32,margin:u32=36) -> bool {
+    let entry = std.num.min(price,256u32)
+    let turn = std.num.min(price/2,64u32)
+    f.starts.to_u32()*entry + f.turns.to_u32()*turn >= price*margin
 }
 
 // A wide function space can cost more in counters and descriptors
@@ -608,6 +653,16 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
         let work = std.num.min(rt.tier[ROW_CONTROL][at-TF_TRIALS+TF_ATTEMPTS],0x3fff_ffff)
         let prior = rt.tier[ROW_CONTROL][at]>>34
         if prior != 0 && work < prior+(info.end-info.start).to_u64() { return true }
+        // Replacing live code consumes a second copy, not just another
+        // lookup. When a chunk is already resident, batch the new arms
+        // until the old body has demonstrated a return on its price.
+        // Leave its target and pending request intact in the meantime.
+        if jsjit.RunGenerated.tuning().heat >= 8 {
+            let price = info.end-info.start+8
+            if price > rt.compile_credit { return true }
+            if rt.tier[ROW_ARENA][0] >= jsjit.ARENA_CHUNK &&
+                work < prior + price.to_u64()*36 { return true }
+        }
         rt.tier[ROW_CONTROL][at] = (rt.tier[ROW_CONTROL][at] & (TF_EXTEND-1)) | (std.num.max(work,1)<<34)
         unpublish(mut rt,n)
         rt.funcs[n].heat = 1
@@ -626,6 +681,18 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
     if !heat || rt.frames[fi].flags & FRAME_RESUMED != 0 || rt.host.tools.recording_coverage ||
         rt.realm != rt.units[info.unit].realm || pc < info.start || pc >= info.end {
         return false
+    }
+    if jsjit.RunGenerated.tuning().heat >= 8 {
+        let price = info.end-info.start+8
+        // Past one chunk an instruction saving need not be a time
+        // saving. Price new code by the observed cycle payback of
+        // larger working sets. Keep links to existing code affordable.
+        let margin = if rt.tier[ROW_ARENA][0] >= jsjit.ARENA_CHUNK { 256u32 } else { 36u32 }
+        if price > rt.compile_credit || (info.heat < HEAT_SPARES && !earned(info,price,margin)) {
+            rt.funcs[n].heat = 64
+            return false
+        }
+        rt.compile_credit -= price
     }
     let before = rt.tier[ROW_ARENA][0]
     tier_up(mut rt,n)
