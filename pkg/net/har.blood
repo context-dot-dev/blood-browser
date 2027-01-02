@@ -1,0 +1,246 @@
+/// Pure, capability-free HAR 1.2 serializer for recorded `TapNote` traffic.
+namespace net
+
+@derive(std.Json, Eq)
+pub struct HarHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json, Eq)
+pub struct HarCreator {
+    pub name: str
+    pub version: str
+}
+
+@derive(std.Json, Eq)
+pub struct HarRequest {
+    pub method: str
+    pub url: str
+    pub httpVersion: str
+    pub headers: Vec<HarHeader>
+    pub bodySize: i64
+}
+
+@derive(std.Json, Eq)
+pub struct HarResponse {
+    pub status: u16
+    pub statusText: str
+    pub httpVersion: str
+    pub headers: Vec<HarHeader>
+    pub bodySize: i64
+}
+
+@derive(std.Json, Eq)
+pub struct HarEntry {
+    pub startedDateTime: str
+    pub time: f64
+    pub request: HarRequest
+    pub response: HarResponse
+}
+
+@derive(std.Json, Eq)
+pub struct HarLog {
+    pub version: str
+    pub creator: HarCreator
+    pub entries: Vec<HarEntry>
+}
+
+@derive(std.Json, Eq)
+pub struct HarArchive {
+    pub log: HarLog
+}
+
+priv struct PendingEntry {
+    id: ReqId
+    start_at: f64
+    end_at: f64
+    body_bytes: u64
+    encoded_bytes: u64
+    has_encoded: bool
+    entry: HarEntry
+}
+
+/// Convert a sequence of `TapNote` events into a HAR 1.2 `HarArchive`.
+pub fn tap_notes_to_har(notes: Vec<TapNote>) -> HarArchive {
+    let pending: Vec<PendingEntry> = []
+
+    for note in notes {
+        match note {
+            .Start { id, req, at, .. } => {
+                let req_headers: Vec<HarHeader> = []
+                for h in req.headers {
+                    req_headers.push(HarHeader { name: h.name.clone(), value: h.value.clone() })
+                }
+                let entry = HarEntry {
+                    startedDateTime: format_iso8601_ms(at)
+                    time: 0.0
+                    request: HarRequest {
+                        method: req.method.clone()
+                        url: req.url.clone()
+                        httpVersion: "HTTP/1.1"
+                        headers: req_headers
+                        bodySize: req.body.len().to_i64()
+                    }
+                    response: HarResponse {
+                        status: 0
+                        statusText: ""
+                        httpVersion: "HTTP/1.1"
+                        headers: []
+                        bodySize: 0
+                    }
+                }
+                pending.push(PendingEntry {
+                    id
+                    start_at: at
+                    end_at: at
+                    body_bytes: 0
+                    encoded_bytes: 0
+                    has_encoded: false
+                    entry
+                })
+            }
+            .Head { id, head, at, .. } => {
+                if find_latest_pending(pending, id) is .Some(idx) {
+                    let proto = normalize_http_version(head.protocol)
+                    let resp_headers: Vec<HarHeader> = []
+                    for h in head.headers {
+                        resp_headers.push(HarHeader { name: h.name.clone(), value: h.value.clone() })
+                    }
+                    pending[idx].entry.request.httpVersion = proto.clone()
+                    pending[idx].entry.response.status = head.status
+                    pending[idx].entry.response.statusText = head.status_text.clone()
+                    pending[idx].entry.response.httpVersion = proto
+                    pending[idx].entry.response.headers = resp_headers
+                    if at > pending[idx].end_at { pending[idx].end_at = at }
+                }
+            }
+            .Data { id, bytes, at } => {
+                if find_latest_pending(pending, id) is .Some(idx) {
+                    pending[idx].body_bytes += bytes.len()
+                    if at > pending[idx].end_at { pending[idx].end_at = at }
+                }
+            }
+            .Done { id, bytes, at } => {
+                if find_latest_pending(pending, id) is .Some(idx) {
+                    pending[idx].body_bytes += bytes.len()
+                    if at > pending[idx].end_at { pending[idx].end_at = at }
+                }
+            }
+            .EncodedSize { id, bytes } => {
+                if find_latest_pending(pending, id) is .Some(idx) {
+                    pending[idx].encoded_bytes = bytes
+                    pending[idx].has_encoded = true
+                }
+            }
+            .Failed { id, kind, message, at, .. } => {
+                if find_latest_pending(pending, id) is .Some(idx) {
+                    pending[idx].entry.response.status = 0
+                    pending[idx].entry.response.statusText = if message != "" { message.clone() } else { error_kind_label(kind) }
+                    if at > pending[idx].end_at { pending[idx].end_at = at }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let entries: Vec<HarEntry> = []
+    for p in pending {
+        let elapsed = if p.end_at >= p.start_at { p.end_at - p.start_at } else { 0.0 }
+        let size = if p.body_bytes > 0 { p.body_bytes.to_i64() } else if p.has_encoded { p.encoded_bytes.to_i64() } else { 0 }
+        let e = p.entry.clone()
+        e.time = elapsed
+        e.response.bodySize = size
+        entries.push(e)
+    }
+
+    HarArchive {
+        log: HarLog {
+            version: "1.2"
+            creator: HarCreator { name: "blood-browser", version: "1.0" }
+            entries
+        }
+    }
+}
+
+/// Serialize a sequence of `TapNote` events to a HAR 1.2 JSON string.
+pub fn tap_notes_to_har_json(notes: Vec<TapNote>) -> str {
+    std.json.encode(tap_notes_to_har(notes))
+}
+
+priv fn find_latest_pending(pending: Vec<PendingEntry>, id: ReqId) -> Option<u64> {
+    let i = pending.len()
+    while i > 0 {
+        i -= 1
+        if pending[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn normalize_http_version(proto: str) -> str {
+    if proto == "h2" { return "HTTP/2" }
+    if proto == "h3" { return "HTTP/3" }
+    if proto == "http/1.1" { return "HTTP/1.1" }
+    if proto == "http/1.0" { return "HTTP/1.0" }
+    if proto == "" { return "HTTP/1.1" }
+    proto.clone()
+}
+
+priv fn error_kind_label(kind: ErrorKind) -> str {
+    match kind {
+        .BadUrl => "BadUrl"
+        .Dns => "Dns"
+        .Connect => "Connect"
+        .Tls => "Tls"
+        .Certificate => "Certificate"
+        .Proxy => "Proxy"
+        .ProxyAuth => "ProxyAuth"
+        .Protocol => "Protocol"
+        .Timeout => "Timeout"
+        .TooLarge => "TooLarge"
+        .TooManyRedirects => "TooManyRedirects"
+        .Blocked => "Blocked"
+        .Cors => "Cors"
+        .Aborted => "Aborted"
+        .NotFound => "NotFound"
+    }
+}
+
+/// Pure UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`) from Unix epoch milliseconds.
+priv fn format_iso8601_ms(epoch_ms: f64) -> str {
+    let total_ms = if epoch_ms < 0.0 { 0 } else { epoch_ms.to_i64() }
+    let ms = total_ms % 1000
+    let total_secs = total_ms / 1000
+    let sec = total_secs % 60
+    let total_mins = total_secs / 60
+    let min = total_mins % 60
+    let total_hours = total_mins / 60
+    let hour = total_hours % 24
+    let days = total_hours / 24
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+
+    "${pad4(year)}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(min)}:${pad2(sec)}.${pad3(ms)}Z"
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad3(v: i64) -> str {
+    if v < 10 { "00${v}" } else if v < 100 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10 { "000${v}" } else if v < 100 { "00${v}" } else if v < 1000 { "0${v}" } else { "${v}" }
+}
