@@ -13,6 +13,8 @@ priv struct Tags {
     mcid: u64 = 0
     parents: str = ""
     nums: str = ""
+    /// The `<a>` elements with an annotation.
+    links: Set<u32> = Set.new()
 }
 
 priv fn text_role(tag: base.Atom) -> str {
@@ -28,7 +30,66 @@ priv fn text_role(tag: base.Atom) -> str {
     if tag == base.atom.TH { return "TH" }
     if tag == base.atom.TD { return "TD" }
     if tag == base.atom.CAPTION { return "Caption" }
+    if tag == base.atom.UL || tag == base.atom.OL || tag == base.atom.MENU { return "L" }
+    if tag == base.atom.LI { return "LI" }
+    if tag == base.atom.IMG { return "Figure" }
     ""
+}
+
+priv fn node_role(t: Tags, d: dom.Document, ix: u32) -> str {
+    let tag = d.nodes[ix].name
+    if tag == base.atom.A { return if t.links.contains(ix) { "Link" } else { "" } }
+    text_role(tag)
+}
+
+/// Where `n` hangs in the tree that is laid out: in a slot, its parent or a shadow root's host.
+priv fn shown_parent(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let slot = css.assigned_slot(d,n)
+    if slot.is_some() { return slot }
+    if d.at(n).flags & dom.F_SHADOW_ROOT != 0 { return d.at(n).host }
+    d.at(n).parent
+}
+
+priv const MAX_ALT: u64 = 16000
+
+priv fn add_words(mut out: str, text: str) {
+    for w in text.split_whitespace() {
+        if !out.is_empty() { out.push(" ") }
+        out.push(w)
+    }
+}
+
+/// What describes a picture: empty if nothing does, none if it is decoration only.
+priv fn picture_name(d: dom.Document, img: base.NodeId) -> Option<str> {
+    let at = img
+    while at.is_some() {
+        if d.attr(at,base.atom.ARIA_HIDDEN) is .Some(v) && std.text.eq_ignore_ascii_case(v,"true") { return .None }
+        at = shown_parent(d,at)
+    }
+    let out = ""
+    if d.attr(img,base.atom.ARIA_LABELLEDBY) is .Some(ids) {
+        let root = d.root_of(img)
+        for id in ids.split_whitespace() {
+            if out.len() >= MAX_ALT { break }
+            let atom = d.atoms.find(id) ?? continue
+            let n = d.by_id(root,atom)
+            if n.is_some() { add_words(mut out,d.text_content(n)) }
+        }
+    }
+    if out.is_empty() && d.attr(img,base.atom.ARIA_LABEL) is .Some(label) { add_words(mut out,label) }
+    if !out.is_empty() { return .Some(move out) }
+    if d.attr(img,base.atom.ROLE) is .Some(roles) && !d.has_attr(img,base.atom.TABINDEX) {
+        for role in roles.split_whitespace() {
+            if std.text.eq_ignore_ascii_case(role,"none") || std.text.eq_ignore_ascii_case(role,"presentation") { return .None }
+            if std.text.eq_ignore_ascii_case(role,"img") || std.text.eq_ignore_ascii_case(role,"image") { break }
+        }
+    }
+    if d.attr(img,base.atom.ALT) is .Some(alt) {
+        if alt.is_empty() { return .None }
+        add_words(mut out,alt)
+    }
+    if out.is_empty() && d.attr(img,base.atom.TITLE) is .Some(title) { add_words(mut out,title) }
+    .Some(move out)
 }
 
 priv fn add_tag(mut p: Pdf, ix: u32, parent: u64, role: str) -> u64 {
@@ -76,8 +137,8 @@ priv fn text_parent(mut p: Pdf, d: dom.Document, tree: layout.Tree, node: base.N
     while n.is_some() && n.ix < d.nodes.len() && depth < 64 {
         parent = p.tags.by_node.get(n.ix) ?? std.u64.MAX
         if parent != std.u64.MAX { break }
-        if d.at(n).kind is .Element && !text_role(d.at(n).name).is_empty() { path.push(n.ix) }
-        n = d.at(n).parent
+        if d.at(n).kind is .Element && !node_role(p.tags,d,n.ix).is_empty() { path.push(n.ix) }
+        n = shown_parent(d,n)
         depth += 1
     }
     // A generic text run still belongs in the reading order.
@@ -86,7 +147,7 @@ priv fn text_parent(mut p: Pdf, d: dom.Document, tree: layout.Tree, node: base.N
         let ix = path.pop() ?? break
         let reserved = p.tags.by_node.get(ix) ?? std.u64.MAX
         if reserved != std.u64.MAX { parent = reserved; continue }
-        let name = text_role(d.nodes[ix].name)
+        let name = node_role(p.tags,d,ix)
         let role = if name.is_empty() { "Span" } else { name }
         parent = add_tag(mut p,ix,parent,role)
         if role == "TR" { add_cells(mut p,d,tree,ix,parent) }
@@ -97,6 +158,36 @@ priv fn text_parent(mut p: Pdf, d: dom.Document, tree: layout.Tree, node: base.N
 priv fn mark_text(mut p: Pdf, mut s: str, d: dom.Document, tree: layout.Tree, node: base.NodeId) -> bool {
     if node.ix >= d.nodes.len() { return false }
     let at = text_parent(mut p,d,tree,node)
+    mark_content(mut p,mut s,at)
+    true
+}
+
+/// Start the marked content of an image, or of the marker of a list item.
+priv fn mark_box(mut p: Pdf, mut s: str, d: dom.Document, tree: layout.Tree, node: base.NodeId) -> bool {
+    if node.ix >= d.nodes.len() { return false }
+    if d.at(node).name == base.atom.LI {
+        let item = text_parent(mut p,d,tree,node)
+        let up = p.tags.elements[item].id
+        let id = reserve(mut p.w)
+        let at = p.tags.elements.len()
+        p.tags.elements.push(TextElement { id,parent:up,role:"Lbl" })
+        // A marker beside the text is painted after it, but read before it.
+        p.tags.elements[item].kids = "$id 0 R ${p.tags.elements[item].kids}"
+        mark_content(mut p,mut s,at)
+        return true
+    }
+    let name = picture_name(d,node) ?? return false
+    let at = text_parent(mut p,d,tree,node)
+    if !name.is_empty() {
+        // Some readers keep no more than 32767 bytes of a string.
+        let end = name.floor_char_boundary(std.num.min(name.len(),MAX_ALT))
+        p.tags.elements[at].attrs = " /Alt <FEFF${unicode_hex(name[..end])}>"
+    }
+    mark_content(mut p,mut s,at)
+    true
+}
+
+priv fn mark_content(mut p: Pdf, mut s: str, at: u64) {
     let mcid = p.tags.mcid
     let page = p.tags.page
     let id = p.tags.elements[at].id
@@ -104,7 +195,19 @@ priv fn mark_text(mut p: Pdf, mut s: str, d: dom.Document, tree: layout.Tree, no
     p.tags.parents.push("$id 0 R ")
     p.tags.mcid += 1
     s.push("/${p.tags.elements[at].role} << /MCID $mcid >> BDC\n")
-    true
+}
+
+/// Write a link's annotation, and put it into the structure on page `page`. It goes there even if
+/// the link has no marked content, such as one around an icon.
+priv fn tag_annotation(mut p: Pdf, d: dom.Document, tree: layout.Tree, node: base.NodeId, page: u64, body: str) -> u64 {
+    let at = text_parent(mut p,d,tree,node)
+    let key = p.tags.key
+    p.tags.key += 1
+    let id = obj(mut p.w,"<< $body /StructParent $key >>")
+    let owner = p.tags.elements[at].id
+    p.tags.nums.push("$key $owner 0 R ")
+    p.tags.elements[at].kids.push("<< /Type /OBJR /Pg $page 0 R /Obj $id 0 R >> ")
+    id
 }
 
 priv fn close_tag_page(mut tags: Tags) -> str {

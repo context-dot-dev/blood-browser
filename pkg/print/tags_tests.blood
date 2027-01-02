@@ -1,0 +1,189 @@
+namespace print
+
+/// The PDF of a document whose images have a picture, unless their class is "gone".
+priv fn printed(mut d: dom.Document, tagged: bool, ranges: str) -> Vec<u8> fails { Error } {
+    d.url = "https://example.com/"
+    let images = paint.Images.new()
+    for i in 0..d.nodes.len() {
+        let n = base.NodeId { ix:i.to_u32() }
+        if !d.is_element(n,base.atom.IMG) || d.has_attr(n,base.atom.CLASS) { continue }
+        d.set_attr(n,base.atom.STYLE,"width:20px;height:20px")
+        let _ = images.add_node(n,.Pixels(raster.Bitmap.new(2,2)))
+    }
+    let paper = Paper {}
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media { print:true })
+    let st = e.style_all(mut d)
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:paper.viewport() })
+    pdf(mut t,d,mut st,mut db,images,Options { paper,title:"",tagged,ranges:base.own(ranges) })?
+}
+
+priv fn object(text: str, id: str) -> str {
+    let head = "\n$id 0 obj\n"
+    let at = text.find(head) ?? return ""
+    let rest = text[at+head.len()..]
+    base.own(rest[..rest.find("\nendobj") ?? rest.len()])
+}
+
+/// One structure element: its role, its `/Alt` and, in brackets, what is in it. `#` is marked content, `@` an annotation.
+priv fn outline(text: str, id: str) -> str {
+    let body = object(text,id)
+    let role = body.find("/S /") ?? return "?"
+    let rest = body[role+4..]
+    let out = base.own(rest[..rest.find(" ") ?? 0])
+    if (try body.find("/Alt <FEFF")) is .Ok(at) {
+        let alt = body[at+10..]
+        out.push("<${alt[..alt.find(">") ?? 0]}>")
+    }
+    let kids = body.find("/K [") ?? return "?"
+    let words: Vec<str> = []
+    for w in body[kids+4..].split_whitespace() { words.push(base.own(w)) }
+    out.push("(")
+    let i: u64 = 0
+    while i < words.len() && !words[i].starts_with("]") {
+        if words[i] == "<<" {
+            let sign = if words[i+2] == "/OBJR" { "@" } else { "#" }
+            // A line of text can be several runs.
+            if sign == "@" || !out.ends_with("#") { out.push(sign) }
+            while i < words.len() && words[i] != ">>" { i += 1 }
+            i += 1
+        } else {
+            out.push(outline(text,words[i]))
+            i += 3
+        }
+    }
+    out.push(")")
+    out
+}
+
+/// What is in the structure tree of a tagged PDF.
+priv fn structure(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    let at = text.find("/Type /StructTreeRoot /K [") ?? return ""
+    let rest = text[at+26..]
+    let all = outline(text,rest[..rest.find(" ") ?? 0])
+    base.own(all[9..all.len()-1])
+}
+
+priv fn structure_of(source: str) -> str fails { Error } {
+    let d = html.parse(std.bytes.of_str("<!doctype html><meta charset=utf-8><body>$source"),html.Options {})
+    structure(printed(mut d,true,"")?)
+}
+
+priv fn count(text: str, word: str) -> u32 {
+    let n: u32 = 0
+    let at: u64 = 0
+    while (try text[at..].find(word)) is .Ok(i) {
+        n += 1
+        at += i+word.len()
+    }
+    n
+}
+
+/// The operators of all page contents.
+priv fn contents(bytes: [u8]) -> str {
+    let out = ""
+    let mark = b"<<  /Filter /FlateDecode /Length "
+    let end = b"\nendstream"
+    let i: u64 = 0
+    while i+mark.len() < bytes.len() {
+        if !std.bytes.eq(bytes[i..i+mark.len()],mark) { i += 1; continue }
+        while bytes[i] != 10 { i += 1 }
+        i += 8
+        let from = i
+        while i+end.len() < bytes.len() && !std.bytes.eq(bytes[i..i+end.len()],end) { i += 1 }
+        let opts = std.compress.deflate.Options { max_out:1_000_000,max_blocks:1024 }
+        out.push(std.text.from_utf8_lossy(std.compress.deflate.inflate_zlib(bytes[from..i],opts) ?? []))
+    }
+    out
+}
+
+test "lists keep their items, labels and nesting" {
+    let nested = structure_of("<ul><li>one<ul><li>nested</li></ul></li><li>two</li></ul><ol><li>three<p>four</p></li></ol>")?
+    assert nested == "L(LI(Lbl(#)#L(LI(Lbl(#)#)))LI(Lbl(#)#))L(LI(Lbl(#)#P(#)))"
+    // No marker, no label. An item can stand alone, be empty or have its marker in the line.
+    assert structure_of("<menu style='list-style:none'><li>a</li></menu><li>b</li>")? == "L(LI(#))LI(Lbl(#)#)"
+    assert structure_of("<ul><li></li></ul><ol style='list-style-position:inside'><li>c</li></ol>")? == "L(LI(Lbl(#)))L(LI(Lbl(#)#))"
+}
+
+test "pictures are figures with their alternative text, decoration is not" {
+    assert structure_of("<p>a<img alt='Zażółć 🙂 (x)'>b</p>")? == "P(#Figure<${unicode_hex("Zażółć 🙂 (x)")}>(#)#)"
+    let t = unicode_hex("T")
+    for attrs in ["alt=' T '","title=T","alt=x aria-label=T","alt=x aria-label=y aria-labelledby='no l'","alt=T role=img","alt='' aria-label=T","alt=T class=gone"] {
+        assert structure_of("<div hidden id=l>T</div><img $attrs>")? == "Figure<$t>(#)"
+    }
+    assert structure_of("<img>")? == "Figure(#)"
+    for attrs in ["alt=''","alt='' title=x","alt=x aria-hidden=true","alt=x role=presentation","alt=x role=NONE","alt='' class=gone"] {
+        assert structure_of("<h1>h</h1><img $attrs>")? == "H1(#)"
+    }
+    assert structure_of("<h1>h</h1><div aria-hidden=true><p><img alt=x></p></div>")? == "H1(#)"
+}
+
+test "links hold their text, pictures and annotations" {
+    let alt = unicode_hex("x")
+    assert structure_of("<p><a href='/a'>one <b>two</b></a> <a name=q>three</a> <a href='javascript:void 0'>four</a></p>")? == "P(Link(#@)#)"
+    assert structure_of("<a href='/a' style='display:block'><h2>h</h2><p>p</p></a>")? == "Link(H2(#)P(#)@)"
+    assert structure_of("<ul><li><a href='/a' style='display:block'><img alt=x></a></li></ul>")? == "L(LI(Lbl(#)Link(Figure<$alt>(#)@)))"
+    // One with nothing to read is still in the structure.
+    assert structure_of("<h1>h</h1><a href='/a' style='display:block;height:20px'></a>")? == "H1(#)Link(@)"
+}
+
+test "the parent tree leads from a link's annotation to its element" {
+    let d = html.parse(std.bytes.of_str("<body><p><a href='/a'>one</a></p>"),html.Options {})
+    let bytes = printed(mut d,true,"")?
+    let text = std.text.from_utf8_lossy(bytes)
+    assert text.contains("/StructParents 0") && text.contains("/StructParent 1 ") && text.contains("/Tabs /S")
+    assert text.contains("/ParentTreeNextKey 2 ")
+    let nums = text[(text.find("/Nums [") ?? 0)..]
+    let rest = nums[(nums.find("] 1 ") ?? 0)+4..]
+    assert outline(text,rest[..rest.find(" ") ?? 0]) == "Link(#@)"
+}
+
+test "slotted items and text belong to the shadow tree around their slot" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    for (outer,inner) in [("ul","li"),("h3","span")] {
+        let host = d.create_element("div")
+        d.append(root,host)
+        let kid = d.create_element(inner)
+        d.append(host,kid)
+        let words = d.create_text("slotted")
+        d.append(kid,words)
+        let shadow = d.create_shadow(host,0)
+        let wrap = d.create_element(outer)
+        d.append(shadow,wrap)
+        let slot = d.create_element("slot")
+        d.append(wrap,slot)
+    }
+    assert structure(printed(mut d,true,"")?) == "L(LI(Lbl(#)#))H3(#)"
+}
+
+test "only the selected pages have list items, pictures and links in the structure" {
+    let alt = unicode_hex("x")
+    let source = "<body><ul><li>one</li><li style='break-before:page'><a href='/a'>two</a></li></ul><img alt=x>"
+    for (ranges,want) in [("1","L(LI(Lbl(#)#))"),("2","L(LI(Lbl(#)Link(#@)))Figure<$alt>(#)"),("","L(LI(Lbl(#)#)LI(Lbl(#)Link(#@)))Figure<$alt>(#)")] {
+        let d = html.parse(std.bytes.of_str("<!doctype html>$source"),html.Options {})
+        assert structure(printed(mut d,true,ranges)?) == want
+    }
+}
+
+test "marked content is balanced, also in opacity layers, and absent unless asked for" {
+    let source = "<body><ul><li>a<img alt=x></li><li style='opacity:.5'>b<img alt=x></li></ul><div style='opacity:.5'><img alt=y></div><a href='/a'>c</a>"
+    for tagged in [true,false] {
+        let d = html.parse(std.bytes.of_str(source),html.Options {})
+        let bytes = printed(mut d,tagged,"")?
+        let ops = contents(bytes)
+        // The label, text and picture of the first item, and the link's text.
+        assert count(ops," BDC\n") == (if tagged { 4 } else { 0 }) && count(ops,"EMC\n") == count(ops," BDC\n")
+        let text = std.text.from_utf8_lossy(bytes)
+        for key in ["/StructTreeRoot","/StructParent","/Tabs","/OBJR","/Alt"] { assert text.contains(key) == tagged }
+    }
+    // The marks change nothing else: a hidden picture keeps its empty clip.
+    let clips: Vec<u32> = []
+    for style in ["visibility:hidden","visibility:hidden;overflow:hidden"] {
+        let d = html.parse(std.bytes.of_str("<body>a<img class=gone alt=x style='width:20px;height:20px;$style'>"),html.Options {})
+        clips.push(count(contents(printed(mut d,false,"")?),"W n\n"))
+    }
+    assert clips[1] == clips[0]+1
+}

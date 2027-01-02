@@ -446,6 +446,19 @@ t('pdf text structure counts only emitted rows in a row span', async ({ page, co
     eq((pdf.match(/\/RowSpan\s+\d+/g) || []), span === 2 ? [] : ['/RowSpan 2']);
   }
 });
+t('pdf structure describes images and keeps lists and links', async ({ page, context, eq }) => {
+  await page.setContent(`<ul><li>One<ul><li><a href="https://example.com/">Two</a></li></ul></li></ul>
+    <img alt="Usage é" width="20" height="20" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect width='20' height='20'/%3E%3C/svg%3E">
+    <img alt="" width="20" height="20" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect width='20' height='20'/%3E%3C/svg%3E">`);
+  const session = await context.newCDPSession(page);
+  const { data } = await session.send('Page.printToPDF', { generateTaggedPDF: true });
+  const pdf = Buffer.from(data, 'base64').toString('latin1');
+  const count = (role) => (pdf.match(new RegExp(`/S\\s*/${role}\\b`, 'g')) || []).length;
+  eq(['L', 'LI', 'Lbl', 'Link', 'Figure'].map(count), [2, 2, 2, 1, 1]);
+  eq(pdf.includes('/Alt <FEFF00550073006100670065002000E9>'), true);
+  eq((pdf.match(/\/Type\s*\/OBJR\b/g) || []).length, 1);
+  eq(/\/StructParent\s+1\b/.test(pdf), true);
+});
 
 // Network
 t('request and response events', async ({ page, base, ok }) => { const q = [], r = []; page.on('request', x => q.push(x.resourceType())); page.on('response', x => r.push(x.status())); await page.goto(base + '/assets'); for (const k of ['document', 'stylesheet', 'script', 'image']) ok(q.includes(k), q.join()); ok(r.every(s => s === 200), r.join()); });

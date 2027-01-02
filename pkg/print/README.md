@@ -19,9 +19,9 @@ document order without duplicates. Headers use the document title, footers
 use the original page number and total; leave at least 12px for each.
 
 Use `--tagged-pdf` or send `"tagged_pdf": true` to `POST /v1/pdf` to tag
-headings, paragraphs and table cells. This is the same basic structure as
-CDP's `generateTaggedPDF`. It follows paint order and does not include
-image descriptions. See [PDF support](../../docs/SUPPORT.md).
+headings, paragraphs, lists, table cells, links and images with their
+alternative text. This is the same basic structure as CDP's
+`generateTaggedPDF`. It follows paint order. See [PDF support](../../docs/SUPPORT.md).
 
 A stylesheet can also supply page labels, for example:
 
