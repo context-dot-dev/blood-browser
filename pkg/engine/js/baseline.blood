@@ -133,8 +133,7 @@ priv const WRITE_KEYED:u32 = 13
 priv const ASK:u32 = 14
 /// Entry of shape and kind R10D and key ESI: offset in R11.
 priv const FIND:u32 = 15
-/// Next key of a walk with state RAX over RSI: zero flag at the end, else
-/// the key in RAX and the state after it in R11.
+/// Advance the cursor in RAX. Zero flag at the end, else the key in RAX.
 priv const STEP:u32 = 16
 /// Math.floor and Math.ceil of a double in RAX.
 priv const FLOOR:u32 = 17
@@ -1100,7 +1099,7 @@ priv fn Lower.write_routines(mut c:Lower, rt:Runtime) {
             READ_KEYED => c.keyed_routine(rt,true)
             WRITE_KEYED => c.keyed_routine(rt,false)
             FIND => c.find_routine(rt)
-            STEP => c.step_routine(rt)
+            STEP => c.step_routine()
             FLOOR => c.floor_routine(true)
             CEIL => c.floor_routine(false)
             EXTEND => c.extend_routine(rt)
@@ -2217,36 +2216,81 @@ priv fn Lower.emit_arguments(mut c:Lower, rt:Runtime, f:Func, shape:u32, words:u
     c.m.slot(false,RAX,dst)
 }
 
-priv fn Lower.step_routine(mut c:Lower, rt:Runtime) {
-    let no = c.m.label()
-    let end = c.m.label()
-    c.tag(R10,RAX)
-    c.m.hop(NOT_EQUAL,no)
-    c.tag(R10,RSI)
-    c.m.alu_imm(jsjit.CMP,false,R10,TAG_OBJECT.to_u32())
-    c.m.hop(NOT_EQUAL,no)
-    c.m.mov(false,RSI,RSI)
-    c.m.alu(jsjit.CMP,true,RSI,RCX)
-    c.m.hop(NOT_BELOW,no)
-    c.m.mov(false,R10,RAX)
-    c.m.alu_load(jsjit.CMP,false,R10,cell(RSI,0))
-    c.m.hop(NOT_EQUAL,no)
-    c.m.mov(true,RSI,RAX)
-    c.m.shift(jsjit.SHR,true,RSI,32)
-    c.m.alu_imm(jsjit.OR,false,R10,LOOK_STEP)
+/// One probe per walk, not per key. A cached cursor is only a template:
+/// never share its receiver or position, even for nested walks.
+priv fn Lower.start_keys(mut c:Lower, rt:Runtime, src:u32, dst:u32) {
+    let miss = c.out()
+    c.object(src,miss)
+    c.m.test_byte(cell(RAX,5),(HF_LAZY>>40).to_u8())
+    c.m.jump(NOT_EQUAL,miss)
+    c.m.load(false,R10,cell(RAX,0))
+    c.m.alu_imm(jsjit.OR,false,R10,LOOK_KEYS)
+    c.m.imm32(RSI,rt.realm)
     c.call(FIND)
-    c.m.hop(BELOW,no)
-    let what = c.looked(rt,8)
-    c.m.load(false,R10,what)
-    c.m.imm(RSI,1u64<<32)
-    c.m.alu(jsjit.ADD,true,RSI,RAX)
-    c.m.mov(true,R11,RSI)
-    c.m.alu_imm(jsjit.AND,false,R10,0x1fff_ffff)
-    c.m.hop(EQUAL,end)
-    c.m.mov(false,RAX,R10)
-    let string = c.pooled(POOL_STRING)
-    c.m.alu_load(jsjit.OR,true,RAX,string)
-    c.m.bind(end)
+    c.m.jump(BELOW,miss)
+    let guard = c.looked(rt,8)
+    let template = c.looked(rt,16)
+    c.m.load(false,R10,cell(RAX,8))
+    c.m.load(false,RSI,control(14))
+    c.m.shift(jsjit.SHL,true,RSI,32)
+    c.m.alu(jsjit.OR,true,R10,RSI)
+    c.m.alu_load(jsjit.CMP,true,R10,guard)
+    c.m.jump(NOT_EQUAL,miss)
+    c.m.load(false,RSI,template)
+    c.m.load(false,RAX,control(18))
+    c.m.lea(R10,jsjit.at(RAX,8))
+    c.m.alu_load(jsjit.CMP,true,R10,control(19))
+    c.m.jump(ABOVE,miss)
+    c.inside_end(R10,miss)
+    c.m.store(true,control(18),R10)
+    for off in [0u32,8,16,24,48,56] {
+        c.m.load(true,R10,cell(RSI,off))
+        c.m.store(true,cell(RAX,off),R10)
+    }
+    c.m.slot(true,R10,src)
+    c.m.store(true,cell(RAX,32),R10)
+    c.m.alu(jsjit.XOR,false,R10,R10)
+    c.m.store(true,cell(RAX,40),R10)
+    let object = c.pooled(7)
+    c.m.alu_load(jsjit.OR,true,RAX,object)
+    c.m.slot(false,RAX,dst)
+}
+
+/// Only FOR_KEYS produces the private cursor. Any interpreter-created
+/// object cursor has kind zero, so reject it before the two extra slots.
+priv fn Lower.step_routine(mut c:Lower) {
+    let no = c.m.label()
+    let done = c.m.label()
+    c.tag(R10,RAX)
+    c.m.alu_imm(jsjit.CMP,false,R10,TAG_OBJECT.to_u32())
+    c.m.jump(NOT_EQUAL,no)
+    c.m.mov(false,RAX,RAX)
+    c.inside(RAX,no)
+    c.m.cmp_byte(cell(RAX,4),CLASS_STATE)
+    c.m.jump(NOT_EQUAL,no)
+    c.m.load(false,R10,cell(RAX,16))
+    c.m.test(false,R10,R10)
+    c.m.jump(EQUAL,no)
+    c.m.load(false,RSI,cell(RAX,32))
+    c.m.alu_load(jsjit.CMP,false,R10,cell(RSI,0))
+    c.m.jump(NOT_EQUAL,no)
+    c.m.load(false,R10,cell(RAX,56))
+    c.m.alu_load(jsjit.CMP,false,R10,cell(RSI,8))
+    c.m.jump(NOT_EQUAL,no)
+    c.m.load(false,R10,cell(RAX,48))
+    c.m.alu_load(jsjit.CMP,false,R10,control(14))
+    c.m.jump(NOT_EQUAL,no)
+    c.m.load(false,RSI,cell(RAX,24))
+    c.m.load(false,R10,cell(RAX,40))
+    c.m.alu_load(jsjit.CMP,false,R10,cell(RSI,16))
+    c.m.hop(EQUAL,done)
+    c.m.load(false,RSI,cell(RSI,8))
+    c.m.alu(jsjit.ADD,true,RSI,R10)
+    c.m.inc(false,R10)
+    c.m.store(false,cell(RAX,40),R10)
+    c.m.load(true,RAX,cell(RSI,8))
+    c.m.test(true,RAX,RAX)
+    c.m.bind(done)
     c.m.ret()
     c.refuse(no)
 }
@@ -3873,38 +3917,15 @@ priv fn Lower.instruction(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> u32 
         }
         FOR_KEYS => {
             if b >= f.regs || rt.lookup == 0 { return 1 }
-            // An ordinary object with nothing but its shape to walk, and no
-            // elements here or on Object.prototype.
-            let miss = c.out()
-            c.object(b,miss)
-            c.m.cmp_byte(cell(RAX,4),CLASS_OBJECT)
-            c.m.jump(NOT_EQUAL,miss)
-            c.m.alu_mem(jsjit.CMP,false,cell(RAX,8),0)
-            c.m.jump(NOT_EQUAL,miss)
-            let elements = c.word_at(rt.proto(P_OBJECT).ix(),8)
-            c.m.alu_mem(jsjit.CMP,false,elements,0)
-            c.m.jump(NOT_EQUAL,miss)
-            c.m.load(false,R10,cell(RAX,0))
-            c.m.alu_imm(jsjit.OR,false,R10,LOOK_KEYS)
-            c.m.imm32(RSI,rt.realm)
-            c.m.load(false,RAX,cell(RAX,0))
-            c.call(FIND)
-            c.m.jump(BELOW,miss)
-            let since = c.looked(rt,12)
-            c.m.load(false,R10,since)
-            c.m.alu_load(jsjit.CMP,false,R10,control(14))
-            c.m.jump(NOT_EQUAL,miss)
-            c.m.slot(false,RAX,a)
+            c.start_keys(rt,b,a)
         }
         ENUM_NEXT => {
             if !inside || c3+1 >= f.regs || rt.lookup == 0 { return 1 }
             let miss = c.out()
             c.m.slot(true,RAX,c3)
-            c.m.slot(true,RSI,c3+1)
             c.call(STEP)
             c.m.jump(BELOW,miss)
             c.m.jump(EQUAL,target)
-            c.m.store(true,low(c3),R11)
             c.m.slot(false,RAX,a)
         }
         TRY | FINALLY => {

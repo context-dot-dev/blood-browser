@@ -620,11 +620,21 @@ buffer and the slow trace path retain the ordinary tracing rules.
 
 lookup.blood keeps facts about pairs of shape and key in a cell of raw words
 in the heap: offsets, addresses on prototypes with their epoch, transitions,
-own and inherited presence, and the steps of a for-in walk. Every property
+own and inherited presence, and private for-in key snapshots. Every property
 instruction falls back to it, so a site that was empty when its function was
 compiled, or has more shapes than an inline cache holds, no longer leaves
 each time: the first exit adds the entry (`learn`, called by the single-step
 dispatch) and all sites use it from then on.
+
+A compiled for-in loop learns the normal ordered key array for an ordinary
+receiver and ordinary prototype chain. The shape and dense list identify
+the own keys; prototype objects, dictionary receivers and receivers with
+dense elements are watched for changes. The first cursor is a weak template
+in the lookup table, discarded before sweep. Every walk gets its own position
+and receiver. Generated advances check shape, dense list and epoch, not the
+lookup table. On a change, the interpreter can consume the same general
+enumerator at its current position; it never restarts the walk. Proxies and
+exotic objects still use the ordinary enumeration logic.
 
 ### What still leaves
 
