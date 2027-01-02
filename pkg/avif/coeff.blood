@@ -65,42 +65,89 @@ priv fn matrix(q:u64,uv:u64,idx:u64) -> i64 {
 }
 @inline @overflow(wrap)
 priv fn scan_pos(ty:u64,w:u64,h:u64,sz:u64,i:u64) -> u64 {
-    if ty==10 { i } else if ty==11 { (i%h)*w+i/h } else { SCAN[QM_OFFSET[sz]+i] }
+    if ty==10 { i } else if ty==11 { (i&(h-1))*w+(i>>lg(h)) } else { SCAN[QM_OFFSET[sz]+i] }
 }
 @overflow(wrap)
 priv fn levels(mut d:Entropy,mut mag:[u8],sz:u64,ty:u64,w:u64,h:u64,end:u64,ctx:u64) {
     // Four zero columns/rows avoid boundary branches when probing neighbours.
     let stride = w+4
+    let w_mask = w - 1
+    let log_w = lg(w)
+    let br_base = (if ctx>=8 { ctx-2 } else { ctx })*21
+    let base_ctx_off = 42*ctx
+    let wh8 = (w*h)>>3
+    let wh4 = (w*h)>>2
+    if ty < 10 {
+        let scan_base = QM_OFFSET[sz]
+        let ctx_tbl = sz*25
+        let c = end
+        while c > 0 {
+            c -= 1
+            let pos = SCAN[scan_base + c]
+            let x = pos & w_mask
+            let y = pos >> log_w
+            let j = pos + (y << 2)
+            let p = mag[j + 1].to_u64()
+            let q = mag[j + stride].to_u64()
+            let r = mag[j + stride + 1].to_u64()
+            let v: u64 = 0
+            if c + 1 == end {
+                let off = bit(c > 0) + bit(c > wh8) + bit(c > wh4)
+                v = sym3(mut d, C_COEFF_BASE_EOB, 4*ctx + off) + 1
+            } else {
+                let a = mag[j + 2].to_u64()
+                let b = mag[j + stride*2].to_u64()
+                let sum = std.num.min(p,3)+std.num.min(q,3)+std.num.min(r,3)+std.num.min(a,3)+std.num.min(b,3)
+                let base = if pos == 0 { 0u64 } else {
+                    let off = COEFF_BASE_CTX_OFFSET[ctx_tbl + 5*std.num.min(y,4) + std.num.min(x,4)]
+                    off + std.num.min(4, (sum + 1) >> 1)
+                }
+                v = sym4(mut d, C_COEFF_BASE, base_ctx_off + base)
+            }
+            if v > 2 {
+                let br = std.num.min(6, (p + q + r + 1) >> 1) + (if pos == 0 { 0u64 } else if x < 2 && y < 2 { 7 } else { 14 })
+                let key = br_base + br
+                for _ in 0u64..4 {
+                    let extra = sym4(mut d, C_COEFF_BR, key)
+                    v += extra
+                    if extra < 3 { break }
+                }
+            }
+            mag[j] = v.to_u8()
+        }
+        return
+    }
     let step = if ty==10 { stride } else { 1u64 }
+    let h_mask = h - 1
+    let log_h = lg(h)
     let c = end
     while c>0 {
         c -= 1
-        let pos = scan_pos(ty,w,h,sz,c)
-        let x = pos%w
-        let y = pos/w
-        let j = pos+y*4
+        let pos = if ty==10 { c } else { (c & h_mask)*w + (c >> log_h) }
+        let x = pos & w_mask
+        let y = pos >> log_w
+        let j = pos + (y << 2)
         let p = mag[j+1].to_u64()
         let q = mag[j+stride].to_u64()
-        let r = mag[j+(if ty<10 { stride+1 } else { step*2 })].to_u64()
+        let r = mag[j+step*2].to_u64()
         let v:u64 = 0
         if c+1==end {
-            let off = bit(c>0)+bit(c>w*h/8)+bit(c>w*h/4)
-            v = sym(mut d,C_COEFF_BASE_EOB,4*ctx+off,3)+1
+            let off = bit(c>0)+bit(c>wh8)+bit(c>wh4)
+            v = sym3(mut d,C_COEFF_BASE_EOB,4*ctx+off)+1
         } else {
-            let a = mag[j+(if ty<10 { 2 } else { step*3 })].to_u64()
-            let b = mag[j+(if ty<10 { 2*stride } else { step*4 })].to_u64()
+            let a = mag[j+step*3].to_u64()
+            let b = mag[j+step*4].to_u64()
             let sum = std.num.min(p,3)+std.num.min(q,3)+std.num.min(r,3)+std.num.min(a,3)+std.num.min(b,3)
-            let off = if ty<10 { COEFF_BASE_CTX_OFFSET[sz*25+5*std.num.min(y,4)+std.num.min(x,4)] }
-                else { 26+5*std.num.min(2,if ty==10 { y } else { x }) }
-            let base = if ty<10 && pos==0 { 0 } else { off+std.num.min(4,(sum+1)/2) }
-            v = sym(mut d,C_COEFF_BASE,42*ctx+base,4)
+            let off = 26+5*std.num.min(2,if ty==10 { y } else { x })
+            let base = off+std.num.min(4,(sum+1)>>1)
+            v = sym4(mut d,C_COEFF_BASE,base_ctx_off+base)
         }
         if v>2 {
-            let near = if ty==10 { y==0 } else if ty==11 { x==0 } else { x<2 && y<2 }
-            let br = std.num.min(6,(p+q+r+1)/2)+(if pos==0 { 0 } else if near { 7 } else { 14 })
-            let key = (if ctx>=8 { ctx-2 } else { ctx })*21+br
-            for i in 0u64..4 {
-                let extra = sym(mut d,C_COEFF_BR,key,4)
+            let near = if ty==10 { y==0 } else { x==0 }
+            let br = std.num.min(6,(p+q+r+1)>>1)+(if pos==0 { 0u64 } else if near { 7 } else { 14 })
+            let key = br_base+br
+            for _ in 0u64..4 {
+                let extra = sym4(mut d,C_COEFF_BR,key)
                 v += extra
                 if extra<3 { break }
             }
@@ -108,11 +155,30 @@ priv fn levels(mut d:Entropy,mut mag:[u8],sz:u64,ty:u64,w:u64,h:u64,end:u64,ctx:
         mag[j] = v.to_u8()
     }
 }
-priv fn coefficients(mut d:Entropy,f:Frame,b:Block,t:Tx,depth:u64,context:(u64,u64),mut data:[i32],mut mark:Mark) -> bool fails { Bad } {
+@overflow(wrap)
+priv fn zero_i32(mut data:[i32], n:u64) {
+    let z = lanes(0)
+    let k: u64 = 0
+    while k + 8 <= n {
+        std.simd.i32x8.store_slice(z, mut data, k)
+        k += 8
+    }
+    while k < n { data[k] = 0; k += 1 }
+}
+@overflow(wrap)
+priv fn zero_u8(mut data:[u8], n:u64) {
+    let z = std.simd.u8x32.splat(0u8)
+    let k: u64 = 0
+    while k + 32 <= n {
+        std.simd.u8x32.store(z, mut data, k)
+        k += 32
+    }
+    while k < n { data[k] = 0; k += 1 }
+}
+priv fn coefficients(mut d:Entropy,f:Frame,b:Block,t:Tx,depth:u64,context:(u64,u64),mut data:[i32],mut mag:[u8],mut mark:Mark) -> bool fails { Bad } {
     let sz = tx_size(t.w,t.h)
     let size = (lg(t.w)+lg(t.h)-3)/2
-    if sym(mut d,C_TXB_SKIP,13*size+context.0,2)!=0 { return false }
-    for k in 0..t.w*t.h { data[k] = 0 }
+    if sym2(mut d,C_TXB_SKIP,13*size+context.0)!=0 { return false }
     let ty = tx_type(mut d,f,b,t.p,t.w,t.h,mark.ty.to_u64())
     mark.ty = ty.to_u8()
     let cls = if ty<10 { ty } else { 10+(ty%2) }
@@ -121,42 +187,54 @@ priv fn coefficients(mut d:Entropy,f:Frame,b:Block,t:Tx,depth:u64,context:(u64,u
     let uv = bit(t.p>0)
     let ctx = size*2+uv
     let end = eob(mut d,w*h,ctx,uv,ty)
-    let mag:[u8;1296] = [0;1296]
+    zero_u8(mut mag, (h + 4) * (w + 4))
     levels(mut d,mut mag,sz,cls,w,h,end,ctx)
     let n = (depth-8)*128
-    let dc = DC_QLOOKUP[n+std.num.clamp(b.q+f.dc[t.p],0,255).to_u64()]
-    let ac = AC_QLOOKUP[n+std.num.clamp(b.q+f.ac[t.p],0,255).to_u64()]
+    let dc = DC_QLOOKUP[n+clamp_i32(b.q+f.dc[t.p],0,255).to_u64()]
+    let ac = AC_QLOOKUP[n+clamp_i32(b.q+f.ac[t.p],0,255).to_u64()]
     let qm = if ty>=9 || b.loss { 15 } else { f.qm[t.p] }
     let shift = bit(t.w*t.h>256)+bit(t.w*t.h>1024)
     let bound = 1i32<<(7+depth.to_i32())
     let total:u64 = 0
+    let w_mask = w - 1
+    let log_w = lg(w)
+    let dc_only = ty==0 && !b.loss && end==1
+    if !dc_only { zero_i32(mut data, t.w*t.h) }
+    let scan_base = QM_OFFSET[sz]
     for i in 0..end {
-        let pos = scan_pos(cls,w,h,sz,i)
-        let y = pos/w
-        let v = mag[pos+4*y].to_u64()
+        let pos = if cls < 10 { SCAN[scan_base + i] } else { scan_pos(cls,w,h,sz,i) }
+        let y = pos >> log_w
+        let v = mag[pos + (y << 2)].to_u64()
         if v==0 { continue }
-        let neg = if pos==0 { sym(mut d,C_DC_SIGN,3*uv+context.1,2)==1 } else { literal(mut d,1)==1 }
+        let neg = if pos==0 { sym2(mut d,C_DC_SIGN,3*uv+context.1)==1 } else { literal1(mut d)==1 }
         if v==15 {
             let k:u64 = 0
-            while literal(mut d,1)==0 { k += 1; if k>20 { fail .Invalid } }
+            while literal1(mut d)==0 { k += 1; if k>20 { fail .Invalid } }
             v = (14+(1u64<<k)+literal(mut d,k))&1048575
         }
         if pos==0 { mark.sign = if neg { -1 } else { 1 } }
         total += v
         let mul = (if pos==0 { dc } else { ac }).to_i64()
-        if qm<15 { mul = (mul*matrix(qm,uv,QM_OFFSET[sz]+pos)+16)>>5 }
+        if qm<15 { mul = (mul*matrix(qm,uv,scan_base+pos)+16)>>5 }
         let val = (((v*mul.to_u64())&16777215)>>shift).to_i32()
-        data[y*t.w+pos%w] = std.num.clamp(if neg { -val } else { val },-bound,bound-1)
+        data[y*t.w+(pos & w_mask)] = clamp_i32(if neg { -val } else { val },-bound,bound-1)
     }
     mark.level = std.num.min(total,63).to_u8()
-    if ty==0 && !b.loss && end==1 {
+    if dc_only {
         // DC is constant after each axis, but the two rounds do not commute.
         let v = data[0]
         if t.w==2*t.h || t.h==2*t.w { v = round12(v.to_i64()*2896) }
         v = rounded(round12(v.to_i64()*2896),TRANSFORM_ROW_SHIFT[sz])
         let limit = std.num.max(bound>>2,32768)
-        v = rounded(round12(std.num.clamp(v,-limit,limit-1).to_i64()*2896),4)
-        for j in 0..t.w*t.h { data[j] = v }
+        v = rounded(round12(clamp_i32(v,-limit,limit-1).to_i64()*2896),4)
+        let vv = lanes(v)
+        let tot = t.w*t.h
+        let j: u64 = 0
+        while j + 8 <= tot {
+            std.simd.i32x8.store_slice(vv, mut data, j)
+            j += 8
+        }
+        while j < tot { data[j] = v; j += 1 }
         return true
     }
     residual(mut data,t.w,t.h,sz,ty,b.loss,depth)

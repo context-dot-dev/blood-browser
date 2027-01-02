@@ -2,19 +2,27 @@ namespace avif
 
 priv struct Planar {
     w:u64,h:u64,depth:u64,sx:u64,sy:u64,color:Colour
-    px:Vec<Vec<u16>> = []
+    px:Vec<Vec<i32>> = []
+    strides:Vec<u64> = []
 }
-priv fn expand_alpha(v:u16,depth:u64) -> u16 {
+@inline
+priv fn plane_stride(img:Planar,p:u64) -> u64 {
+    if p < img.strides.len() { img.strides[p] }
+    else if p == 0 || p == 3 { img.w }
+    else { (img.w + img.sx) >> img.sx }
+}
+priv fn expand_alpha(v:i32,depth:u64) -> i32 {
     let scale = 1u64<<(depth-8)
     let lo = 16*scale
     let span = 219*scale
-    let x = std.num.clamp(v.to_u64(),lo,lo+span)-lo
-    ((x*((1u64<<depth)-1)+span/2)/span).to_u16()
+    let x = clamp_u64(v.to_u64(),lo,lo+span)-lo
+    ((x*((1u64<<depth)-1)+span/2)/span).to_i32()
 }
 
 priv fn layer(f:File,b:[u8],k:u64,w:u64,h:u64,mut budget:u64,alpha:bool) -> Planar fails { Bad } {
     let g = grid(f,b,k,w,h)?
     let out = Planar { w,h,depth:0,sx:0,sy:0,color:Colour {} }
+    let single = g.items.len() == 1
     for i in 0..g.items.len() {
         let index = g.items[i]
         if alpha && f.ids.lookup(f.primary) is .Some(root) && root==k {
@@ -27,14 +35,28 @@ priv fn layer(f:File,b:[u8],k:u64,w:u64,h:u64,mut budget:u64,alpha:bool) -> Plan
         if pic.frame.up!=g.width || pic.frame.h!=g.height { fail .Invalid }
         if (s.sx==1 && g.cols>1 && g.width%2==1) || (s.sy==1 && g.rows>1 && g.height%2==1) { fail .Invalid }
         let n = if alpha { 1u64 } else { s.planes }
+        if single {
+            out.depth = s.depth
+            out.sx = s.sx
+            out.sy = s.sy
+            out.color = s.color
+            let planes = decode_tiles(pic)?
+            for p in 0..n {
+                out.strides.push(planes[p].stride)
+                out.px.push(std.mem.take(mut planes[p].px))
+            }
+            return out
+        }
         if i==0 {
             out.depth = s.depth
             out.sx = s.sx
             out.sy = s.sy
             out.color = s.color
             for p in 0..n {
-                let len = if p==0 { w*h } else { ((w+s.sx)>>s.sx)*((h+s.sy)>>s.sy) }
-                let a:Vec<u16> = Vec.filled(len,0u16)
+                let stride = if p==0 { w } else { (w+s.sx)>>s.sx }
+                let rows = if p==0 { h } else { (h+s.sy)>>s.sy }
+                let a:Vec<i32> = Vec.filled(stride*rows,0i32)
+                out.strides.push(stride)
                 out.px.push(move a)
             }
         }
@@ -52,7 +74,8 @@ priv fn layer(f:File,b:[u8],k:u64,w:u64,h:u64,mut budget:u64,alpha:bool) -> Plan
             let height = std.num.min(rows-y,(g.height+sy)>>sy)
             for r in 0..height {
                 let offset = (r+y)*stride+x
-                for c in 0..width { out.px[p][offset+c] = pl.px[r*pl.stride+c].to_u16() }
+                let src_off = r*pl.stride
+                let _ = std.slice.copy_from(mut out.px[p].slice_mut(offset,offset+width), pl.px.view_of()[src_off..src_off+width])
             }
         }
     }
@@ -68,9 +91,14 @@ priv fn unpack(b:[u8],web:bool) -> (Info,Planar) fails { Bad } {
     if info.alpha {
         let a = layer(f,b,info.a,w,h,mut budget,true)?
         if a.depth!=img.depth { fail .Invalid }
+        let as0 = plane_stride(a,0)
         if !a.color.full {
-            for i in 0..a.px[0].len() { a.px[0][i] = expand_alpha(a.px[0][i],a.depth) }
+            for r in 0..h {
+                let base = r*as0
+                for c in 0..w { a.px[0][base+c] = expand_alpha(a.px[0][base+c],a.depth) }
+            }
         }
+        img.strides.push(as0)
         img.px.push(std.mem.take(mut a.px[0]))
     }
     (move info,move img)
@@ -83,8 +111,18 @@ pub fn planar(b:[u8]) -> Option<Vec<u8>> {
     let img = result.1
     let out = std.bytes.Bytes.new()
     for p in 0..img.px.len() {
-        for value in img.px[p] {
-            if img.depth==8 { out.push_byte(value.to_u8()) } else { out.push_u16_le(value) }
+        // In monochrome with alpha, plane 1 is full-resolution A, not U.
+        let chroma = img.px.len() >= 3 && (p==1 || p==2)
+        let pw = if chroma { (img.w+img.sx)>>img.sx } else { img.w }
+        let ph = if chroma { (img.h+img.sy)>>img.sy } else { img.h }
+        let stride = plane_stride(img,p)
+        let plane = img.px[p].view_of()
+        for y in 0..ph {
+            let base = y*stride
+            for x in 0..pw {
+                let value = plane[base+x]
+                if img.depth==8 { out.push_byte(value.to_u8()) } else { out.push_u16_le(value.to_u16()) }
+            }
         }
     }
     .Some(out.into_vec())

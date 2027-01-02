@@ -172,15 +172,146 @@ pub fn map_pixels(mut rgba:[u8],lin:[f64],mat:[f64;9]) {
 priv fn sample_uv(img:Planar,p:u64,x:u64,y:u64) -> f64 {
     let w = (img.w+img.sx)>>img.sx
     let h = (img.h+img.sy)>>img.sy
+    let st = plane_stride(img,p)
     let i = x>>img.sx
     let j = y>>img.sy
-    let a = img.px[p][w*j+i].to_f64()
+    let a = img.px[p][st*j+i].to_f64()
     if img.sx==0 { return a }
     let u = if x%2==0 { std.num.max(1,i)-1 } else { std.num.min(w-1,i+1) }
-    let b = img.px[p][w*j+u].to_f64()
+    let b = img.px[p][st*j+u].to_f64()
     if img.sy==0 { return (3.0*a+b)*0.25 }
     let v = if y%2==0 { std.num.max(1,j)-1 } else { std.num.min(h-1,j+1) }
-    (9.0*a+3.0*(b+img.px[p][w*v+i].to_f64())+img.px[p][w*v+u].to_f64())/16.0
+    (9.0*a+3.0*(b+img.px[p][st*v+i].to_f64())+img.px[p][st*v+u].to_f64())/16.0
+}
+@overflow(wrap)
+priv fn rgba_420_fast(info:Info,img:Planar,m:YuvMatrix) -> image.Image {
+    let w = info.w.to_u64()
+    let h = info.h.to_u64()
+    let cw = (img.w + 1) >> 1
+    let ch = (img.h + 1) >> 1
+    let sy0 = plane_stride(img,0)
+    let su = plane_stride(img,1)
+    let sv = plane_stride(img,2)
+    let y_px = img.px[0].view_of()
+    let u_px = img.px[1].view_of()
+    let v_px = img.px[2].view_of()
+    let has_a = info.alpha
+    let sa = if has_a { plane_stride(img,img.px.len()-1) } else { 0u64 }
+    let a_px: [i32] = if has_a { img.px[img.px.len()-1].view_of() } else { y_px }
+    let depth8 = img.depth == 8
+    let shift = (img.depth - 8).to_i32()
+    let max_a = ((1u64 << img.depth) - 1).to_f64()
+    let out = Vec.zeroed_u8(4 * w * h)
+    let dst = out.view_of_mut()
+    let u_vert: Vec<i32> = Vec.filled(cw + 2, 0i32)
+    let v_vert: Vec<i32> = Vec.filled(cw + 2, 0i32)
+    let uv_dst = u_vert.view_of_mut()
+    let vv_dst = v_vert.view_of_mut()
+    let l3_8 = lanes(3)
+    let l3_4 = std.simd.i32x4.splat(3)
+    let l8_4 = std.simd.i32x4.splat(8)
+    let l4_4 = std.simd.i32x4.splat(4)
+    let v_257 = lanes(257)
+    let v_gain = lanes(m.gain)
+    let v_bias = lanes(m.bias)
+    let v_rv = lanes(m.rv)
+    let v_gu = lanes(m.gu)
+    let v_gv = lanes(m.gv)
+    let v_bu = lanes(m.bu)
+    let v_zero = lanes(0)
+    let v_255 = lanes(255)
+    let v_128 = lanes(128)
+    let v_sh = lanes(shift)
+    let v_6 = lanes(6)
+    let v_4 = lanes(4)
+    let v_8 = lanes(8)
+    let v_16 = lanes(16)
+    let v_24 = lanes(24)
+    let v_opaque = lanes(-16777216i32)
+    for y in 0..h {
+        let cy0 = y >> 1
+        let cy1 = if (y & 1) == 0 { if cy0 > 0 { cy0 - 1 } else { 0 } } else { if cy0 + 1 < ch { cy0 + 1 } else { ch - 1 } }
+        let u0 = cy0 * su
+        let u1 = cy1 * su
+        let v0 = cy0 * sv
+        let v1 = cy1 * sv
+        let cx: u64 = 0
+        while cx + 8 <= cw {
+            let ub = load8(u_px, u0 + cx) * l3_8 + load8(u_px, u1 + cx)
+            let vb = load8(v_px, v0 + cx) * l3_8 + load8(v_px, v1 + cx)
+            std.simd.i32x8.store_slice(ub, mut uv_dst, cx + 1)
+            std.simd.i32x8.store_slice(vb, mut vv_dst, cx + 1)
+            cx += 8
+        }
+        while cx < cw {
+            uv_dst[cx + 1] = 3 * u_px[u0 + cx] + u_px[u1 + cx]
+            vv_dst[cx + 1] = 3 * v_px[v0 + cx] + v_px[v1 + cx]
+            cx += 1
+        }
+        uv_dst[0] = uv_dst[1]
+        uv_dst[cw + 1] = uv_dst[cw]
+        vv_dst[0] = vv_dst[1]
+        vv_dst[cw + 1] = vv_dst[cw]
+
+        let y_row = y * sy0
+        let a_row = y * sa
+        let dst_row = y * w * 4
+        let x: u64 = 0
+        let c: u64 = 0
+        while x + 8 <= w {
+            let uc = std.simd.i32x4.load_slice(uv_dst, c + 1)
+            let ul = std.simd.i32x4.load_slice(uv_dst, c)
+            let ur = std.simd.i32x4.load_slice(uv_dst, c + 2)
+            let uc3 = uc * l3_4 + l8_4
+            let ue = std.simd.i32x4.to_array((uc3 + ul) >> l4_4)
+            let uo = std.simd.i32x4.to_array((uc3 + ur) >> l4_4)
+            let cb_raw = std.simd.i32x8.from_array([ue[0], uo[0], ue[1], uo[1], ue[2], uo[2], ue[3], uo[3]])
+            let cb = (if depth8 { cb_raw } else { cb_raw >> v_sh }) - v_128
+
+            let vc = std.simd.i32x4.load_slice(vv_dst, c + 1)
+            let vl = std.simd.i32x4.load_slice(vv_dst, c)
+            let vr = std.simd.i32x4.load_slice(vv_dst, c + 2)
+            let vc3 = vc * l3_4 + l8_4
+            let ve = std.simd.i32x4.to_array((vc3 + vl) >> l4_4)
+            let vo = std.simd.i32x4.to_array((vc3 + vr) >> l4_4)
+            let cr_raw = std.simd.i32x8.from_array([ve[0], vo[0], ve[1], vo[1], ve[2], vo[2], ve[3], vo[3]])
+            let cr = (if depth8 { cr_raw } else { cr_raw >> v_sh }) - v_128
+
+            let yv = load8(y_px, y_row + x)
+            let y16 = if depth8 { yv * v_257 } else { (yv << v_6) | (yv >> v_4) }
+            let l = ((y16 * v_gain) >> v_16) + v_bias
+            let r = clamp8_v((l + cr * v_rv) >> v_6, v_zero, v_255)
+            let g = clamp8_v((l - cb * v_gu - cr * v_gv) >> v_6, v_zero, v_255)
+            let b = clamp8_v((l + cb * v_bu) >> v_6, v_zero, v_255)
+            let av = if !has_a { v_opaque }
+                else if depth8 { load8(a_px, a_row + x) << v_24 }
+                else {
+                    let raw_a = load8(a_px, a_row + x)
+                    (((raw_a * v_255 + lanes(511)) * lanes(64) + lanes(32768)) >> v_16) << v_24
+                }
+            let packed = r | (g << v_8) | (b << v_16) | av
+            std.simd.i32x8.store(packed, mut dst, dst_row + x * 4)
+            x += 8
+            c += 4
+        }
+        while x < w {
+            let ci = x >> 1
+            let un = if (x & 1) == 0 { uv_dst[ci] } else { uv_dst[ci + 2] }
+            let vn = if (x & 1) == 0 { vv_dst[ci] } else { vv_dst[ci + 2] }
+            let cb = (((3 * uv_dst[ci + 1] + un + 8) >> 4) >> shift) - 128
+            let cr = (((3 * vv_dst[ci + 1] + vn + 8) >> 4) >> shift) - 128
+            let yv = y_px[y_row + x]
+            let y16 = if depth8 { yv * 257 } else { (yv << 6) | (yv >> 4) }
+            let l = ((y16 * m.gain) >> 16) + m.bias
+            let o = dst_row + x * 4
+            dst[o] = clamp_i32((l + cr * m.rv) >> 6, 0, 255).to_u8()
+            dst[o + 1] = clamp_i32((l - cb * m.gu - cr * m.gv) >> 6, 0, 255).to_u8()
+            dst[o + 2] = clamp_i32((l + cb * m.bu) >> 6, 0, 255).to_u8()
+            dst[o + 3] = if !has_a { 255u8 } else if depth8 { a_px[a_row + x].to_u8() } else { byte(a_px[a_row + x].to_f64() / max_a) }
+            x += 1
+        }
+    }
+    image.Image { w:info.w,h:info.h,pixels:move out }
 }
 priv fn rgba(info:Info,img:Planar,b:[u8]) -> image.Image {
     let c = if info.color.nclx { info.color } else { img.color }
@@ -195,7 +326,6 @@ priv fn rgba(info:Info,img:Planar,b:[u8]) -> image.Image {
     let profile = profile_for(tag,info.color.icc,b)
     let w = info.w.to_u64()
     let h = info.h.to_u64()
-    let px:Vec<u8> = Vec.with_capacity(4*w*h)
     let max = ((1u64<<img.depth)-1).to_f64()
     let scale = (1u64<<(img.depth-8)).to_f64()
     let y0 = if c.full { 0.0 } else { 16.0*scale }
@@ -211,6 +341,13 @@ priv fn rgba(info:Info,img:Planar,b:[u8]) -> image.Image {
     let kb:f64 = match c.matrix { 1=>0.0722,9|10=>0.0593,12=>derived.1,4=>0.11,7=>0.087,_=>0.114 }
     let fast = (profile.lut.is_empty() || img.depth==8) && !info.prem && img.px.len()>=3 && (c.matrix==1 || c.matrix==2 || c.matrix==5 || c.matrix==6 || c.matrix==9)
     let m = matrix_q6(c,kr,kb)
+    if fast && profile.lut.is_empty() && info.angle==0 && info.mirror==2 && info.x==0 && info.y==0 &&
+        img.sx==1 && img.sy==1 && (img.depth==8 || (img.depth==10 && !info.alpha)) {
+        return rgba_420_fast(info,img,m)
+    }
+    let sy0 = plane_stride(img,0)
+    let sa = if info.alpha { plane_stride(img,img.px.len()-1) } else { 0u64 }
+    let px:Vec<u8> = Vec.with_capacity(4*w*h)
     for i in 0..h {
         for j in 0..w {
             let tx = if info.mirror==1 { w-1-j } else { j }
@@ -220,10 +357,10 @@ priv fn rgba(info:Info,img:Planar,b:[u8]) -> image.Image {
             }
             let x = xy.0+info.x
             let y = xy.1+info.y
-            let k = y*img.w+x
-            let a = if info.alpha { img.px[img.px.len()-1][k].to_f64()/max } else { 1.0 }
+            let k = y*sy0+x
+            let a = if info.alpha { img.px[img.px.len()-1][y*sa+x].to_f64()/max } else { 1.0 }
             if img.px.len()<3 && c.full && profile.lut.is_empty() && !info.prem {
-                let gray = (img.px[0][k]>>(img.depth-8).to_u16()).to_u8()
+                let gray = (img.px[0][k]>>(img.depth-8).to_i32()).to_u8()
                 px.push(gray); px.push(gray); px.push(gray); px.push(byte(a))
                 continue
             }
@@ -336,28 +473,40 @@ priv fn matrix_q6(c:Colour,kr:f64,kb:f64) -> YuvMatrix {
 }
 @inline @overflow(wrap)
 priv fn chroma_byte(img:Planar,p:u64,x:u64,y:u64) -> i32 {
-    if img.depth==12 && img.sy==1 { return (img.px[p][(y/2)*((img.w+1)/2)+x/2].to_i32()>>4)-128 }
+    let w = (img.w+img.sx)>>img.sx
+    let st = plane_stride(img,p)
+    let pl = img.px[p].view_of()
+    if img.depth==12 && img.sy==1 { return (pl[(y>>1)*st+(x>>1)]>>4)-128 }
     if img.depth==12 && img.sx==1 {
-        let w = (img.w+1)/2
-        let a = x/2
-        let b = if x%2==0 { std.num.max(1,a)-1 } else { std.num.min(w-1,a+1) }
-        let v = img.px[p][y*w+a].to_i32()>>4
-        let u = img.px[p][y*w+b].to_i32()>>4
+        let a = x>>1
+        let b = if (x&1)==0 { if a>0 { a-1 } else { 0 } } else { if a+1<w { a+1 } else { w-1 } }
+        let v = pl[y*st+a]>>4
+        let u = pl[y*st+b]>>4
         return ((3*v+u+2)>>2)-128
     }
-    ((sample_uv(img,p,x,y)+0.5).to_i32()>>(img.depth.to_i32()-8))-128
+    let i = x>>img.sx
+    let j = y>>img.sy
+    let a = pl[st*j+i]
+    let shift = (img.depth - 8).to_i32()
+    if img.sx==0 { return (a>>shift)-128 }
+    let u = if (x&1)==0 { if i>0 { i-1 } else { 0 } } else { if i+1<w { i+1 } else { w-1 } }
+    let b = pl[st*j+u]
+    if img.sy==0 { return (((3*a+b+2)>>2)>>shift)-128 }
+    let h = (img.h+img.sy)>>img.sy
+    let v = if (y&1)==0 { if j>0 { j-1 } else { 0 } } else { if j+1<h { j+1 } else { h-1 } }
+    (((9*a+3*(b+pl[st*v+i])+pl[st*v+u]+8)>>4)>>shift)-128
 }
 @inline @overflow(wrap)
 priv fn rgb_q6(img:Planar,m:YuvMatrix,x:u64,y:u64,k:u64) -> [u8;3] {
-    let v = img.px[0][k].to_i32()
+    let v = img.px[0][k]
     let y16 = if img.depth==8 { v*257 } else if img.depth==10 { (v<<6)|(v>>4) }
         else if img.sy==1 { (v<<4)|(v>>8) } else { (v>>4)*257 }
     let l = ((y16*m.gain)>>16)+m.bias
     let cb = chroma_byte(img,1,x,y)
     let cr = chroma_byte(img,2,x,y)
-    [std.num.clamp((l+cr*m.rv)>>6,0,255).to_u8(),
-     std.num.clamp((l-cb*m.gu-cr*m.gv)>>6,0,255).to_u8(),
-     std.num.clamp((l+cb*m.bu)>>6,0,255).to_u8()]
+    [clamp_i32((l+cr*m.rv)>>6,0,255).to_u8(),
+     clamp_i32((l-cb*m.gu-cr*m.gv)>>6,0,255).to_u8(),
+     clamp_i32((l+cb*m.bu)>>6,0,255).to_u8()]
 }
 
 /// As decode, but ignore invalid or off-origin clean apertures for paint.

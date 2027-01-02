@@ -1,74 +1,218 @@
-/// AV1 symbol decoder (§8.2). 'value' is the complemented 15-bit lookahead.
+/// AV1 symbol decoder (§8.2). `dif` holds the complemented 16-bit value in
+/// bits 63..48 and `cnt` buffered complemented lookahead bits in bits 47..(48-cnt).
 /// The last refill may read up to 14 zero padding bits, never the next tile.
 namespace avif
 
 priv struct Entropy {
-    bytes:Vec<u8>, pos:u64 = 15, limit:u64
-    range:u64 = 32768,value:u64 = 0
-    update:bool, cdf:Vec<u16>,bad:bool = false
+    bytes:Vec<u8>, ptr:u64 = 6, limit:u64
+    range:u64 = 32768, dif:u64 = 0, cnt:i32 = 33
+    update:bool, cdf:Vec<u16>, bad:bool = false
 }
 priv fn entropy(data:[u8],f:Frame) -> Entropy fails { Bad } {
     if data.is_empty() { fail .Invalid }
-    let buf = std.bytes.Bytes.with_capacity(data.len()+4)
+    let buf = std.bytes.Bytes.with_capacity(data.len()+8)
     buf.push_bytes(data)
-    buf.push_u32_be(0)
-    let d = Entropy { bytes:buf.into_vec(),limit:data.len()*8,update:f.update,cdf:Vec.with_capacity(6500) }
-    d.value = 32767 ^ ((d.bytes[0].to_u64()<<7) | (d.bytes[1].to_u64()>>1))
-    for v in COMMON { d.cdf.push(v) }
+    buf.push_u64_be(0)
+    let bytes = buf.into_vec()
+    let raw16 = ((bytes[0].to_u64() << 8) | bytes[1].to_u64()) ^ 0xFFFF
+    let raw32 = std.bytes.load_u32_be(bytes, 2).to_u64() ^ 0xFFFF_FFFF
+    let dif = (raw16 << 47) | (raw32 << 15)
+    let total = COMMON.len() + MODEL0.len() + 20 + (if f.bc { BC_CDF.len() } else { 0 })
+    let cdf: Vec<u16> = Vec.filled(total, 0u16)
+    let off: u64 = 0
+    let _ = std.slice.copy_from(mut cdf.slice_mut(off, off + COMMON.len()), COMMON)
+    off += COMMON.len()
     let model:[u16] = if f.q<=20 { MODEL0 } else if f.q<=60 { MODEL1 } else if f.q<=120 { MODEL2 } else { MODEL3 }
-    for v in model { d.cdf.push(v) }
-    for i in 0u64..4 { for k in 0u64..5 { d.cdf.push(COMMON[C_DELTA_LF+k]) } }
-    if f.bc { for v in BC_CDF { d.cdf.push(v) } }
-    d
+    let _ = std.slice.copy_from(mut cdf.slice_mut(off, off + model.len()), model)
+    off += model.len()
+    for i in 0u64..4 {
+        let _ = std.slice.copy_from(mut cdf.slice_mut(off + i*5, off + i*5 + 5), COMMON[C_DELTA_LF..C_DELTA_LF+5])
+    }
+    off += 20
+    if f.bc {
+        let _ = std.slice.copy_from(mut cdf.slice_mut(off, off + BC_CDF.len()), BC_CDF)
+    }
+    Entropy { bytes:move bytes, limit:data.len()*8, dif, update:f.update, cdf:move cdf }
+}
+@overflow(wrap)
+priv fn refill(mut d:Entropy) {
+    let c32: u64 = if d.ptr + 4 <= d.bytes.len() {
+        std.bytes.load_u32_be(d.bytes, d.ptr).to_u64() ^ 0xFFFF_FFFF
+    } else {
+        0xFFFF_FFFF
+    }
+    d.ptr += 4
+    d.dif |= c32 << (16 - d.cnt).to_u64()
+    d.cnt += 32
 }
 @inline @overflow(wrap)
 priv fn norm(mut d:Entropy,lo:u64,hi:u64) {
-    if hi<=lo || d.value<lo || d.value>=hi { d.bad = true; return }
-    let n = (hi-lo).leading_zeros()-48
-    d.range = (hi-lo)<<n
-    let extra:u64 = 0
-    if n!=0 {
-        let j = d.pos>>3
-        let word = (d.bytes[j].to_u64()<<16) | (d.bytes[j+1].to_u64()<<8) | d.bytes[j+2].to_u64()
-        extra = (word>>(24-(d.pos&7)-n))&((1u64<<n)-1)
-        d.pos += n
-        if d.pos > d.limit+14 { d.bad = true }
-    }
-    d.value = (((d.value-lo+1)<<n)-1)^extra
+    let val = d.dif >> 48
+    if hi<=lo || val<lo || val>=hi { d.bad = true; return }
+    let diff = hi - lo
+    let n = diff.leading_zeros() - 48
+    d.range = diff << n
+    d.dif = (d.dif - (lo << 48)) << n
+    d.cnt -= n.to_i32()
+    if d.cnt < 16 { refill(mut d) }
+    if d.ptr * 8 > d.limit + 14 + d.cnt.to_u64() { d.bad = true }
 }
 @inline @overflow(wrap)
 priv fn binary(mut d:Entropy,prob_one:u64) -> u64 {
     if d.bad { return 0 }
     let cut = (((d.range>>8)*(prob_one>>6))>>1)+4
     let hi = d.range
-    if d.value<cut { norm(mut d,0,cut); 1 } else { norm(mut d,cut,hi); 0 }
+    if (d.dif >> 48) < cut { norm(mut d,0,cut); 1 } else { norm(mut d,cut,hi); 0 }
+}
+@inline @overflow(wrap)
+priv fn literal1(mut d:Entropy) -> u64 {
+    if d.bad { return 0 }
+    let cut = ((d.range >> 8) << 7) + 4
+    let hi = d.range
+    if (d.dif >> 48) < cut { norm(mut d, 0, cut); 1 } else { norm(mut d, cut, hi); 0 }
 }
 @overflow(wrap)
 priv fn literal(mut d:Entropy,n:u64) -> u64 {
     let v:u64 = 0
-    for i in 0..n { v = v*2+binary(mut d,16384) }
+    for _ in 0..n { v = (v << 1) | literal1(mut d) }
     v
+}
+@inline @overflow(wrap)
+priv fn norm_checked(mut d:Entropy,lo:u64,hi:u64) {
+    if hi <= lo { d.bad = true; return }
+    let diff = hi - lo
+    let n = diff.leading_zeros() - 48
+    d.range = diff << n
+    d.dif = (d.dif - (lo << 48)) << n
+    d.cnt -= n.to_i32()
+    if d.cnt < 16 { refill(mut d) }
+    if d.ptr * 8 > d.limit + 14 + d.cnt.to_u64() { d.bad = true }
+}
+@inline @overflow(wrap)
+priv fn sym2(mut d:Entropy,base:u64,ctx:u64) -> u64 {
+    if d.bad { return 0 }
+    let off = base + ctx * 3
+    let v0 = d.cdf[off]
+    let cur = (((d.range >> 8) * ((32768 - v0.to_u64()) >> 6)) >> 1) + 4
+    let k: u64 = 0
+    if (d.dif >> 48) >= cur {
+        norm_checked(mut d, cur, d.range)
+    } else {
+        norm_checked(mut d, 0, cur)
+        k = 1
+    }
+    if d.update {
+        let cdf = d.cdf.slice_mut(off, off + 3)
+        let count = cdf[2].to_u64()
+        let rate = (4 + bit(count > 15) + bit(count > 31)).to_u16()
+        cdf[0] = if k == 0 { v0 + ((32768 - v0) >> rate) } else { v0 - (v0 >> rate) }
+        if count < 32 { cdf[2] = (count + 1).to_u16() }
+    }
+    k
+}
+@inline @overflow(wrap)
+priv fn sym3(mut d:Entropy,base:u64,ctx:u64) -> u64 {
+    if d.bad { return 0 }
+    let off = base + ctx * 4
+    let v0 = d.cdf[off]
+    let v1 = d.cdf[off + 1]
+    let r8 = d.range >> 8
+    let val = d.dif >> 48
+    let c0 = ((r8 * ((32768 - v0.to_u64()) >> 6)) >> 1) + 8
+    let k: u64 = 0
+    if val >= c0 {
+        norm_checked(mut d, c0, d.range)
+    } else {
+        let c1 = ((r8 * ((32768 - v1.to_u64()) >> 6)) >> 1) + 4
+        if val >= c1 {
+            norm_checked(mut d, c1, c0)
+            k = 1
+        } else {
+            norm_checked(mut d, 0, c1)
+            k = 2
+        }
+    }
+    if d.update {
+        let cdf = d.cdf.slice_mut(off, off + 4)
+        let count = cdf[3].to_u64()
+        let rate = (4 + bit(count > 15) + bit(count > 31)).to_u16()
+        cdf[0] = if k == 0 { v0 + ((32768 - v0) >> rate) } else { v0 - (v0 >> rate) }
+        cdf[1] = if k <= 1 { v1 + ((32768 - v1) >> rate) } else { v1 - (v1 >> rate) }
+        if count < 32 { cdf[3] = (count + 1).to_u16() }
+    }
+    k
+}
+@inline @overflow(wrap)
+priv fn sym4(mut d:Entropy,base:u64,ctx:u64) -> u64 {
+    if d.bad { return 0 }
+    let off = base + ctx * 5
+    let v0 = d.cdf[off]
+    let v1 = d.cdf[off + 1]
+    let v2 = d.cdf[off + 2]
+    let r8 = d.range >> 8
+    let val = d.dif >> 48
+    let c0 = ((r8 * ((32768 - v0.to_u64()) >> 6)) >> 1) + 12
+    let k: u64 = 0
+    if val >= c0 {
+        norm_checked(mut d, c0, d.range)
+    } else {
+        let c1 = ((r8 * ((32768 - v1.to_u64()) >> 6)) >> 1) + 8
+        if val >= c1 {
+            norm_checked(mut d, c1, c0)
+            k = 1
+        } else {
+            let c2 = ((r8 * ((32768 - v2.to_u64()) >> 6)) >> 1) + 4
+            if val >= c2 {
+                norm_checked(mut d, c2, c1)
+                k = 2
+            } else {
+                norm_checked(mut d, 0, c2)
+                k = 3
+            }
+        }
+    }
+    if d.update {
+        let cdf = d.cdf.slice_mut(off, off + 5)
+        let count = cdf[4].to_u64()
+        let rate = (5 + bit(count > 15) + bit(count > 31)).to_u16()
+        cdf[0] = if k == 0 { v0 + ((32768 - v0) >> rate) } else { v0 - (v0 >> rate) }
+        cdf[1] = if k <= 1 { v1 + ((32768 - v1) >> rate) } else { v1 - (v1 >> rate) }
+        cdf[2] = if k <= 2 { v2 + ((32768 - v2) >> rate) } else { v2 - (v2 >> rate) }
+        if count < 32 { cdf[4] = (count + 1).to_u16() }
+    }
+    k
 }
 @overflow(wrap)
 priv fn sym(mut d:Entropy,base:u64,ctx:u64,n:u64) -> u64 {
+    if n == 2 { return sym2(mut d, base, ctx) }
+    if n == 4 { return sym4(mut d, base, ctx) }
+    if n == 3 { return sym3(mut d, base, ctx) }
     if d.bad { return 0 }
     let off = base+ctx*(n+1)
+    let r8 = d.range >> 8
+    let val = d.dif >> 48
     let old = d.range
     let k:u64 = 0
+    let rem = 4 * (n - 1)
     while k < n {
         let inv = 32768-d.cdf[off+k].to_u64()
-        let cur = (((d.range>>8)*(inv>>6))>>1)+4*(n-k-1)
-        if d.value>=cur { norm(mut d,cur,old); break }
+        let cur = ((r8*(inv>>6))>>1)+rem
+        if val>=cur { norm(mut d,cur,old); break }
         old = cur
+        rem -= 4
         k += 1
     }
     if k == n { d.bad = true; return 0 }
     if d.update {
         let count = d.cdf[off+n].to_u64()
         let rate = (4+bit(n>=4)+bit(count>15)+bit(count>31)).to_u16()
-        for j in 0..n-1 {
+        for j in 0..k {
             let v = d.cdf[off+j]
-            d.cdf[off+j] = if j<k { v-(v>>rate) } else { v+((32768-v)>>rate) }
+            d.cdf[off+j] = v - (v >> rate)
+        }
+        for j in k..n-1 {
+            let v = d.cdf[off+j]
+            d.cdf[off+j] = v + ((32768 - v) >> rate)
         }
         if count<32 { d.cdf[off+n] += 1 }
     }
@@ -76,7 +220,9 @@ priv fn sym(mut d:Entropy,base:u64,ctx:u64,n:u64) -> u64 {
 }
 priv fn finish(d:Entropy) -> bool {
     if d.bad { return false }
-    let stop = d.pos-15
+    let pos = d.ptr * 8 - d.cnt.to_u64()
+    if pos > d.limit + 14 { return false }
+    let stop = pos - 15
     if stop>=d.limit || d.bytes[stop>>3] & (255u8>>(stop.to_u8()&7)) != (128u8>>(stop.to_u8()&7)) { return false }
     for i in (stop>>3)+1..d.limit/8 { if d.bytes[i]!=0 { return false } }
     true

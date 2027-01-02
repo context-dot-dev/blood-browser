@@ -4,90 +4,256 @@
 namespace avif
 
 @inline
+priv fn clamp_i32(x:i32,lo:i32,hi:i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+@inline
+priv fn clamp_u64(x:u64,lo:u64,hi:u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+@inline
 priv fn lanes(v:i32) -> simd<i32,8> { std.simd.i32x8.splat(v) }
+@inline
+priv fn clamp8_v(v:simd<i32,8>,lo:simd<i32,8>,hi:simd<i32,8>) -> simd<i32,8> {
+    std.simd.i32x8.min(std.simd.i32x8.max(v,lo),hi)
+}
 @inline
 priv fn load8(src:[i32],at:u64) -> simd<i32,8> { std.simd.i32x8.load_slice(src,at) }
 @inline
 @overflow(wrap)
-priv fn constrained(x:simd<i32,8>,sample:simd<i32,8>,threshold:i32,shift:i32) -> simd<i32,8> {
-    let mag = std.simd.i32x8.max(x-sample,sample-x)
-    let v = std.simd.i32x8.max(lanes(0),std.simd.i32x8.min(mag,lanes(threshold)-(mag>>lanes(shift))))
-    std.simd.i32x8.select(sample<x,lanes(0)-v,v)
+priv fn constrained_v(x:simd<i32,8>,sample:simd<i32,8>,v_thr:simd<i32,8>,v_sh:simd<i32,8>,v_zero:simd<i32,8>) -> simd<i32,8> {
+    let diff = sample - x
+    let mag = std.simd.i32x8.max(diff,v_zero-diff)
+    let v = std.simd.i32x8.max(v_zero,std.simd.i32x8.min(mag,v_thr-(mag>>v_sh)))
+    std.simd.i32x8.select(sample<x,v_zero-v,v)
+}
+@inline
+@overflow(wrap)
+priv fn constrained_v4(x:simd<i32,4>,sample:simd<i32,4>,v_thr:simd<i32,4>,v_sh:simd<i32,4>,v_zero:simd<i32,4>) -> simd<i32,4> {
+    let diff = sample - x
+    let mag = std.simd.i32x4.max(diff,v_zero-diff)
+    let v = std.simd.i32x4.max(v_zero,std.simd.i32x4.min(mag,v_thr-(mag>>v_sh)))
+    std.simd.i32x4.select(sample<x,v_zero-v,v)
+}
+@overflow(wrap)
+priv fn cdef4(src:[i32],mut dst:[i32],stride:u64,start:u64,h:u64,
+    dir:u64,pri:i32,sec:i32,dp:i32,ds:i32,odd:bool) {
+    let dy:[i32;16] = [-1,-2,0,-1,0,0,0,1,1,2,1,2,1,2,1,2]
+    let dx:[i32;16] = [1,2,1,2,1,2,1,2,1,2,0,1,0,0,0,-1]
+    let d0 = absolute(dy[(dir*2)&15]*stride.to_i32()+dx[(dir*2)&15]).to_u64()
+    let d1 = absolute(dy[(dir*2+1)&15]*stride.to_i32()+dx[(dir*2+1)&15]).to_u64()
+    let d2 = absolute(dy[(dir*2+4)&15]*stride.to_i32()+dx[(dir*2+4)&15]).to_u64()
+    let d3 = absolute(dy[(dir*2+5)&15]*stride.to_i32()+dx[(dir*2+5)&15]).to_u64()
+    let d4 = absolute(dy[(dir*2+12)&15]*stride.to_i32()+dx[(dir*2+12)&15]).to_u64()
+    let d5 = absolute(dy[(dir*2+13)&15]*stride.to_i32()+dx[(dir*2+13)&15]).to_u64()
+    let v_zero = std.simd.i32x4.splat(0)
+    let v_mask = std.simd.i32x4.splat(4095)
+    let v_pri = std.simd.i32x4.splat(pri)
+    let v_sec = std.simd.i32x4.splat(sec)
+    let v_dp = std.simd.i32x4.splat(dp)
+    let v_ds = std.simd.i32x4.splat(ds)
+    let v_8 = std.simd.i32x4.splat(8)
+    let v_31 = std.simd.i32x4.splat(31)
+    let v_4 = std.simd.i32x4.splat(4)
+    let v_1 = std.simd.i32x4.splat(1)
+    let v_2 = std.simd.i32x4.splat(2)
+    let has_pri = pri != 0
+    let has_sec = sec != 0
+    for y in 0..h {
+        let i = start+stride*y
+        let x = std.simd.i32x4.load_slice(src,i)
+        let lo = x
+        let hi = x
+        let sum = v_zero
+        if has_pri {
+            let a0 = std.simd.i32x4.load_slice(src,i-d0)
+            let b0 = std.simd.i32x4.load_slice(src,i+d0)
+            hi = std.simd.i32x4.max(hi,std.simd.i32x4.max(a0&v_mask,b0&v_mask))
+            lo = std.simd.i32x4.min(lo,std.simd.i32x4.min(a0,b0))
+            let a1 = std.simd.i32x4.load_slice(src,i-d1)
+            let b1 = std.simd.i32x4.load_slice(src,i+d1)
+            hi = std.simd.i32x4.max(hi,std.simd.i32x4.max(a1&v_mask,b1&v_mask))
+            lo = std.simd.i32x4.min(lo,std.simd.i32x4.min(a1,b1))
+            let s0 = constrained_v4(x,a0,v_pri,v_dp,v_zero) + constrained_v4(x,b0,v_pri,v_dp,v_zero)
+            let s1 = constrained_v4(x,a1,v_pri,v_dp,v_zero) + constrained_v4(x,b1,v_pri,v_dp,v_zero)
+            if odd {
+                let st = s0 + s1
+                sum += st + (st << v_1)
+            } else {
+                sum += (s0 << v_2) + (s1 << v_1)
+            }
+        }
+        if has_sec {
+            let a2 = std.simd.i32x4.load_slice(src,i-d2)
+            let b2 = std.simd.i32x4.load_slice(src,i+d2)
+            hi = std.simd.i32x4.max(hi,std.simd.i32x4.max(a2&v_mask,b2&v_mask))
+            lo = std.simd.i32x4.min(lo,std.simd.i32x4.min(a2,b2))
+            let a3 = std.simd.i32x4.load_slice(src,i-d3)
+            let b3 = std.simd.i32x4.load_slice(src,i+d3)
+            hi = std.simd.i32x4.max(hi,std.simd.i32x4.max(a3&v_mask,b3&v_mask))
+            lo = std.simd.i32x4.min(lo,std.simd.i32x4.min(a3,b3))
+            let a4 = std.simd.i32x4.load_slice(src,i-d4)
+            let b4 = std.simd.i32x4.load_slice(src,i+d4)
+            hi = std.simd.i32x4.max(hi,std.simd.i32x4.max(a4&v_mask,b4&v_mask))
+            lo = std.simd.i32x4.min(lo,std.simd.i32x4.min(a4,b4))
+            let a5 = std.simd.i32x4.load_slice(src,i-d5)
+            let b5 = std.simd.i32x4.load_slice(src,i+d5)
+            hi = std.simd.i32x4.max(hi,std.simd.i32x4.max(a5&v_mask,b5&v_mask))
+            lo = std.simd.i32x4.min(lo,std.simd.i32x4.min(a5,b5))
+            let s24 = constrained_v4(x,a2,v_sec,v_ds,v_zero) + constrained_v4(x,b2,v_sec,v_ds,v_zero)
+                    + constrained_v4(x,a4,v_sec,v_ds,v_zero) + constrained_v4(x,b4,v_sec,v_ds,v_zero)
+            let s35 = constrained_v4(x,a3,v_sec,v_ds,v_zero) + constrained_v4(x,b3,v_sec,v_ds,v_zero)
+                    + constrained_v4(x,a5,v_sec,v_ds,v_zero) + constrained_v4(x,b5,v_sec,v_ds,v_zero)
+            sum += (s24 << v_1) + s35
+        }
+        let result = x+((sum+v_8+(sum>>v_31))>>v_4)
+        let v = std.simd.i32x4.max(lo,std.simd.i32x4.min(hi,result))
+        std.simd.i32x4.store_slice(v,mut dst,i)
+    }
 }
 @overflow(wrap)
 priv fn cdef8(src:[i32],mut dst:[i32],stride:u64,start:u64,w:u64,h:u64,
     dir:u64,pri:i32,sec:i32,dp:i32,ds:i32,odd:bool) {
+    if w == 4 { cdef4(src,mut dst,stride,start,h,dir,pri,sec,dp,ds,odd); return }
     let dy:[i32;16] = [-1,-2,0,-1,0,0,0,1,1,2,1,2,1,2,1,2]
     let dx:[i32;16] = [1,2,1,2,1,2,1,2,1,2,0,1,0,0,0,-1]
-    let delta:[u64;6] = [0;6]
-    for k in 0u64..6 {
-        let off = (dir*2+(if k<4 { k/2*4 } else { 12 })+k%2)&15
-        delta[k] = absolute(dy[off]*stride.to_i32()+dx[off]).to_u64()
-    }
+    let d0 = absolute(dy[(dir*2)&15]*stride.to_i32()+dx[(dir*2)&15]).to_u64()
+    let d1 = absolute(dy[(dir*2+1)&15]*stride.to_i32()+dx[(dir*2+1)&15]).to_u64()
+    let d2 = absolute(dy[(dir*2+4)&15]*stride.to_i32()+dx[(dir*2+4)&15]).to_u64()
+    let d3 = absolute(dy[(dir*2+5)&15]*stride.to_i32()+dx[(dir*2+5)&15]).to_u64()
+    let d4 = absolute(dy[(dir*2+12)&15]*stride.to_i32()+dx[(dir*2+12)&15]).to_u64()
+    let d5 = absolute(dy[(dir*2+13)&15]*stride.to_i32()+dx[(dir*2+13)&15]).to_u64()
+    let v_zero = lanes(0)
+    let v_mask = lanes(4095)
+    let v_pri = lanes(pri)
+    let v_sec = lanes(sec)
+    let v_dp = lanes(dp)
+    let v_ds = lanes(ds)
+    let v_8 = lanes(8)
+    let v_31 = lanes(31)
+    let v_4 = lanes(4)
+    let v_1 = lanes(1)
+    let v_2 = lanes(2)
+    let has_pri = pri != 0
+    let has_sec = sec != 0
     for y in 0..h {
         let i = start+stride*y
         let x = load8(src,i)
         let lo = x
         let hi = x
-        let sum = lanes(0)
-        for k in 0u64..6 {
-            let a = load8(src,i-delta[k])
-            let b = load8(src,i+delta[k])
-            // The sentinel 16384 is above all valid samples (0..4095)
-            // and beyond the nonzero range of constrain. Mask it to
-            // zero for the maximum, and leave it high for the minimum.
-            hi = std.simd.i32x8.max(hi,std.simd.i32x8.max(a&lanes(4095),b&lanes(4095)))
-            lo = std.simd.i32x8.min(lo,std.simd.i32x8.min(a,b))
-            let tap = if k>=2 { 2-(k&1).to_i32() } else if odd { 3 } else { 4-2*k.to_i32() }
-            let threshold = if k<2 { pri } else { sec }
-            let damp = if k<2 { dp } else { ds }
-            sum += (constrained(x,a,threshold,damp)+constrained(x,b,threshold,damp))*lanes(tap)
+        let sum = v_zero
+        if has_pri {
+            let a0 = load8(src,i-d0)
+            let b0 = load8(src,i+d0)
+            hi = std.simd.i32x8.max(hi,std.simd.i32x8.max(a0&v_mask,b0&v_mask))
+            lo = std.simd.i32x8.min(lo,std.simd.i32x8.min(a0,b0))
+            let a1 = load8(src,i-d1)
+            let b1 = load8(src,i+d1)
+            hi = std.simd.i32x8.max(hi,std.simd.i32x8.max(a1&v_mask,b1&v_mask))
+            lo = std.simd.i32x8.min(lo,std.simd.i32x8.min(a1,b1))
+            let s0 = constrained_v(x,a0,v_pri,v_dp,v_zero) + constrained_v(x,b0,v_pri,v_dp,v_zero)
+            let s1 = constrained_v(x,a1,v_pri,v_dp,v_zero) + constrained_v(x,b1,v_pri,v_dp,v_zero)
+            if odd {
+                let st = s0 + s1
+                sum += st + (st << v_1)
+            } else {
+                sum += (s0 << v_2) + (s1 << v_1)
+            }
         }
-        let result = x+((sum+lanes(8)+(sum>>lanes(31)))>>lanes(4))
+        if has_sec {
+            let a2 = load8(src,i-d2)
+            let b2 = load8(src,i+d2)
+            hi = std.simd.i32x8.max(hi,std.simd.i32x8.max(a2&v_mask,b2&v_mask))
+            lo = std.simd.i32x8.min(lo,std.simd.i32x8.min(a2,b2))
+            let a3 = load8(src,i-d3)
+            let b3 = load8(src,i+d3)
+            hi = std.simd.i32x8.max(hi,std.simd.i32x8.max(a3&v_mask,b3&v_mask))
+            lo = std.simd.i32x8.min(lo,std.simd.i32x8.min(a3,b3))
+            let a4 = load8(src,i-d4)
+            let b4 = load8(src,i+d4)
+            hi = std.simd.i32x8.max(hi,std.simd.i32x8.max(a4&v_mask,b4&v_mask))
+            lo = std.simd.i32x8.min(lo,std.simd.i32x8.min(a4,b4))
+            let a5 = load8(src,i-d5)
+            let b5 = load8(src,i+d5)
+            hi = std.simd.i32x8.max(hi,std.simd.i32x8.max(a5&v_mask,b5&v_mask))
+            lo = std.simd.i32x8.min(lo,std.simd.i32x8.min(a5,b5))
+            let s24 = constrained_v(x,a2,v_sec,v_ds,v_zero) + constrained_v(x,b2,v_sec,v_ds,v_zero)
+                    + constrained_v(x,a4,v_sec,v_ds,v_zero) + constrained_v(x,b4,v_sec,v_ds,v_zero)
+            let s35 = constrained_v(x,a3,v_sec,v_ds,v_zero) + constrained_v(x,b3,v_sec,v_ds,v_zero)
+                    + constrained_v(x,a5,v_sec,v_ds,v_zero) + constrained_v(x,b5,v_sec,v_ds,v_zero)
+            sum += (s24 << v_1) + s35
+        }
+        let result = x+((sum+v_8+(sum>>v_31))>>v_4)
         let v = std.simd.i32x8.max(lo,std.simd.i32x8.min(hi,result))
-        if w==8 { std.simd.i32x8.store_slice(v,mut dst,i) }
-        else {
-            let a = std.simd.i32x8.to_array(v)
-            for j in 0u64..4 { dst[i+j] = a[j] }
-        }
+        std.simd.i32x8.store_slice(v,mut dst,i)
     }
 }
 @inline
 @overflow(wrap)
-priv fn tap8(src:[i32],at:u64,stride:u64,c0:i32,c1:i32,c2:i32,shift:i32) -> simd<i32,8> {
+priv fn tap8_v(src:[i32],at:u64,stride:u64,vm:simd<i32,8>,v0:simd<i32,8>,v1:simd<i32,8>,v2:simd<i32,8>,vr:simd<i32,8>,vs:simd<i32,8>) -> simd<i32,8> {
     let mid = load8(src,at)
-    let sum = mid*lanes(128-2*(c0+c1+c2))
-        +(load8(src,at-stride)+load8(src,at+stride))*lanes(c2)
-        +(load8(src,at-2*stride)+load8(src,at+2*stride))*lanes(c1)
-        +(load8(src,at-3*stride)+load8(src,at+3*stride))*lanes(c0)
-    (sum+lanes(1<<(shift-1)))>>lanes(shift)
+    let sum = mid*vm
+        +(load8(src,at-stride)+load8(src,at+stride))*v2
+        +(load8(src,at-2*stride)+load8(src,at+2*stride))*v1
+        +(load8(src,at-3*stride)+load8(src,at+3*stride))*v0
+    (sum+vr)>>vs
 }
 @overflow(wrap)
 priv fn wiener_region(pl:Plane,st:Stripe,u:Unit,x:u64,y:u64,w:u64,h:u64,mut dst:[i32]) {
     let shift:i32 = if st.depth==12 { 5 } else { 3 }
     let bias = 1i32<<(st.depth+6-shift)
+    let v_lo = lanes(-bias)
+    let v_hi = lanes(3*bias-1)
+    let v_zero = lanes(0)
+    let v_max = lanes((1i32<<st.depth)-1)
+    let hc0 = lanes(u.taps[3])
+    let hc1 = lanes(u.taps[4])
+    let hc2 = lanes(u.taps[5])
+    let hcm = lanes(128-2*(u.taps[3]+u.taps[4]+u.taps[5]))
+    let hcr = lanes(1<<(shift-1))
+    let hcs = lanes(shift)
+    let vc0 = lanes(u.taps[0])
+    let vc1 = lanes(u.taps[1])
+    let vc2 = lanes(u.taps[2])
+    let vcm = lanes(128-2*(u.taps[0]+u.taps[1]+u.taps[2]))
+    let vcr = lanes(1<<(13-shift))
+    let vcs = lanes(14-shift)
     let tmp:[i32;5040] = [0;5040]
     let line:[i32;80] = [0;80]
     let stride = ((w+7)/8)*8
+    let interior_x = x >= 3 && x + w + 3 <= pl.w
+    let pl_w_m1 = pl.w.to_i32() - 1
+    let pl_h_m1 = pl.h.to_i32() - 1
     for i in 0..h+6 {
-        let row = std.num.clamp((i+y).to_i32()-3,0,pl.h.to_i32()-1)
+        let row = clamp_i32((i+y).to_i32()-3,0,pl_h_m1)
         let use_pre = row<st.y0 || row>st.y1
-        let at = std.num.clamp(row,st.y0-2,st.y1+2).to_u64()*pl.stride
-        for j in 0..w+6 {
-            let k = at+std.num.clamp((x+j).to_i32()-3,0,pl.w.to_i32()-1).to_u64()
-            line[j] = if use_pre { pl.before[k] } else { pl.px[k] }
-        }
-        for j in 0..stride/8 {
-            let v = tap8(line,3+j*8,1,u.taps[3],u.taps[4],u.taps[5],shift)
-            let clipped = std.simd.i32x8.clamp(v,-bias,3*bias-1)
-            std.simd.i32x8.store_slice(clipped,mut tmp,i*stride+j*8)
+        let at = clamp_i32(row,st.y0-2,st.y1+2).to_u64()*pl.stride
+        if interior_x {
+            let src_row = if use_pre { pl.before.view_of() } else { pl.px.view_of() }
+            let base = at + x - 3
+            for j in 0..stride/8 {
+                let v = tap8_v(src_row,base+3+j*8,1,hcm,hc0,hc1,hc2,hcr,hcs)
+                std.simd.i32x8.store_slice(clamp8_v(v,v_lo,v_hi),mut tmp,i*stride+j*8)
+            }
+        } else {
+            let src_row = if use_pre { pl.before.view_of() } else { pl.px.view_of() }
+            for j in 0..w+6 {
+                let k = at+clamp_i32((x+j).to_i32()-3,0,pl_w_m1).to_u64()
+                line[j] = src_row[k]
+            }
+            for j in 0..stride/8 {
+                let v = tap8_v(line,3+j*8,1,hcm,hc0,hc1,hc2,hcr,hcs)
+                std.simd.i32x8.store_slice(clamp8_v(v,v_lo,v_hi),mut tmp,i*stride+j*8)
+            }
         }
     }
     for i in 0..h {
+        let tbase = (i+3)*stride
+        let dbase = (y+i)*pl.stride+x
         for j in 0..stride/8 {
-            let v = tap8(tmp,(i+3)*stride+j*8,stride,u.taps[0],u.taps[1],u.taps[2],14-shift)
-            let clipped = std.simd.i32x8.clamp(v,0,(1<<st.depth)-1)
-            let off = (y+i)*pl.stride+x+j*8
+            let v = tap8_v(tmp,tbase+j*8,stride,vcm,vc0,vc1,vc2,vcr,vcs)
+            let clipped = clamp8_v(v,v_zero,v_max)
+            let off = dbase+j*8
             if w>=j*8+8 { std.simd.i32x8.store_slice(clipped,mut dst,off) }
             else {
                 let a = std.simd.i32x8.to_array(clipped)

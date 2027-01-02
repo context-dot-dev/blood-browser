@@ -7,7 +7,7 @@ priv struct Mark {
 }
 priv struct Plane {
     w:u64,h:u64,sx:u64,sy:u64,stride:u64,pitch:u64
-    px:Vec<i32>,mark:Vec<Mark>,scratch:Vec<i32> = []
+    px:Vec<i32>,mark:Vec<Mark>,scratch:Vec<i32> = [],mag:Vec<u8> = []
     lr:Vec<Unit> = [],before:Vec<i32> = []
 }
 @derive(Copy)
@@ -97,16 +97,16 @@ priv fn modes(mut d:Entropy,s:Seq,f:Frame,mut t:Tile,mut b:Block) fails { Bad } 
         for i in 0..1+bit(b.h>64) { for j in 0..1+bit(b.w>64) { t.cdef[cid+2*i+j] = index } }
     }
     if t.first && f.delta>0 && !(b.w==s.sb && b.h==s.sb && b.skip) {
-        t.q = std.num.clamp(t.q+delta_value(mut d,C_DELTA_Q)*f.delta.to_i32(),1,255)
+        t.q = clamp_i32(t.q+delta_value(mut d,C_DELTA_Q)*f.delta.to_i32(),1,255)
         if f.delta_lf>0 {
             for i in 0..(if f.multi { s.planes+1 } else { 1u64 }) {
                 let base = if f.multi { COMMON.len()+MODEL0.len()+i*5 } else { C_DELTA_LF }
-                t.lf[i] = std.num.clamp(t.lf[i]+delta_value(mut d,base)*f.delta_lf.to_i32(),-63,63)
+                t.lf[i] = clamp_i32(t.lf[i]+delta_value(mut d,base)*f.delta_lf.to_i32(),-63,63)
             }
         }
     }
     t.first = false
-    b.q = std.num.clamp(t.q+f.features[b.seg*8],0,255)
+    b.q = clamp_i32(t.q+f.features[b.seg*8],0,255)
     b.chroma = s.planes>1 && !(b.w==4 && s.sx==1 && b.x%8==0) && !(b.h==4 && s.sy==1 && b.y%8==0)
     if f.bc && sym(mut d,C_INTRABC,0,2)==1 {
         copy_mode(mut d,s,f,mut t,mut b)?
@@ -173,7 +173,7 @@ priv fn tx_block(mut d:Entropy,s:Seq,f:Frame,t:Tile,b:Block,tr:Tx,mut planes:Vec
     let has = false
     if !b.skip {
         let ctx = tx_context(planes[p],t,tr)
-        has = coefficients(mut d,f,b,tr,s.depth,ctx,mut planes[p].scratch,mut m)?
+        has = coefficients(mut d,f,b,tr,s.depth,ctx,mut planes[p].scratch,mut planes[p].mag,mut m)?
     }
     if d.bad { fail .Invalid }
     if b.bc { copy_prediction(t,b,tr,mut planes[p])? }
@@ -183,12 +183,43 @@ priv fn tx_block(mut d:Entropy,s:Seq,f:Frame,t:Tile,b:Block,tr:Tx,mut planes:Vec
     let pitch = planes[p].pitch
     if has {
         let max = (1i32<<s.depth.to_i32())-1
-        for i in 0..tr.h {
-            let off = (tr.y+i)*stride+tr.x
-            for j in 0..tr.w {
-                let y = if m.ty==4 || m.ty==6 || m.ty==8 || m.ty==14 { tr.h-1-i } else { i }
-                let x = if m.ty==5 || m.ty==6 || m.ty==7 || m.ty==15 { tr.w-1-j } else { j }
-                planes[p].px[off+j] = std.num.clamp(planes[p].px[off+j]+planes[p].scratch[y*tr.w+x],0,max)
+        let flip_y = m.ty==4 || m.ty==6 || m.ty==8 || m.ty==14
+        let flip_x = m.ty==5 || m.ty==6 || m.ty==7 || m.ty==15
+        if !flip_y && !flip_x {
+            let v_z8 = lanes(0)
+            let v_m8 = lanes(max)
+            let v_z4 = std.simd.i32x4.splat(0)
+            let v_m4 = std.simd.i32x4.splat(max)
+            for i in 0..tr.h {
+                let off = (tr.y+i)*stride+tr.x
+                let sb = i*tr.w
+                let j: u64 = 0
+                while j + 8 <= tr.w {
+                    let sum = load8(planes[p].px, off + j) + load8(planes[p].scratch, sb + j)
+                    std.simd.i32x8.store_slice(clamp8_v(sum, v_z8, v_m8), mut planes[p].px, off + j)
+                    j += 8
+                }
+                while j + 4 <= tr.w {
+                    let sum = std.simd.i32x4.load_slice(planes[p].px, off + j) + std.simd.i32x4.load_slice(planes[p].scratch, sb + j)
+                    let c = std.simd.i32x4.min(std.simd.i32x4.max(sum, v_z4), v_m4)
+                    std.simd.i32x4.store_slice(c, mut planes[p].px, off + j)
+                    j += 4
+                }
+            }
+        } else {
+            for i in 0..tr.h {
+                let off = (tr.y+i)*stride+tr.x
+                let y = if flip_y { tr.h-1-i } else { i }
+                let sb = y*tr.w
+                if !flip_x {
+                    for j in 0..tr.w {
+                        planes[p].px[off+j] = clamp_i32(planes[p].px[off+j]+planes[p].scratch[sb+j],0,max)
+                    }
+                } else {
+                    for j in 0..tr.w {
+                        planes[p].px[off+j] = clamp_i32(planes[p].px[off+j]+planes[p].scratch[sb+tr.w-1-j],0,max)
+                    }
+                }
             }
         }
     }
@@ -262,7 +293,8 @@ priv fn decode_tiles(pic:PictureData) -> Vec<Plane> fails { Bad } {
         let px:Vec<i32> = Vec.filled(len,0i32)
         let mark = Vec.filled(len/16,Mark {})
         let scratch:Vec<i32> = Vec.filled(4096,0i32)
-        planes.push(Plane { scratch:move scratch, w:w>>sx,h:h>>sy,sx,sy,stride,pitch:stride/4,px:move px,mark:move mark })
+        let mag:Vec<u8> = Vec.zeroed_u8(1296)
+        planes.push(Plane { scratch:move scratch, mag:move mag, w:w>>sx,h:h>>sy,sx,sy,stride,pitch:stride/4,px:move px,mark:move mark })
     }
     let cols = (f.w+63)/64
     let indices:Vec<u8> = []
