@@ -16,7 +16,7 @@ priv fn reusable_policy(a:Config,b:Config) -> bool {
 /// The loop serializes this command after every old request. Nothing that
 /// could generate a page event may survive. In particular do not carry a
 /// connecting socket, WebSocket, proxy tunnel or partially read HTTP body.
-priv fn park_page(mut io:Io, ticket:u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn park_page(mut io:Io, ticket:u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process } {
     let save = ticket != 0 && reusable_policy(io.config,io.config) && io.groups.len() < 512
     for i in 0..io.conns.len_linear() {
         if !io.conns[i].live { continue }
@@ -37,7 +37,17 @@ priv fn park_page(mut io:Io, ticket:u64) needs { std.sys.Net, std.sys.Poll, std.
     io.permissions = []
     io.jar = Jar.new()
     io.dirty = []
-    for g in mut io.groups { g.waiting = []; g.dirty = false }
+    // No group may keep waiting for a fetch or a root check that ends here. Forget finished fetches too: without a
+    // session their certificates are dropped below, and the next page has to be able to fetch them again.
+    io.issuers = []
+    close_root_checks(std.mem.replace(mut io.root_checks, Vec.new_linear<RootCheck>()))
+    for g in mut io.groups {
+        g.waiting = []
+        g.dirty = false
+        g.paused = false
+        g.root_pending = false
+        g.root_attempts = []
+    }
     if !save {
         let key = [0u8;16]
         io.rng.take(mut key)
@@ -52,7 +62,7 @@ priv fn park_page(mut io:Io, ticket:u64) needs { std.sys.Net, std.sys.Poll, std.
 }
 
 priv fn begin_page(mut io:Io,id:ReqId,previous:u64,move config:Config)
-    needs { std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Fs } {
+    needs { std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Process } {
     // A long-lived worker must see system trust changes. Expire the transport too:
     // a resumed session or an idle connection could otherwise skip verification.
     let expired = !io.roots.is_empty() && !io.roots_insecure &&

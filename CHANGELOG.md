@@ -6,6 +6,9 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Fixed
 
+- Every page of a `serve` worker can load a site whose server leaves out an intermediate
+  certificate. Before, only the first such page did, and later ones ended with a certificate
+  error or a timeout.
 - When a derived constructor's return is invalid, `Error.stack` keeps the
   constructor frame and points to the `return` statement or, if execution
   falls through, the closing brace, even across `finally`.

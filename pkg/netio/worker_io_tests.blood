@@ -85,3 +85,68 @@ test "pooled workers reuse only fresh system roots across pages" {
         assert changed && strict && custom && reread
     }
 }
+
+/// A page asks a server that leaves out its intermediate. Returns the worker's own request for that certificate, if
+/// it makes one.
+priv fn issuer_request(mut io: Io) -> Option<u32>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    io.now += 1
+    io.job_start(ReqId { raw: 1 }, Request { url: "https://127.0.0.1/" })
+    let g = io.group_of.get_cloned("https://127.0.0.1:443") ?? return .None
+    io.dispatch(g)
+    if io.groups[g.to_u64()].conns.is_empty() { return .None }
+    let _ = io.issuer_wanted(io.groups[g.to_u64()].conns[0], "http://127.0.0.2/issuer.der")
+    for j in 0..io.jobs.len() { if io.jobs[j].issuer { return .Some(j.to_u32()) } }
+    .None
+}
+
+/// Whether a worker's second page can ask for the intermediate that its first page asked for. The first one ended
+/// after the answer or before it. `ticket` 0 keeps nothing of it, another number its session's connections.
+priv fn asks_again(answered: bool, ticket: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Process } fails { std.sys.IoError } {
+    let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(443), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move server)
+    let io = dns_test_io()?
+    defer io.close()
+    let first = issuer_request(mut io) ?? return false
+    if answered { io.issuer_came(first, []) }
+    park_page(mut io, ticket)
+    begin_page(mut io, ReqId { raw: 2 }, ticket, Config {})
+    issuer_request(mut io) is .Some(_)
+}
+
+test "every page of a worker can fetch the intermediate a server leaves out" {
+    provide { DnsTestHost, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(1)
+        assert asks_again(true, 0)?
+        assert asks_again(true, 42)?
+    }
+}
+
+test "a page that ends before the intermediate comes leaves nothing waiting for it" {
+    provide { DnsTestHost, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(1)
+        assert asks_again(false, 0)?
+        assert asks_again(false, 42)?
+    }
+}
+
+test "a root check ends with its page" {
+    provide { std.sys.Host } {
+        for ticket in [0u64, 42] {
+            let io = dns_test_io()?
+            defer io.close()
+            io.job_start(ReqId { raw: 1 }, Request { url: "https://127.0.0.1/" })
+            // Stands in for the check that only Windows makes: `sort` waits for its input.
+            let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false }
+            let child = std.sys.spawn_io(std.sys.argv_command(["sort"]), opts)?
+            io.root_checks.push_linear(RootCheck { group: 0, until_ns: io.now + SEC, child: move child })
+            io.groups[0].root_pending = true
+            io.groups[0].root_attempts.push([0u8; 32])
+            park_page(mut io, ticket)
+            begin_page(mut io, ReqId { raw: 2 }, ticket, Config {})
+            assert io.root_checks.is_empty_linear()
+            for g in io.groups { assert !g.root_pending && g.root_attempts.is_empty() }
+        }
+    }
+}
