@@ -1,0 +1,330 @@
+/// FIPS 203, ML-KEM-768 only (k = 3, eta1 = eta2 = 2, du = 10, dv = 4).
+/// Polynomials occupy 256 consecutive words. Keep coefficients reduced throughout.
+namespace tls12
+
+priv const KEM_Q: u32 = 3329
+/// 17^BitRev7(i) mod q (Appendix A).
+priv const KEM_ZETA: [u32; 128] = [
+       1, 1729, 2580, 3289, 2642,  630, 1897,  848,
+    1062, 1919,  193,  797, 2786, 3260,  569, 1746,
+     296, 2447, 1339, 1476, 3046,   56, 2240, 1333,
+    1426, 2094,  535, 2882, 2393, 2879, 1974,  821,
+     289,  331, 3253, 1756, 1197, 2304, 2277, 2055,
+     650, 1977, 2513,  632, 2865,   33, 1320, 1915,
+    2319, 1435,  807,  452, 1438, 2868, 1534, 2402,
+    2647, 2617, 1481,  648, 2474, 3110, 1227,  910,
+      17, 2761,  583, 2649, 1637,  723, 2288, 1100,
+    1409, 2662, 3281,  233,  756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847,  952, 1461, 2687,
+     939, 2308, 2437, 2388,  733, 2337,  268,  641,
+    1584, 2298, 2037, 3220,  375, 2549, 2090, 1645,
+    1063,  319, 2773,  757, 2099,  561, 2466, 2594,
+    2804, 1092,  403, 1026, 1143, 2150, 2775,  886,
+    1722, 1212, 1874, 1029, 2110, 2935,  885, 2154,
+]
+
+/// For x < 2q, subtract q and add it back on underflow.
+priv fn kem_reduce(x: u32) -> u32 {
+    let r = x.wrapping_sub(KEM_Q)
+    r.wrapping_add((r >> 31) * KEM_Q)
+}
+
+/// Multiplication by floor(2^32/q) gives the quotient or one less.
+/// Avoid variable-time division on secret coefficients, including in Compress.
+priv fn kem_quotient(x: u32) -> u32 { ((x.to_u64() * 1290167) >> 32).to_u32() }
+
+priv fn kem_mul(a: u32, b: u32) -> u32 {
+    let x = a*b
+    kem_reduce(x - kem_quotient(x)*KEM_Q)
+}
+
+priv fn kem_compress(x: u32, bits: u32) -> u32 {
+    let v = (x << bits) + 1664
+    let t = kem_quotient(v)
+    let r = v - t*KEM_Q
+    (t + 1 - (r.wrapping_sub(KEM_Q) >> 31)) & ((1u32 << bits) - 1)
+}
+
+/// ByteEncode and ByteDecode (Algorithms 5 and 6), with compression for
+/// ciphertext and message polynomials. 12-bit keys are encoded directly.
+priv fn kem_encode(a: [u32], bits: u32, mut out: [u8]) {
+    let buf: u32 = 0
+    let used: u32 = 0
+    let at: u64 = 0
+    for x in a {
+        let v = if bits == 12 { x } else { kem_compress(x, bits) }
+        buf = buf | (v << used)
+        used += bits
+        while used >= 8 {
+            out[at] = (buf & 255).to_u8()
+            at += 1
+            buf = buf >> 8
+            used -= 8
+        }
+    }
+}
+
+/// Return false for a non-canonical key, but still decode it modulo q.
+priv fn kem_decode(input: [u8], bits: u32, mut a: [u32]) -> bool {
+    let buf: u32 = 0
+    let used: u32 = 0
+    let at: u64 = 0
+    let bad: u32 = 0
+    for coefficient in mut a {
+        while used < bits {
+            buf = buf | (input[at].to_u32() << used)
+            at += 1
+            used += 8
+        }
+        let v = buf & ((1u32 << bits) - 1)
+        buf = buf >> bits
+        used -= bits
+        if bits == 12 {
+            coefficient = kem_reduce(v)
+            bad = bad | (v ^ coefficient)
+        } else {
+            coefficient = (KEM_Q*v + (1u32 << (bits-1))) >> bits
+        }
+    }
+    bad == 0
+}
+
+/// Algorithms 9 and 10, in place. The transform stops at quadratic factors.
+priv fn kem_ntt(mut a: [u32]) {
+    let span: u64 = 128
+    let k: u64 = 1
+    while span >= 2 {
+        let start: u64 = 0
+        while start < 256 {
+            let z = KEM_ZETA[k]
+            k += 1
+            for i in start..start+span {
+                let t = kem_mul(z, a[i+span])
+                a[i+span] = kem_reduce(a[i] + KEM_Q - t)
+                a[i] = kem_reduce(a[i] + t)
+            }
+            start += 2*span
+        }
+        span /= 2
+    }
+}
+
+priv fn kem_intt(mut a: [u32]) {
+    let span: u64 = 2
+    let k: u64 = 127
+    while span <= 128 {
+        let start: u64 = 0
+        while start < 256 {
+            let z = KEM_ZETA[k]
+            k -= 1
+            for i in start..start+span {
+                let t = a[i]
+                a[i] = kem_reduce(t + a[i+span])
+                a[i+span] = kem_mul(z, kem_reduce(a[i+span] + KEM_Q - t))
+            }
+            start += 2*span
+        }
+        span *= 2
+    }
+    for i in 0u64..256u64 { a[i] = kem_mul(a[i], 3303) }
+}
+
+/// Accumulate a product in the NTT domain (Algorithms 11 and 12).
+priv fn kem_mac(mut acc: [u32], a: [u32], b: [u32]) {
+    for j in 0u64..128u64 {
+        let i = 2*j
+        let z = KEM_ZETA[64 + j/2]
+        let gamma = if j%2 == 0 { z } else { KEM_Q - z }
+        let even = kem_reduce(kem_mul(a[i], b[i]) + kem_mul(gamma, kem_mul(a[i+1], b[i+1])))
+        let odd = kem_reduce(kem_mul(a[i], b[i+1]) + kem_mul(a[i+1], b[i]))
+        acc[i] = kem_reduce(acc[i] + even)
+        acc[i+1] = kem_reduce(acc[i+1] + odd)
+    }
+}
+
+/// SampleNTT (Algorithm 7). Only the public matrix uses rejection sampling.
+priv fn kem_matrix(rho: [u8], row: u8, col: u8, mut a: [u32]) {
+    let input: [u8; 34] = [0; 34]
+    for i in 0u64..32u64 { input[i] = rho[i] }
+    input[32] = col
+    input[33] = row
+    let state: [u64; 25] = [0; 25]
+    keccak_absorb(mut state, 168, 0x1f, input)
+    let block: [u8; 168] = [0; 168]
+    let n: u64 = 0
+    while n < 256 {
+        keccak_squeeze(mut state, 168, mut block)
+        for j in 0u64..56u64 {
+            let i = 3*j
+            let x = block[i].to_u32() + ((block[i+1].to_u32() & 15) << 8)
+            let y = (block[i+1].to_u32() >> 4) + (block[i+2].to_u32() << 4)
+            if x < KEM_Q { a[n] = x; n += 1 }
+            if n == 256 { break }
+            if y < KEM_Q { a[n] = y; n += 1 }
+            if n == 256 { break }
+        }
+    }
+}
+
+/// PRF and SamplePolyCBD (Algorithm 8), four bits per coefficient.
+priv fn kem_noise(seed: [u8], nonce: u8, mut a: [u32]) {
+    let input: [u8; 33] = [0; 33]
+    for i in 0u64..32u64 { input[i] = seed[i] }
+    input[32] = nonce
+    let buf: [u8; 128] = [0; 128]
+    shake256(input, mut buf)
+    for i in 0u64..256u64 {
+        let v = buf[i/2].to_u32() >> (4*(i%2).to_u32())
+        a[i] = kem_reduce(KEM_Q + (v&1) + ((v>>1)&1) - ((v>>2)&1) - ((v>>3)&1))
+    }
+    wipe(mut buf)
+    wipe(mut input)
+}
+
+/// Generate an NTT vector of three independent noise polynomials.
+priv fn kem_vector(seed: [u8], mut v: [u32; 768]) {
+    for j in 0u64..3u64 {
+        kem_noise(seed, j.to_u8(), mut v[256*j..256*j+256])
+        kem_ntt(mut v[256*j..256*j+256])
+    }
+}
+
+/// A row of A*v (key generation) or A^T*v (encryption).
+priv fn kem_row(rho: [u8], row: u8, transpose: bool, v: [u32], mut acc: [u32]) {
+    let a: [u32; 256] = [0; 256]
+    for j in 0u64..3u64 {
+        if transpose { kem_matrix(rho, j.to_u8(), row, mut a) }
+        else { kem_matrix(rho, row, j.to_u8(), mut a) }
+        kem_mac(mut acc, a, v[256*j..256*j+256])
+    }
+}
+
+/// Algorithms 13 and 16. Return dk = s || ek || H(ek) || z, so callers can
+/// take the public key directly from dk[1152..2336].
+priv fn mlkem_keygen(seed: [u8; 64], mut dk: [u8; 2400]) {
+    let input: [u8; 33] = [0; 33]
+    let _ = std.slice.copy_bytes(mut input[0..32], seed[0..32])
+    input[32] = 3
+    let g: [u8; 64] = [0; 64]
+    sha3_512(input, mut g)
+    wipe(mut input)
+    let s: [u32; 768] = [0; 768]
+    kem_vector(g[32..64], mut s)
+    kem_encode(s, 12, mut dk[0..1152])
+    for i in 0u64..3u64 {
+        let t: [u32; 256] = [0; 256]
+        kem_noise(g[32..64], (i+3).to_u8(), mut t)
+        kem_ntt(mut t)
+        kem_row(g[0..32], i.to_u8(), false, s, mut t)
+        kem_encode(t, 12, mut dk[1152+384*i..1536+384*i])
+        std.mem.volatile_zero_slice(mut t)
+    }
+    std.mem.volatile_zero_slice(mut s)
+    let _ = std.slice.copy_bytes(mut dk[2304..2336], g[0..32])
+    wipe(mut g)
+    let h: [u8; 32] = [0; 32]
+    sha3_256(dk[1152..2336], mut h)
+    let _ = std.slice.copy_bytes(mut dk[2336..2368], h)
+    let _ = std.slice.copy_bytes(mut dk[2368..2400], seed[32..64])
+}
+
+/// K-PKE.Encrypt (Algorithm 14). Add the error after returning to the
+/// coefficient domain. The public vector t is already in the NTT domain.
+priv fn kem_encrypt(ek: [u8], m: [u8], coins: [u8], mut ct: [u8; 1088]) {
+    let y: [u32; 768] = [0; 768]
+    kem_vector(coins, mut y)
+    let v: [u32; 256] = [0; 256]
+    let e: [u32; 256] = [0; 256]
+    let t: [u32; 256] = [0; 256]
+    for i in 0u64..3u64 {
+        let u: [u32; 256] = [0; 256]
+        kem_row(ek[1152..1184], i.to_u8(), true, y, mut u)
+        kem_intt(mut u)
+        kem_noise(coins, (3+i).to_u8(), mut e)
+        for j in 0u64..256u64 { u[j] = kem_reduce(u[j] + e[j]) }
+        kem_encode(u, 10, mut ct[320*i..320*i+320])
+        std.mem.volatile_zero_slice(mut u)
+        let _ = kem_decode(ek[384*i..384*i+384], 12, mut t)
+        kem_mac(mut v, t, y[256*i..256*i+256])
+    }
+    std.mem.volatile_zero_slice(mut y)
+    kem_intt(mut v)
+    kem_noise(coins, 6, mut e)
+    let _ = kem_decode(m, 1, mut t)
+    for j in 0u64..256u64 { v[j] = kem_reduce(kem_reduce(v[j] + e[j]) + t[j]) }
+    kem_encode(v, 4, mut ct[960..1088])
+    std.mem.volatile_zero_slice(mut t)
+    std.mem.volatile_zero_slice(mut e)
+    std.mem.volatile_zero_slice(mut v)
+}
+
+/// K-PKE.Decrypt (Algorithm 15).
+priv fn kem_decrypt(dk: [u8], ct: [u8], mut m: [u8]) {
+    let acc: [u32; 256] = [0; 256]
+    let s: [u32; 256] = [0; 256]
+    let u: [u32; 256] = [0; 256]
+    for i in 0u64..3u64 {
+        let _ = kem_decode(dk[384*i..384*i+384], 12, mut s)
+        let _ = kem_decode(ct[320*i..320*i+320], 10, mut u)
+        kem_ntt(mut u)
+        kem_mac(mut acc, s, u)
+    }
+    std.mem.volatile_zero_slice(mut s)
+    kem_intt(mut acc)
+    let _ = kem_decode(ct[960..1088], 4, mut u)
+    for j in 0u64..256u64 { acc[j] = kem_reduce(u[j] + KEM_Q - acc[j]) }
+    kem_encode(acc, 1, mut m)
+    std.mem.volatile_zero_slice(mut acc)
+}
+
+/// Algorithms 17 and 20. The caller supplies the fresh 32-byte random message.
+priv fn mlkem_encaps(ek: [u8], m: [u8; 32], mut ct: [u8; 1088], mut ss: [u8; 32]) -> bool {
+    if ek.len != 1184 { return false }
+    let t: [u32; 768] = [0; 768]
+    if !kem_decode(ek[0..1152], 12, mut t) { return false }
+    let h: [u8; 32] = [0; 32]
+    sha3_256(ek, mut h)
+    let input: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut input[0..32], m)
+    let _ = std.slice.copy_bytes(mut input[32..64], h)
+    let g: [u8; 64] = [0; 64]
+    sha3_512(input, mut g)
+    wipe(mut input)
+    kem_encrypt(ek, m, g[32..64], mut ct)
+    let _ = std.slice.copy_bytes(mut ss, g[0..32])
+    wipe(mut g)
+    true
+}
+
+/// Algorithms 18 and 21. Only malformed lengths or a bad key hash are explicit
+/// errors. Always compute both candidate secrets and select over the full ciphertext.
+priv fn mlkem_decaps(dk: [u8], ct: [u8], mut ss: [u8; 32]) -> bool {
+    if dk.len != 2400 || ct.len != 1088 { return false }
+    let ek = dk[1152..2336]
+    let h: [u8; 32] = [0; 32]
+    sha3_256(ek, mut h)
+    if !std.crypto.ct_eq_fixed(h, dk[2336..2368]) { return false }
+    let input: [u8; 64] = [0; 64]
+    kem_decrypt(dk, ct, mut input[0..32])
+    let _ = std.slice.copy_bytes(mut input[32..64], h)
+    let g: [u8; 64] = [0; 64]
+    sha3_512(input, mut g)
+    let check: [u8; 1088] = [0; 1088]
+    kem_encrypt(ek, input[0..32], g[32..64], mut check)
+    wipe(mut input)
+    let reject: [u8; 1120] = [0; 1120]
+    let _ = std.slice.copy_bytes(mut reject[0..32], dk[2368..2400])
+    let _ = std.slice.copy_bytes(mut reject[32..1120], ct)
+    shake256(reject, mut ss)
+    wipe(mut reject)
+    // The implicit rejection decision is secret too (FIPS 203 section 6.3).
+    let diff: [u32; 1] = [0]
+    for i in 0u64..1088u64 { diff[0] = diff[0] | (ct[i] ^ check[i]).to_u32() }
+    let mask: [u8; 1] = [(diff[0].wrapping_sub(1) >> 24).to_u8()]
+    for i in 0u64..32u64 { ss[i] = ss[i] ^ ((ss[i] ^ g[i]) & mask[0]) }
+    wipe(mut mask)
+    std.mem.volatile_zero_slice(mut diff)
+    wipe(mut check)
+    wipe(mut g)
+    true
+}

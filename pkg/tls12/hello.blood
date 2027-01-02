@@ -26,10 +26,29 @@ priv fn scalar384(seed: [u8; 32]) -> [u8; 48] {
     k
 }
 
+/// Recreate the ephemeral ML-KEM key on demand instead of retaining it on
+/// every connection. HKDF separates d || z from the classical scalars.
+priv fn hybrid_key(seed: [u8; 32], mut dk: [u8; 2400]) {
+    let dz: [u8; 64] = [0; 64]
+    tls.hkdf_expand(.Sha256, seed, "mlkem768", mut dz)
+    mlkem_keygen(dz, mut dk)
+    wipe(mut dz)
+}
+
+priv fn x_scalar(seed: [u8; 32], group: u16) -> [u8; 32] {
+    expand(seed, if group == G_X25519MLKEM768 { "hybrid x25519" } else { "x25519" })
+}
+
 /// Append our public key for `group`.
 priv fn push_share(seed: [u8; 32], group: u16, mut out: std.bytes.Bytes) {
-    if group == G_X25519 {
-        let k = expand(seed, "x25519")
+    if group == G_X25519MLKEM768 {
+        let dk: [u8; 2400] = [0; 2400]
+        hybrid_key(seed, mut dk)
+        out.push_bytes(dk[1152..2336])
+        wipe(mut dk)
+    }
+    if group == G_X25519 || group == G_X25519MLKEM768 {
+        let k = x_scalar(seed, group)
         out.push_bytes(std.crypto.x25519_public(k))
         wipe(mut k)
     } else if group == G_P256 {
@@ -43,16 +62,27 @@ priv fn push_share(seed: [u8; 32], group: u16, mut out: std.bytes.Bytes) {
     }
 }
 
-/// The (EC)DHE secret with the server's public key. Answers its length.
-priv fn agree(seed: [u8; 32], group: u16, peer: [u8], mut out: [u8; 48]) -> u64 fails { Error } {
-    let want: u64 = if group == G_X25519 { 32 } else if group == G_P256 { 65 } else if group == G_P384 { 97 } else { 0 }
+/// After share length validation, an explicit decapsulation error is local
+/// (draft-ietf-tls-ecdhe-mlkem section 4.2). Implicit rejection yields a secret.
+priv fn hybrid_decaps(dk: [u8], ct: [u8], mut out: [u8]) fails { Error } {
+    let ss: [u8; 32] = [0; 32]
+    defer wipe(mut ss)
+    if !mlkem_decaps(dk, ct, mut ss) { fail broken(AL_INTERNAL, "ML-KEM-768 decapsulation failed.") }
+    let _ = std.slice.copy_bytes(mut out[0..32], ss)
+}
+
+/// The shared secret with the server's public key. Answers its length.
+priv fn agree(seed: [u8; 32], group: u16, peer: [u8], mut out: [u8; 64]) -> u64 fails { Error } {
+    let hybrid = group == G_X25519MLKEM768
+    let want: u64 = if hybrid { 1120 } else if group == G_X25519 { 32 } else if group == G_P256 { 65 } else if group == G_P384 { 97 } else { 0 }
     let ok = if want == 0 || peer.len != want {
         false
-    } else if group == G_X25519 {
-        let k = expand(seed, "x25519")
+    } else if group == G_X25519 || hybrid {
+        let k = x_scalar(seed, group)
         let ok = try {
-            let s = std.crypto.x25519_shared(k, tls.array32(peer))?
-            for i in 0u64..32u64 { out[i] = s[i] }
+            let s = std.crypto.x25519_shared(k, tls.array32(peer[want-32..want]))?
+            let at: u64 = if hybrid { 32 } else { 0 }
+            let _ = std.slice.copy_bytes(mut out[at..at+32], s)
             wipe(mut s)
             true
         } catch { std.crypto.X25519Error.LowOrderPoint => false }
@@ -74,14 +104,24 @@ priv fn agree(seed: [u8; 32], group: u16, peer: [u8], mut out: [u8; 48]) -> u64 
         let k = scalar384(seed)
         let ok = try {
             let s = tls.p384_shared(k, peer)?
-            out = s.expose()
+            let b = s.expose()
             s.wipe()
+            let _ = std.slice.copy_bytes(mut out[0..48], b)
+            wipe(mut b)
             true
         } catch { tls.BadKeyShare { .. } => false }
         wipe(mut k)
         ok
     }
     if !ok { fail broken(AL_ILLEGAL, "The server sent a key exchange value that isn't valid.") }
+    if hybrid {
+        // The ML-KEM secret precedes the X25519 secret in the key schedule.
+        let dk: [u8; 2400] = [0; 2400]
+        defer wipe(mut dk)
+        hybrid_key(seed, mut dk)
+        hybrid_decaps(dk, peer[0..1088], mut out)?
+        return 64
+    }
     if group == G_P384 { 48 } else { 32 }
 }
 
@@ -90,12 +130,19 @@ priv fn open_ext(mut out: std.bytes.Bytes, ty: u16) -> u64 {
     open(mut out, 2)
 }
 
+priv fn share_entry(seed: [u8; 32], group: u16, mut out: std.bytes.Bytes) {
+    out.push_u16_be(group)
+    let one = open(mut out, 2)
+    push_share(seed, group, mut out)
+    shut(mut out, one, 2)
+}
+
 /// Write a ClientHello to `wire` and to the transcript. A second one, after HelloRetryRequest,
 /// carries `cookie` and a share for `c.group`.
 priv fn write_hello(mut c: Conn, cookie: [u8], mut wire: std.bytes.Bytes) {
     let with12 = !(c.versions is .Only13)
     let with13 = !(c.versions is .Only12)
-    let out = std.bytes.Bytes.with_capacity(512)
+    let out = std.bytes.Bytes.with_capacity(if with13 { 2048 } else { 512 })
     out.push_byte(HS_CLIENT_HELLO)
     let body = open(mut out, 3)
     out.push_u16_be(0x0303)
@@ -131,8 +178,10 @@ priv fn write_hello(mut c: Conn, cookie: [u8], mut wire: std.bytes.Bytes) {
         shut(mut out, e, 2)
     }
     let groups = open_ext(mut out, EXT_GROUPS)
-    out.push_u16_be((2 * GROUPS.len).to_u16())
+    let named = open(mut out, 2)
+    if with13 { out.push_u16_be(G_X25519MLKEM768) }
     for g in GROUPS { out.push_u16_be(g) }
+    shut(mut out, named, 2)
     shut(mut out, groups, 2)
     let sigs = open_ext(mut out, EXT_SIGNATURES)
     out.push_u16_be((2 * SIGNATURES.len).to_u16())
@@ -152,10 +201,13 @@ priv fn write_hello(mut c: Conn, cookie: [u8], mut wire: std.bytes.Bytes) {
     if with13 {
         let e = open_ext(mut out, EXT_KEY_SHARE)
         let list = open(mut out, 2)
-        out.push_u16_be(c.group)
-        let one = open(mut out, 2)
-        push_share(c.seed, c.group, mut out)
-        shut(mut out, one, 2)
+        if c.group == 0 {
+            // A cookie-only retry preserves both original shares.
+            share_entry(c.seed, G_X25519MLKEM768, mut out)
+            share_entry(c.seed, G_X25519, mut out)
+        } else {
+            share_entry(c.seed, c.group, mut out)
+        }
         shut(mut out, list, 2)
         shut(mut out, e, 2)
         // psk_dhe_ke alone: a resumed connection still gets fresh keys.

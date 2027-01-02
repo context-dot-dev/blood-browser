@@ -328,3 +328,208 @@ test "reset_sessions wipes tickets and fetched intermediates without dropping ro
     assert c.receive(mut cl, unhex(REC_RSA13_1), mut plain, mut wire) is .Closed
     assert !c.info().resumed && (plain.to_str() ?? "").contains("hello from the test server")
 }
+
+/// Read the actual ClientHello, including record and nested vector lengths.
+priv fn client_extension(wire: [u8], ty: u16) -> [u8] fails { Error } {
+    let r = Reader_over(wire, 0)
+    if get8(mut r, wire)? != REC_HANDSHAKE { fail broken(AL_DECODE, "Expected handshake.") }
+    let _ = get16(mut r, wire)?
+    let record = get_vec(mut r, wire, 2)?
+    done(r)?
+    hello_extension(of(wire, record), ty)?
+}
+
+priv fn hello_extension(wire: [u8], ty: u16) -> [u8] fails { Error } {
+    let record = Reader_over(wire, 0)
+    if get8(mut record, wire)? != HS_CLIENT_HELLO { fail broken(AL_DECODE, "Expected ClientHello.") }
+    let body = get_vec(mut record, wire, 3)?
+    done(record)?
+    let _ = take(mut body, 34)?
+    let _ = get_vec(mut body, wire, 1)?
+    let _ = get_vec(mut body, wire, 2)?
+    let _ = get_vec(mut body, wire, 1)?
+    let exts = get_vec(mut body, wire, 2)?
+    done(body)?
+    while left(exts) > 0 {
+        let code = get16(mut exts, wire)?
+        let value = get_vec(mut exts, wire, 2)?
+        if code == ty { return of(wire, value) }
+    }
+    wire[0..0]
+}
+
+test "TLS 1.3 offers hybrid then X25519 in one record, TLS 1.2 only stays classical" {
+    for versions in [Versions.Both, Versions.Only13, Versions.Only12] {
+        let cl = test_client(Options { versions })
+        let wire = std.bytes.Bytes.new()
+        let c = test_conn(mut cl, 1, mut wire)
+        let groups = client_extension(wire.view_of(), EXT_GROUPS)?
+        let shares = client_extension(wire.view_of(), EXT_KEY_SHARE)?
+        if versions is .Only12 {
+            assert std.bytes.eq(groups, [0,6,0,29,0,23,0,24]) && shares.len == 0
+        } else {
+            assert std.bytes.eq(groups, [0,8,0x11,0xec,0,29,0,23,0,24])
+            assert shares.len == 1258 && std.bytes.eq(shares[0..6], [4,232,0x11,0xec,4,192])
+            assert std.bytes.eq(shares[1222..1226], [0,29,0,32])
+            assert std.bytes.eq(shares[1226..1258], std.crypto.x25519_public(expand(c.seed, "x25519")))
+        }
+    }
+}
+
+test "TLS 1.3 completes hybrid and X25519 with no retry, P-256 with one retry" {
+    for (flight, group, retried) in [(REC_HYBRID13_1, "X25519MLKEM768", false), (REC_RSA13_1, "x25519", false), (REC_RETRY13_1, "secp256r1", true)] {
+        let c = answer_with(unhex(flight), .Both)
+        assert c.state() is .Closed && c.confirmed()
+        assert c.info().group == group && c.retried == retried
+    }
+}
+
+/// Synthetic HRR or ServerHello, with the session ID of test connection 1.
+/// On retry, peer holds the cookie and group zero omits key_share.
+priv fn server_share(group: u16, retry: bool, peer: [u8]) -> Vec<u8> {
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(HS_SERVER_HELLO)
+    let body = open(mut msg, 3)
+    msg.push_u16_be(0x0303)
+    if retry { msg.push_bytes(RETRY_RANDOM) } else { msg.push_bytes([8u8; 32]) }
+    msg.push_byte(32)
+    msg.push_bytes(expand([1; 32], "session id"))
+    msg.push_u16_be(0x1301)
+    msg.push_byte(0)
+    let exts = open(mut msg, 2)
+    msg.push_bytes([0,43,0,2,3,4])
+    if retry && peer.len > 0 {
+        let cookie = open_ext(mut msg, EXT_COOKIE)
+        msg.push_u16_be(peer.len.to_u16())
+        msg.push_bytes(peer)
+        shut(mut msg, cookie, 2)
+    }
+    if group != 0 {
+        let share = open_ext(mut msg, EXT_KEY_SHARE)
+        msg.push_u16_be(group)
+        if !retry {
+            msg.push_u16_be(peer.len.to_u16())
+            msg.push_bytes(peer)
+        }
+        shut(mut msg, share, 2)
+    }
+    shut(mut msg, exts, 2)
+    shut(mut msg, body, 3)
+    let wire = std.bytes.Bytes.new()
+    push_plain(REC_HANDSHAKE, 0x0303, msg.view_of(), mut wire)
+    wire.into_vec()
+}
+
+test "TLS 1.3 rejects retries requesting an initial share even with a cookie" {
+    for group in [G_X25519MLKEM768, G_X25519] {
+        for cookie in ["", "cookie"] {
+            let c = answer_with(server_share(group, true, cookie), .Both)
+            assert c.state() is .Failed && c.error().answer == AL_ILLEGAL && !c.retried
+        }
+    }
+}
+
+test "TLS 1.3 retry sends exactly one requested share and binds the server to it" {
+    for (group, size) in [(G_P256, 65u64), (G_P384, 97u64)] {
+        let cl = test_client(Options {})
+        let wire = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let c = test_conn(mut cl, 1, mut wire)
+        wire.clear()
+        assert c.receive(mut cl, server_share(group, true, ""), mut plain, mut wire) is .Handshaking
+        assert c.retried && c.group == group && wire.view_of()[0] == REC_CCS
+        let shares = client_extension(wire.view_range(6, wire.len()), EXT_KEY_SHARE)?
+        assert shares.len == 6 + size
+        assert std.bytes.load_u16_be(shares, 0).to_u64() == size + 4
+        assert std.bytes.load_u16_be(shares, 2) == group && std.bytes.load_u16_be(shares, 4).to_u64() == size
+        assert c.receive(mut cl, server_share(G_X25519, false, std.crypto.x25519_public([2; 32])), mut plain, mut wire) is .Failed
+        assert c.error().message.contains("nobody offered")
+    }
+}
+
+test "TLS 1.2 resumption clears the ephemeral seed at ServerHello" {
+    let cl = test_client(Options {})
+    let wire = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let first = test_conn(mut cl, 1, mut wire)
+    assert first.receive(mut cl, unhex(REC_RSA12_1), mut plain, mut wire) is .Closed
+    let c = test_conn(mut cl, 2, mut wire)
+    let flight = unhex(REC_RSA12_2)
+    let end = 5 + std.bytes.load_u16_be(flight, 3).to_u64()
+    assert c.receive(mut cl, flight[0..end], mut plain, mut wire) is .Handshaking
+    assert c.resumed && c.step is .Ccs12 && std.bytes.eq(c.seed, [0u8; 32])
+    assert c.receive(mut cl, flight[end..flight.len()], mut plain, mut wire) is .Closed
+}
+
+test "hybrid decapsulation reports a damaged local key as internal_error" {
+    let dk: [u8; 2400] = [0; 2400]
+    hybrid_key([1; 32], mut dk)
+    dk[2336] = dk[2336] ^ 1
+    let shared: [u8; 64] = [0; 64]
+    let .Err(e) = try hybrid_decaps(dk, [0u8; 1088], mut shared) else { assert false; return }
+    assert e.answer == AL_INTERNAL
+    wipe(mut dk)
+}
+
+test "hybrid ServerHello rejects wrong lengths and low-order X25519" {
+    for size in [32u64, 1119u64, 1120u64, 1121u64] {
+        let peer: Vec<u8> = Vec.filled(size, 0u8)
+        // All wrong-length cases end in a valid X25519 point.
+        if size != 1120 { peer[size-32] = 9 }
+        let c = answer_with(server_share(G_X25519MLKEM768, false, peer), .Only13)
+        assert c.state() is .Failed && c.error().answer == AL_ILLEGAL
+        assert std.bytes.eq(c.seed, [0u8; 32])
+    }
+}
+
+test "a cookie-only retry still derives the server's KEM then X25519 secret" {
+    let cl = test_client(Options {})
+    let wire = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let c = test_conn(mut cl, 1, mut wire)
+    wire.clear()
+    assert c.receive(mut cl, server_share(0, true, "cookie"), mut plain, mut wire) is .Handshaking
+    let shares = client_extension(wire.view_range(6, wire.len()), EXT_KEY_SHARE)?
+    let ct: [u8; 1088] = [0; 1088]
+    let kem: [u8; 32] = [0; 32]
+    assert mlkem_encaps(shares[6..1190], [3; 32], mut ct, mut kem)
+    let x = std.crypto.x25519_shared([2; 32], tls.array32(shares[1190..1222]))?
+    let peer = std.bytes.Bytes.new()
+    peer.push_bytes(ct)
+    peer.push_bytes(std.crypto.x25519_public([2; 32]))
+    assert c.receive(mut cl, server_share(G_X25519MLKEM768, false, peer.view_of()), mut plain, mut wire) is .Handshaking
+    let shared: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut shared[0..32], kem)
+    let _ = std.slice.copy_bytes(mut shared[32..64], x)
+    let secret: [u8; 48] = [0; 48]
+    tls.hkdf_extract(.Sha256, [0u8; 32], [0u8; 32], mut secret[0..32])
+    next_stage(.Sha256, mut secret, shared)
+    assert c.step is .Extensions13 && std.bytes.eq(c.secret, secret) && std.bytes.eq(c.seed, [0u8; 32])
+}
+
+test "a large cookie-only retry keeps both shares across record boundaries" {
+    let cl = test_client(Options {})
+    let first = std.bytes.Bytes.new()
+    let c = test_conn(mut cl, 1, mut first)
+    let original = client_extension(first.view_of(), EXT_KEY_SHARE)?
+    let cookie: Vec<u8> = Vec.filled(32770u64, 42u8)
+    cookie[0] = 128
+    cookie[1] = 0
+    let wire = std.bytes.Bytes.new()
+    let ext = HelloExts { cookie: .Some(Reader_over(cookie, 0)) }
+    retry13(mut c, cookie, suite_at(0x1301, true) ?? 0, ext, true, mut wire)?
+    let bytes = wire.view_of()
+    let r = Reader_over(bytes, 6)
+    let joined = std.bytes.Bytes.new()
+    while left(r) > 0 {
+        assert get8(mut r, bytes)? == REC_HANDSHAKE && get16(mut r, bytes)? == 0x0303
+        let part = get_vec(mut r, bytes, 2)?
+        assert left(part) <= MAX_PLAIN && (left(r) == 0 || left(part) == MAX_PLAIN)
+        joined.push_bytes(of(bytes, part))
+    }
+    assert joined.len() > 2*MAX_PLAIN
+    let body = joined.view_of()
+    assert std.bytes.eq(body, c.raw.view_range(c.raw.len() - body.len, c.raw.len()))
+    assert std.bytes.eq(hello_extension(body, EXT_KEY_SHARE)?, original)
+    assert std.bytes.eq(hello_extension(body, EXT_COOKIE)?, cookie)
+}

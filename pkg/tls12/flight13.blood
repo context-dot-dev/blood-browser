@@ -1,6 +1,11 @@
 /// TLS 1.3 after ServerHello (RFC 8446).
 namespace tls12
 
+/// A group request replaces both initial shares. A cookie alone leaves them in place.
+priv fn offered_share(c: Conn, group: u16) -> bool {
+    if c.group == 0 { group == G_X25519MLKEM768 || group == G_X25519 } else { group == c.group }
+}
+
 /// HelloRetryRequest: the server wants a share for another group, or its cookie back.
 priv fn retry13(mut c: Conn, msg: [u8], suite: u64, x: HelloExts, last: bool, mut wire: std.bytes.Bytes) fails { Error } {
     at_boundary(last)?
@@ -11,9 +16,11 @@ priv fn retry13(mut c: Conn, msg: [u8], suite: u64, x: HelloExts, last: bool, mu
         let b2 = b
         group = get16(mut b2, msg)?
         done(b2)?
+        // RFC 8446 section 4.2.8 forbids asking for a share already sent.
+        if offered_share(c, group) { fail broken(AL_ILLEGAL, "The server asked for a key share it already received.") }
         let known = false
         for g in GROUPS { if g == group { known = true } }
-        if !known || group == c.group { fail broken(AL_ILLEGAL, "The server asked for a key exchange group that makes no sense.") }
+        if !known { fail broken(AL_ILLEGAL, "The server asked for a key exchange group that makes no sense.") }
     }
     let cookie: [u8] = if x.cookie is .Some(b) {
         let b2 = b
@@ -50,12 +57,14 @@ priv fn accept13(mut c: Conn, msg: [u8], suite: u64, x: HelloExts, last: bool) f
     let group = get16(mut share, msg)?
     let peer = get_vec(mut share, msg, 2)?
     done(share)?
-    if group != c.group { fail broken(AL_ILLEGAL, "The server used a key exchange group nobody offered.") }
+    if !offered_share(c, group) { fail broken(AL_ILLEGAL, "The server used a key exchange group nobody offered.") }
+    c.group = group
     c.v13 = true
     c.suite = suite
     let alg = SUITES[suite].hash
     let n = alg.len()
     let psk: [u8; 48] = [0; 48]
+    defer wipe(mut psk)
     if x.psk is .Some(which) {
         let .Some(t) = c.offer else { fail broken(AL_ILLEGAL, "The server resumed a session nobody offered.") }
         if !t.v13 || which != 0 || SUITES[t.suite].hash != alg { fail broken(AL_ILLEGAL, "The server resumed a session nobody offered.") }
@@ -64,14 +73,13 @@ priv fn accept13(mut c: Conn, msg: [u8], suite: u64, x: HelloExts, last: bool) f
         c.not_after = t.not_after
     }
     c.offer = .None
-    let shared: [u8; 48] = [0; 48]
+    let shared: [u8; 64] = [0; 64]
+    defer wipe(mut shared)
     let len = agree(c.seed, group, of(msg, peer), mut shared)?
     wipe(mut c.seed)
     let zeros: [u8; 48] = [0; 48]
     tls.hkdf_extract(alg, zeros[0..n], psk[0..n], mut c.secret[0..n])
     next_stage(alg, mut c.secret, shared[0..len])
-    wipe(mut shared)
-    wipe(mut psk)
     c.transcript = transcript_new(alg)
     absorb(mut c.transcript, c.raw.view_of())
     absorb(mut c.transcript, msg)

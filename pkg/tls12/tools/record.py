@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Record handshakes with `openssl s_server` for replay in `replay_tests.blood`.
+Requires OpenSSL 3.5 or later for X25519MLKEM768.
 Usage: record.py PROBE > pkg/tls12/recorded_tests.blood
 
 Each recording is what the server sent, for a client whose random bytes are fixed (`--record`)."""
@@ -14,6 +15,7 @@ CASES = [
     ("CHACHA12", ["-tls1_2", *m.chain("p256leaf"), "-cipher", "ECDHE-ECDSA-CHACHA20-POLY1305", "-groups", "P-256"]),
     ("SEALED12", ["-tls1_2", *m.chain("rsaleaf"), "-cipher", "AES256-GCM-SHA384"]),
     ("RSA13", ["-tls1_3", *m.chain("rsaleaf"), "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-groups", "X25519", "-alpn", "http/1.1"]),
+    ("HYBRID13", ["-tls1_3", *m.chain("p256leaf"), "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-groups", "X25519MLKEM768"]),
     ("RETRY13", ["-tls1_3", *m.chain("p256leaf"), "-ciphersuites", "TLS_AES_256_GCM_SHA384", "-groups", "P-256"]),
 ]
 print("""/// Made by `tools/record.py`: what `openssl s_server` sent to a client with fixed random bytes. Every

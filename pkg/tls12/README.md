@@ -37,10 +37,16 @@ ticket cache. Give `Conn.new` the URL's ASCII host (no IPv6 brackets), ALPN pref
 Blood's `tls.TlsHandshake` has private linear state. Its first step generates its own
 TLS 1.3 ClientHello and transcript; there is no entry point for an external hello.
 So we implement both client flights here using Blood primitives. One ClientHello
-offers both versions, with an X25519 share. No retry on an unauthenticated version
+offers both versions, with X25519MLKEM768 and X25519 shares. No retry on an unauthenticated version
 alert, extra TCP connection or fallback to an older protocol. A TLS 1.3 HelloRetryRequest
-can change the share or supply a cookie once on the same connection.
+can request a new share or supply a cookie once on the same connection. Under RFC 8446
+section 4.2.8, the server may request a single P-256 or P-384 share. Requesting either
+share already sent, or an unsupported group, ends the handshake with `illegal_parameter`.
+A cookie alone preserves both initial shares.
 
+- TLS 1.3 prefers X25519MLKEM768 (0x11ec). The client derives the ML-KEM-768 seed
+  from the connection seed and regenerates the key for decapsulation. The two X25519
+  shares use separate HKDF labels. TLS 1.2 alone omits the hybrid group.
 - ECDHE X25519, P-256 or P-384. TLS 1.2 ECDHE_RSA and ECDHE_ECDSA with AES-128-GCM,
   AES-256-GCM and ChaCha20-Poly1305; TLS 1.3 has the corresponding three AEAD suites.
   RSA PKCS#1 handshake signatures are 1.2 only. RSA-PSS, P-256/P-384 ECDSA and Ed25519
@@ -96,7 +102,7 @@ in a temporary workspace with the test root in `net.Config.ca_files` returned HT
 on both versions for a loopback IP SAN and Certificate errors for a mismatched SAN.
 
 `tools/record.py /tmp/bb-tls12-probe` (run with Python 3) emits new replay fixtures
-for [recorded_tests.blood](recorded_tests.blood). They contain only test server
+for [recorded_tests.blood](recorded_tests.blood). Use OpenSSL 3.5 or later for the hybrid case. They contain only test server
 bytes and a test CA certificate. The probe's deterministic `--record` mode is for
 loopback tests only. Use a temporary output file and check the command succeeded
 before replacing fixtures. Normal connections use OS randomness.
