@@ -111,9 +111,9 @@ priv const PUBLISH_TRIES:u64 = 3
 
 pub fn init_tier(mut rt:Runtime) {
     if !rt.tier.is_empty() { return }
-    rt.tier.push(Vec.filled<u64>(TW_FUNCTIONS+1,0))
-    rt.tier[ROW_CONTROL][TW_FUNCS_AT] = TW_FUNCTIONS
-    rt.tier[ROW_CONTROL][TW_TARGETS_AT] = TW_FUNCTIONS+1
+    rt.tier.push(Vec.filled<u64>(TW_FUNCTIONS+2,0))
+    rt.tier[ROW_CONTROL][TW_FUNCS_AT] = TW_FUNCTIONS+1
+    rt.tier[ROW_CONTROL][TW_TARGETS_AT] = TW_FUNCTIONS+2
     for _ in 0..4 { rt.tier.push([]) }
     rt.tier.push([0])
 }
@@ -163,11 +163,7 @@ priv fn target_room(mut c:Vec<u64>,start:u32,end:u32,limit:u64) {
 
 @overflow(wrap)
 priv fn tier_room(mut rt:Runtime,n:u32) {
-    let old = rt.tier[ROW_CONTROL][TW_FUNCS]
-    if n >= old {
-        let count = std.num.max(std.num.max(old*2,256),n.to_u64()+1)
-        grow_sites(mut rt,count,0)
-    }
+    reserve_func(mut rt,n)
     target_room(mut rt.tier[ROW_CONTROL],rt.funcs[n].start,rt.funcs[n].end,rt.code.len())
 }
 
@@ -192,7 +188,7 @@ priv fn unpublish(mut rt:Runtime,n:u32) {
             rt.tier[ROW_ARENA][1+(pc.to_u64()>>6)] &= ~(1u64<<(pc&63))
         }
     }
-    let at = rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()*TD_WORDS
+    let at = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()]
     for i in 0..TD_WORDS { rt.tier[ROW_CONTROL][at+i] = 0 }
 }
 
@@ -300,6 +296,7 @@ priv fn publish_function(mut rt:Runtime, f:Func, trace:bool, n:u32) -> (Baseline
         // No plan for these facts: resetting the arena cannot help.
         let .Some(ready) = publish_common(mut rt) else { break }
         if ready {
+            reserve_func(mut rt,n)
             let start = std.perf.now_ns()
             let plan = baseline_compile(rt,f,trace,n)
             rt.tier[ROW_CONTROL][TW_COMPILE_NS] += std.perf.now_ns()-start
@@ -347,13 +344,13 @@ pub fn forget_tier(mut rt:Runtime) {
     // both compiled callers and observations that could name them.
     forget_addresses(mut rt)
     rt.tier[ROW_CALLS] = []
-    let row = Vec.filled<u64>(TW_FUNCTIONS+1,0)
+    let row = Vec.filled<u64>(TW_FUNCTIONS+2,0)
     std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,TW_FUNCTIONS)
     row[TW_FUNCS] = 0
     row[TW_TARGETS] = 0
-    row[TW_FUNCS_AT] = TW_FUNCTIONS
-    row[TW_TARGETS_AT] = TW_FUNCTIONS+1
-    row[TW_FUNCTIONS] = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-1]
+    row[TW_FUNCS_AT] = TW_FUNCTIONS+1
+    row[TW_TARGETS_AT] = TW_FUNCTIONS+2
+    row[TW_FUNCTIONS+1] = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-1]
     rt.tier[ROW_CONTROL] = move row
 }
 
@@ -477,7 +474,7 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
     }
     for v in plan.built { if !rt.tier[ROW_BUILT].contains(v) { rt.tier[ROW_BUILT].push(v) } }
     for pc in plan.blind { mark_blind(mut rt.tier[ROW_ARENA],pc) }
-    let ix = rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()*TD_WORDS
+    let ix = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()]
     let mode = if f.kind is .Normal | .Method { if f.strict { 1u64 } else { 2u64 } }
         else if f.kind is .Arrow { if rt.units[f.unit].tree.is_module { 4u64 } else { 3u64 } }
         else if f.kind is .ClassConstructor { 5u64 } else { 0u64 }
@@ -588,7 +585,7 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
             rt.host.tools.recording_coverage { return false }
         // write_entry resolves this PC in the live directory just
         // before launch. Do not probe a sparse page twice.
-        let at = TW_FUNCTIONS+n.to_u64()*TF_WORDS+TF_TRIALS
+        let at = counter_index(rt.tier[ROW_CONTROL],n)+TF_TRIALS
         if !heat || rt.tier[ROW_CONTROL][at] & TF_EXTEND == 0 { return true }
         // An exit may admit another arm before the caller has even
         // run through its code once. Batch such requests in a window.
@@ -816,7 +813,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
             }
             if next == STEP_OTHER {
                 // The interpreter goes on from here to its next event.
-                if reason != 0 && reason != 4 { rt.tier[ROW_CONTROL][TW_FUNCTIONS+func.to_u64()*TF_WORDS+TF_MISSES] += 2*cost }
+                if reason != 0 && reason != 4 { rt.tier[ROW_CONTROL][counter_index(rt.tier[ROW_CONTROL],func)+TF_MISSES] += 2*cost }
                 rt.frames[fi].pc = at
                 return EMPTY
             }
@@ -868,11 +865,12 @@ priv fn read_exit(mut c:[u64],n:u32,reason:u64,cost:u64) -> ExitWords {
     if c.len() < TW_FUNCTIONS { return ExitWords { top:0, bump:0, handler:0, misses:0, settled:0 } }
     // A committed pad counts as a call exit. Never index through to TW_GENERATION.
     if reason < 5 || reason == PAD_REASON { c[TW_EXITS+(reason&7)] += 1 }
+    else { return ExitWords { top:0, bump:0, handler:0, misses:0, settled:0 } }
     // Return is not a trial miss; skip all per-function counters.
     if reason == 0 {
         return ExitWords { top:c[TW_TOP], bump:c[TW_BUMP], handler:c[TW_HANDLER], misses:0, settled:0 }
     }
-    let at = TW_FUNCTIONS+n.to_u64()*TF_WORDS+TF_MISSES
+    let at = counter_index(c,n)+TF_MISSES
     let misses = c[at]+cost
     c[at] = misses
     ExitWords { top:c[TW_TOP], bump:c[TW_BUMP], handler:c[TW_HANDLER], misses
@@ -892,7 +890,8 @@ priv fn settings(c:[u64]) -> (u64,bool) { (c[TW_POLICY],c[TW_STRESS] != 0) }
 @overflow(wrap)
 priv fn descriptor(c:[u64],n:u32,word:u64) -> u64 {
     if n >= c[TW_FUNCS] { return 0 }
-    c[c[TW_FUNCS_AT]+n.to_u64()*TD_WORDS+word]
+    let at = c[c[TW_FUNCS_AT]+n.to_u64()]
+    if at == 0 { 0 } else { c[at+word] }
 }
 
 /// Keep the spare-frame hint in the same word that the interpreter
@@ -937,7 +936,8 @@ priv fn profile_bucket(mut stats:Vec<u64>,pc:u32,op:u32,reason:u64) -> u64 {
 /// Closed windows are summed; open ones still count in their own slots.
 pub fn tier_attempts(rt:Runtime) -> u64 {
     let count = rt.tier[ROW_CONTROL][TW_ATTEMPTS]
-    for n in 0..rt.tier[ROW_CONTROL][TW_FUNCS] { count += rt.tier[ROW_CONTROL][TW_FUNCTIONS+n*TF_WORDS+TF_ATTEMPTS] }
+    let used = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_FUNCS_AT]-1]
+    for i in 0..used { count += rt.tier[ROW_CONTROL][TW_FUNCTIONS+i*ENTRY_STRIDE+TF_ATTEMPTS] }
     count
 }
 
@@ -975,13 +975,13 @@ priv fn now_known(mut rt:Runtime,n:u32,pc:u32,q:u8,raw:u64,argc:u32,bare:bool) n
         let index = rt.tier[ROW_CONTROL][TW_TARGETS_AT]-2-slot.to_u64()
         if leaf && raw <= RAW_QUICK && pad_form(raw,q,rt.realm) {
             rt.tier[ROW_CONTROL][index] = SEEN_QUICK | (q.to_u64()<<48) | raw
-            rt.tier[ROW_CONTROL][TW_FUNCTIONS+n.to_u64()*TF_WORDS+TF_TRIALS] |= TF_EXTEND
+            rt.tier[ROW_CONTROL][counter_index(rt.tier[ROW_CONTROL],n)+TF_TRIALS] |= TF_EXTEND
             return
         }
         rt.tier[ROW_CONTROL][index] |= SEEN_NATIVE
     }
     if !leaf { return }
-    let counter = TW_FUNCTIONS+n.to_u64()*TF_WORDS
+    let counter = counter_index(rt.tier[ROW_CONTROL],n)
     let trials = (rt.tier[ROW_CONTROL][counter+TF_TRIALS] & (TF_SETTLED-1))+1
     if trials >= jsjit.RunGenerated.tuning().trials { return }
     unpublish(mut rt,n)
@@ -1005,7 +1005,7 @@ priv fn close_window(mut rt:Runtime,counter:u64) {
 /// by what it does now.
 @cold
 priv fn judge_trial(mut rt:Runtime,n:u32,early:bool) needs { jsjit.RunGenerated } {
-    let counter = TW_FUNCTIONS+n.to_u64()*TF_WORDS
+    let counter = counter_index(rt.tier[ROW_CONTROL],n)
     let limits = jsjit.RunGenerated.tuning()
     // A free exit counts towards refreshing the learning sample,
     // never against a function's profitability.
@@ -1048,7 +1048,7 @@ priv fn refuse_trial(mut rt:Runtime,n:u32,reason:u64) {
 priv fn record_trial(mut rt:Runtime,n:u32,reason:u64) {
     let cost = rt.tier[ROW_TRIAL_NS][n]
     if cost < 16 { return }
-    let offset = TW_FUNCTIONS+n.to_u64()*TF_WORDS
+    let offset = counter_index(rt.tier[ROW_CONTROL],n)
     let work = rt.tier[ROW_CONTROL][offset+TF_ATTEMPTS]
     let bin = 0u64
     let limit = 1u64
