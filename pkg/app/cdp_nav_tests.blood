@@ -19,6 +19,348 @@ test "redirect only replays the upload on a preserving hop" {
     assert !redirect_status(304)
 }
 
+priv linear struct Posted { c: Cdp, p: web.Page }
+
+/// A page at /form that has submitted a form to `url`, whose answer is still to come.
+priv fn posted(url: str, site: str = "https://a.test", policy: str = "") -> Posted needs { jsjit.RunGenerated } fails { CdpError, std.sys.IoError } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    p.host.io.tap.mode = .Watch
+    let _ = p.set_content("<p>form", "$site/form")
+    c.frames[0].url = "$site/form"
+    c.frames[0].seen = Steps { commit: true, dom: true, load: true }
+    c.started = true
+    c.form = .Some(net.Request { url: base.own(url), method: "POST", body: std.bytes.of_str("q=1"),
+        headers: [net.Header { name: "content-type", value: "text/x-form" }], referrer: "$site/form", referer_policy: base.own(policy),
+        chain: net.Chain { form_submission: true, secure_context: true }, form_origin: base.own(site),
+        form_action: std.json.encode<Vec<net.FormActionPolicy>>([net.FormActionPolicy { sources: [base.own(url)] }]) })
+    let _ = navigate(mut c, mut p, 0, url, "$site/form", 0, 0) catch { e => { p.close(); fail e } }
+    c.form = .None
+    Posted { c: move c, p: move p }
+}
+
+/// The server's answer to the navigation under way, with one header; status 0 is a server that is down.
+priv fn post_answer(mut c: Cdp, mut p: web.Page, status: u16 = 200, name: str = "content-type", value: str = "text/html") needs { jsjit.RunGenerated } {
+    net_notes(mut c, mut p)
+    let .Some(nav) = c.nav.clone() else { assert false; return }
+    let id = net.ReqId { raw: nav.req }
+    p.host.io.tap.notes.push(if status == 0 { .Failed { id, kind: .Connect, message: "server down", sent: [], cookies: false, at: 0.0 } } else {
+        .Head { id, head: net.Head { url: nav.url.clone(), status, status_text: "", protocol: "h2", redirected: false,
+            headers: [net.Header { name: base.own(name), value: base.own(value) }] }, at: 0.0 }
+    })
+    net_notes(mut c, mut p)
+}
+
+/// Method, address, body and type of the one document request on its way out.
+priv fn post_sent(p: web.Page) -> str {
+    let out: str = ""
+    for note in p.host.io.tap.notes {
+        if note is .Start { req, .. } && req.dest is .Document {
+            out.push("${req.method} ${req.url} ${std.text.from_utf8_lossy(req.body)}")
+            for h in req.headers { out.push(" ${h.value}") }
+        }
+    }
+    base.own(out.trim())
+}
+
+priv fn reloaded(mut c: Cdp, mut p: web.Page) -> str needs { jsjit.RunGenerated, std.tasks.Tasks } fails { CdpError } {
+    let _ = page_domain(mut c, mut p, 0, 0, "Page.reload", .Null)?
+    post_sent(p)
+}
+
+/// What a reload sends after `script` ran in a page that came from a POST.
+priv fn reloaded_after(script: str) -> str needs { jsjit.RunGenerated, std.tasks.Tasks } fails { CdpError, web.ScriptError, std.sys.IoError } {
+    let Posted { c, p } = posted("https://a.test/post")?
+    defer p.close()
+    post_answer(mut c, mut p)
+    let _ = p.set_content("<a id=a href='#s'>s</a>", "https://a.test/post")
+    let _ = p.evaluate("$script; 1")?
+    sync_phases(mut c, mut p)
+    page_wishes(mut c, mut p)
+    if c.nav.is_some() { return post_sent(p) }
+    reloaded(mut c, mut p)?
+}
+
+test "a reload sends the POST of the page again until its history entry changes" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for script in ["", "location.reload()", "history.go(0)", "document.open(); document.write('new'); document.close()",
+            "location.reload(); history.pushState(0, '', '/x')", "location.reload(); history.replaceState(0, '', '/x')"] {
+            assert reloaded_after(script)? == "POST https://a.test/post q=1 text/x-form"
+        }
+        for script in ["a.click()", "a.click(); a.click()", "location.hash = 's'", "location.replace('#s')", "navigation.navigate('#s')"] {
+            assert reloaded_after(script)? == "POST https://a.test/post#s q=1 text/x-form"
+        }
+    }
+}
+
+test "a reload sends GET once pushState, replaceState or an intercepted navigation made the entry" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for script in ["history.pushState(0, '', location.href); location.reload()", "navigation.onnavigate = e => e.intercept(); navigation.reload()",
+            "navigation.reload()", "navigation.reload({state: 1})", "navigation.onnavigate = () => 1; navigation.reload()"] {
+            assert reloaded_after(script)? == "GET https://a.test/post"
+        }
+        for script in ["history.replaceState(0, '', '#s')", "history.pushState(0, '', location.href); a.click()",
+            "navigation.onnavigate = e => e.intercept(); a.click()", "navigation.onnavigate = e => e.intercept(); location.replace('#s')"] {
+            assert reloaded_after(script)? == "GET https://a.test/post#s"
+        }
+    }
+}
+
+test "a reload after going back from a fragment sends the POST unless the page took the step over" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for taken in [false, true] {
+            let Posted { c, p } = posted("https://a.test/post")?
+            defer p.close()
+            post_answer(mut c, mut p)
+            let _ = p.set_content("<p>ok", "https://a.test/post")
+            p.wait(.Load, 1000)?
+            let _ = p.evaluate("var went = ''; location.hash = 's'; navigation.onnavigate = e => { went += e.navigationType; if ($taken) e.intercept() }; history.back(); 1")?
+            p.wait(.Delay(40), 2000)?
+            assert p.evaluate("went + location.hash")? == "\"traverse\""
+            sync_phases(mut c, mut p)
+            assert reloaded(mut c, mut p)? == if taken { "GET https://a.test/post" } else { "POST https://a.test/post q=1 text/x-form" }
+        }
+    }
+}
+
+test "a reload repeats the last hop of a redirected POST, without what a client changed on the way" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for status in [200u16, 302u16, 303u16, 307u16, 308u16] {
+            let Posted { c, p } = posted("https://a.test/post")?
+            defer p.close()
+            net_notes(mut c, mut p)
+            let .Some(nav) = c.nav.clone() else { assert false; return }
+            let .Some(rec) = c.net.reqs.get_view(nav.req) else { assert false; return }
+            let req = rec.req.clone()
+            continue_request(mut c, mut p, net.ReqId { raw: nav.req }, req, std.json.Value.parse("{\"method\":\"PUT\",\"postData\":\"b3Zlcg==\"}")?)?
+            if status != 200 { post_answer(mut c, mut p, status, "location", "https://b.test/end") }
+            post_answer(mut c, mut p)
+            let want = match status {
+                200 => "POST https://a.test/post q=1 text/x-form"
+                302 | 303 => "GET https://b.test/end"
+                _ => "POST https://b.test/end q=1 text/x-form"
+            }
+            assert reloaded(mut c, mut p)? == want
+        }
+    }
+}
+
+test "a POST that failed, or whose reload failed, is sent by the next reload" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for first in [0u16, 200u16] {
+            let Posted { c, p } = posted("https://a.test/post")?
+            defer p.close()
+            post_answer(mut c, mut p, first)
+            for status in [0u16, 204u16, 200u16] {
+                assert reloaded(mut c, mut p)? == "POST https://a.test/post q=1 text/x-form"
+                post_answer(mut c, mut p, status)
+            }
+        }
+    }
+}
+
+test "only the page that came from a POST keeps its body" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for end in ["stop", "204", "205", "download"] {
+            let Posted { c, p } = posted("https://a.test/post")?
+            defer p.close()
+            match end {
+                "stop" => { net_notes(mut c, mut p); let _ = page_domain(mut c, mut p, 0, 0, "Page.stopLoading", .Null)? }
+                "204" => post_answer(mut c, mut p, 204)
+                "205" => post_answer(mut c, mut p, 205)
+                _ => post_answer(mut c, mut p, 200, "content-disposition", "attachment")
+            }
+            assert c.nav.is_none() && c.post.is_none()
+            assert reloaded(mut c, mut p)? == "GET https://a.test/form"
+        }
+        let Posted { c, p } = posted("https://a.test/post")?
+        defer p.close()
+        assert c.post.is_none()
+        post_answer(mut c, mut p)
+        assert c.nav.is_none() && c.post.is_some()
+        let _ = navigate(mut c, mut p, 0, "https://a.test/post", "", 0, 0, true)?
+        assert post_sent(p) == "GET https://a.test/post"
+        post_answer(mut c, mut p)
+        assert c.nav.is_none() && c.post.is_none()
+    }
+}
+
+/// Who the document request on its way out comes from, and what the server learns of them: `Origin`, the cookies
+/// it set before, `Referer`. As netio works them out.
+priv fn initiator(p: web.Page) -> str fails { std.Malformed } {
+    for note in p.host.io.tap.notes {
+        if note is .Start { req, .. } && req.dest is .Document {
+            let to = std.url.parse(req.url)?
+            let rel = if req.referrer == "" { net.SiteRel.Same } else { net.site_rel(std.url.parse(req.referrer)?, to) }
+            let jar = net.Jar.new()
+            for line in ["strict=1; SameSite=Strict", "lax=1; SameSite=Lax"] { jar.set_line(to, line, .Http, .Same, true, 10) }
+            let origin = if req.referrer == "" { "-" } else { net.inspector_origin(req) }
+            return "${req.method} by ${req.referrer} origin=$origin cookies=${jar.header(to, rel, false, 10)} referer=${net.inspector_referer(req)}"
+        }
+    }
+    ""
+}
+
+/// Whether netio lets the request go: `form-action` and mixed content.
+priv fn may_go(p: web.Page) -> (bool, bool) fails { std.Malformed } {
+    for note in p.host.io.tap.notes {
+        if note is .Start { req, .. } && req.dest is .Document {
+            let to = std.url.parse(req.url)?
+            let rules = std.json.decode<Vec<net.FormActionPolicy>>(req.form_action) ?? []
+            return (net.form_action_allows(to, req.form_origin, rules, req.chain.hops == 0), !net.blocks_mixed_content(req.mode, req.dest, .None, to, req.chain))
+        }
+    }
+    (false, false)
+}
+
+test "a client's reload of a POST comes from who submitted it, the page's own from the page" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for policy in ["no-referrer", ""] {
+            let referer = if policy == "" { "https://evil.test/" } else { "" }
+            let first = "POST by https://evil.test/form origin=https://evil.test cookies= referer=$referer"
+            for how in ["Page.reload", "POST refresh", "browsingContext.reload"] {
+                let Posted { c, p } = posted("https://a.test/post", "https://evil.test", policy)?
+                defer p.close()
+                post_answer(mut c, mut p)
+                for _ in 0..2 {
+                    if how == "Page.reload" { let _ = page_domain(mut c, mut p, 0, 0, how, .Null)? }
+                    else { let _ = control_command(mut c, mut p, how, std.json.Value.parse("{\"context\":\"target\"}")?, 0)? }
+                    assert initiator(p)? == first
+                    post_answer(mut c, mut p)
+                }
+            }
+            let Posted { c, p } = posted("https://a.test/post", "https://evil.test", policy)?
+            defer p.close()
+            post_answer(mut c, mut p)
+            let own = "POST by https://a.test/post origin=https://a.test cookies=strict=1; lax=1 referer=https://a.test/post"
+            let _ = p.evaluate("location.reload(); 1")?
+            page_wishes(mut c, mut p)
+            assert initiator(p)? == own
+            post_answer(mut c, mut p)
+            // It is the page's request that a client repeats from here on.
+            let _ = reloaded(mut c, mut p)?
+            assert initiator(p)? == own
+        }
+    }
+}
+
+test "the page's own reload of a POST is a form that the page submits" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        let first = "POST by https://evil.test/form origin=https://evil.test cookies= referer=https://evil.test/"
+        let own = "POST by https://a.test/post origin=https://a.test cookies=strict=1; lax=1 referer=https://a.test/post"
+        let boxed = "POST by about:blank origin=null cookies= referer="
+        for how in ["location.reload()", "history.go(0)"] {
+            for (policy, sends) in [
+                ("sandbox allow-scripts allow-forms", boxed.clone()), ("sandbox allow-scripts allow-forms; form-action 'self'", boxed.clone())
+                ("sandbox allow-scripts allow-forms allow-same-origin", own.clone()), ("form-action 'self'", own.clone()), ("form-action 'none'", "")
+                ("form-action https://x.test", ""), ("sandbox allow-scripts", ""), ("sandbox allow-scripts allow-same-origin", "")
+            ] {
+                let Posted { c, p } = posted("https://a.test/post", "https://evil.test")?
+                defer p.close()
+                post_answer(mut c, mut p, 200, "content-security-policy", policy)
+                let _ = p.evaluate("$how; 1")?
+                page_wishes(mut c, mut p)
+                assert initiator(p)? == sends
+                assert c.nav.is_some() == (sends != "")
+                if sends == own && policy.contains("form-action") {
+                    post_answer(mut c, mut p, 307, "location", "https://b.test/end")
+                    assert may_go(p)? == (false, true)
+                    continue
+                }
+                if sends != "" { post_answer(mut c, mut p) }
+                // A reload that the page may not make leaves the first POST to the client's.
+                let _ = reloaded(mut c, mut p)?
+                assert initiator(p)? == if sends == "" { first } else { sends }
+            }
+        }
+    }
+}
+
+test "a refused reload leaves the navigation under way as it was" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        let Posted { c, p } = posted("https://a.test/post")?
+        defer p.close()
+        post_answer(mut c, mut p, 200, "content-security-policy", "form-action 'none'")
+        let _ = p.evaluate("location.replace('/next'); 1")?
+        page_wishes(mut c, mut p)
+        let .Some(nav) = c.nav.clone() else { assert false; return }
+        assert nav.url == "https://a.test/next" && p.host.view.arrival is .Replace
+        let _ = p.evaluate("location.reload(); 1")?
+        page_wishes(mut c, mut p)
+        assert c.nav is .Some(now) && now.req == nav.req && p.host.view.arrival is .Replace
+    }
+}
+
+test "a redirect of a repeated POST keeps its initiator and the restrictions of the form" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for to in ["https://a.test/end", "https://b.test/end", "http://a.test/end"] {
+            let Posted { c, p } = posted("https://a.test/post", "https://evil.test", "no-referrer")?
+            defer p.close()
+            post_answer(mut c, mut p)
+            let _ = reloaded(mut c, mut p)?
+            assert may_go(p)? == (true, true)
+            post_answer(mut c, mut p, 307, "location", to)
+            assert initiator(p)? == "POST by https://evil.test/form origin=https://evil.test cookies= referer="
+            assert may_go(p)? == (to == "https://a.test/end", to.starts_with("https:"))
+            if to != "https://a.test/end" { continue }
+            // `form-action` names /post: after a redirect only its origin counts, for the next reload too.
+            post_answer(mut c, mut p)
+            assert reloaded(mut c, mut p)? == "POST https://a.test/end q=1 text/x-form"
+            assert initiator(p)? == "POST by https://evil.test/form origin=https://evil.test cookies= referer="
+            assert may_go(p)? == (true, true)
+        }
+    }
+}
+
+test "a refresh that waited while a reload came to nothing sends GET" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        let Posted { c, p } = posted("https://a.test/post")?
+        defer p.close()
+        post_answer(mut c, mut p)
+        let _ = p.set_content("<meta http-equiv=refresh content='1;url=/post'>", "https://a.test/post")
+        page_wishes(mut c, mut p)
+        let .Some(go) = c.frames[0].go.clone() else { assert false; return }
+        assert reloaded(mut c, mut p)? == "POST https://a.test/post q=1 text/x-form"
+        post_answer(mut c, mut p, 204)
+        c.frames[0].go = .Some((0, go.1.clone(), go.2.clone()))
+        page_wishes(mut c, mut p)
+        assert post_sent(p) == "GET https://a.test/post"
+    }
+}
+
+test "a reload after Page.setDocumentContent sends the POST unless pushState came first" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        for script in ["1", "history.pushState(0, '', location.href); 1"] {
+            let Posted { c, p } = posted("https://a.test/post")?
+            defer p.close()
+            post_answer(mut c, mut p)
+            let _ = p.evaluate(script)?
+            let _ = page_domain(mut c, mut p, 0, 0, "Page.setDocumentContent", std.json.Value.parse("{\"html\":\"<p>mine\"}")?)?
+            assert reloaded(mut c, mut p)? == if script == "1" { "POST https://a.test/post q=1 text/x-form" } else { "GET https://a.test/post" }
+        }
+    }
+}
+
+test "every step to a fragment is told, even to the one the page is at" {
+    provide { jsjit.RunGenerated.Off, std.sys.Host, std.tasks.PoolTasks } {
+        let Posted { c, p } = posted("https://a.test/post")?
+        defer p.close()
+        post_answer(mut c, mut p)
+        let _ = p.set_content("<a id=a href='#s'>s</a>", "https://a.test/post")
+        c.sess.push(PageSess { ix: 1, sid: "s1", page: true })
+        for script in ["a.click()", "a.click()", "location.hash = 'b'; location.hash = 's'"] {
+            c.tx = std.bytes.Bytes.new()
+            let _ = p.evaluate("$script; 1")?
+            sync_phases(mut c, mut p)
+            let told: u64 = 0
+            while take_frame(mut c.tx) is .Some(frame) {
+                if std.text.from_utf8_lossy(frame.body).contains("Page.navigatedWithinDocument") { told += 1 }
+            }
+            assert told == 1
+        }
+    }
+}
+
 test "form-action survives DevTools navigation and redirect method changes" {
     let lists: Vec<net.FormActionPolicy> = [net.FormActionPolicy { sources: ["https://a.test/submit"], page: 123 }]
     let form = net.Request { url: "https://a.test/submit", method: "POST", body: [1], form_origin: "https://a.test",

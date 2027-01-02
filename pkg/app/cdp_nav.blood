@@ -14,9 +14,18 @@ priv fn same_but_fragment(a: str, b: str) -> bool {
     a[..i] == b[..j]
 }
 
+priv fn same_resource(a: str, b: str) -> bool { a[..a.find("#") ?? a.len()] == b[..b.find("#") ?? b.len()] }
+
+/// The POST that a reload of `url` repeats, asked for when `Scripts.entries` was `entries`. It is as first made, so
+/// `Origin`, `SameSite` and the restrictions of the form follow from who submitted it. The body is for no other address.
+priv fn kept_post(c: Cdp, url: str, entries: u32) -> Option<net.Request> {
+    if c.post is .Some(saved) && saved.1 == entries && same_resource(saved.0.url, url) { return .Some(saved.0.clone()) }
+    .None
+}
+
 /// Start going somewhere. The old document stays until the new one's response is here. Gives the
 /// answer to `Page.navigate` when there is one already.
-priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: str, session: u32, cmd: i64, force_load: bool = false, policy: str = "") -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
+priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: str, session: u32, cmd: i64, force_load: bool = false, policy: str = "", again: Option<net.Request> = .None) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     // A client's own navigation adds to the history, whatever a script had begun.
     if session != 0 { let doc = c.frames[frame].doc; p.host.view_at(doc) { v => v.arrival = .Auto } }
     let u = std.url.parse(url) catch { std.Malformed { .. } => fail cdp_fail("Cannot navigate to invalid URL") }
@@ -151,16 +160,21 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
         req.method = f.method.clone()
         req.headers = f.headers.clone()
         take_body(mut req, f)
+    } else if again is .Some(post) {
+        req = post.clone()
+        req.url = target.clone()
     }
+    let post: Option<net.Request> = if req.method == "POST" { .Some(req.clone()) } else { .None }
+    let asker = req.referrer.clone()
     req.cache = c.net.reload
     let start_ns = std.perf.now_ns()
     let id = p.host.start_control_navigation(move req)
-    c.nav = .Some(Nav { from_page: form_navigation || c.requested != "", tool_seq: c.tools.seq, req: id.raw, frame, url: target, referrer: base.own(referrer), loader, session, cmd, start_ns })
+    c.nav = .Some(Nav { from_page: form_navigation || c.requested != "", tool_seq: c.tools.seq, req: id.raw, frame, url: target, referrer: move asker, loader, session, cmd, start_ns, post: move post })
     .None
 }
 
 /// The old documents of the page go; `loader` names the new one.
-priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str, headers: Vec<net.Header> = []) needs { jsjit.RunGenerated } {
+priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str, headers: Vec<net.Header> = [], move post: Option<net.Request> = .None) needs { jsjit.RunGenerated } {
     let spare = c.config.history_cache && !(p.host.view.arrival is .Reload | .Replace) && c.frames[0].loader != loader && c.parkable && !c.wanted(.Fetch) && p.can_park()
     if c.config.history_cache && c.frames[0].loader != loader {
         if spare { p.transition("pagehide", true) } else { p.depart() }
@@ -201,6 +215,7 @@ priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str, hea
     c.frames[0].loader = base.own(loader)
     c.frames[0].seen = Steps {}
     c.input = InputState { x: c.input.x, y: c.input.y }
+    c.post = if move post is .Some(req) { .Some((move req, p.host.view.scripts.entries)) } else { .None }
 }
 
 /// The response of the navigation is here: show it, follow it, or give up.
@@ -220,12 +235,19 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
             }
             p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
             let req = net.Request { url: to.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: nav.referrer.clone(), redirect: .Manual }
+            let post: Option<net.Request> = .None
+            if nav.post is .Some(saved) {
+                let next = req.clone()
+                redirect_upload(mut next, saved, head.status)
+                redirect_referrer(mut next, saved, head)
+                if next.method == "POST" { post = .Some(move next) }
+            }
             if c.net.reqs.get_view(nav.req) is .Some(previous) {
                 redirect_upload(mut req, previous.req, head.status)
                 redirect_referrer(mut req, previous.req, head)
             } else { req.referer_source = "" }
             let id = p.host.start_control_navigation(move req)
-            c.nav = .Some(Nav { from_page: nav.from_page, tool_seq: nav.tool_seq, req: id.raw, url: to, hops: nav.hops + 1, frame: 0, referrer: nav.referrer.clone(), loader: nav.loader.clone(), session: nav.session, cmd: nav.cmd, start_ns: nav.start_ns })
+            c.nav = .Some(Nav { from_page: nav.from_page, post: move post, tool_seq: nav.tool_seq, req: id.raw, url: to, hops: nav.hops + 1, frame: 0, referrer: nav.referrer.clone(), loader: nav.loader.clone(), session: nav.session, cmd: nav.cmd, start_ns: nav.start_ns })
             return
         }
         nav_failed(mut c, mut p, "net::ERR_TOO_MANY_REDIRECTS")
@@ -263,7 +285,7 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
     let asked = if c.net.reqs.get_view(nav.req) is .Some(r) { r.req.clone() } else { net.Request { url: "", method: "" } }
     let get = asked.method == "GET"
     let from = committed_referrer(c, nav.req, head)
-    replace_document(mut c, mut p, nav.url, nav.loader, head.headers)
+    replace_document(mut c, mut p, nav.url, nav.loader, head.headers, std.mem.take(mut nav.post))
     c.parkable = get && head.status == 200 && (nav.url.starts_with("https://") || nav.url.starts_with("http://"))
     p.host.view.phase = .Requested
     p.host.view.referrer = move from
@@ -318,7 +340,7 @@ priv fn show_unreached(mut c: Cdp, mut p: web.Page, nav: Nav, error: str) needs 
     c.unreached = nav.url.clone()
     c.failed_start(0, nav.url, nav.loader)
     c.start_loading(0)
-    replace_document(mut c, mut p, nav.url, nav.loader)
+    replace_document(mut c, mut p, nav.url, nav.loader, [], nav.post.clone())
     p.show_unreached(unreached_page(nav.url, error))
     c.frames[0].url = p.host.doc.url.clone()
     c.committed(mut p, 0)
@@ -349,6 +371,8 @@ priv struct Nav {
     cmd: i64
     hops: u32 = 0
     start_ns: u64
+    /// What `Cdp.post` keeps if this arrives: the request before any client changed it.
+    post: Option<net.Request> = .None
 }
 
 pub fn Cdp.lifecycle(mut c: Cdp, frame: u32, name: str) {
@@ -568,9 +592,15 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
             let source = g.2.clone()
             c.frames[i].go = .None
             if i == 0 && c.nav is .Some(active) && active.cmd != 0 { continue }
+            let again: Option<net.Request> = .None
+            if i == 0 && source.reload != 0 && kept_post(c, url, source.reload) is .Some(post) {
+                again = p.host.resubmit(post, source)
+                // One that is refused changes nothing, for a navigation under way either.
+                if again.is_none() { p.host.view.arrival = if c.nav.is_some() { source.before } else { .Auto }; continue }
+            }
             let repeat = url == c.frames[i].url
             c.requested = "scriptInitiated"
-            let _ = try navigate(mut c, mut p, i.to_u32(), url, source.url, 0, 0, repeat, source.policy)
+            let _ = try navigate(mut c, mut p, i.to_u32(), url, source.url, 0, 0, repeat, source.policy, again)
             c.requested = ""
         }
     }
