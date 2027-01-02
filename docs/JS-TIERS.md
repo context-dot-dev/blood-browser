@@ -62,6 +62,16 @@ the tuning are state of the process (pkg/jsjit/process.c), reached through
 PageProcess; see generated-code-permission.md. Leaf, scalar, array and other existing
 helpers that bypass dispatch are not generated dispatches.
 
+Ordinary script calls use the VM stack. Native-to-script reentry also
+leaves machine frames behind, sometimes both the driver and the full
+interpreter. The configured call-depth limit alone cannot bound this:
+inlining and the type of side exit affect the size of those frames.
+On the baseline path, run_frames checks the current thread's stack
+position against its pthread bounds before dispatch. It raises a
+RangeError if the bounds are unknown or less than 2 MiB remains for
+unwinding, handlers and nested parser or layout work. Only the bounds
+are cached, not a stack pointer. This is separate from arena ownership.
+
 ## Lifetime
 
 Compiled code belongs to the process, not to a heap. It is packed
