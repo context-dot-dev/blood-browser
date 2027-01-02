@@ -1,0 +1,145 @@
+/// `DOMDebugger.getEventListeners`: who listens on an object, and where that code was written.
+namespace app
+
+/// A listener as clients are told, but for the number of its script.
+priv struct ListenerText { capture: bool, head: str, tail: str, doc: u32, unit: u32 }
+
+priv fn event_listeners(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) -> str needs { jsjit.RunGenerated } fails { CdpError } {
+    if !j_has(v, "objectId") { fail cdp_params("Invalid parameters: objectId") }
+    let depth = if j_has(v, "depth") { j_num(v, "depth", std.f64.NAN) } else { 1.0 }
+    if !depth.is_finite() || depth != std.f64.floor(depth) { fail cdp_params("Invalid parameters: depth") }
+    if j_has(v, "pierce") && j_at(v, "pierce").as_bool().is_none() { fail cdp_params("Invalid parameters: pierce") }
+    let pierce = j_bool(v, "pierce", false)
+    let r = find_object(c, j_str(v, "objectId"))?
+    let all: Vec<ListenerText> = []
+
+    let h = open_context(c, mut p, r.ctx)?
+    let held = p.runtimes[h.ix].rooted(r.root)
+    let to = web.unwrap(p.runtimes[h.ix], held)
+    let world = web.world_number(p.runtimes[h.ix])
+    let at = NodeAt { doc: r.doc, node: to.as_node() }
+    let only: Option<u32> = if pierce { .None } else { .Some(world) }
+    if !to.is_none() && at.node.is_none() {
+        // `pierce` is for trees: a window tells of this world only.
+        tell_listeners(mut c, mut p.runtimes[h.ix], to, .Some(world), r.doc, r.group, session, mut all)
+    }
+    // What listens on a node of another frame belongs to that frame's worlds, so only `pierce` tells of it.
+    if pierce && web.far_node(p.runtimes[h.ix], held) is .Some(far) { at = NodeAt { doc: far.0, node: far.1.as_node() } }
+    p.close_heap(h)
+
+    if at.node.is_some() {
+        let levels: u32 = if depth < 0.0 || depth > 4294967295.0 { 0xffffffff } else { depth.to_u32() }
+        let nodes = nodes_below(c, mut p, at, levels, pierce, include_whitespace(c, session))
+        let i: u64 = 0
+        // Heaps don't nest: each is open for the nodes in a row that are its own.
+        while i < nodes.len() {
+            let doc = nodes[i].doc
+            let heap = p.open_heap(doc)
+            while i < nodes.len() && nodes[i].doc == doc {
+                let n = nodes[i].node
+                i += 1
+                let .Some(o) = heap else { continue }
+                // `handleEvent` may be a getter, and do anything.
+                if n.ix >= p.runtimes[o.ix].host.doc.nodes.len() { continue }
+                let target = web.node_target(p.runtimes[o.ix].host.doc, n)
+                tell_listeners(mut c, mut p.runtimes[o.ix], target, only, doc, r.group, session, mut all)
+            }
+            if heap is .Some(o) { p.close_heap(o) }
+        }
+    }
+
+    // A handler compiled just now is a script that debuggers haven't heard of.
+    let debugged = !c.cover.debug.is_empty()
+    if debugged { sync_coverage(mut c, mut p) }
+    let out: Vec<str> = []
+    // Those for the capture phase hear of an event first.
+    for capture in [true, false] {
+        for l in all {
+            if l.capture != capture { continue }
+            let f = c.frame_of_doc(l.doc)
+            let script: u64 = 0
+            if debugged {
+                for s in c.cover.scripts { if s.unit == l.unit && s.frame == f && s.loader == c.frames[f].loader { script = s.id } }
+            }
+            out.push("${l.head},\"scriptId\":\"$script\",${l.tail}")
+        }
+    }
+    "{\"listeners\":[${std.text.join(out, ",")}]}"
+}
+
+/// The nodes of `levels` levels from `at` down, in tree order: 0 and 1 are `at` alone, as in Chrome. With `pierce`, what a
+/// frame shows and the shadow tree of an element come before its children.
+priv fn nodes_below(c: Cdp, mut p: web.Page, at: NodeAt, levels: u32, pierce: bool, whitespace: bool) -> Vec<NodeAt> {
+    let back = p.host.at
+    let home = c.home_of(c.frame_of_doc(at.doc))
+    let out: Vec<NodeAt> = []
+    let todo: Vec<(NodeAt, u32)> = [(at, levels)]
+    while !todo.is_empty() {
+        let (here, left) = todo.pop() catch { NotFound {} => break }
+        let n = here.node
+        p.host.enter(here.doc)
+        if p.host.view.gone || n.ix >= p.host.doc.nodes.len() { continue }
+        // Where no script ran yet only attributes can listen: don't make a heap for nothing.
+        if p.host.view.scripts.realm != web.NO_SLOT || names_handler(p.host, n) { out.push(here) }
+        if left < 2 { continue }
+        let k = p.host.doc.at(n).last
+        while k.is_some() {
+            if tree_child(p.host, k, whitespace) { todo.push((NodeAt { doc: here.doc, node: k }, left - 1)) }
+            k = p.host.doc.at(k).prev
+        }
+        if !pierce || !(p.host.doc.at(n).kind is .Element) { continue }
+        let shadow = p.host.doc.at(n).shadow
+        if shadow.is_some() { todo.push((NodeAt { doc: here.doc, node: shadow }, left - 1)) }
+        if p.host.view.frames.lookup(n.ix) is .Some(d) {
+            let f = c.frame_of_doc(d)
+            if f != 0 && d < p.host.documents() && c.home_of(f) == home { todo.push((NodeAt { doc: d, node: dom.PAGE }, left - 1)) }
+        }
+    }
+    p.host.enter(back)
+    out
+}
+
+priv fn names_handler(h: web.Host, n: base.NodeId) -> bool {
+    h.doc.at(n).attrs.any({ a => h.doc.atoms.text(a.name).starts_with("on") })
+}
+
+/// Add the listeners of `to`, in the open heap of document `doc`. Without a group nobody could let go of the
+/// functions, so Chrome leaves them out then.
+priv fn tell_listeners(mut c: Cdp, mut rt: js.Runtime, to: web.Ref, only: Option<u32>, doc: u32, group: str, session: u32, mut all: Vec<ListenerText>) needs { jsjit.RunGenerated } {
+    for l in web.listeners_of(mut rt, to, only) {
+        let (home, place) = code_place(mut rt, l.function)
+        let unit = std.u32.MAX
+        let tail = "\"lineNumber\":-1,\"columnNumber\":-1"
+        if place is .Some(at) {
+            unit = at.0
+            tail = "\"lineNumber\":${at.1},\"columnNumber\":${at.2}"
+        }
+        if group != "" {
+            let ctx = world_by_key(mut c, c.frame_of_doc(doc), l.world)
+            let b = Book { next: c.next_object, made: [] }
+            let back = rt.realm
+            rt.realm = l.realm
+            let function = remote(mut rt, l.function, ctx, mut b)
+            let given = remote(mut rt, l.callback, ctx, mut b)
+            rt.realm = back
+            c.keep(b, doc, ctx, group, session)
+            tail.push(",\"handler\":$function,\"originalHandler\":$given")
+        }
+        if to.as_node().is_some() { tail.push(",\"backendNodeId\":${node_number(doc, to.as_node())}") }
+        tail.push("}")
+        let head = "{\"type\":${q(l.name)},\"useCapture\":${l.capture},\"passive\":${l.passive},\"once\":${l.once}"
+        all.push(ListenerText { capture: l.capture, head, tail, doc: home, unit })
+    }
+}
+
+/// The document whose script wrote `f`, which may be another frame's, and the place there.
+priv fn code_place(mut rt: js.Runtime, f: js.Value) -> (u32, Option<(u32, u32, u32)>) needs { jsjit.RunGenerated } {
+    if web.is_far(rt, f) && web.far_open(mut rt, f) is .Some(visit) {
+        let doc = rt.host.at
+        let place = rt.function_place(visit.value)
+        web.far_close(mut rt, visit)
+        return (doc, place)
+    }
+    let place = rt.function_place(f)
+    (rt.host.at, place)
+}

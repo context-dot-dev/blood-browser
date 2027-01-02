@@ -1,0 +1,237 @@
+namespace app
+
+priv fn listeners_json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+/// The answer for what `expression` gives in context `ctx`, with other parameters in `more`.
+priv fn listeners_reply(mut c: Cdp, mut p: web.Page, expression: str, more: str = "", ctx: u32 = 1, group: str = "g") -> std.json.Value needs { jsjit.RunGenerated } fails { CdpError } {
+    let .Some(made) = runtime_command(mut c, mut p, 1, 1, "Runtime.evaluate", listeners_json("{\"expression\":${q(expression)},\"objectGroup\":${q(group)},\"contextId\":$ctx}"))? else { return .Null }
+    let id = j_str(j_at(listeners_json(made), "result"), "objectId")
+    let text = event_listeners(mut c, mut p, 1, listeners_json("{\"objectId\":${q(id)}$more}"))?
+    j_at(listeners_json(text), "listeners")
+}
+
+/// Each listener as `type` with `C`, `P` and `O` for capture, passive and once, and the first line of its handler.
+priv fn listeners_text(mut c: Cdp, mut p: web.Page, expression: str, more: str = "", ctx: u32 = 1) -> str needs { jsjit.RunGenerated } fails { CdpError } {
+    let all = listeners_reply(mut c, mut p, expression, more, ctx)?
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let .Some(l) = all.at_view(i) else { continue }
+        let flags = "${if j_bool(l, "useCapture", false) { "C" } else { "" }}${if j_bool(l, "passive", false) { "P" } else { "" }}${if j_bool(l, "once", false) { "O" } else { "" }}"
+        let code = j_str(j_at(l, "handler"), "description")
+        out.push("${j_str(l, "type")}:$flags:${code[..code.find("\n") ?? code.len()]}")
+    }
+    std.text.join(out, " | ")
+}
+
+priv fn listeners_page(html: str) -> web.Page needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    p.host.tools.on = true
+    let _ = p.set_content(html, "https://example.test/")
+    p
+}
+
+// What these expect is what Chromium 159 answers for the same pages.
+
+test "getEventListeners tells of a node's listeners as they are now, those for capture first" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = listeners_page("""
+        <!doctype html><button id=b onclick="return 7"><i id=kid onclick="8"><u onclick="9"></u></i></button>
+        <p id=bad onclick="}{"></p>
+        <script>
+        b.addEventListener('click',function c1(){},true);
+        b.addEventListener('zeta',function z1(){});
+        b.addEventListener('keydown',()=>{},{passive:true,once:true});
+        b.addEventListener('click',{handleEvent(e){}});
+        b.addEventListener('click',{none:1});
+        b.addEventListener('zeta',(function bd(){}).bind(1));
+        b.addEventListener('thrower',{get handleEvent(){ throw 1 }});
+        function gone(){} b.addEventListener('click',gone); b.removeEventListener('click',gone);
+        b.onfocus=function f1(){}; b.onfocus=null; b.onmouseup=function m1(){}; b.onkeypress={handleEvent(){}};
+        </script>
+        """)?
+    defer p.close()
+    let own = "click:C:function c1(){} | click::function onclick(event) { | click::handleEvent(e){} | zeta::function z1(){} | zeta::function bd(){} | keydown:PO:()=>{} | mouseup::function m1(){}"
+    assert listeners_text(mut c, mut p, "b")? == own
+    assert listeners_text(mut c, mut p, "b", ",\"depth\":0")? == own
+    assert listeners_text(mut c, mut p, "b", ",\"depth\":2")? == "$own | click::function onclick(event) {"
+    assert listeners_text(mut c, mut p, "b", ",\"depth\":-1")? == "$own | click::function onclick(event) { | click::function onclick(event) {"
+    assert listeners_text(mut c, mut p, "bad")? == ""
+    // What was asked before doesn't stick.
+    assert listeners_text(mut c, mut p, "b.addEventListener('late',function l1(){}); b.onmouseup=null; b.removeAttribute('onclick'); b")?
+        == "click:C:function c1(){} | click::handleEvent(e){} | zeta::function z1(){} | zeta::function bd(){} | keydown:PO:()=>{} | late::function l1(){}"
+    // Being asked about runs nothing and changes nothing for the page.
+    assert p.evaluate("var log=[]; kid.onclick=()=>log.push('kid'); b.addEventListener('click',()=>log.push('b')); kid.click(); log.join()")? == "\"kid,b\""
+    }
+}
+
+test "getEventListeners names the place, the node and the object given, and keeps objects in the group" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = listeners_page("""
+        <!doctype html><p id=b></p><script>
+        b.addEventListener('a',function c1(){});
+        b.addEventListener('b',()=>{});
+        var o={['handle'+'Event(('.slice(0,5)](q){}}; b.addEventListener('c',o);
+        b.addEventListener('d',function   /*(*/ sp /*)*/ (a){});
+        b.addEventListener('e',console.log);
+        b.addEventListener('f',class{});
+        </script>
+        """)?
+    defer p.close()
+    let all = listeners_reply(mut c, mut p, "b")?
+    let places: Vec<(f64, f64)> = [(1.0, 34.0), (2.0, 23.0), (3.0, 38.0), (4.0, 49.0), (-1.0, -1.0), (6.0, 23.0)]
+    assert all.len() == places.len()
+    let b = p.host.doc.find(p.host.doc.root, base.atom.P)
+    for i in 0..places.len() {
+        let .Some(l) = all.at_view(i) else { assert false; return }
+        assert j_num(l, "lineNumber", -9.0) == places[i].0 && j_num(l, "columnNumber", -9.0) == places[i].1
+        assert j_str(l, "scriptId") == "0" && j_num(l, "backendNodeId", 0.0) == node_number(p.top, b).to_f64()
+    }
+    let .Some(third) = all.at_view(2) else { assert false; return }
+    let given = j_str(j_at(third, "originalHandler"), "objectId")
+    let same = std.json.Value.parse("{\"objectId\":${q(given)},\"functionDeclaration\":\"function(){return this===o}\",\"returnByValue\":true}")?
+    assert runtime_command(mut c, mut p, 1, 2, "Runtime.callFunctionOn", same)? == .Some(r#"{"result":{"type":"boolean","value":true}}"#)
+    let _ = runtime_command(mut c, mut p, 1, 3, "Runtime.releaseObjectGroup", std.json.Value.parse(r#"{"objectGroup":"g"}"#)?)?
+    assert c.objects.len() == 0
+
+    // Without a group nobody could release them.
+    let bare = listeners_reply(mut c, mut p, "b", "", 1, "")?
+    assert bare.len() == 6 && c.objects.len() == 1
+    let .Some(first) = bare.at_view(0) else { assert false; return }
+    assert !j_has(first, "handler") && !j_has(first, "originalHandler") && j_has(first, "backendNodeId")
+    }
+}
+
+test "getEventListeners gives the scripts' ids to a client that debugs" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    c.sess.push(PageSess { ix: 1, sid: "one" })
+    let p = listeners_page("<p id=b onclick='1'></p><script>b.addEventListener('a',function c1(){})</script>")?
+    defer p.close()
+    let _ = debugger_command(mut c, mut p, 1, "Debugger.enable", .Null)?
+    let all = listeners_reply(mut c, mut p, "b")?
+    assert all.len() == 2
+    for i in 0..2u64 {
+        let .Some(l) = all.at_view(i) else { assert false; return }
+        let script = j_str(l, "scriptId")
+        assert script != "0"
+        let .Some(source) = debugger_command(mut c, mut p, 1, "Debugger.getScriptSource", std.json.Value.parse("{\"scriptId\":\"$script\"}")?)? else { assert false; return }
+        assert source.contains(if j_str(l, "type") == "click" { "function onclick(event)" } else { "function c1()" })
+    }
+    }
+}
+
+test "getEventListeners answers for windows, documents and other targets" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = listeners_page("""
+        <!doctype html><body onload="1" onblur="2" onclick="3"><svg><animate id=an onend="1"></animate></svg><p id=ani onwebkitanimationstart="1"></p>
+        <script>
+        addEventListener('wheel',function w1(){}); onpopstate=function p1(){};
+        document.addEventListener('touchstart',function d1(){});
+        var et=new EventTarget; et.addEventListener('foo',function e1(){}); et.addEventListener('bar',function e2(){},true);
+        var xhr=new XMLHttpRequest; xhr.onload=function x1(){};
+        var away=document.createElement('div'); away.addEventListener('click',function a1(){});
+        </script>
+        """)?
+    defer p.close()
+    let of_window = listeners_text(mut c, mut p, "window")?
+    for l in ["load::function onload(event) {", "blur::function onblur(event) {", "wheel:P:function w1(){}", "popstate::function p1(){}"] { assert of_window.contains(l) }
+    assert !of_window.contains("click")
+    assert listeners_text(mut c, mut p, "document.body")? == "click::function onclick(event) {"
+    assert listeners_text(mut c, mut p, "document")? == "touchstart:P:function d1(){}"
+    assert listeners_text(mut c, mut p, "et")? == "bar:C:function e2(){} | foo::function e1(){}"
+    assert listeners_text(mut c, mut p, "xhr")? == "load::function x1(){}"
+    assert listeners_text(mut c, mut p, "away")? == "click::function a1(){}"
+    assert listeners_text(mut c, mut p, "an")?.starts_with("endEvent::")
+    assert listeners_text(mut c, mut p, "ani")?.starts_with("webkitAnimationStart::")
+    let of_target = listeners_reply(mut c, mut p, "et")?
+    let .Some(first) = of_target.at_view(0) else { assert false; return }
+    assert !j_has(first, "backendNodeId")
+    for other in ["({})", "[away]", "Symbol()", "(function(){})", "new Proxy(away,{})", "Object.create(away)"] { assert listeners_text(mut c, mut p, other)? == "" }
+    }
+}
+
+test "getEventListeners goes into shadow trees and frames only when it is to pierce" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = listeners_page("""
+        <!doctype html><body><div id=host><b id=light></b></div><iframe id=f srcdoc="<b id=x onclick='fr()'></b>"></iframe>
+        <script>
+        var sr=host.attachShadow({mode:'closed'}); sr.innerHTML='<em></em>';
+        sr.addEventListener('slotchange',function s1(){}); sr.firstChild.addEventListener('click',function s2(){});
+        light.addEventListener('click',function l1(){});
+        var blank=document.createTextNode('  '); blank.addEventListener('click',function t1(){}); host.after(blank);
+        </script>
+        """)?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    c.next_ctx = 1
+    sync_frames(mut c, mut p)
+    assert c.frames.len() == 2
+    let light = "click::function l1(){}"
+    let root = "slotchange::function s1(){}"
+    assert listeners_text(mut c, mut p, "host", ",\"depth\":-1")? == light
+    assert listeners_text(mut c, mut p, "host", ",\"depth\":1,\"pierce\":true")? == ""
+    assert listeners_text(mut c, mut p, "host", ",\"depth\":2,\"pierce\":true")? == "$root | $light"
+    assert listeners_text(mut c, mut p, "host", ",\"depth\":3,\"pierce\":true")? == "$root | click::function s2(){} | $light"
+    assert listeners_text(mut c, mut p, "sr")? == root
+    // The blank text is no part of the tree clients see, but can be asked about.
+    assert listeners_text(mut c, mut p, "document", ",\"depth\":-1")? == light
+    assert listeners_text(mut c, mut p, "blank")? == "click::function t1(){}"
+
+    let inside = "click::function onclick(event) {"
+    assert listeners_text(mut c, mut p, "f", ",\"depth\":-1")? == ""
+    assert listeners_text(mut c, mut p, "f", ",\"depth\":4,\"pierce\":true")? == ""
+    assert listeners_text(mut c, mut p, "f", ",\"depth\":5,\"pierce\":true")? == inside
+    assert listeners_text(mut c, mut p, "document", ",\"depth\":-1,\"pierce\":true")? == "$root | click::function s2(){} | $light | $inside"
+    // From the page a frame's node is another context's, as are its listeners.
+    let there = "f.contentDocument.getElementById('x')"
+    assert listeners_text(mut c, mut p, there)? == ""
+    assert listeners_text(mut c, mut p, there, ",\"pierce\":true")? == inside
+    assert listeners_text(mut c, mut p, "x", "", main_world(c, 1))? == inside
+    // The function is an object of the frame's context, and the page is in its own heap again.
+    let of_frame = listeners_reply(mut c, mut p, "f", ",\"depth\":-1,\"pierce\":true")?
+    let .Some(l) = of_frame.at_view(0) else { assert false; return }
+    assert j_str(j_at(l, "handler"), "objectId").starts_with("1.${main_world(c, 1)}.")
+    assert j_num(l, "backendNodeId", 0.0) > node_number(c.frames[1].doc, dom.PAGE).to_f64()
+    assert p.evaluate("window===top && f.id")? == "\"f\""
+    }
+}
+
+test "getEventListeners keeps worlds apart unless it is to pierce" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    c.worlds.push(World { id: 2, frame: 0, name: "tool", main: false })
+    let p = listeners_page("<p id=b onclick='1'></p><script>b.addEventListener('click',function page(){}); addEventListener('click',function top1(){})</script>")?
+    defer p.close()
+    let tool = "click::function tool(){} | keyup::function key(){}"
+    assert listeners_text(mut c, mut p, "b.addEventListener('click',function tool(){}); b.onkeyup=function key(){}; b", "", 2)? == tool
+    let own = "click::function onclick(event) { | click::function page(){}"
+    assert listeners_text(mut c, mut p, "b")? == own
+    let both = "$own | $tool"
+    assert listeners_text(mut c, mut p, "b", ",\"pierce\":true")? == both
+    assert listeners_text(mut c, mut p, "b", ",\"pierce\":true", 2)? == both
+    assert listeners_text(mut c, mut p, "window", ",\"pierce\":true", 2)? == ""
+    let all = listeners_reply(mut c, mut p, "b", ",\"pierce\":true")?
+    let .Some(last) = all.at_view(3) else { assert false; return }
+    assert j_str(j_at(last, "handler"), "objectId").starts_with("1.2.")
+    }
+}
+
+test "getEventListeners refuses what Chrome refuses" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = listeners_page("<p id=b></p>")?
+    defer p.close()
+    for bad in [",\"depth\":\"1\"", ",\"depth\":1.5", ",\"pierce\":1"] {
+        let r = try listeners_reply(mut c, mut p, "b", bad)
+        assert r is .Err(e) && e.code == E_PARAMS
+    }
+    for params in ["{}", "{\"objectId\":\"zzz\"}", "{\"objectId\":\"1.1.9999\"}"] {
+        assert (try event_listeners(mut c, mut p, 1, listeners_json(params))).is_err()
+    }
+    assert listeners_reply(mut c, mut p, "b")?.len() == 0
+    }
+}

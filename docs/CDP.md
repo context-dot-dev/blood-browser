@@ -169,6 +169,7 @@ All in `pkg/app` unless a path is given.
 | `cdp_net` | `Network` |
 | `cdp_fetch`, `cdp_download`, `cdp_upload` | `Fetch`, credentials, files in and out |
 | `cdp_runtime`, `cdp_objects` | `Runtime` and remote objects |
+| `cdp_listeners` | `DOMDebugger.getEventListeners` |
 | `cdp_axtree`, `cdp_heap`, `cdp_coverage`, `cdp_screencast` | The accessibility tree, heap queries and snapshots, coverage, screencasts |
 | `cdp_dom`, `cdp_input`, `cdp_a11y`, `cdp_emulation`, `cdp_capture`, `cdp_commands` | The domains of those names; `Page` and the small domains in the last |
 | `pkg/net/tap.blood` | The view of a page's traffic |
@@ -202,6 +203,13 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
 - **Popups** with an opener are targets of their own in their opener's process, up to 20 to a process; others get a process each ([why](ARCHITECTURE.md#pages-popups-and-processes)). A popup can block on a synchronous dialog while its opener is still executing. The page then announces the target immediately, answers its initial frame-tree query and queues session settings. An auto-attached client that enables Page before releasing the target can answer the dialog. Heap commands wait until the dialog closes.
 - **Workers** are targets: dedicated ones attach under the page's session or the worker's that made them, shared ones under the browser's. They accept `Runtime`, `Network`, `Fetch` and `Log`.
 - `HeapProfiler.collectGarbage` collects the live frame heaps. `takeHeapSnapshot` writes objects and the properties between them, without closures' variables, strings or retained sizes. Any unknown method answers `-32601`, as in Chrome.
+- `DOMDebugger.getEventListeners` is the only command of its domain: nothing
+  can pause on an event. As in Chrome, it lists the listeners of the object's
+  own world; with `pierce` those of all worlds, shadow trees and frames in the
+  same target. `depth` counts the node itself as 1. `handler` and
+  `originalHandler` are there only if the object was made with an
+  `objectGroup`. `scriptId` is `"0"` unless `Debugger` is enabled, and the
+  place of an `on…` attribute is within the function made from it.
 - **The accessibility tree** has Chrome's nodes, properties and ignored parts (`node tests/cdp/axtree.mjs PATH`). It leaves out the insides of media elements and of date and colour inputs.
 - **Tracing** filters the categories reported by `Tracing.getCategories` with
   `categories` or `traceConfig.includedCategories` and `excludedCategories`.

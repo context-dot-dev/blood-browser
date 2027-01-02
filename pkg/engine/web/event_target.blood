@@ -34,7 +34,7 @@ priv struct EventListenerRecord {
     once: bool = false
     passive: bool = false
     handler: bool = false
-    /// Each world has its own `onclick`; attributes of the markup belong to the page's.
+    /// The world it was added in. Each has its own `onclick`; attributes of the markup belong to the page's.
     world: u32 = 0
     signal: js.Value = js.NULL
     removed: bool = false
@@ -100,7 +100,7 @@ priv fn default_passive(d: dom.Document, target: Ref, name: str) -> bool {
 
 pub fn EventTarget_add_event_listener(mut rt: js.Runtime, this: Ref, name: str, callback: js.Value, options: js.Value) needs { jsjit.RunGenerated } fails { js.Throw } {
     if !callback.is_nullish() && !callback.is_object() { fail rt.type_error("Expected EventListener") }
-    let l = EventListenerRecord { name: base.own(name), callback, passive: default_passive(rt.host.doc, this, name) }
+    let l = EventListenerRecord { name: base.own(name), callback, passive: default_passive(rt.host.doc, this, name), world: world_number(rt) }
     if options.is_object() {
         let capture = rt.get_str(options, "capture")?
         l.capture = rt.truthy(capture)
@@ -162,4 +162,89 @@ priv fn set_handler(mut rt: js.Runtime, target: Ref, event: str, v: js.Value) {
         }
     }
     if v.is_object() { listen(mut rt.host.events, i, EventListenerRecord { name: base.own(event), callback: v, handler: true, world }) }
+}
+
+/// What clients are told of a listener.
+pub struct ListenerInfo {
+    pub name: str
+    pub capture: bool
+    pub once: bool
+    pub passive: bool
+    /// Key and realm of the world it belongs to.
+    pub world: str
+    pub realm: u32
+    /// What the page gave, and the function that an event runs: a `handleEvent`, or what a bound function calls.
+    pub callback: js.Value
+    pub function: js.Value
+}
+
+/// The listeners `r` has now, those for one event together, of world `only` or of all. As for an event, handlers in the
+/// markup are compiled and `handleEvent` is read. What can't be called isn't listed.
+pub fn listeners_of(mut rt: js.Runtime, r: Ref, only: Option<u32>) -> Vec<ListenerInfo> needs { jsjit.RunGenerated } {
+    let out: Vec<ListenerInfo> = []
+    sync_handlers(mut rt, r)
+    let .Some(i) = rt.host.events.index.lookup(event_key(r)) else { return out }
+    // Reading `handleEvent` can run a getter, which may change the list.
+    let found: Vec<EventListenerRecord> = []
+    let types: Vec<str> = []
+    for l in rt.host.events.lists[i] {
+        if l.removed || (only is .Some(w) && w != l.world) { continue }
+        let name = listener_type(r, l)
+        if !types.contains(name) { types.push(move name) }
+        found.push(l.clone())
+    }
+    let back = rt.realm
+    for name in types {
+        for l in found {
+            if listener_type(r, l) != name { continue }
+            let key = ""
+            let realm: u32 = 0
+            if l.world != 0 && l.world < rt.host.bindings.worlds.len() {
+                key = rt.host.bindings.worlds[l.world].key.clone()
+                realm = rt.host.bindings.worlds[l.world].realm
+            }
+            rt.realm = realm
+            let callback = if l.callback.is_empty() { event_handler_get(mut rt, r, l.name) } else { l.callback }
+            let function = listener_function(mut rt, callback, l.handler)
+            rt.realm = back
+            if function.is_undefined() { continue }
+            out.push(ListenerInfo { name: name.clone(), capture: l.capture, once: l.once, passive: l.passive, world: key, realm, callback, function })
+        }
+    }
+    out
+}
+
+/// Take in the handlers that the parser left in the attributes of `r`, or for the window, of the body.
+priv fn sync_handlers(mut rt: js.Runtime, r: Ref) {
+    let n = r.as_node()
+    if r == WINDOW {
+        n = rt.host.doc.find(rt.host.doc.root, base.atom.BODY)
+        if n.is_none() { n = rt.host.doc.find(rt.host.doc.root, base.atom.FRAMESET) }
+    }
+    if n.is_none() { return }
+    let names: Vec<str> = []
+    for a in rt.host.doc.at(n).attrs {
+        let name = rt.host.doc.atoms.text(a.name)
+        if name.starts_with("on") { names.push(base.own(name[2..])) }
+    }
+    // The body's attribute for this one is the document's.
+    if n == rt.host.doc.root { names.push("selectionchange") }
+    for name in names { sync_handler(mut rt, r, name) }
+}
+
+/// The event a listener waits for: an animation's `onend` is for `endEvent`.
+priv fn listener_type(r: Ref, l: EventListenerRecord) -> str {
+    if !l.handler { return l.name.clone() }
+    let timed = r.cls >= CLS_SVG_ANIMATION_ELEMENT && r.cls <= CLS_SVG_ANIMATION_ELEMENT_END
+    if timed && l.name is "begin" | "end" | "repeat" { "${l.name}Event" } else { base.own(handler_event(l.name)) }
+}
+
+priv fn listener_function(mut rt: js.Runtime, callback: js.Value, handler: bool) -> js.Value needs { jsjit.RunGenerated } {
+    let f = callback
+    if !rt.is_callable(f) {
+        if handler || !f.is_object() { return js.UNDEFINED }
+        f = rt.get_str(callback, "handleEvent") ?? js.UNDEFINED
+        if !rt.is_callable(f) { return js.UNDEFINED }
+    }
+    if rt.class_of(f) == js.CLASS_BOUND { rt.hidden(f, 0) } else { f }
 }
