@@ -13,6 +13,37 @@ pub fn Io.refuse(io: Io, id: net.ReqId, kind: net.ErrorKind, why: str) {
     io.emit(.Failed { id, kind, message: net.own(why) })
 }
 
+pub fn is_local_name(host: str) -> bool {
+    let h = net.lower(bare_host(host))
+    if h.ends_with(".") { h = net.own(h[0..h.len() - 1]) }
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+/// Whether `page` belongs to a public or opaque origin that must not reach non-public addresses.
+pub fn Io.page_is_public(io: Io, page: std.url.Url) -> bool {
+    if page.scheme == "file" { return false }
+    if page.scheme != "http" && page.scheme != "https" { return true }
+    if is_local_name(page.host) { return false }
+    if host_ip(page.host) is .Some(ip) { return is_public(ip) }
+    io.local_origins.get_cloned(origin_of(page)).is_none()
+}
+
+pub fn Io.initiator_is_public(io: Io, raw: str, page: Option<std.url.Url>) -> bool {
+    if !io.config.allow_private || raw.is_empty() { return false }
+    match page { .Some(p) => io.page_is_public(p), .None => true }
+}
+
+pub fn private_target_error(host: str, restrict: bool, public_only: bool) -> str {
+    if !restrict { return "" }
+    if host_ip(bare_host(host)) is .Some(ip) && !is_public(ip) {
+        return "$host is on a private network (${ip.text()})"
+    }
+    if public_only && is_local_name(host) {
+        return "$host is on a private network"
+    }
+    ""
+}
+
 pub fn Io.job_start(mut io: Io, id: net.ReqId, move req: net.Request)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
     if io.config.block.contains(req.dest) { io.refuse(id, .Blocked, "this type of request is blocked"); return }
@@ -43,7 +74,8 @@ pub fn Io.job_start(mut io: Io, id: net.ReqId, move req: net.Request)
     let end = io.now + std.num.min(limit, 1u64 << 40) * 1_000_000
     let state = req.chain
     if state.end_ns != 0 { end = std.num.min(end, state.end_ns) }
-    let job = Job { id, queued_ns: io.now, hops: state.hops, rel: state.rel, tainted: state.tainted, cors: state.cors, req: move req, url: move url, page: move page, method: move method, end_ns: end, phase: .Waiting }
+    let public_only = state.public_only || io.initiator_is_public(req.referrer, page)
+    let job = Job { id, queued_ns: io.now, hops: state.hops, rel: state.rel, tainted: state.tainted, cors: state.cors, public_only, req: move req, url: move url, page: move page, method: move method, end_ns: end, phase: .Waiting }
     let j = io.job_place(move job)
     io.ids.insert(id.raw, j)
     io.soon(end)
@@ -99,6 +131,9 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
     if io.jobs[ji].url.port is .Some(p) {
         for b in BAD_PORTS { if b == p { io.job_fail(j, .Blocked, "port $p is not for web pages"); return } }
     }
+    let job_pub = io.jobs[ji].public_only
+    let pna_err = private_target_error(host, !io.config.allow_private || job_pub, job_pub)
+    if !pna_err.is_empty() { io.job_fail(j, .Blocked, pna_err); return }
     if io.jobs[ji].page is .Some(page) {
         let rel = site_rel(page, io.jobs[ji].url)
         if rel > io.jobs[ji].rel { io.jobs[ji].rel = rel }
@@ -131,12 +166,12 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
     }
     if io.cache_try(j) { return }
     let secure = scheme == "https"
-    let key = "$scheme://$host:$port"
+    let key = if job_pub { "$scheme://$host:$port|pub" } else { "$scheme://$host:$port" }
     let g: u32 = 0
     if io.group_of.get_cloned(key) is .Some(x) { g = x } else {
         g = io.groups.len().to_u32()
         let direct = via_for(io.config, host, port, secure, secure) == .Direct
-        io.groups.push(Group { key: key.clone(), host: host.clone(), port, secure, direct })
+        io.groups.push(Group { key: key.clone(), host: host.clone(), port, secure, direct, public_only: job_pub })
         io.group_of.insert(move key, g)
     }
     io.jobs[ji].group = g
@@ -146,6 +181,7 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
         io.job_alive(ji)
         let headers = io.preflight_headers(ji, io.job_origin(ji))
         io.emit(.Preflight(Request {
+            chain: Chain { public_only: job_pub }
             probe: .Some(io.jobs[ji].id), probe_dest: .Some(rule_dest)
             method: "OPTIONS", headers: move headers
             url: io.jobs[ji].url.text.clone(), credentials: .Omit, cache: .NoStore, redirect: .Error
@@ -588,6 +624,9 @@ priv fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: 
     }
     let from = origin_of(io.jobs[ji].url)
     let next = origin_of(to)
+    if io.config.allow_private && io.page_is_public(io.jobs[ji].url) {
+        io.jobs[ji].public_only = true
+    }
     if from != next {
         io.jobs[ji].req.clear_origin_credentials()
         if io.jobs[ji].page is .Some(p) && origin_of(p) != from { io.jobs[ji].tainted = true }
@@ -598,7 +637,7 @@ priv fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: 
         next_req.method = io.jobs[ji].method.clone()
         next_req.chain = Chain { secure_context: next_req.chain.secure_context, form_submission: next_req.chain.form_submission,
             dropped_body: next_req.chain.dropped_body || m != next_req.method, hops: io.jobs[ji].hops, rel: io.jobs[ji].rel, tainted: io.jobs[ji].tainted,
-            cors: io.jobs[ji].cors, end_ns: io.jobs[ji].end_ns }
+            cors: io.jobs[ji].cors, public_only: io.jobs[ji].public_only, end_ns: io.jobs[ji].end_ns }
         let head = Head {
             status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), headers: headers.clone()
             redirected: io.jobs[ji].hops > 1, protocol: net.own(protocol), hop: [move next_req], cookies: io.jobs[ji].cookies

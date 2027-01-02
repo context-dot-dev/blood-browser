@@ -44,6 +44,7 @@ pub struct Conn {
     port: u16
     secure: bool
     via: Via
+    public_only: bool = false
     stage: Stage
     began_ns: u64
     /// The name whose addresses this connection waits for.
@@ -131,9 +132,10 @@ priv fn via_for(cfg: net.Config, host: str, port: u16, secure: bool, tunnel: boo
 }
 
 /// Open a connection for a group, or for a WebSocket when `ws` is not `NONE`.
-pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, ws: u32) -> u32
+pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, ws: u32, public_only: bool = false) -> u32
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let via = via_for(io.config, host, port, secure, secure || ws != NONE)
+    let restrict = !io.config.allow_private || public_only
     // Tunnels and SOCKS may resolve both target and proxy, even if the
     // target itself is an address. Initialize before either lookup.
     if !(std.os.target() is .Windows) && (via != .Direct || host_ip(host).is_none()) { io.dns.prepare() }
@@ -146,8 +148,8 @@ pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, 
         fresh = false
     } else { slot = io.conns.len_linear().to_u32() }
     let c = Conn {
-        opening_ns: io.now, live: true, began_ns: io.now, gen, group, host: net.own(host), port, secure, via
-        stage: if via == .Socks || (via != .Direct && !io.config.allow_private) { .AskTarget } else { .AskHost }
+        opening_ns: io.now, live: true, began_ns: io.now, gen, group, host: net.own(host), port, secure, via, public_only
+        stage: if via == .Socks || (via != .Direct && restrict) { .AskTarget } else { .AskHost }
         dials: Vec.new_linear<Vec<std.os.Fd>>(), fd: Vec.new_linear<std.os.Fd>()
         outer: [], inner: []
         mid: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new()
@@ -225,8 +227,29 @@ priv fn Io.conn_ask(mut io: Io, ci: u32, host: str) needs { std.sys.Net, std.sys
     }
 }
 
+priv fn all_non_public(addrs: Vec<std.sys.IpAddr>) -> bool {
+    if addrs.is_empty() { return false }
+    for a in addrs { if is_public(a) { return false } }
+    true
+}
+
+priv fn net_origin(secure: bool, host: str, port: u16) -> str {
+    let scheme = if secure { "https" } else { "http" }
+    let h = std.text.lower(host)
+    if (secure && port == 443) || (!secure && port == 80) { return "$scheme://$h" }
+    "$scheme://$h:$port"
+}
+
+priv fn Io.record_local_origin(mut io: Io, c: u64, addrs: Vec<std.sys.IpAddr>) {
+    if io.conns[c].public_only || !io.config.allow_private || io.conns[c].group == NONE { return }
+    if !all_non_public(addrs) || io.local_origins.len() >= 512 { return }
+    let origin = net_origin(io.conns[c].secure, io.conns[c].host, io.conns[c].port)
+    io.local_origins.insert(origin, 1u32)
+}
+
 pub fn Io.conn_resolved(mut io: Io, ci: u32, addrs: Vec<std.sys.IpAddr>, partial: bool = false) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = ci.to_u64()
+    let restrict = !io.config.allow_private || io.conns[c].public_only
     if io.conns[c].stage == .AskV4 {
         if partial { return }
         for a in addrs {
@@ -245,19 +268,21 @@ pub fn Io.conn_resolved(mut io: Io, ci: u32, addrs: Vec<std.sys.IpAddr>, partial
         // this connection only. A public-only target must still check
         // the other family, which may contain a private address.
         if partial {
-            if io.config.allow_private && io.conns[c].via == .Socks && io.conns[c].target.is_none() {
+            if !restrict && io.conns[c].via == .Socks && io.conns[c].target.is_none() {
                 io.conns[c].target = .Some(addrs[0])
                 io.conns[c].target_ns = io.now + DNS_GRACE_NS
                 io.soon(io.conns[c].target_ns)
             }
             return
         }
-        if !io.config.allow_private {
+        if restrict {
             for a in addrs {
                 if !is_public(a) { io.conn_fail(ci, .Blocked, "${io.conns[c].host} is on a private network (${a.text()})"); return }
             }
+        } else if !partial {
+            io.record_local_origin(c, addrs)
         }
-        if addrs.is_empty() && (!io.config.allow_private || io.conns[c].via == .Socks) { io.conn_fail(ci, .Dns, "no address found for ${io.conns[c].host}"); return }
+        if addrs.is_empty() && (restrict || io.conns[c].via == .Socks) { io.conn_fail(ci, .Dns, "no address found for ${io.conns[c].host}"); return }
         io.conns[c].target_ns = std.u64.MAX
         for a in addrs { if a is .V4(_) || io.conns[c].target is .None { io.conns[c].target = .Some(a); if a is .V4(_) { break } } }
         io.conn_ask_proxy(ci)
@@ -274,7 +299,8 @@ pub fn Io.conn_resolved(mut io: Io, ci: u32, addrs: Vec<std.sys.IpAddr>, partial
     }
     // Keep live sockets and the next stagger time. If all IPv6 attempts
     // already failed, resume immediately with the new candidates.
-    let public_only = io.conns[c].via == .Direct && !io.config.allow_private
+    let public_only = io.conns[c].via == .Direct && restrict
+    if !partial && !restrict && io.conns[c].via == .Direct { io.record_local_origin(c, addrs) }
     let list = dial_order(addrs, io.conns[c].next_addr, public_only)
     if !dialing && list.is_empty() {
         if !partial { io.conn_fail(ci, .Blocked, "${io.conns[c].host} is on a private network (${addrs[0].text()})") }

@@ -412,3 +412,121 @@ test "a plain NXDOMAIN teaches the resolver before the last name is cleared" {
         assert std.bytes.load_u16_be(q, 10) == 0
     }
 }
+
+test "public and opaque origins cannot reach private literals, localhost, DNS rebinding, redirects, or WebSockets" {
+    if std.os.target() is .Windows { return }
+    provide { DnsTestHost, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(1)
+        let ev: std.sync.Channel<net.Event> = std.sync.Channel.unbounded()
+        defer ev.release()
+        let sink = ev.sink()
+        defer sink.release()
+        let boot: std.sync.Channel<net.Boot> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.close_drain(move boot, { move b => b.release() })
+        let io = io_open(net.Config { allow_private: true }, sink, boot)?
+        defer io.close()
+        let dns = std.sys.bind_udp(std.sys.SocketAddr.localhost(53))?
+        defer std.sys.Net.close_quiet(move dns)
+
+        // 1. Literal loopback, metadata, RFC1918, IPv4-mapped IPv6, localhost., and opaque "null".
+        let next_id: u64 = 1
+        for (url, ref_url) in [
+            ("http://127.0.0.1:9222/json", "https://evil.example/"),
+            ("http://169.254.169.254/latest/meta-data/", "http://evil.example/"),
+            ("http://192.168.1.1/cgi-bin/reboot", "http://evil.example/"),
+            ("http://[::ffff:127.0.0.1]:9222/", "https://evil.example/"),
+            ("http://localhost.:9222/json", "https://evil.example/"),
+            ("http://169.254.169.254/", "null"),
+        ] {
+            io.job_start(ReqId { raw: next_id }, Request { url: url.clone(), referrer: ref_url.clone() })
+            next_id += 1
+            let blocked = match move ev.try_recv() {
+                .Ok(.Failed { kind: .Blocked, .. }) => true
+                _ => false
+            }
+            assert blocked
+        }
+
+        // 2. WebSocket from a public origin to loopback is refused.
+        io.ws_open(false, ReqId { raw: next_id }, "ws://127.0.0.1:9222/devtools/browser", [], "https://evil.example")
+        next_id += 1
+        let ws_blocked = match move ev.try_recv() {
+            .Ok(.Failed { kind: .Blocked, .. }) => true
+            _ => false
+        }
+        assert ws_blocked
+
+        // 3. Group isolation: public_only job does not share a group with a local/top-level job.
+        io.job_start(ReqId { raw: next_id }, Request { url: "http://shared.test/", referrer: "" })
+        next_id += 1
+        io.job_start(ReqId { raw: next_id }, Request { url: "http://shared.test/", referrer: "http://evil.example/" })
+        next_id += 1
+        assert io.groups.len() == 2
+        assert !io.groups[0].public_only && io.groups[1].public_only
+        assert io.groups[0].key == "http://shared.test:80" && io.groups[1].key == "http://shared.test:80|pub"
+
+        // 4. DNS rebinding: public_only connection resolving to 10.0.0.5 is blocked even with allow_private = true.
+        let rc = io.conn_open(NONE, "rebind.test", 80, false, NONE, true)
+        let a = std.bytes.Bytes.new()
+        let aaaa = std.bytes.Bytes.new()
+        let client = std.sys.Net.recv_from(dns, mut a, 512)?.addr
+        let _ = std.sys.Net.recv_from(dns, mut aaaa, 512)?
+        let v4 = dns_a_answer(a.into_vec())
+        v4[v4.len() - 4] = 10
+        v4[v4.len() - 3] = 0
+        v4[v4.len() - 2] = 0
+        v4[v4.len() - 1] = 5
+        let _ = std.sys.Net.send_to(dns, client, v4)?
+        let _ = std.sys.Net.send_to(dns, client, dns_error(aaaa.into_vec(), 3))?
+        dns_event(mut io, 0, 0)
+        assert !io.conns[rc.to_u64()].live
+
+        // 5. Public_only proxy target rejects private DNS answers even with allow_private = true.
+        io.config.proxy = .Some(Proxy { scheme: "http", host: "127.0.0.1", port: 8080 })
+        let pc = io.conn_open(NONE, "rebind.test", 80, false, NONE, true)
+        assert !io.conns[pc.to_u64()].live
+        io.config.proxy = .None
+
+        // 6. Public redirect from a top-level request to metadata is blocked.
+        let redir_id = next_id
+        next_id += 1
+        io.job_start(ReqId { raw: redir_id }, Request { url: "http://evil.example/start", referrer: "" })
+        let rj = io.jobs.len().to_u32() - 1
+        let _ = io.job_head(rj, 302, "Found", [Header { name: "location", value: "http://169.254.169.254/latest/meta-data/" }], "http/1.1")
+        let redir_blocked = match move ev.try_recv() {
+            .Ok(.Failed { id, kind: .Blocked, .. }) => id.raw == redir_id
+            _ => false
+        }
+        assert redir_blocked
+
+        // 7. Local origins (literal loopback, localhost, and intranet origins resolved solely to private IPs) stay allowed.
+        assert !io.page_is_public(std.url.parse("http://127.0.0.1:3000/")?)
+        assert !io.page_is_public(std.url.parse("http://localhost:3000/")?)
+        assert !io.page_is_public(std.url.parse("file:///tmp/index.html")?)
+        assert io.page_is_public(std.url.parse("https://evil.example/")?)
+        assert io.page_is_public(std.url.parse("http://app.internal:3000/")?)
+        let ig = io.groups.len().to_u32()
+        io.groups.push(Group { key: "http://app.internal:3000", host: "app.internal", port: 3000, secure: false, direct: true })
+        let ic = io.conn_open(ig, "app.internal", 3000, false, NONE, false)
+        let private_ip = std.sys.IpAddr.parse_bytes("172.18.0.5")?
+        io.conn_resolved(ic, [private_ip], false)
+        assert !io.page_is_public(std.url.parse("http://app.internal:3000/")?)
+
+        // 8. A local-origin request to a local host does not get marked public_only.
+        io.job_start(ReqId { raw: next_id }, Request { url: "http://127.0.0.1:3000/api", referrer: "http://127.0.0.1:3000/" })
+        let lj = io.jobs.len() - 1
+        assert !io.jobs[lj].public_only
+
+        // 9. Mixed public+private resolution does not mark an origin local.
+        let mg = io.groups.len().to_u32()
+        io.groups.push(Group { key: "http://mixed.example:80", host: "mixed.example", port: 80, secure: false, direct: true })
+        let mc = io.conn_open(mg, "mixed.example", 80, false, NONE, false)
+        let pub_ip = std.sys.IpAddr.parse_bytes("93.184.216.34")?
+        io.conn_resolved(mc, [pub_ip, private_ip], false)
+        assert io.page_is_public(std.url.parse("http://mixed.example/")?)
+
+        // 10. Parking a page clears learned local_origins.
+        park_page(mut io, 0)
+        assert io.page_is_public(std.url.parse("http://app.internal:3000/")?)
+    }
+}
