@@ -1,0 +1,233 @@
+/// Layout Instability: https://wicg.github.io/layout-instability/
+namespace web
+
+priv const SHIFT_BUFFER_LIMIT: u32 = 150
+
+/// Use the existing storage for a target and two traced rectangles, with
+/// LayoutShiftAttribution's own interface and prototype.
+pub fn LayoutShiftAttribution_node(rt: js.Runtime, this: Handle) -> base.NodeId {
+    let n = seen(rt, this).target
+    if n.ix < rt.host.doc.nodes.len() && rt.host.doc.root_of(n) == rt.host.doc.root { n } else { base.NO_NODE }
+}
+pub fn LayoutShiftAttribution_previous_rect(rt: js.Runtime, this: Handle) -> Handle {
+    rect_handle(rt, seen(rt, this).rect)
+}
+pub fn LayoutShiftAttribution_current_rect(rt: js.Runtime, this: Handle) -> Handle {
+    rect_handle(rt, seen(rt, this).shared)
+}
+pub fn LayoutShiftAttribution_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let o = rt.new_object()
+    let before = seen(rt, this).rect
+    let after = seen(rt, this).shared
+    win_put(mut rt, o, "previousRect", before)
+    win_put(mut rt, o, "currentRect", after)
+    o
+}
+
+pub fn LayoutShift_value(rt: js.Runtime, this: Handle) -> f64 { entry_number(rt, this, 0) }
+pub fn LayoutShift_had_recent_input(rt: js.Runtime, this: Handle) -> bool { entry_number(rt, this, 1) != 0.0 }
+pub fn LayoutShift_last_input_time(rt: js.Runtime, this: Handle) -> f64 { entry_number(rt, this, 2) }
+pub fn LayoutShift_sources(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.performance_entry.at[this.ix].detail }
+pub fn LayoutShift_to_json(mut rt: js.Runtime, this: Handle) -> js.Value needs { jsjit.RunGenerated } { PerformanceEntry_to_json(mut rt, this) }
+
+/// Keep the start points even when a box is offscreen. A move into or
+/// out of view can have just one non-empty impact rectangle.
+@derive(Copy)
+priv struct ShiftBox {
+    flow: base.Point
+    client: base.Point
+    visible: base.Rect
+    horizontal: bool
+}
+@derive(Copy)
+priv struct ShiftSource { node: base.NodeId, before: base.Rect, after: base.Rect, area: f64 }
+
+priv fn shift_box(h: Host, b: u32, viewport: base.Rect, pins: Map<u32, base.Point>) -> Option<ShiftBox> {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let style: view css.ComputedStyle = h.view.styles.pool[x.style]
+    // Empty spacers can push content around, but have no ink of their own.
+    if x.first == layout.NONE && !(x.kind is .Text | .Replaced) && style.background.a == 0 && style.box_shadows.is_empty() &&
+        x.border.t + x.border.r + x.border.b + x.border.l == 0.0 {
+        let painted = false
+        for layer in style.bg_layers { if !(layer.image is .None) { painted = true; break } }
+        if !painted { return .None }
+    }
+    let at = b
+    let clipped = false
+    while at != layout.NONE {
+        let id = h.view.tree.boxes[at].style
+        if id < h.view.styles.pool.len() {
+            let ancestor: view css.ComputedStyle = h.view.styles.pool[id]
+            if ancestor.opacity == 0.0 { return .None }
+            if !ancestor.clip_path.is_empty() || !(ancestor.overflow_x is .Visible) || !(ancestor.overflow_y is .Visible) || ancestor.contain & 4 != 0 { clipped = true }
+        }
+        at = h.view.tree.boxes[at].parent
+    }
+    let rect = rect_of_box(h, b)
+    if rect.is_empty() { return .None }
+    let flow = flow_offset(h, b, layout.NONE)
+    // Scrolling can also move sticky and fixed boxes in the layout tree.
+    if !pins.is_empty() {
+        at = b
+        while at != layout.NONE {
+            if pins.lookup(at) is .Some(d) { flow.x += d.x; flow.y += d.y }
+            at = h.view.tree.boxes[at].origin
+        }
+    }
+    let text: view css.TextStyle = h.view.styles.texts[style.text]
+    let horizontal = text.writing_mode is .HorizontalTb
+    let rtl = text.direction is .Rtl
+    let client = base.Point { x: rect.x, y: rect.y }
+    if (horizontal && rtl) || text.writing_mode is .VerticalRl | .SidewaysRl {
+        client.x += rect.w
+        flow.x += x.w
+    }
+    if !horizontal && (rtl != (text.writing_mode is .SidewaysLr)) {
+        client.y += rect.h
+        flow.y += x.h
+    }
+    let visible = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let inside = rect.intersect(viewport)
+    if !inside.is_empty() {
+        if !clipped { visible = inside }
+        else if shared_rect(h, IntersectionObserver {}, x.node, viewport) is .Some(r) && !r.is_empty() { visible = r }
+    }
+    .Some(ShiftBox { flow, client, visible, horizontal })
+}
+
+priv fn shift_pixels(r: base.Rect) -> f64 { if r.is_empty() { 0.0 } else { r.w.to_f64() * r.h.to_f64() } }
+priv fn shift_impact(a: base.Rect, b: base.Rect) -> f64 {
+    shift_pixels(a) + shift_pixels(b) - shift_pixels(a.intersect(b))
+}
+priv fn shift_covers(s: ShiftSource, r: base.Rect) -> bool {
+    r.is_empty() || shift_impact(s.before.intersect(r), s.after.intersect(r)) >= shift_pixels(r)
+}
+
+/// Keep at most five independent sources. A shifted block and the text
+/// inside it often have exactly the same displacement.
+priv fn shift_source(mut sources: Vec<ShiftSource>, s: ShiftSource) {
+    for old in sources {
+        if shift_covers(old, s.before) && shift_covers(old, s.after) { return }
+    }
+    sources.retain { old => !(shift_covers(s, old.before) && shift_covers(s, old.after)) }
+    let i = sources.len()
+    while i > 0 && sources[i-1].area < s.area { i -= 1 }
+    if i >= 5 { return }
+    if sources.len() == 5 { let _ = try sources.pop() }
+    let _ = try sources.insert(i, s)
+}
+
+/// A pure scroll or transform leaves the flow position unchanged. A
+/// compensating scroll can instead leave the client position unchanged.
+priv fn shift_distance(a: ShiftBox, b: ShiftBox) -> f32 {
+    if a.visible.is_empty() && b.visible.is_empty() { return 0.0 }
+    let dx = (a.client.x - b.client.x).abs()
+    let dy = (a.client.y - b.client.y).abs()
+    let fx = (a.flow.x - b.flow.x).abs()
+    let fy = (a.flow.y - b.flow.y).abs()
+    if std.num.max(fx, fy) < 3.0 || std.num.max(dx, dy) < 3.0 { return 0.0 }
+    // Crossing a clip edge only in the inline direction (e.g. a carousel).
+    if a.visible.is_empty() || b.visible.is_empty() {
+        if b.horizontal && (dy < 3.0 || fy < 3.0) || !b.horizontal && (dx < 3.0 || fx < 3.0) { return 0.0 }
+    }
+    std.num.max(dx, dy)
+}
+
+/// Keep the frame in one flat array. Adding a Map<u32, ShiftBox> to
+/// Page exceeds Blood 0.0.21's closure-check budget for the type graph.
+priv fn save_shift_box(mut timing: ResourceBuffer, node: base.NodeId, b: ShiftBox) {
+    timing.shift_boxes.push_u32_le(node.ix)
+    let r = b.visible
+    for f in [b.flow.x, b.flow.y, b.client.x, b.client.y, r.x, r.y, r.w, r.h] { timing.shift_boxes.push_u32_le(f.to_bits()) }
+}
+priv fn shift_coord(data: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
+priv fn saved_shift_box(data: [u8], i: u64, horizontal: bool) -> ShiftBox {
+    ShiftBox {
+        flow: base.Point { x: shift_coord(data, i), y: shift_coord(data, i+4) }
+        client: base.Point { x: shift_coord(data, i+8), y: shift_coord(data, i+12) }
+        visible: base.Rect { x: shift_coord(data, i+16), y: shift_coord(data, i+20), w: shift_coord(data, i+24), h: shift_coord(data, i+28) }
+        horizontal
+    }
+}
+
+/// Compare the final layout of two frames, never intermediate geometry
+/// forced by synchronous reads between script writes. Box indices can
+/// change on reflow, but document node indices are stable.
+priv fn shift_frame(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
+    let size = rt.host.view.size
+    let version = rt.host.doc.version
+    let moves = rt.host.cssom.moves
+    let width = rt.host.platform.realm.timing.shift_width
+    let same = width == size.w && rt.host.platform.realm.timing.shift_height == size.h
+    if same && rt.host.platform.realm.timing.shift_version == version && rt.host.platform.realm.timing.shift_moves == moves { return }
+    if !same && width >= 0.0 { rt.host.platform.realm.timing.shift_input = Performance_now(rt) }
+    rt.host.platform.realm.timing.shift_width = size.w
+    rt.host.platform.realm.timing.shift_height = size.h
+    rt.host.platform.realm.timing.shift_version = version
+    rt.host.platform.realm.timing.shift_moves = moves
+    let previous = std.mem.replace(mut rt.host.platform.realm.timing.shift_boxes, std.bytes.Bytes.new())
+    let boxes = std.bytes.Bytes.into_vec(move previous)
+    let indices: Map<u32, u64> = Map.new()
+    // One node id followed by two points and a rectangle.
+    let at: u64 = 0
+    while at < boxes.len() {
+        indices.insert(std.bytes.load_u32_le(boxes, at), at + 4)
+        at += 36
+    }
+    let viewport = base.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }
+    if viewport.is_empty() { return }
+    let pins: Map<u32, base.Point> = Map.new()
+    for p in rt.host.view.tree.pins {
+        let x: view layout.LBox = rt.host.view.tree.boxes[p.box]
+        pins.insert(p.box, base.Point { x: p.x - x.x, y: p.y - x.y })
+    }
+    let sources: Vec<ShiftSource> = []
+    let affected: Vec<base.Rect> = []
+    let distance = 0.0f32
+    for b in 1..rt.host.view.tree.boxes.len().to_u32() {
+        let x: view layout.LBox = rt.host.view.tree.boxes[b]
+        let node = x.node
+        if node.is_none() || !(x.pseudo is .None) || node.ix >= rt.host.view.tree.of_node.len() || rt.host.view.tree.of_node[node.ix] != b { continue }
+        if !input_visible(rt.host.view, b, false) { continue }
+        if x.kind is .Text | .Inline {
+            let owner = line_owner(rt.host, b)
+            if owner != layout.NONE { index_lines(mut rt.host.view.inline_reads, rt.host.view.tree, owner) }
+        }
+        let .Some(next) = shift_box(rt.host, b, viewport, pins) else { continue }
+        save_shift_box(mut rt.host.platform.realm.timing, node, next)
+        if !same { continue }
+        let .Some(i) = indices.lookup(node.ix) else { continue }
+        let prev = saved_shift_box(boxes, i, next.horizontal)
+        let d = shift_distance(prev, next)
+        if d == 0.0 { continue }
+        distance = std.num.max(distance, d)
+        let before = prev.visible
+        let after = next.visible
+        affected.push(before)
+        affected.push(after)
+        shift_source(mut sources, ShiftSource { node, before, after, area: shift_impact(before, after) })
+    }
+    if affected.is_empty() { return }
+    let impact = shift_union_area(affected) / shift_pixels(viewport)
+    let value = impact * std.num.min(1.0, distance.to_f64() / std.num.max(size.w, size.h).to_f64())
+    if value > 0.0 { shift_entry(mut rt, sources, value) }
+}
+
+priv fn shift_entry(mut rt: js.Runtime, sources: [ShiftSource], value: f64) needs { jsjit.RunGenerated } {
+    let start = Performance_now(rt)
+    let input = rt.host.platform.realm.timing.shift_input
+    let recent = input >= 0.0 && start - input < 500.0
+    let items: Vec<js.Value> = []
+    for s in sources {
+        let a = new_rect(mut rt, s.before, CLS_DOM_RECT_READ_ONLY)
+        let before = wrap_dom_rect_read_only(mut rt, a)
+        let b = new_rect(mut rt, s.after, CLS_DOM_RECT_READ_ONLY)
+        let after = wrap_dom_rect_read_only(mut rt, b)
+        let h = rt.host.slots.intersection_observer_entry.add(IntersectionObserverEntry { target: s.node, rect: before, shared: after }, CLS_LAYOUT_SHIFT_ATTRIBUTION)
+        items.push(wrap_intersection_observer_entry(mut rt, h))
+    }
+    let detail = web.bind.array(mut rt, move items, true)
+    let numbers: Vec<f64> = [value, if recent { 1.0 } else { 0.0 }, std.num.max(0.0, input)]
+    let h = rt.host.slots.performance_entry.add(PerformanceEntry { kind: "layout-shift", start, detail, numbers }, CLS_LAYOUT_SHIFT)
+    publish_entry(mut rt, h)
+}

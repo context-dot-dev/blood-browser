@@ -67,6 +67,7 @@ pub fn PerformanceEntry_to_json(mut rt: js.Runtime, this: Handle) -> js.Value ne
     if kind == "mark" || kind == "measure" { win_put(mut rt, o, "detail", PerformanceMark_detail(rt, this)) }
     // Scripts that report these read the fields from here, and map over `attribution` without looking.
     let more: [str] = match kind {
+        "layout-shift" => ["value", "hadRecentInput", "lastInputTime", "sources"]
         "longtask" => ["attribution"]
         "taskattribution" => ["containerType", "containerSrc", "containerId", "containerName"]
         "event" | "first-input" => ["interactionId", "processingStart", "processingEnd", "cancelable"]
@@ -119,12 +120,17 @@ pub fn PerformanceMark_new(mut rt: js.Runtime, move name: str, opts: Performance
 
 priv fn publish_entry(mut rt: js.Runtime, h: Handle) needs { jsjit.RunGenerated } {
     let v = wrap_performance_entry(mut rt, h)
-    let root = rt.root(v)
-    let time = PerformanceEntry_start_time(rt, h)
-    let i = rt.host.platform.realm.timeline.len()
-    while i > 0 && PerformanceEntry_start_time(rt, rt.host.platform.realm.timeline[i-1].0) > time { i -= 1 }
-    let _ = try rt.host.platform.realm.timeline.insert(i, (h, root))
     let kind = PerformanceEntry_entry_type(rt, h)
+    // The finite layout-shift buffer is for late subscribers. Live observers
+    // keep receiving new entries after it fills.
+    if kind != "layout-shift" || rt.host.platform.realm.timing.shift_buffered < SHIFT_BUFFER_LIMIT {
+        if kind == "layout-shift" { rt.host.platform.realm.timing.shift_buffered += 1 }
+        let root = rt.root(v)
+        let time = PerformanceEntry_start_time(rt, h)
+        let i = rt.host.platform.realm.timeline.len()
+        while i > 0 && PerformanceEntry_start_time(rt, rt.host.platform.realm.timeline[i-1].0) > time { i -= 1 }
+        let _ = try rt.host.platform.realm.timeline.insert(i, (h, root))
+    }
     for j in 0..rt.host.slots.performance_observer.at.len() {
         if rt.host.slots.performance_observer.at[j].kinds.contains(kind) && !(kind == "event" && rt.host.slots.performance_entry.at[h.ix].duration < rt.host.slots.performance_observer.at[j].least) {
             rt.host.slots.performance_observer.at[j].queue.push(v)
@@ -238,7 +244,7 @@ priv fn perf_list(mut rt: js.Runtime, from: Handle, name: Option<str>, kind: Opt
     if from.is_none() {
         for item in rt.host.platform.realm.timeline {
             // Those only observers get.
-            if rt.host.slots.performance_entry.at[item.0.ix].kind is "event" | "largest-contentful-paint" | "longtask" { continue }
+            if rt.host.slots.performance_entry.at[item.0.ix].kind is "event" | "largest-contentful-paint" | "layout-shift" | "longtask" { continue }
             if matches_entry(rt.host.slots.performance_entry.at[item.0.ix], name, kind) { out.push(rt.rooted(item.1)) }
         }
     } else {
@@ -278,7 +284,11 @@ pub fn PerformanceObserver_new(mut rt: js.Runtime, cb: js.Value) -> Handle needs
     if !rt.is_callable(cb) { fail rt.type_error("Expected a callback") }
     add_performance_observer(mut rt, PerformanceObserver { callback: cb })
 }
-priv fn entry_types() -> Vec<str> { ["event", "first-input", "largest-contentful-paint", "longtask", "mark", "measure", "navigation", "paint", "resource", "visibility-state"] }
+priv fn entry_types(rt: js.Runtime) -> Vec<str> {
+    let kinds: Vec<str> = ["event", "first-input", "largest-contentful-paint", "layout-shift", "longtask", "mark", "measure", "navigation", "paint", "resource", "visibility-state"]
+    if rt.host.platform.realm.worker_cls != 0 { kinds.retain { k => k != "layout-shift" } }
+    kinds
+}
 
 priv fn schedule_observer(mut rt: js.Runtime, i: u32) needs { jsjit.RunGenerated } {
     if rt.host.slots.performance_observer.at[i].scheduled { return }
@@ -297,13 +307,14 @@ pub fn PerformanceObserver_observe(mut rt: js.Runtime, this: Handle, opts: Perfo
     let old = rt.host.slots.performance_observer.at[i].mode
     if old != 0 && old != mode { fail win_error(mut rt, "InvalidModificationError", "Cannot change observer mode") }
     rt.host.slots.performance_observer.at[i].mode = mode
-    let supported = entry_types()
+    let supported = entry_types(rt)
     if opts.entry_types is .Some(types) {
         let selected: Vec<str> = []
         for t in types { if supported.contains(t) { selected.push(t.clone()) } }
         if selected.is_empty() { return }
         for k in selected { vitals_wanted(mut rt, k) }
         rt.host.slots.performance_observer.at[i].kinds = move selected
+        check_shift_observers(mut rt)
     }
     if opts.r#type is .Some(kind) {
         if !supported.contains(kind) { return }
@@ -333,6 +344,12 @@ pub fn PerformanceObserver_disconnect(mut rt: js.Runtime, this: Handle) {
     rt.host.slots.performance_observer.at[this.ix].root = .None
     rt.host.slots.performance_observer.at[this.ix].kinds.clear()
     rt.host.slots.performance_observer.at[this.ix].queue.clear()
+    check_shift_observers(mut rt)
+}
+priv fn check_shift_observers(mut rt: js.Runtime) {
+    if !rt.host.platform.realm.timing.shift_wanted { return }
+    for o in rt.host.slots.performance_observer.at.slice(0, rt.host.slots.performance_observer.at.len()) { if o.kinds.contains("layout-shift") { return } }
+    rt.host.platform.realm.timing.shift_wanted = false
 }
 pub fn PerformanceObserver_take_records(mut rt: js.Runtime, this: Handle) -> js.Value {
     let list = std.mem.take(mut rt.host.slots.performance_observer.at[this.ix].queue)
@@ -361,7 +378,7 @@ priv fn deliver_performance(mut rt: js.Runtime, observer: js.Value) needs { jsji
 pub fn PerformanceObserver_supported_entry_types(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } {
     let v = rt.host.platform.realm.supported_types
     if v.is_object() { return v }
-    let names = entry_types()
+    let names = entry_types(rt)
     let values: Vec<js.Value> = []
     for name in names { values.push(rt.str(name)) }
     let a = web.bind.array(mut rt,move values,true)
