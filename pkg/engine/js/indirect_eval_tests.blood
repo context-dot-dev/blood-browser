@@ -1,0 +1,144 @@
+namespace js
+
+/// The names that compiled code of the newest evaluated unit looks up in full each time, in order.
+priv fn searched(mut rt: Runtime) -> str {
+    let unit: u32 = 0
+    for i in 0..rt.units.len() { if rt.units[i].name == "<eval>" { unit = i.to_u32() } }
+    let names = ""
+    let first = rt.units[unit].first
+    for number in first..first + rt.units[unit].tree.funcs.len().to_u32() {
+        let f = rt.funcs[number]
+        if f.start == NIL { continue }
+        let pc = f.start
+        while pc < f.end {
+            let d = decode_base(rt, pc)
+            // A declaration starts its own variable where it is.
+            if d.op == READ || (d.op == WRITE && d.c == 0) {
+                let key = rt.unit_key(unit, d.b)
+                let name = rt.key_text(key)
+                names = if names == "" { name } else { "$names $name" }
+            }
+            pc = d.next
+            if d.op == SWITCH { pc += 2 * (d.c + 1) }
+        }
+    }
+    names
+}
+
+/// Run `source` and say what came out of it, then what `searched` does.
+priv fn evaluated(before: str, source: str) -> str needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    try {
+        let _ = rt.eval_script(before, "before")?
+        let v = rt.eval_script(source, "source")?
+        let text = rt.to_text(v)?
+        let names = searched(mut rt)
+        "$text: $names"
+    } catch { Throw { v } => rt.format_uncaught(v) }
+}
+
+test "indirect eval remembers where global names are, and only those" {
+    provide { jsjit.RunGenerated.Off } {
+    let before = "let L=1;var G=2"
+    // `var`s and functions of sloppy code are on the global object, unlike what else it declares.
+    assert evaluated(before, "(0,eval)('for(var v=3,i=0;i<2;i++)v+=i;function f(n){return n<1?v+L+G+typeof nope:f(n-1)}f(3)')")? == "7undefined: f"
+    assert evaluated(before, "(0,eval)('let own=5;const c=6;class K{}function f(){return own+c+G}f()+typeof K')")? == "13function: f K own c"
+    // Strict code keeps all it declares, but its other names are global.
+    assert evaluated(before, "(0,eval)('\"use strict\";var s=1;function g(){return s+G+L}g()')")? == "4: s g s"
+    // A block's function is copied to a global variable.
+    assert evaluated(before, "(0,eval)('do{function b(){return G}}while(0);b()+typeof b')")? == "2function: b b"
+    // Only code that runs more than once remembers: functions, and every part of a loop.
+    assert evaluated(before, "(0,eval)('G+L')")? == "3: G L"
+    assert evaluated(before, "(0,eval)('var i=0,k,s=0;while(i<G)i++;do{i--}while(i>0);for(k in {a:1})s++;for(k of [G])s+=k;o:for(;i<G;i++)continue o;s')")? == "3: i s s"
+    // Direct eval has whatever is around the call.
+    assert evaluated(before, "eval('var d=1;function h(){return d+G}h()')")? == "3: d h d G"
+    assert evaluated(before, "(0,eval)('function f(L){return eval(\"L+G\")}f(5)')")? == "7: L G"
+    }
+}
+
+test "names that with or a nested eval can hide are still searched for" {
+    provide { jsjit.RunGenerated.Off } {
+    verify_script("""
+        var a=1,r=[];
+        (0,eval)("var b=10;function w(o){with(o){return [a,b,(()=>a+b)()].join()}}function e(s){eval(s);return a+b}function i(s){return (()=>{eval(s);return (()=>a+b)()})()}");
+        for(let k=0;k<3;k++)r.push(w({}),w({a:2}),w({b:20}),e(''),e('var a=3'),e('var b=30'),i(''),i('var a=4'));
+        r.slice(0,8).join(' ')+'|'+(r.slice(0,8).join()===r.slice(16).join())
+        """, "1,10,11 2,10,12 1,20,21 11 13 31 11 14|true")?
+    }
+}
+
+test "what indirect eval remembers of a global ends with it" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let text = try {
+        let _ = rt.eval_script("""
+            var out=[];
+            function t(f){let v;for(let i=0;i<3;i++)try{v=f()}catch(e){v=e.name}out.push(v)}
+            (0,eval)("var x=1;function get(){return x}function kind(){return typeof x}function set(v){x=v}function strict(){'use strict';x=7}function call(){return fn()}function fn(){return 'a'}");
+            t(get);t(kind);t(call);
+            delete globalThis.x;t(get);t(kind);t(strict);
+            set(2);t(get);
+            delete x;globalThis.y=0;globalThis.x=3;t(get);
+            Object.defineProperty(globalThis,'x',{get(){return 4},configurable:true});t(get);t(strict);
+            Object.defineProperty(globalThis,'x',{value:5,writable:false,configurable:true});set(6);t(get);t(strict);
+            Object.defineProperty(globalThis,'x',{value:5,writable:true});set(6);t(get);
+            delete x;Object.prototype.x=8;t(get);delete Object.prototype.x;t(get);
+            globalThis.x=9;t(get);
+            (0,eval)("function fn(){return 'b'}");t(call);
+            fn=()=>'c';t(call)
+            """, "first")?
+        // A later script's `let` is in front of the global object.
+        let _ = rt.eval_script("try{let q=late;let late}catch(e){};t(get);t(kind)", "second")?
+        let _ = rt.eval_script("let x=10;t(get);set(11);t(get);out.push(globalThis.x)", "third")?
+        // So is a name in its dead zone, and one that is constant.
+        let _ = try rt.eval_script("(0,eval)('function early(){return soon}function change(){fixed=2}');t(early);early=early;t(early);throw 1;", "fourth")
+        let _ = rt.eval_script("t(early);let soon=12;const fixed=1;t(early);t(change);out.push(fixed)", "fifth")?
+        let v = rt.eval_script("out.join()", "sixth")?
+        rt.to_text(v)?
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert text == "1,number,a,ReferenceError,undefined,ReferenceError,2,3,4,TypeError,5,TypeError,6,8,ReferenceError,9,b,c,9,number,10,11,9,ReferenceError,ReferenceError,ReferenceError,12,TypeError,1"
+    }
+}
+
+test "code of indirect eval keeps to the globals of its realm" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let source = "let own=n;(0,eval)('var made=n*2;(function(){return [n,made,own,typeof other].join()})')"
+    rt.define_global("n", Value.int(7))
+    let here = rt.root(rt.eval_script(source, "here")?)
+    defer rt.unroot(here)
+    rt.realm = rt.new_realm()?
+    rt.define_global("n", Value.int(8))
+    rt.define_global("other", Value.int(0))
+    let there = rt.root(rt.eval_script(source, "there")?)
+    defer rt.unroot(there)
+    for realm in [0u32, 1, 0] {
+        rt.realm = realm
+        for _i in 0..2 {
+            let a = rt.call(rt.rooted(here), UNDEFINED, [])?
+            assert rt.to_text(a)? == "7,14,7,undefined"
+            let b = rt.call(rt.rooted(there), UNDEFINED, [])?
+            assert rt.to_text(b)? == "8,16,8,number"
+        }
+    }
+    rt.realm = 0
+    let v = rt.eval_script("let r=new ShadowRealm();r.evaluate('var s=1;let t=2;function f(){return s+t+typeof n}');let g=r.evaluate('()=>f()+f()');g()+g()", "shadow")?
+    assert rt.to_text(v)? == "3undefined3undefined3undefined3undefined"
+    }
+}
+
+test "evaluated code in a reused place remembers nothing of what was there" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    for i in 0..8 {
+        let v = rt.eval_script("(0,eval)('var n$i=$i;function f(){return n$i}f()*100+f()*10+f()')", "round")?
+        assert v == Value.int(i.to_i32() * 111)
+        let _ = rt.eval_script("f=0", "drop")?
+        release(mut rt)
+    }
+    }
+}
