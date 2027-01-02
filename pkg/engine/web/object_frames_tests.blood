@@ -45,6 +45,74 @@ test "objects: the document inside is a frame and SVG access is type-specific" {
     }
 }
 
+test "objects: the type of an address" {
+    for c in [("https://a.test/x.PNG?y=z.html#q.gif", "image/png"), ("https://a.test/x.jpeg", "image/jpeg"), ("data:image/gif;base64,AA==", "image/gif"),
+        ("data:,x.png", ""), ("https://a.test/x.svg", ""), ("https://a.png/x", ""), ("https://a.test/", "")] {
+        assert "${c.0} ${address_type(c.0)}" == "${c.0} ${c.1}"
+    }
+}
+
+/// Answer the held request for `asked` with a PNG of 40 by 40.
+priv fn object_png(mut p: Page, asked: str, status: u16) {
+    let id = object_held(p.host, asked)
+    assert id.raw != 0
+    assert p.host.io.withhold(id)
+    let .Some(png) = embedded_bytes("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAIAAAADnC86AAAALElEQVR4nO3NsQkAAAjAsJ7u6T4huASyp6YfYrFYLBaLxWKxWCwWi8Vi8Z0FThwgLqe6g88AAAAASUVORK5CYII=") else { assert false; return }
+    p.host.on_event(.Head { id, head: net.Head { url: base.own(asked), status, status_text: "OK", protocol: "h2", redirected: false, opaque: false,
+        headers: [net.Header { name: "content-type", value: "image/png" }] } })
+    p.host.on_event(.Done { id, bytes: move png })
+}
+
+test "objects: a picture has its own size and no frame, and a failed one gives way to what is inside" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<script>var L=[];function size(n){let r=n.getBoundingClientRect();return r.width+'x'+r.height}</script><object id=o onload='L.push(1)' onerror='L.push(2)'><i id=i style='display:inline-block;width:7px;height:9px'></i></object><embed id=e type='image/png' onload='L.push(3)'>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("o.data='https://events.test/a.png?x=1';e.src='https://events.test/b'")?
+    object_png(mut p, "https://events.test/a.png?x=1", 200)
+    object_png(mut p, "https://events.test/b", 200)
+    let _ = p.wait_for_function("L.length===2", 1000)?
+    assert p.evaluate("[L,size(o),size(e),size(i),frames.length,o.contentDocument===null].join()")? == "\"1,3,40x40,40x40,0x0,0,true\""
+    assert p.evaluate("o.width=80;size(o)")? == "\"80x80\""
+    let _ = p.evaluate("L=[];o.data='https://events.test/gone.png'")?
+    object_png(mut p, "https://events.test/gone.png", 404)
+    let _ = p.wait_for_function("L.length===1", 1000)?
+    assert p.evaluate("[L,size(i)].join()")? == "\"2,7x9\""
+    }
+}
+
+test "objects: object-src decides about a picture, and a page behind a picture's address gets its frame" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<meta http-equiv=content-security-policy content=\"img-src 'none'\"><script>var L=[]</script><object id=o onload='L.push(1)' onerror='L.push(2)'></object>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("o.data='https://events.test/a.png'")?
+    object_png(mut p, "https://events.test/a.png", 200)
+    let _ = p.wait_for_function("L.length===1", 1000)?
+    assert p.evaluate("L.join()+o.getBoundingClientRect().width")? == "\"140\""
+    let _ = p.evaluate("o.data='https://events.test/page.png'")?
+    object_answer(mut p, "https://events.test/page.png", "https://events.test/page.png", "text/html", "<title>Page</title>")
+    // The picture's request is over. This one is the frame's.
+    object_answer(mut p, "https://events.test/page.png", "https://events.test/page.png", "text/html", "<title>Page</title>")
+    let _ = p.wait_for_function("L.length===2", 1000)?
+    assert p.evaluate("[L,o.contentDocument.title,o.getBoundingClientRect().width].join()")? == "\"1,1,Page,300\""
+    }
+}
+
+test "objects: an SVG file keeps its document and gives the element its size" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<script>var L=[];function size(n){let r=n.getBoundingClientRect();return r.width+'x'+r.height}</script><div style='width:600px'><object id=o onload='L.push(size(o))'></object><object id=v onload='L.push(size(v))'></object></div>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    assert p.evaluate("o.data='https://events.test/a.svg';v.data='https://events.test/v.svg';size(o)")? == "\"300x150\""
+    object_answer(mut p, "https://events.test/a.svg", "https://events.test/a.svg", "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'/>")
+    let _ = p.wait_for_function("L.length===1", 1000)?
+    object_answer(mut p, "https://events.test/v.svg", "https://events.test/v.svg", "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 20'/>")
+    let _ = p.wait_for_function("L.length===2", 1000)?
+    assert p.evaluate("[L,o.getSVGDocument()!==null].join()")? == "\"40x30,600x300,true\""
+    }
+}
+
 test "objects: final response policy and unsupported content dispatch error" {
     provide { jsjit.RunGenerated.Off } {
     let p = input_page("<meta http-equiv=content-security-policy content=\"object-src https://events.test\"><script>var L=[]</script><object id=o onload='L.push(1)' onerror='L.push(2)'></object>")?
@@ -133,5 +201,115 @@ test "objects: an answer for a document inside a swept frame is dropped" {
     assert object_owner(p.host).is_none()
     p.host.enter(back)
     assert p.evaluate("frames.length")? == "0"
+    }
+}
+
+test "objects: picture redirects use the embedding policy and report its directive" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<meta http-equiv=content-security-policy content=\"object-src 'self'; img-src 'none'\"><script>var L=[];addEventListener('securitypolicyviolation',e=>L.push(e.effectiveDirective))</script><object id=o></object>")?
+        defer p.close()
+        p.host.io.tap.mode = .Hold
+        let _ = p.evaluate("o.data='https://events.test/a.png'")?
+        let id = object_held(p.host, "https://events.test/a.png")
+        assert id.raw != 0
+        let .Some(policy) = p.host.io.tap.held[0].1.object_policy else { assert false; return }
+        assert p.host.io.tap.held[0].1.csp_redirect.is_none()
+        assert policy.allows(std.url.parse("https://events.test/b.png")?)
+        assert !policy.allows(std.url.parse("https://other.test/b.png")?)
+        assert p.host.io.withhold(id)
+        p.host.on_event(.Failed { id, kind: .Blocked, message: "Object redirect blocked", blocked_url: "https://other.test/b.png" })
+        p.wait(.Delay(30), 1000)?
+        assert p.evaluate("L.join()")? == "\"object-src\""
+    }
+}
+
+test "objects: an embedded SVG root resize updates the parent box" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<script>var loaded=false</script><object id=o onload='loaded=true'></object>")?
+        defer p.close()
+        p.host.io.tap.mode = .Hold
+        let _ = p.evaluate("o.data='https://events.test/a.svg'")?
+        object_answer(mut p, "https://events.test/a.svg", "https://events.test/a.svg", "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'/>")
+        let _ = p.wait_for_function("loaded", 1000)?
+        assert p.evaluate("o.offsetWidth")? == "40"
+        assert p.evaluate("o.getSVGDocument().documentElement.setAttribute('width','64');o.offsetWidth")? == "64"
+    }
+}
+
+test "objects: an image preload cannot supply a different redirect policy" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<meta http-equiv=content-security-policy content=\"object-src 'self'; img-src *\"><object id=o></object>")?
+        defer p.close()
+        p.host.o.visuals = true
+        p.host.io.tap.mode = .Hold
+        let _ = p.evaluate("let l=document.createElement('link');l.rel='preload';l.setAttribute('as','image');l.href='/a.png';document.head.append(l);o.data='/a.png'")?
+        let pictures: u32 = 0
+        let objects: u32 = 0
+        for r in p.host.io.tap.held {
+            if !r.1.url.ends_with("/a.png") { continue }
+            if r.1.object_policy.is_some() { objects += 1 } else { pictures += 1 }
+        }
+        assert pictures == 1 && objects == 1
+    }
+}
+
+test "objects: a picture address serving an untyped HTML document uses a frame" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<script>var loaded=false</script><object id=o onload='loaded=true'></object>")?
+        defer p.close()
+        p.host.io.tap.mode = .Hold
+        let _ = p.evaluate("o.data='/page.png'")?
+        for _ in 0..2 {
+            object_answer(mut p, "https://events.test/page.png", "https://events.test/page.png", "", "<title>Page</title>")
+        }
+        let _ = p.wait_for_function("loaded", 1000)?
+        assert p.evaluate("o.contentDocument.title")? == "\"Page\""
+    }
+}
+
+test "objects: an SVG file behind a picture's address is a picture only if the server calls it one" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<script>var L=[]</script><object id=o onload='L.push(1)' onerror='L.push(2)'></object>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'/>"
+    let count = 0u32
+    for c in [("svg", "", svg.clone()), ("xml", "text/xml", svg.clone())] {
+        let url = "https://events.test/${c.0}.png"
+        let _ = p.evaluate("o.data='$url'")?
+        object_answer(mut p, url, url, c.1, c.2)
+        // The picture's request is over. This one is the frame's.
+        object_answer(mut p, url, url, c.1, c.2)
+        count += 1
+        let _ = p.wait_for_function("L.length===$count", 1000)?
+        assert p.evaluate("L[L.length-1]===1&&o.contentDocument!==null")? == "true"
+    }
+    // Chrome shows an SVG file as a picture here: no document, no scripts.
+    let _ = p.evaluate("o.data='https://events.test/shown.png'")?
+    object_answer(mut p, "https://events.test/shown.png", "https://events.test/shown.png", "image/svg+xml", svg)
+    let _ = p.wait_for_function("L.length===3", 1000)?
+    assert p.evaluate("[L[2],o.contentDocument===null,o.getSVGDocument()===null,o.getBoundingClientRect().width].join()")? == "\"1,true,true,40\""
+    }
+}
+
+test "objects: the element follows an SVG file whose size changes" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<script>var L=[],W=[];function size(n){let r=n.getBoundingClientRect();return r.width+'x'+r.height}</script><div style='width:600px'><object id=o onload='L.push(1)'></object></div>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("o.data='https://events.test/a.svg'")?
+    object_answer(mut p, "https://events.test/a.svg", "https://events.test/a.svg", "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'/>")
+    let _ = p.wait_for_function("L.length===1", 1000)?
+    assert p.evaluate("var d=o.contentDocument,r=d.documentElement;size(o)")? == "\"40x30\""
+    assert p.evaluate("r.setAttribute('width','80');size(o)")? == "\"80x30\""
+    assert p.evaluate("r.setAttribute('viewBox','0 0 10 20');r.removeAttribute('width');size(o)")? == "\"15x30\""
+    assert p.evaluate("r.removeAttribute('height');size(o)")? == "\"600x1200\""
+    assert p.evaluate("var s=d.createElementNS('http://www.w3.org/2000/svg','svg');s.setAttribute('width','70');s.setAttribute('height','60');d.replaceChild(s,r);size(o)")? == "\"70x60\""
+    // An observer hears of it without anyone asking for the size.
+    let _ = p.evaluate("new ResizeObserver(e=>W.push(e[0].contentRect.width)).observe(o)")?
+    let _ = p.wait_for_function("W.length===1", 1000)?
+    let _ = p.evaluate("s.setAttribute('width','33')")?
+    let _ = p.wait_for_function("W.length===2", 1000)?
+    assert p.evaluate("W.join()")? == "\"70,33\""
     }
 }

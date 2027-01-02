@@ -1,5 +1,6 @@
-/// `<object>` and `<embed>` show a document as a frame does: a page, an SVG file or a picture. What needs a
-/// plugin isn't asked for.
+/// `<object>` and `<embed>` show a picture as `<img>` does, and a page or an SVG file as a frame does. As in
+/// Chrome the `type` attribute or the address tells which, before anything is loaded. What needs a plugin isn't
+/// asked for.
 namespace web
 
 priv fn holds_document(d: dom.Document, n: base.NodeId) -> bool { d.is_element(n, base.atom.OBJECT) || d.is_element(n, base.atom.EMBED) }
@@ -8,13 +9,113 @@ priv fn object_address(d: dom.Document, n: base.NodeId) -> str {
     base.own(attr_or_empty(d, n, if d.is_element(n, base.atom.OBJECT) { base.atom.DATA } else { base.atom.SRC }).trim())
 }
 
-priv fn add_object(mut h: Host, n: base.NodeId) {
-    if !h.o.scripts || h.view.frames.contains(n.ix) { return }
+/// The type that an address tells: that of a `data:` URL, or a picture's by the end of its name. "" for others.
+priv fn address_type(url: str) -> str {
+    if url.starts_with("data:") {
+        let end = url.find(",") ?? url.len()
+        return essence(url[5..end])
+    }
+    let bare = url.find("#") ?? url.len()
+    let end = url[..bare].find("?") ?? bare
+    let from = url[..end].rfind("/") ?? 0
+    let name: view str = url[from..end]
+    let dot = name.rfind(".") ?? return ""
+    let ending = lower(name[dot + 1..])
+    match ending {
+        "png" | "apng" => "image/png", "jpg" | "jpeg" | "jfif" | "pjpeg" | "pjp" => "image/jpeg", "gif" => "image/gif"
+        "webp" => "image/webp", "bmp" => "image/bmp", "ico" => "image/x-icon", "avif" => "image/avif"
+        _ => ""
+    }
+}
+
+/// The address of the picture that `n` shows without a frame. An SVG file is a document that scripts can reach.
+priv fn picture_address(h: Host, n: base.NodeId) -> Option<str> {
+    let raw = object_address(h.doc, n)
+    if raw.is_empty() { return .None }
+    let .Some(url) = h.resolve(raw) else { return .None }
+    let kind = essence(attr_or_empty(h.doc, n, base.atom.TYPE))
+    if kind.is_empty() { kind = address_type(url) }
+    if kind == "image/svg+xml" || !image_type_ok(kind) { return .None }
+    .Some(move url)
+}
+
+/// What `image_ix` calls the picture at `url` for `n`. It isn't the one of an `<img>`: another policy lets it
+/// through, that of this document, and `<object>` takes none that comes with an error status.
+priv fn object_key(h: Host, n: base.NodeId, url: str) -> str {
+    let tag = if h.doc.is_element(n, base.atom.OBJECT) { "object" } else { "embed" }
+    let doc = h.at
+    // Meta policies are appended during a document's lifetime. Do not
+    // reuse an earlier redirect chain under a newly tightened policy.
+    "$url $tag $doc ${h.view.csp.len()}"
+}
+
+/// `want_picture` for `<object>` and `<embed>`.
+priv fn object_picture(mut h: Host, n: base.NodeId, url: str, priority: net.Priority, rule: str) -> u32 {
+    let key = object_key(h, n, url)
+    let tag = if h.doc.is_element(n, base.atom.OBJECT) { "object" } else { "embed" }
+    want_picture(mut h, url, priority, .NoCors, .Include, "", key, rule, false, tag)
+}
+
+/// The address of `<object>` `n` looked like a picture's, but the server sent a page: that needs a frame.
+priv fn frame_instead(mut h: Host, n: base.NodeId) {
+    if h.view.images.remove(n.ix) is .Some(_) { h.view.layout_dirty = true }
+    if !connected(h.doc, n) { return }
+    // A new document load must use the current address and embedding policy.
+    let .Some(url) = picture_address(h, n) else { return }
+    if is_script_url(url) || !csp_url(mut h, "object-src", url, n, true, false) {
+        object_failed(mut h, n)
+        return
+    }
+    add_frame(mut h, n)
+}
+
+/// The natural size of the SVG file that `<object>` or `<embed>` `n` has in frame `d`. Other frames have none.
+priv fn framed_svg_size(h: Host, n: base.NodeId, d: u32) -> Option<layout.Replaced> {
+    if !holds_document(h.doc, n) { return .None }
+    let doc: view dom.Document = frame_tree(h, d)
+    if doc.content_type != "image/svg+xml" { return .None }
+    let root = root_element(doc)
+    if root.is_none() || !(doc.at(root).ns is .Svg) || doc.at(root).name != base.atom.SVG { return .None }
+    let size = svg_box(doc, root)
+    complete_svg_size(doc, mut size)
+    .Some(size)
+}
+
+/// The SVG file that is the current document may have another natural size now. The `<object>` or `<embed>` around it
+/// follows, and what watches that hears of it though no script of its own page has run.
+priv fn embedded_svg_changed(mut h: Host) {
+    if h.view.retired || h.doc.content_type != "image/svg+xml" || object_owner(h).is_none() { return }
+    let child = h.at
+    h.enter(h.view.parent)
+    h.view.layout_dirty = true
+    if h.view.scripts.realm != NO_SLOT { h.request_frame(0.0) }
+    h.enter(child)
+}
+
+/// `again` as in `show_image`.
+priv fn add_object(mut h: Host, n: base.NodeId, again: bool = false) {
+    if !h.o.visuals && !h.o.scripts || h.view.frames.contains(n.ix) { return }
+    if picture_address(h, n) is .Some(url) {
+        if !csp_url(mut h, "object-src", url, n, true, false) {
+            if h.view.images.remove(n.ix) is .Some(_) { h.view.layout_dirty = true }
+            object_failed(mut h, n)
+            return
+        }
+        if h.o.scripts && h.image_ix.lookup(object_key(h, n, url)) is .Some(ix) && h.images[ix].page && h.images[ix].state is .Failed {
+            frame_instead(mut h, n)
+            return
+        }
+        show_image(mut h, n, url, 1.0, again)
+        return
+    }
+    // It may have shown a picture until now.
+    if h.view.images.remove(n.ix) is .Some(_) { h.view.layout_dirty = true }
+    if !h.o.scripts { return }
     let raw = object_address(h.doc, n)
     if raw.is_empty() { return }
     let kind = essence(attr_or_empty(h.doc, n, base.atom.TYPE))
     if !(kind is "" | "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/xml" | "application/xml") {
-        if !kind.starts_with("image/") { object_failed(mut h, n) }
+        object_failed(mut h, n)
         return
     }
     let .Some(url) = h.resolve(raw) else { object_failed(mut h, n); return }
@@ -25,7 +126,7 @@ priv fn add_object(mut h: Host, n: base.NodeId) {
 }
 
 priv fn object_failed(mut h: Host, n: base.NodeId) {
-    if h.doc.is_element(n, base.atom.OBJECT) { h.view.scripts.resources.push((n, false)) }
+    if h.o.scripts && h.doc.is_element(n, base.atom.OBJECT) { h.view.scripts.resources.push((n, false)) }
 }
 
 /// The frame owner, only for documents embedded through object or embed.
