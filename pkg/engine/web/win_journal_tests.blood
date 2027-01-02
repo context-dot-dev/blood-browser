@@ -143,3 +143,126 @@ test "history: a full entry allocates no list of surplus controls" {
     assert used[1] == used[0]
     }
 }
+
+/// How many entries the navigation that `code` starts adds, when the answer comes from `url` after `code` is through.
+priv fn entries_added(code: str, url: str) -> i64 needs { jsjit.RunGenerated } fails { LoadError, ScriptError, std.sys.IoError } {
+    let p = input_page("<a id=k></a><form id=f><input name=q value=1></form>")?
+    defer p.close()
+    // A connected client takes navigations over, so the document stays until the test replaces it.
+    p.host.tools.on = true
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    p.host.tools.connect(out.sink(), .None)
+    out.release()
+    p.wait(.Load, 1000)?
+    p.wait(.Delay(20), 1000)?
+    let (before, _) = p.host.page_history(0)
+    let _ = p.evaluate("const to = u => history.replaceState(null, '', u); $code; 1")?
+    p.fresh_document(url)
+    let (after, _) = p.host.page_history(0)
+    after.len().to_i64() - before.len().to_i64()
+}
+
+test "history: a navigation adds or replaces by the address at its start, not by what replaceState makes of it" {
+    provide { jsjit.RunGenerated.Off } {
+    // What Edge 159 does in each case.
+    for c in [("location.href = '/b'; to('/b')", "https://events.test/b", 1i64),
+              ("location.href = '/'; to('/c')", "https://events.test/", 0i64),
+              ("location.replace('/b'); to('/c')", "https://events.test/b", 0i64),
+              ("k.href = '/b'; k.click(); to('/b')", "https://events.test/b", 1i64),
+              ("k.href = '/'; k.click(); to('/c')", "https://events.test/", 0i64),
+              ("navigation.navigate('/b'); to('/b')", "https://events.test/b", 1i64),
+              ("navigation.navigate('/'); to('/c')", "https://events.test/", 0i64),
+              // The address at the start can be one that replaceState gave.
+              ("to('/b'); location.href = '/b'; to('/')", "https://events.test/b", 0i64),
+              ("location.href = '/b'; history.pushState(null, '', '/b')", "https://events.test/b", 2i64),
+              ("location.href = '/'; history.pushState(null, '', '/c')", "https://events.test/", 1i64),
+              // A redirect changes nothing.
+              ("location.href = '/other'", "https://events.test/", 1i64),
+              ("location.href = '/'", "https://events.test/other", 0i64),
+              // Forms always add an entry.
+              ("f.action = '/b'; f.submit(); to('/b?q=1')", "https://events.test/b?q=1", 1i64),
+              ("f.method = 'post'; f.action = '/b'; f.requestSubmit(); to('/b')", "https://events.test/b", 1i64),
+              ("f.method = 'post'; f.action = '/'; f.submit(); to('/c')", "https://events.test/", 1i64),
+              ("to('/?q=1'); f.action = '/'; f.submit()", "https://events.test/?q=1", 1i64)] {
+        let got = entries_added(c.0, c.1)?
+        if got != c.2 { let _ = dbg("${c.0}: $got") }
+        assert got == c.2
+    }
+    }
+}
+
+test "history: of several navigations that a script asks for, the last one counts with what it does" {
+    provide { jsjit.RunGenerated.Off } {
+    // Where Edge 159 goes in each case.
+    for c in [("k.href = '/b'; k.click(); location.href = '/'", "https://events.test/", Arrival.Replace),
+              ("location.href = '/b'; k.href = '/'; k.click()", "https://events.test/", Arrival.Replace),
+              ("k.href = '/'; k.click(); location.href = '/b'", "https://events.test/b", Arrival.Push),
+              ("k.href = '/'; k.onclick = () => { location.href = '/b' }; k.click()", "https://events.test/", Arrival.Replace),
+              ("f.action = '/b'; f.submit(); location.href = '/'", "https://events.test/", Arrival.Replace),
+              ("location.href = '/'; f.action = '/b'; f.submit()", "https://events.test/b", Arrival.Push),
+              ("f.action = '/b'; f.submit(); location.reload()", "https://events.test/", Arrival.Reload)] {
+        let p = input_page("<a id=k></a><form id=f method=post></form>")?
+        defer p.close()
+        p.host.tools.on = true
+        let out = std.sync.Channel.unbounded<Vec<u8>>()
+        p.host.tools.connect(out.sink(), .None)
+        out.release()
+        p.wait(.Load, 1000)?
+        p.wait(.Delay(20), 1000)?
+        let _ = p.evaluate("${c.0}; 1")?
+        let nav = p.take_navigation(0)
+        let refresh = p.take_refresh(0)
+        assert nav.is_some() != refresh.is_some()
+        let to = if nav is .Some(q) { q.url.clone() } else if refresh is .Some(r) { r.1.clone() } else { "" }
+        if to != c.1 || p.host.view.arrival != c.2 { let _ = dbg("${c.0}: $to") }
+        assert to == c.1 && p.host.view.arrival == c.2
+    }
+    }
+}
+
+test "history: another origin that sends a frame to the address it has adds an entry" {
+    provide { jsjit.RunGenerated.Off } {
+    for c in [("", "w.location.href = 'https://events.test/frame'", true), ("sandbox='allow-scripts'", "w.location.href = 'https://events.test/frame'", false),
+              ("", "k.href = 'https://events.test/frame'; k.click()", true), ("sandbox='allow-scripts'", "k.href = 'https://events.test/frame'; k.click()", false),
+              ("", "k.href = 'https://events.test/next'; k.click()", false), ("", "f.action = 'https://events.test/frame'; f.submit()", false)] {
+        let p = input_page("<a id=k target=n></a><form id=f target=n></form><iframe name=n ${c.0} srcdoc='<script>var here = 1</script>'></iframe>")?
+        defer p.close()
+        p.host.tools.on = true
+        let out = std.sync.Channel.unbounded<Vec<u8>>()
+        p.host.tools.connect(out.sink(), .None)
+        out.release()
+        p.wait(.Load, 1000)?
+        p.wait(.Delay(20), 1000)?
+        let child = first_frame(p.host)
+        p.host.enter(child)
+        // The form's address gets a query.
+        p.host.doc.url = if c.1.contains("submit") { "https://events.test/frame?" } else { "https://events.test/frame" }
+        p.host.enter(0)
+        let _ = p.evaluate("var w = frames[0]; ${c.1}; 1")?
+        p.wait(.Delay(20), 1000)?
+        assert frame_view(p.host, child).refresh.is_some()
+        let how = frame_view(p.host, child).arrival
+        if (how is .Replace) != c.2 { let _ = dbg("${c.0} ${c.1}") }
+        assert how == (if c.2 { Arrival.Replace } else { Arrival.Push })
+    }
+    // Another document at the address of a sandboxed frame.
+    for c in [("", "1"), ("sandbox='allow-scripts'", "2")] {
+        let p = input_page("<iframe id=f ${c.0} srcdoc='<p>1'></iframe>")?
+        defer p.close()
+        p.wait(.Load, 1000)?
+        p.wait(.Delay(20), 1000)?
+        let _ = p.evaluate("f.srcdoc = '<p>2'; 1")?
+        p.wait(.Delay(20), 1000)?
+        assert p.evaluate("history.length")? == c.1
+    }
+    // A form that posts goes there at once.
+    let p = input_page("<form id=f target=n method=post action='/frame'></form><iframe name=n srcdoc='<p>'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let child = first_frame(p.host)
+    p.host.enter(child)
+    p.host.doc.url = "https://events.test/frame"
+    p.host.enter(0)
+    assert p.evaluate("f.submit(); history.length")? == "2"
+    }
+}

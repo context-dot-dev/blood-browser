@@ -361,3 +361,57 @@ test "a queued frame head is committed once without losing its body or unrelated
         assert p.host.backlog[2] is .Done { id: seen, .. } && seen == id
     }
 }
+
+test "a pending navigation keeps what it does to the history" {
+    provide { jsjit.RunGenerated.Off } {
+    let at = "http://127.0.0.1:8080"
+    // Who navigates, where to, a redirect on the way, what the page does meanwhile, and the entries that adds.
+    for v in [(true, "/b", "", "history.replaceState(null, '', '/b')", 1i64), (true, "/a", "", "history.replaceState(null, '', '/c')", 0i64),
+              (true, "/b", "/a", "1", 1i64), (true, "/a", "/b", "1", 0i64),
+              (false, "/b", "", "location.replace('/d')", 1i64), (false, "/b", "", "location.href = '/a'", 1i64), (false, "/a", "", "location.href = '/d'", 0i64)] {
+        let c = Cdp {
+            id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "$at/a" })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        p.host.tools.on = true
+        let out = std.sync.Channel.unbounded<Vec<u8>>()
+        p.host.tools.connect(out.sink(), .None)
+        out.release()
+        let _ = p.set_content("<p>a", "$at/a")
+        p.wait(.Load, 1000)?
+        p.wait(.Delay(20), 1000)?
+        p.host.io.tap.mode = .Hold
+        let (before, _) = p.host.page_history(0)
+        if v.0 {
+            let _ = p.evaluate("location.href = '${v.1}'; 1")?
+            let .Some(r) = p.take_refresh(0) else { assert false; return }
+            c.requested = "scriptInitiated"
+            let _ = navigate(mut c, mut p, 0, r.1, r.2.url, 0, 0, v.1 == "/a")?
+            c.requested = ""
+        } else {
+            // What a script had begun doesn't count for a client.
+            let _ = p.evaluate("location.href = '/x'; 1")?
+            let _ = p.take_refresh(0)
+            let _ = navigate(mut c, mut p, 0, "$at${v.1}", "", 0, 0)?
+        }
+        let _ = p.evaluate("${v.3}; 1")?
+        let end = if v.2.is_empty() { v.1 } else { v.2 }
+        if !v.2.is_empty() {
+            nav_head(mut c, mut p, net.Head { url: "$at${v.1}", status: 302, status_text: "Found", protocol: "http/1.1", redirected: false,
+                headers: [net.Header { name: "location", value: base.own(v.2) }] })
+            assert c.nav.is_some()
+        }
+        nav_head(mut c, mut p, net.Head { url: "$at$end", status: 200, status_text: "OK", protocol: "http/1.1", redirected: false,
+            headers: [net.Header { name: "content-type", value: "text/html" }] })
+        assert c.nav.is_none()
+        let (after, here) = p.host.page_history(0)
+        let added = after.len().to_i64() - before.len().to_i64()
+        if added != v.4 { let _ = dbg("${v.1} ${v.2} ${v.3}: $added") }
+        assert added == v.4 && after[here] == "$at$end"
+    }
+    }
+}

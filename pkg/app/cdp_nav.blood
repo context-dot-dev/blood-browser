@@ -18,7 +18,9 @@ priv fn same_but_fragment(a: str, b: str) -> bool {
 /// answer to `Page.navigate` when there is one already.
 priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: str, session: u32, cmd: i64, force_load: bool = false, policy: str = "") -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     // A client's own navigation adds to the history, whatever a script had begun.
-    if session != 0 { let doc = c.frames[frame].doc; p.host.view_at(doc) { v => v.arrival = .Auto } }
+    let doc = c.frames[frame].doc
+    let asked = c.form.is_some() || c.requested != ""
+    p.host.view_at(doc) { v => if session != 0 || !(asked || v.arrival is .Reload | .Traverse) { v.arrival = .Auto } }
     let u = std.url.parse(url) catch { std.Malformed { .. } => fail cdp_fail("Cannot navigate to invalid URL") }
     let target = u.text.clone()
     // Chrome's own address for it. The front tells clients that the page has crashed.
@@ -62,7 +64,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
         return .Some("{\"frameId\":\"$fid\",\"loaderId\":\"$loader\"}")
     }
     // Trying a page again that couldn't be reached takes the place of the failure in the history.
-    if c.unreached == target && p.host.view.arrival is .Auto { p.host.view.arrival = .Replace }
+    if c.unreached == target && p.host.view.arrival is .Auto | .Push { p.host.view.arrival = .Replace }
     // Clients hear that it starts before the page may object to leaving.
     let loader = c.fresh_id()
     let form_navigation = c.form.is_some()
@@ -148,7 +150,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
     req.cache = c.net.reload
     let start_ns = std.perf.now_ns()
     let id = p.host.start_control_navigation(move req)
-    c.nav = .Some(Nav { from_page: form_navigation || c.requested != "", tool_seq: c.tools.seq, req: id.raw, frame, url: target, referrer: base.own(referrer), loader, session, cmd, start_ns })
+    c.nav = .Some(Nav { from_page: form_navigation || c.requested != "", tool_seq: c.tools.seq, req: id.raw, frame, url: target, referrer: base.own(referrer), loader, session, cmd, start_ns, how: p.host.view.arrival })
     .None
 }
 
@@ -218,7 +220,7 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
                 redirect_referrer(mut req, previous.req, head)
             } else { req.referer_source = "" }
             let id = p.host.start_control_navigation(move req)
-            c.nav = .Some(Nav { from_page: nav.from_page, tool_seq: nav.tool_seq, req: id.raw, url: to, hops: nav.hops + 1, frame: 0, referrer: nav.referrer.clone(), loader: nav.loader.clone(), session: nav.session, cmd: nav.cmd, start_ns: nav.start_ns })
+            c.nav = .Some(Nav { from_page: nav.from_page, tool_seq: nav.tool_seq, req: id.raw, url: to, hops: nav.hops + 1, frame: 0, referrer: nav.referrer.clone(), loader: nav.loader.clone(), session: nav.session, cmd: nav.cmd, start_ns: nav.start_ns, how: nav.how })
             return
         }
         nav_failed(mut c, mut p, "net::ERR_TOO_MANY_REDIRECTS")
@@ -255,6 +257,8 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) needs { jsjit.RunG
     let backlog = std.mem.take(mut p.host.backlog)
     let get = c.net.reqs.get_view(nav.req) is .Some(r) && r.req.method == "GET"
     let from = committed_referrer(c, nav.req, head)
+    // The page may have asked for something else since.
+    p.host.view.arrival = nav.how
     replace_document(mut c, mut p, nav.url, nav.loader, head.headers)
     c.parkable = get && head.status == 200 && (nav.url.starts_with("https://") || nav.url.starts_with("http://"))
     p.host.view.phase = .Requested
@@ -305,7 +309,8 @@ priv fn nav_failed(mut c: Cdp, mut p: web.Page, error: str) needs { jsjit.RunGen
 /// for it. The history and a reload keep the address asked for.
 priv fn show_unreached(mut c: Cdp, mut p: web.Page, nav: Nav, error: str) needs { jsjit.RunGenerated } {
     // A redirect can reach the same failure even when the initial URL differs.
-    if c.unreached == nav.url && p.host.view.arrival is .Auto { p.host.view.arrival = .Replace }
+    p.host.view.arrival = nav.how
+    if c.unreached == nav.url && nav.how is .Auto | .Push { p.host.view.arrival = .Replace }
     c.unreached = nav.url.clone()
     c.failed_start(0, nav.url, nav.loader)
     c.start_loading(0)
@@ -340,6 +345,8 @@ priv struct Nav {
     cmd: i64
     hops: u32 = 0
     start_ns: u64
+    /// What it does to the history, as decided when it started.
+    how: web.Arrival = .Auto
 }
 
 pub fn Cdp.lifecycle(mut c: Cdp, frame: u32, name: str) {
