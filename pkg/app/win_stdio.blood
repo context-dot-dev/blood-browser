@@ -1,0 +1,168 @@
+/// Standard input and output of an MCP server on Windows. A pipe there can't be polled, so one thread
+/// reads, one writes, and both ring the poller: nobody looks at a clock.
+namespace app
+
+priv const STDIO_CHUNK: u64 = 65536
+
+pub linear struct WinStdio {
+    /// What came in. An empty piece is the end.
+    input: std.sync.Channel<Vec<u8>>
+    output: std.sync.Channel<Vec<u8>>
+    bell: std.sys.Waker
+    state: WinStdioState
+}
+
+/// What the threads and the owner tell each other.
+pub struct WinStdioState {
+    /// Bytes handed to the writer and not yet written.
+    queued: std.sync.Atomic<u64>
+    broken: std.sync.Atomic<bool>
+    /// The thread that is in a call only `CancelSynchronousIo` can end, or 0.
+    reader: std.sync.Atomic<u32>
+    writer: std.sync.Atomic<u32>
+    ended: std.sync.Atomic<u32>
+}
+
+pub fn WinStdio.new(mut poller: std.sys.Poller, tag: std.sys.Token) -> WinStdio fails { std.sys.IoError } {
+    let bell = poller.waker(tag)?
+    WinStdio {
+        // A client that floods us waits in the pipe, not in our memory.
+        input: std.sync.Channel.new(4), output: std.sync.Channel.unbounded(), bell: move bell
+        state: WinStdioState {
+            queued: std.sync.Atomic.new(0u64), broken: std.sync.Atomic.new(false)
+            reader: std.sync.Atomic.new(0u32), writer: std.sync.Atomic.new(0u32), ended: std.sync.Atomic.new(0u32)
+        }
+    }
+}
+
+pub fn stdio_read(input: std.sync.Channel<Vec<u8>>, bell: std.sys.Waker, s: WinStdioState) needs { std.sys.Stdio, Sys } {
+    defer { let _ = s.ended.fetch_add(1, .AcqRel) }
+    loop {
+        let b = std.bytes.Bytes.with_capacity(STDIO_CHUNK)
+        let n = blocked(s, s.reader, { => std.sys.Stdio.read_in(mut b) ?? 0 })
+        if input.send(std.bytes.Bytes.into_vec(move b)).is_err() { return }
+        bell.wake()
+        if n == 0 { return }
+    }
+}
+
+pub fn stdio_write(output: std.sync.Channel<Vec<u8>>, bell: std.sys.Waker, s: WinStdioState) needs { std.sys.Stdio, Sys } {
+    defer { let _ = s.ended.fetch_add(1, .AcqRel) }
+    while move (try output.recv()) is .Ok(b) {
+        let n = b.len()
+        if !s.broken.load(.Acquire) && !blocked(s, s.writer, { => (try std.sys.Stdio.write_out(b)).is_ok() }) { s.broken.store(true, .Release) }
+        let _ = s.queued.fetch_sub(n, .AcqRel)
+        bell.wake()
+    }
+}
+
+/// Runs `call` where `stop` can find its thread.
+priv fn blocked<R>(s: WinStdioState, at: std.sync.Atomic<u32>, call: () -> R) -> R needs { Sys } {
+    if std.os.target() is .Windows { at.store(Sys.win_thread(), .SeqCst) }
+    defer at.store(0, .SeqCst)
+    call()
+}
+
+pub fn WinStdio.close(move io: WinStdio) {
+    let WinStdio { input, output, bell, .. } = move io
+    input.release()
+    output.release()
+    bell.release()
+}
+
+priv const TAG_STDIO: u64 = 4
+/// What a client may leave unread before we give up: eight of the largest screenshots.
+priv const STDIO_LIMIT: u64 = 67_108_864
+
+/// `front_loop` for a client at the other end of standard input and output.
+priv fn stdio_front(mut f: Front, profile: str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher)
+    needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let io = WinStdio.new(mut f.poller, std.sys.Token { raw: TAG_STDIO })?
+    let end = try stdio_serve(mut f, profile, listeners, signals, io.input, io.output, io.bell, io.state)
+    io.close()
+    end?
+}
+
+priv fn stdio_serve(mut f: Front, profile: str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher,
+    input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<Vec<u8>>, bell: std.sys.Waker, s: WinStdioState)
+    needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let end: Result<(), std.sys.IoError> = scope {
+        let r = fork { stdio_read(input, bell, s) }
+        let w = fork { stdio_write(output, bell, s) }
+        let drain = StdioDrain {}
+        let end = try front_loop(mut f, profile, listeners, signals, { mut f => stdio_turn(mut f, input, output, s, mut drain) })
+        stdio_stop(input, output, s)
+        std.tasks.Task.join_ok(move r)
+        std.tasks.Task.join_ok(move w)
+        move end
+    }
+    end?
+}
+
+priv struct StdioDrain { ended: bool = false, left: u64 = 0, until: u64 = 0 }
+
+/// Takes what came in and hands over what goes out. The time until this has to run again without a
+/// bell, if any.
+priv fn stdio_turn(mut f: Front, input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<Vec<u8>>, s: WinStdioState, mut drain: StdioDrain) -> Option<u64>
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let i = f.peers.find_index({ p => p.pipe && p.fd >= 0 }) ?? return .None
+    while move input.try_recv() is .Ok(b) {
+        if b.is_empty() { drain.ended = true; break }
+        if f.peers[i].rx.is_empty() { f.peers[i].rx = std.bytes.Bytes.from_vec(move b) } else { f.peers[i].rx.push_bytes(b) }
+        read_peer(mut f, i)
+        if f.peers[i].fd < 0 { return .Some(0) }
+    }
+    let queued = s.queued.load(.Acquire)
+    if s.broken.load(.Acquire) || queued + f.peers[i].tx.len() > STDIO_LIMIT { f.quit = true; return .Some(0) }
+    if !f.peers[i].tx.is_empty() {
+        queued += f.peers[i].tx.len()
+        stdio_send(output, s, std.bytes.Bytes.into_vec(std.mem.replace(mut f.peers[i].tx, std.bytes.Bytes.new())))
+    }
+    if !drain.ended { return .None }
+    // The end of the input closes only that side. A tool that runs may finish under its own deadline,
+    // and a client that still reads gets every answer.
+    if queued == 0 {
+        drain.until = 0
+        if f.browsers.any({ b => b.seq != 0 }) { return .None }
+        f.quit = true
+        return .Some(0)
+    }
+    let now = std.perf.now_ns()
+    if drain.until == 0 || queued < drain.left { drain.until = now + 2_000_000_000 }
+    drain.left = queued
+    if now >= drain.until { f.quit = true; return .Some(0) }
+    .Some(drain.until - now)
+}
+
+/// Gives `bytes` to the writer.
+pub fn stdio_send(output: std.sync.Channel<Vec<u8>>, s: WinStdioState, move bytes: Vec<u8>) {
+    if bytes.is_empty() { return }
+    let _ = s.queued.fetch_add(bytes.len(), .AcqRel)
+    let _ = output.send(move bytes)
+}
+
+/// Lets the writer finish for a moment, then ends both threads whatever they wait for.
+pub fn stdio_stop(input: std.sync.Channel<Vec<u8>>, output: std.sync.Channel<Vec<u8>>, s: WinStdioState) needs { std.sys.Clock, Sys } {
+    let until = std.perf.now_ns() + 250_000_000
+    while s.queued.load(.Acquire) != 0 && !s.broken.load(.Acquire) && std.perf.now_ns() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+    s.broken.store(true, .Release)
+    input.close()
+    output.close()
+    // A thread may be about to enter its call: ask until both are gone.
+    while s.ended.load(.Acquire) < 2 {
+        interrupt(s.reader.load(.SeqCst))
+        interrupt(s.writer.load(.SeqCst))
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn interrupt(thread: u32) needs { Sys } {
+    if std.os.target() is .Windows {
+        if thread == 0 { return }
+        // THREAD_TERMINATE is the right that cancelling takes.
+        let h = Sys.win_open_thread(1, 0, thread)
+        if h == 0 { return }
+        let _ = Sys.win_cancel_io(h)
+        let _ = Sys.win_close(h)
+    }
+}

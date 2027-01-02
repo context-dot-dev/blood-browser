@@ -1,0 +1,222 @@
+/// Page processes on Windows. A new process connects to a loopback listener of its own and sends the
+/// one-time token from its environment. All of that happens on the caller's poller: nothing here waits.
+/// A process is known by its handle, kept until it is ended, so its number can't come to mean another.
+namespace app
+
+pub const LINK_ENV: str = "BLOOD_BROWSER_LINK"
+priv const TOKEN_LEN: u64 = 32
+/// A process that hasn't connected after this long never will.
+priv const LINK_NS: u64 = 10_000_000_000
+
+/// A pointer or handle that may be null, as the C prototypes declare it.
+@derive(Copy) @repr(transparent)
+pub struct WinPtr { priv addr: u64 }
+
+@derive(Copy) @repr(C)
+pub struct WinStarted { process: u64, thread: u64, pid: u32, tid: u32 }
+
+@derive(Copy) @repr(C)
+pub struct WinMemory { size: u32, faults: u32, peak: u64, resident: u64, rest: [u64; 6] }
+
+/// Every process has this handle of itself.
+priv const WIN_SELF: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Puts this process into a job that ends with its last handle, which is ours and stays open. Whatever
+/// it starts from now on is born in the job, so pages end with us however we end.
+pub fn win_own_children() needs { Sys } {
+    if std.os.target() is .Windows {
+        let job = Sys.win_job(.None, .None)
+        if job == 0 { return }
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        let limits: [u64; 18] = [0; 18]
+        limits[2] = 0x2000
+        if Sys.win_limit_job(job, 9, limits, 144) == 0 || Sys.win_join_job(job, WIN_SELF) == 0 { let _ = Sys.win_close(job) }
+    }
+}
+
+priv struct WinLink { process: i32, listener: i32, conn: i32 = -1, token: str, until: u64 }
+
+/// The processes that haven't connected yet, by the listener each was given.
+pub struct WinLinks { priv waiting: Vec<WinLink> = [] }
+
+pub enum WinStep { Wait, Ready(i32), Failed }
+
+/// Starts `exe` and returns its handle and its listener, which stands for the connection until
+/// `step` has one. `argv` is ours and has no spaces.
+pub fn WinLinks.start(mut l: WinLinks, exe: str, argv: Vec<str>, env: Vec<str>) -> (i32, i32) needs { std.sys.Net, std.sys.Env, std.sys.Random, Sys } fails { std.sys.IoError } {
+    let token = std.enc.hex_str(std.sys.Random.bytes(TOKEN_LEN / 2) ?? fail std.sys.IoError { kind: .Other { code: 5 }, path: "" })
+    let (listener, port) = l.listen(token, 0)?
+    let process = win_page(exe, argv, env, "$LINK_ENV=$port:$token")
+    l.waiting[l.waiting.len() - 1].process = process
+    if process == 0 {
+        let _ = try l.waiting.pop()
+        win_close(listener)
+        fail std.sys.IoError { kind: .NotFound, path: exe.clone() }
+    }
+    (process, listener)
+}
+
+priv fn WinLinks.listen(mut l: WinLinks, token: str, process: i32) -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let any = std.sys.SocketAddr.parse_ip("127.0.0.1", 0) ?? fail std.sys.IoError { kind: .Invalid, path: "" }
+    let on = std.sys.Net.listen(any, std.sys.ListenOptions { backlog: 4 })?
+    errdefer std.sys.Net.close_quiet(move on)
+    std.sys.Net.set_nonblocking(on, true)?
+    let port = std.sys.Net.local_port(on)?
+    let listener = std.os.into_raw(move on)
+    l.waiting.push(WinLink { process, listener, token: token.clone(), until: std.perf.now_ns() + LINK_NS })
+    (listener, port)
+}
+
+pub fn WinLinks.idle(l: WinLinks) -> bool { l.waiting.is_empty() }
+pub fn WinLinks.pending(l: WinLinks, listener: i32) -> bool { l.waiting.any({ w => w.listener == listener }) }
+
+/// Something happened on `listener` or its caller, which both report as `tag`. A caller without the
+/// token is another program's: it is turned away and the wait goes on.
+pub fn WinLinks.step(mut l: WinLinks, mut poller: std.sys.Poller, listener: i32, tag: std.sys.Token) -> WinStep needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = l.waiting.find_index({ w => w.listener == listener }) else { return .Failed }
+    if l.waiting[i].conn < 0 {
+        let on: std.os.Fd = std.os.from_raw(listener)
+        defer { let _ = std.os.into_raw(move on) }
+        let conn = std.os.into_raw(std.sys.Net.accept_nonblocking(on) catch {
+            std.sys.IoError { kind, .. } => return if kind is .WouldBlock { .Wait } else { .Failed }
+        })
+        if (try std.sys.Poll.register(mut poller, conn, tag, std.sys.Interest.of(.Readable))).is_err() { win_close(conn); return .Failed }
+        l.waiting[i].conn = conn
+    }
+    let conn = l.waiting[i].conn
+    let from: std.os.Fd = std.os.from_raw(conn)
+    defer { let _ = std.os.into_raw(move from) }
+    let got = std.bytes.Bytes.with_capacity(TOKEN_LEN)
+    let n = std.sys.Net.recv_upto(from, mut got, TOKEN_LEN) catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { return .Wait } else { 0 }
+    }
+    // It is sent in one piece, ahead of anything else.
+    if n == TOKEN_LEN && got.view_of().eq(std.bytes.of_str(l.waiting[i].token)) {
+        let _ = try l.waiting.swap_remove(i)
+        std.sys.Poll.deregister(mut poller, listener) ?? ()
+        win_close(listener)
+        return .Ready(conn)
+    }
+    std.sys.Poll.deregister(mut poller, conn) ?? ()
+    win_close(conn)
+    l.waiting[i].conn = -1
+    .Wait
+}
+
+/// The next event of `listener` is to be reported as `tag`.
+pub fn WinLinks.retag(l: WinLinks, mut poller: std.sys.Poller, listener: i32, tag: std.sys.Token) -> bool needs { std.sys.Poll } {
+    for w in l.waiting {
+        if w.listener == listener && w.conn >= 0 && (try std.sys.Poll.modify(mut poller, w.conn, tag, std.sys.Interest.of(.Readable))).is_err() { return false }
+    }
+    (try std.sys.Poll.modify(mut poller, listener, tag, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+/// Nobody waits for `listener` any more. Its owner closes it.
+pub fn WinLinks.drop(mut l: WinLinks, mut poller: std.sys.Poller, listener: i32) needs { std.sys.Net, std.sys.Poll } {
+    let i = l.waiting.find_index({ w => w.listener == listener }) ?? return
+    let w = l.waiting.swap_remove(i) ?? return
+    if w.conn >= 0 { std.sys.Poll.deregister(mut poller, w.conn) ?? (); win_close(w.conn) }
+}
+
+/// A listener whose process has ended or is taking too long.
+pub fn WinLinks.lost(l: WinLinks) -> Option<i32> needs { Sys } {
+    let now = std.perf.now_ns()
+    for w in l.waiting { if now >= w.until || win_exit(w.process, 0).is_some() { return .Some(w.listener) } }
+    .None
+}
+
+priv fn win_close(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+pub fn win_ptr(addr: u64) -> Option<WinPtr> { if addr == 0 { .None } else { .Some(WinPtr { addr }) } }
+
+priv fn win_push_wide(mut to: Vec<u16>, text: str) { for unit in std.sys.utf8_to_utf16_nul(text) { to.push(unit) } }
+
+/// Starts a page process. `argv` is ours and has no spaces.
+priv fn win_page(exe: str, argv: Vec<str>, env: Vec<str>, link: str) -> i32 needs { std.sys.Env, Sys } {
+    let block: Vec<u16> = []
+    let root = false
+    for e in env {
+        win_push_wide(mut block, e)
+        if e.len() > 11 && std.text.eq_ignore_ascii_case(e[..11], "SystemRoot=") { root = true }
+    }
+    // Winsock finds its providers through it.
+    if !root { win_push_wide(mut block, "SystemRoot=${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}") }
+    win_push_wide(mut block, link)
+    block.push(0)
+    // CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS: no console to make, and no Ctrl+C of ours.
+    win_run(exe, std.text.join(argv, " "), .Some(block), "", 0x408)
+}
+
+/// Starts a program without standard handles and returns its handle, or 0.
+pub fn win_run(exe: str, command: str, env: Option<Vec<u16>>, dir: str, flags: u32) -> i32 needs { Sys } {
+    if std.os.target() is .Windows {
+        let app = std.sys.utf8_to_utf16_nul(exe)
+        let line = std.sys.utf8_to_utf16_nul(command)
+        let place = std.sys.utf8_to_utf16_nul(dir)
+        // STARTUPINFOW: its size, and STARTF_USESTDHANDLES with none of them.
+        let startup: [u64; 13] = [0; 13]
+        startup[0] = 104
+        startup[7] = 0x100u64 << 32
+        let started = WinStarted { process: 0, thread: 0, pid: 0, tid: 0 }
+        let block: Option<[u16]> = if env is .Some(e) { .Some(e.view_of()) } else { .None }
+        let at: Option<[u16]> = if dir != "" { .Some(place.view_of()) } else { .None }
+        if Sys.win_create(.Some(app.view_of()), mut line.slice_mut(0, line.len()), .None, .None, 0, flags, block, at, startup, mut started) == 0 { return 0 }
+        let _ = Sys.win_close(started.thread)
+        // Windows promises that a handle fits in 32 bits.
+        started.process.to_i32()
+    } else { 0 }
+}
+
+/// Ends the process and gives its handle back.
+pub fn win_end(process: i32) needs { Sys } {
+    if std.os.target() is .Windows {
+        if process <= 0 { return }
+        let _ = Sys.win_terminate(.Some(WinPtr { addr: process.to_u64() }), 9)
+        let _ = Sys.win_close(process.to_u64())
+    }
+}
+
+/// How a process ended, or `None` if it still runs after `ms`.
+pub fn win_exit(process: i32, ms: u32) -> Option<u32> needs { Sys } {
+    if std.os.target() is .Windows {
+        let code: u32 = 0
+        if process <= 0 || Sys.win_wait(process.to_u64(), ms) != 0 || Sys.win_exit_code(process.to_u64(), mut code) == 0 { return .None }
+        .Some(code)
+    } else { .None }
+}
+
+pub fn win_exit_text(code: Option<u32>) -> str {
+    let .Some(n) = code else { return "it closed its pipe" }
+    // From here on the number is an exception that nobody handled.
+    if n < 0xC000_0000 { return "it exited with status $n" }
+    let text = std.bytes.Bytes.new()
+    text.push_str("it was ended by exception 0x")
+    text.push_hex(n.to_u64(), 8, .Upper)
+    text.to_str() ?? ""
+}
+
+/// Resident bytes of a process by its handle, or of this one.
+pub fn win_resident(process: u64 = WIN_SELF) -> Option<u64> needs { Sys } {
+    if std.os.target() is .Windows {
+        let m = WinMemory { size: 72, faults: 0, peak: 0, resident: 0, rest: [0; 6] }
+        if Sys.win_memory(process, mut m, 72) == 0 { .None } else { .Some(m.resident) }
+    } else { .None }
+}
+
+pub fn win_handles() -> u32 needs { Sys } {
+    if std.os.target() is .Windows {
+        let n: u32 = 0
+        let _ = Sys.win_handles(WIN_SELF, mut n)
+        n
+    } else { 0 }
+}
+
+/// A page's end of the link, or -1.
+pub fn win_link() -> i32 needs { std.sys.Env, std.sys.Net } {
+    let link = std.sys.Env.var(LINK_ENV) ?? return -1
+    let at = link.find(":") ?? return -1
+    let to = std.sys.SocketAddr.parse_ip("127.0.0.1", std.num.parse_u16(link[..at]) ?? return -1) ?? return -1
+    let conn = std.sys.Net.connect(to, .None) ?? return -1
+    if (try std.sys.Net.send(conn, link[at + 1..])).is_err() { std.sys.Net.close_quiet(move conn); return -1 }
+    std.os.into_raw(move conn)
+}

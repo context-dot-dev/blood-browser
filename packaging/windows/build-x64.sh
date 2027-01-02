@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build native Windows x64 Blood Browser from Blood's emitted MSVC-targeted IR.
-# Usage: packaging/windows/build-x64.sh IR_DIR OUT_EXE
+# Usage: [BLOOD_LTO=thin] packaging/windows/build-x64.sh IR_DIR OUT_EXE
 set -euo pipefail
 ir=${1:?IR directory}; out=$(realpath -m "${2:?output .exe}")
 [ -d "$ir" ] && [ -f "$ir/MANIFEST.txt" ] || { echo "missing IR manifest: $ir" >&2; exit 2; }
@@ -15,6 +15,8 @@ obj=$(mktemp -d "${TMPDIR:-/tmp}/blood-win-obj.XXXXXX")
 trap 'rm -rf "$obj"' EXIT
 cflags=$(sed -n 's/^cflags: //p' MANIFEST.txt)
 mapfile -t shards < <(sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' MANIFEST.txt)
+lto=${BLOOD_LTO:+-flto=$BLOOD_LTO}
+cflags="$cflags $lto"
 export CC cflags obj
 printf '%s\0' "${shards[@]}" | xargs -0 -r -n1 -P "$JOBS" sh -c 'set -f; exec "$CC" -c $cflags "$1" -o "$obj/$1.o"' sh
 # Compile the generated native sources using their manifest flags.
@@ -26,9 +28,6 @@ while IFS= read -r line; do
   esac
 done < MANIFEST.txt
 "$trip-gcc" -c "$root/packaging/windows/stack-probe.S" -o "$obj/stack-probe.o"
-# Embed fixed UTF-16LE command text; no installer or helper is loaded from disk at runtime.
-iconv -f UTF-8 -t UTF-16LE "$root/packaging/windows/update.ps1" | base64 | sed 's/^/L"/;s/$/"/' >"$obj/update.inc"
-"$trip-gcc" -O2 -I"$obj" -c "$root/packaging/windows/update.c" -o "$obj/update.o"
 "$trip-gcc" -c "$root/packaging/windows/fltused.c" -o "$obj/fltused.o"
 # blood0.res names the compiler and its version, but it also holds the manifest that turns on UTF-8 and long paths.
 # Link both files. LLD keeps the first of two equal resources, so version.res must stay before blood0.res.
@@ -36,6 +35,6 @@ version=$(sed -n 's/^pub const VERSION: str = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p
 IFS=. read -r major minor patch <<<"$version"
 "$trip-windres" -DMAJOR="${major:?no VERSION in pkg/app/main.blood}" -DMINOR="$minor" -DPATCH="$patch" \
   -O res "$root/packaging/windows/version.rc" "$obj/version.res"
-"$CC" --target=x86_64-w64-windows-gnu -fuse-ld=lld -O3 -Wl,--stack,8388608 -Wl,-Xlink=-force:multipleres -static -o "$out" \
+"$CC" --target=x86_64-w64-windows-gnu -fuse-ld=lld -O3 $lto -Wl,--stack,8388608 -Wl,-Xlink=-force:multipleres -static -o "$out" \
   "$obj"/*.o "$obj/version.res" blood0.res -L"$gcc_dir" -L"$syslib" \
   -lmingw32 -lgcc -lmingwex -lsynchronization -lbcrypt -lws2_32 -lcrypt32 -ladvapi32 -lucrt -lmsvcrt -lkernel32

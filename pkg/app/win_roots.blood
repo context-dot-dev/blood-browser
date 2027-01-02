@@ -1,0 +1,56 @@
+/// Asks Windows to find a missing system root under its automatic root update policy. The certificates
+/// of a peer only enter a store in memory, as candidates nobody trusts, and Windows may not fetch what
+/// they point to: that would be a request outside the browser's policy.
+namespace app
+
+/// Whether Windows trusts `chain` for a server: a leaf and its issuers, each with its length before it
+/// in network order.
+pub fn win_trusts(chain: [u8]) -> bool needs { Sys, std.Unsafe } {
+    if std.os.target() is .Windows {
+        if chain.is_empty() || chain.len() > 16384 { return false }
+        // CERT_STORE_PROV_MEMORY
+        let store = Sys.win_cert_store(win_ptr(2), 0, 0, 0, .None)
+        if store == 0 { return false }
+        defer { let _ = Sys.win_cert_store_close(store, 0) }
+        let leaf: u64 = 0
+        defer { if leaf != 0 { let _ = Sys.win_cert_free(leaf) } }
+        let at: u64 = 0
+        let count: u64 = 0
+        while at < chain.len() {
+            if chain.len() - at < 4 || count == 9 { return false }
+            let n = std.bytes.load_u32_be(chain, at).to_u64()
+            at += 4
+            if n == 0 || n > chain.len() - at { return false }
+            let der = chain[at..at + n]
+            // X509_ASN_ENCODING, CERT_STORE_ADD_ALWAYS
+            if leaf == 0 {
+                leaf = Sys.win_cert(1, der, n.to_u32())
+                if leaf == 0 { return false }
+            } else if Sys.win_cert_add(store, 1, der, n.to_u32(), 4, .None) == 0 { return false }
+            at += n
+            count += 1
+        }
+        win_chain_trusted(leaf, store)
+    } else { false }
+}
+
+priv fn win_chain_trusted(leaf: u64, store: u64) -> bool needs { Sys, std.Unsafe } {
+    if std.os.target() is .Windows {
+        // szOID_PKIX_KP_SERVER_AUTH behind a list of one pointer to it, in memory that starts as zeros.
+        let usage = "1.3.6.1.5.5.7.3.1"
+        let list = Sys.win_alloc(0x40, 64)
+        if list == 0 { return false }
+        defer { let _ = Sys.win_free(list) }
+        std.ffi.MutPtr.from_raw<u64>(list).write(list + 8)
+        for i in 0..usage.len() { std.ffi.MutPtr.from_raw<u8>(list + 8 + i).write(usage.byte(i)) }
+        // CERT_CHAIN_PARA: its size, USAGE_MATCH_TYPE_AND, how many usages and where they are.
+        let para: [u64; 4] = [32, 0, 1, list]
+        let found: u64 = 0
+        // CERT_CHAIN_DISABLE_AIA
+        if Sys.win_cert_chain(.None, leaf, .None, store, para, 0x2000, .None, mut found) == 0 || found == 0 { return false }
+        // CERT_CHAIN_CONTEXT: its size, then TrustStatus.dwErrorStatus.
+        let status = std.ffi.Ptr.from_raw<u32>(found).read_at(1)
+        Sys.win_cert_chain_free(found)
+        status == 0
+    } else { false }
+}

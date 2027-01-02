@@ -43,7 +43,8 @@ try {
     # Exercise the embedded helper source offline. CI machines can have an
     # administrator-owned temp directory, so supply a private ACL fixture.
     if ($IsWindows -or $PSVersionTable.PSEdition -eq 'Desktop') {
-        $helper = Join-Path $PSScriptRoot '..\update.ps1'
+        $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\..\..\pkg\app\win_update.blood')
+        $helper = [scriptblock]::Create([regex]::Match($source, '(?s)r##"(.+?)"##').Groups[1].Value)
         $cwd = [Environment]::CurrentDirectory
         $ci = $env:CI
         $disabled = $env:BLOOD_BROWSER_NO_UPDATE_NOTIFIER

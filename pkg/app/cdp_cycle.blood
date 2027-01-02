@@ -67,7 +67,7 @@ priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec
             if (try std.sys.Poll.wait(mut line.poller, mut line.events, .Some(0))).is_err() { wire.push([]); return }
             if !line.events.any({ e => e.token.raw == LINE_WIRE }) { break }
             chan_recv_block(line.wire, mut line.buf.slice_mut(0, 16384))
-        } else { chan_recv_some(line.wire, mut line.buf.slice_mut(0, 16384), 16384) }
+        } else { chan_recv_some(line.wire, mut line.buf.slice_mut(0, 16384)) }
         if got < 0 {
             if std.os.target() is .Windows || got == -2 { wire.push([]); return }
             break
@@ -75,13 +75,11 @@ priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec
         if got == 0 { wire.push([]); return }
         let n = got.to_u64()
         if begun.is_empty() {
-            let view = if n == line.buf.len() { line.buf.view_of() } else { line.buf.view_range(0, n) }
-            let used = wire_commands(view, mut wire) ?? { wire.push([]); return }
+            let used = wire_commands(line.buf.view_range(0, n), mut wire) ?? { wire.push([]); return }
             if used == n { return }
             begun.push_bytes(line.buf.view_range(used, n))
         } else {
-            let view = if n == line.buf.len() { line.buf.view_of() } else { line.buf.view_range(0, n) }
-            begun.push_bytes(view)
+            begun.push_bytes(line.buf.view_range(0, n))
             let used = wire_commands(begun, mut wire) ?? { wire.push([]); return }
             if used == begun.len() { return }
             begun.consume(used)
@@ -107,7 +105,7 @@ priv fn wire_commands(data: [u8], mut wire: Vec<Vec<u8>>) -> Option<u64> {
 }
 
 /// Wait for the end of a command that `line_read` had begun.
-priv fn finish_command(begun: [u8], wire: i32) -> Option<Vec<u8>> needs { Sys , std.sys.Net} {
+priv fn finish_command(begun: [u8], wire: i32) -> Option<Vec<u8>> needs { Sys, std.sys.Net } {
     let head: [u8; 4] = [0; 4]
     let have = std.num.min(begun.len(), 4)
     for i in 0..have { head[i] = begun[i] }
@@ -201,7 +199,7 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8], wire: i32) -> u
     0
 }
 
-priv fn command_thread(sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, done: std.sync.Channel<u64>, wire: i32) needs { Sys , std.sys.Net} {
+priv fn command_thread(sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, done: std.sync.Channel<u64>, wire: i32) needs { Sys, std.sys.Net } {
     while move (try sinks.recv()) is .Ok(to) {
         let ticket = read_commands(to, begun_command(rest), wire)
         to.release()
@@ -304,9 +302,23 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     ticket
 }
 
+/// Windows has no list of descriptors, only the number of handles, and its own libraries keep a few
+/// once they have been used.
+priv const SPARE_HANDLES: u32 = 32
+
+/// What a process held before its first page.
+priv struct Baseline { names: Vec<str>, handles: u32 }
+
+priv fn Baseline.take() -> Baseline needs { std.sys.Fs, Sys } { Baseline { names: open_descriptors(), handles: win_handles() } }
+
+priv fn Baseline.holds(b: Baseline) -> bool needs { std.sys.Fs, Sys } {
+    if std.os.target() is .Windows { win_handles() <= b.handles + SPARE_HANDLES } else { !b.names.is_empty() && open_descriptors() == b.names }
+}
+
 /// Baseline includes stdin and any inherited descriptors. Listing it opens
 /// the directory temporarily on each check, so compare like with like.
 priv fn open_descriptors() -> Vec<str> needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return [] }
     let dir = if std.os.target() is .Linux { "/proc/self/fd" } else { "/dev/fd" }
     let list = std.sys.Fs.list(dir) ?? return []
     let names: Vec<str> = []
@@ -315,17 +327,17 @@ priv fn open_descriptors() -> Vec<str> needs { std.sys.Fs } {
     names
 }
 
-priv fn at_baseline(q: Crew, baseline: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn at_baseline(q: Crew, baseline: Baseline) -> bool needs { std.sys.Fs, Sys } {
     if q.starts.len() != 0 || q.boots.len() != 0 || q.stopped.len() != 0 || q.sinks.len() != 0 || q.read.len() != 0 || q.rest.len() != 0 { return false }
     if (std.perf.peak_rss_bytes() ?? std.u64.MAX) > MAX_PEAK_RSS { return false }
     if (std.perf.rss_bytes() ?? std.u64.MAX) > MAX_IDLE_RSS { return false }
-    !baseline.is_empty() && open_descriptors() == baseline
+    baseline.holds()
 }
 
 priv fn page_with_seed(mut seed: web.WindowSeed, wire: i32) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
     worker_limits(0)
     let line = Line.open(wire) ?? return 1
-    let baseline = open_descriptors()
+    let baseline = Baseline.take()
     let q = Crew {
         starts: std.sync.Channel.unbounded(), boots: std.sync.Channel.unbounded(), stopped: std.sync.Channel.unbounded()
         sinks: std.sync.Channel.unbounded(), read: std.sync.Channel.unbounded(), rest: std.sync.Channel.unbounded(), out: std.sync.Channel.unbounded()
@@ -336,7 +348,7 @@ priv fn page_with_seed(mut seed: web.WindowSeed, wire: i32) -> u8 needs { jsjit.
     0
 }
 
-priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>, q: Crew,
+priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Baseline, q: Crew,
     sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, read: std.sync.Channel<u64>,
     writes: std.sync.Channel<Vec<u8>>, starts: std.sync.Channel<NetworkTurn>,
     boots: std.sync.Channel<net.Boot>, stopped: std.sync.Channel<bool>)
@@ -366,7 +378,7 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
         // A window can close itself before a retirement request. Deliver
         // its final close notice before shutting down the reader socket.
         std.tasks.Task.join_ok(move w)
-        chan_shutdown_write(wire)
+        chan_shutdown(wire)
         std.tasks.Task.join_ok(move r)
         std.tasks.Task.join_ok(move net_task)
     }

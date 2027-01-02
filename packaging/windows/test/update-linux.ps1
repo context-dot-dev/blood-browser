@@ -35,7 +35,8 @@ try {
     Set-Content (Join-Path $fixture SHA256SUMS) $sums
     [IO.File]::WriteAllText($receipt,"$((Get-FileHash $exe).Hash) $((Get-FileHash $n).Hash)")
     [IO.File]::SetLastWriteTimeUtc($receipt,[datetime]::UtcNow.AddDays(-2))
-    $script = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../update.ps1')
+    $script = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../../pkg/app/win_update.blood')
+    $script = [regex]::Match($script, '(?s)r##"(.+?)"##').Groups[1].Value
     $script = $script -replace '(?s)\$userSid = .*?function Assert-Managed', 'function Assert-Private($path) {} function Assert-Managed'
     $helper = [scriptblock]::Create($script)
     $env:CI = '1'

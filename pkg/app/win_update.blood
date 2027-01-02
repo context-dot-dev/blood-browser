@@ -1,5 +1,52 @@
-# Embedded by build-x64.sh. The native launcher sets the working directory
-# from its own image path and passes no user-controlled command text.
+/// The opt-in updates of the Windows installer.
+namespace app
+
+priv const UPDATE_RECEIPT: str = ".blood-browser-auto"
+
+/// Starts at most one short-lived check a day, and only for a copy that the installer enrolled.
+/// PowerShell claims the receipt for itself and looks at the time again.
+priv fn win_check_update() needs { Sys, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let exe = std.sys.Process.self_path() ?? return
+        let cut = exe.rfind("\\") ?? return
+        if !std.text.eq_ignore_ascii_case(exe[cut + 1..], "blood-browser.exe") { return }
+        let dir = exe[..cut]
+        let receipt = std.sys.Fs.lstat("$dir\\$UPDATE_RECEIPT") ?? return
+        if !(receipt.kind is .File) || receipt.len != 129 { return }
+        let age = std.sys.Clock.wall().ns - receipt.modified.ns
+        if age >= 0 && age.to_u64() < UPDATE_DAY_NS || win_elevated() { return }
+        // The program of Windows itself, not one that PATH or a variable names.
+        let wide: [u16; 260] = [0; 260]
+        let n = Sys.win_system_dir(mut wide, 260).to_u64()
+        if n == 0 || n >= 260 { return }
+        let system = std.sys.utf16_slice_to_utf8(wide[..n]) ?? return
+        let text = std.bytes.Bytes.with_capacity(UPDATE_PS1.len() * 2)
+        for i in 0..UPDATE_PS1.len() { text.push_u16_le(UPDATE_PS1.byte(i).to_u16()) }
+        let command = "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ${std.enc.base64_str(text, .Standard)}"
+        // CREATE_NO_WINDOW
+        let child = win_run("$system\\WindowsPowerShell\\v1.0\\powershell.exe", command, .None, dir, 0x0800_0000)
+        if child != 0 { let _ = Sys.win_close(child.to_u64()) }
+    }
+}
+
+/// Whether this process has an administrator's rights. What can't be told counts as yes.
+priv fn win_elevated() -> bool needs { Sys } {
+    if std.os.target() is .Windows {
+        let token: u64 = 0
+        // TOKEN_QUERY
+        if Sys.win_token(WIN_SELF, 8, mut token) == 0 { return true }
+        defer { let _ = Sys.win_close(token) }
+        let yes: u32 = 0
+        let used: u32 = 0
+        // TokenElevation
+        Sys.win_token_info(token, 20, mut yes, 4, mut used) == 0 || yes != 0
+    } else { true }
+}
+
+/// Plain ASCII. The tests in packaging/windows/test take it from between its quotes.
+priv const UPDATE_PS1: str = r##"
+# win_check_update sets the working directory from the program's own path
+# and passes no user-controlled command text.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ((Test-Path Env:CI) -or (Test-Path Env:BLOOD_BROWSER_NO_UPDATE_NOTIFIER)) { return }
@@ -117,3 +164,4 @@ try {
     $lock.Dispose()
     if ($stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
 }
+"##
