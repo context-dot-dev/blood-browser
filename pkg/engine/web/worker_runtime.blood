@@ -32,6 +32,10 @@ priv struct WorkerInfo {
     policy_origin: str = ""
     name: str
     shared: bool
+    sharing: u32 = SHARED_LOCAL
+    // Stable port IDs must not alias late replies after close or root reuse.
+    next_client: u32 = 0
+    clients: Vec<(u32,u64)> = []
     module: bool
     credentials: RequestCredentials
     extended: bool
@@ -42,7 +46,7 @@ priv struct WorkerInfo {
     loaded: bool = false
     source: Option<str> = .None
 }
-priv enum MailKind { Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
+priv enum MailKind { PeerClosed, Disconnect, PortFailed, MessageError, Rejected, Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
 priv struct WorkerMail {
     kind: MailKind
     worker: u32
@@ -53,6 +57,8 @@ priv struct WorkerMail {
     channel: str = ""
     origin: str = ""
     before: u64 = 0
+    /// Retained until election so a rejected connection can fire error.
+    constructor: js.Root = js.Root { ix:NO_SLOT }
     /// A broadcast from another tab, in place of `graph`.
     packed: str = ""
     /// Where an error was thrown. `origin` holds the address of the script then.
@@ -139,6 +145,9 @@ priv fn start_worker(mut rt: js.Runtime, url: str, name: str, shared: bool, modu
         rt.host.platform.workers[parent].policy_origin.clone()
     } else { origin.clone() }
     rt.host.platform.workers.push(WorkerInfo { serial, paused, doc, owner, endpoint, url: script.clone(), origin:move principal, creator_origin:move origin, policy_origin:move policy_origin, name: base.own(name), shared, module, credentials, extended, source: move source })
+    if shared && rt.host.platform.broker_shared && rt.host.platform.workers[ix].creator_origin != "null" {
+        claim_shared(mut rt.host,ix)
+    }
     // One without an address of its own has the policies of who makes it; `worker_load.blood` reads the others.
     let policies = if script.starts_with("blob:") || script.starts_with("data:") { rt.host.view.csp.clone() } else { [] }
     rt.host.enter(doc)
@@ -148,7 +157,7 @@ priv fn start_worker(mut rt: js.Runtime, url: str, name: str, shared: bool, modu
     rt.host.platform.realm.worker_ix = ix
     rt.host.platform.realm.epoch = now()
     rt.host.enter(owner)
-    if !paused { post_worker(mut rt.host, doc, WorkerMail { kind: .Start, worker: ix }) }
+    if !paused && rt.host.platform.workers[ix].sharing == SHARED_LOCAL { post_worker(mut rt.host, doc, WorkerMail { kind: .Start, worker: ix }) }
     ix
 }
 
@@ -229,7 +238,13 @@ pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Valu
         win_event(mut rt, obj, "error", event)
         return obj
     }
-    if rt.host.platform.workers[ix].owner != rt.host.at || rt.host.platform.workers[ix].endpoint != root.ix { rt.unroot(root) }
+    if rt.host.platform.workers[ix].sharing == SHARED_REMOTE && rt.host.platform.shared_out.len() >= 4096 {
+        rt.unroot(root)
+        fail win_error(mut rt,"QuotaExceededError","SharedWorker queue full")
+    }
+    let constructor = root
+    let endpoint = root.ix
+    if !(rt.host.platform.workers[ix].sharing == SHARED_PENDING) && (rt.host.platform.workers[ix].owner != rt.host.at || rt.host.platform.workers[ix].endpoint != root.ix) { rt.unroot(root) }
     let shared = h
     let doc = rt.host.platform.workers[ix].doc
     let h = add_message_port(mut rt, MessagePort { worker: ix, remote_doc: doc })
@@ -237,7 +252,11 @@ pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Valu
     let root = rt.root(port)
     let sender = rt.host.at
     rt.host.slots.message_port.at[h.ix].remote = root.ix
-    post_worker(mut rt.host, doc, WorkerMail { kind: .Connect, worker: ix, sender, remote: root.ix })
+    if rt.host.platform.workers[ix].sharing == SHARED_REMOTE {
+        let _ = relay_client(mut rt.host,ix,sender,root.ix,"")
+    } else {
+        post_worker(mut rt.host, doc, WorkerMail { kind: .Connect, worker: ix, sender, remote: root.ix, constructor })
+    }
     rt.host.slots.shared_worker.at[shared.ix].port = port
     obj
 }
@@ -252,7 +271,7 @@ pub fn Host.running_workers(h: Host) -> Vec<WorkerView> {
     let out: Vec<WorkerView> = []
     for i in 0..h.platform.workers.len() {
         let w: view WorkerInfo = h.platform.workers[i]
-        if !w.stopped { out.push(WorkerView { paused:w.paused, service:w.service != NO_SLOT, reg:w.service, serial: w.serial, ix: i.to_u32(), doc: w.doc, owner: w.owner, shared: w.shared, loaded: w.loaded }) }
+        if !w.stopped && w.sharing == SHARED_LOCAL { out.push(WorkerView { paused:w.paused, service:w.service != NO_SLOT, reg:w.service, serial: w.serial, ix: i.to_u32(), doc: w.doc, owner: w.owner, shared: w.shared, loaded: w.loaded }) }
     }
     out
 }
@@ -378,6 +397,31 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
     }
     let ix = mail.worker
     if ix >= rt.host.platform.workers.len() { return }
+    if mail.kind is .Disconnect {
+        if mail.target != NO_SLOT {
+            let code = mail.sender.to_u64() << 32 | mail.target.to_u64()
+            if rt.host.platform.realm.connections.remove(code) is .Some(root) { rt.unroot(root) }
+            return
+        }
+        let keys = rt.host.platform.realm.connections.keys()
+        for code in keys {
+            if (code >> 32) == mail.sender.to_u64() && rt.host.platform.realm.connections.remove(code) is .Some(root) {
+                // The front has removed the route. Release our root but
+                // don't close the port: earlier win_event tasks still own
+                // it and must deliver their messages before collection.
+                rt.unroot(root)
+            }
+        }
+        return
+    }
+    if mail.kind is .Rejected {
+        if rt.owns(mail.constructor) {
+            let obj = rt.rooted(mail.constructor)
+            let _ = idb_fire(mut rt,obj,"error")
+            rt.unroot(mail.constructor)
+        }
+        return
+    }
     if mail.kind is .Error {
         if mail.target < rt.roots.len() {
             let v = rt.rooted(js.Root { ix: mail.target })
@@ -437,9 +481,40 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
             let .Some(root) = rt.host.platform.realm.connections.lookup(code) else { return }
             target = rt.rooted(root)
         } else {
+            if rt.host.platform.workers[ix].sharing == SHARED_REMOTE {
+                // A close may have freed and recycled this root since receipt.
+                let port = mail.remote
+                let endpoint = rt.host.at.to_u64() << 32 | mail.target.to_u64()
+                if !rt.host.platform.workers[ix].clients.any({ c => c.0 == port && c.1 == endpoint }) { return }
+            }
             if mail.target >= rt.roots.len() { return }
             target = rt.rooted(js.Root { ix: mail.target })
         }
+    }
+    if mail.kind is .PeerClosed | .PortFailed {
+        // Only the peer went away. Retire our route, but leave the
+        // receive queue intact for a later start() or onmessage setter.
+        let sender = rt.host.at
+        let port = unwrap(rt,target)
+        if port.cls != CLS_MESSAGE_PORT { return }
+        rt.host.slots.message_port.at[port.ix].worker = NO_SLOT
+        if release_client(mut rt.host,ix,sender,mail.target,false) {
+            rt.unroot(js.Root { ix:mail.target })
+        }
+        if mail.kind is .PeerClosed { return }
+    }
+    if mail.kind is .PortFailed | .MessageError {
+        // Queue behind earlier deliveries and recheck close at dispatch.
+        let event = rt.new_object()
+        win_event(mut rt,target,"messageerror",event)
+        return
+    }
+    if !mail.packed.is_empty() {
+        let data = unpack_broadcast(mut rt,mail.packed) ?? return
+        let list = rt.new_array([])
+        let e = message_object(mut rt,data,"",js.NULL,list)
+        win_event(mut rt,target,"message",e)
+        return
     }
     unpack_message(mut rt, mut mail.graph, target, js.NULL, "")?
 }

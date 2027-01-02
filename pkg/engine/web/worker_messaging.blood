@@ -35,10 +35,20 @@ pub fn MessagePort_start(mut rt: js.Runtime, this: Handle) needs { jsjit.RunGene
     rt.host.slots.message_port.at[this.ix].started = true
     let events = std.mem.take(mut rt.host.slots.message_port.at[this.ix].pending)
     let target = wrap_message_port(mut rt, this)
-    for event in events { win_event(mut rt, target, "message", event) }
+    // Normal entries are message objects, null marks a queued error.
+    for event in events {
+        if event == js.NULL {
+            let empty = rt.new_object()
+            win_event(mut rt,target,"messageerror",empty)
+        } else { win_event(mut rt,target,"message",event) }
+    }
 }
 
 pub fn MessagePort_close(mut rt: js.Runtime, this: Handle) {
+    let worker = rt.host.slots.message_port.at[this.ix].worker
+    let doc = rt.host.slots.message_port.at[this.ix].remote_doc
+    let remote = rt.host.slots.message_port.at[this.ix].remote
+    shared_port_close(mut rt,worker,doc,remote)
     let route = rt.host.slots.message_port.at[this.ix].route
     close_route(mut rt,route)
     let other = unwrap(rt, rt.host.slots.message_port.at[this.ix].peer)
@@ -62,6 +72,35 @@ pub fn MessagePort_post_message(mut rt: js.Runtime, this: Handle, message: js.Va
     if worker != NO_SLOT {
         let doc = rt.host.slots.message_port.at[this.ix].remote_doc
         let remote = rt.host.slots.message_port.at[this.ix].remote
+        if worker >= rt.host.platform.workers.len() || rt.host.platform.workers[worker].stopped { return }
+        let sharing = rt.host.platform.workers[worker].sharing
+        // A pending claim may cross a process boundary. Never commit a
+        // transfer that could lose its endpoint on a remote election.
+        if (sharing != SHARED_LOCAL || doc & 0x80000000 != 0) && !transfer.is_empty() { fail clone_error(mut rt) }
+        if doc & 0x80000000 != 0 {
+            let body = shared_pack(mut rt,message)?
+            if rt.host.slots.message_port.at[this.ix].closed { return }
+            let serial = rt.host.platform.workers[worker].serial
+            if !shared_send(mut rt.host,SharedNote { action:"reply", serial, link:doc & 0x7fffffff, port:remote, body:move body }) {
+                fail win_error(mut rt,"QuotaExceededError","SharedWorker queue full")
+            }
+            return
+        }
+        if sharing == SHARED_REMOTE {
+            // Getters may close this port and reuse its root for a new
+            // connection. Only the original broker ID can accept this send.
+            let endpoint = rt.host.at.to_u64() << 32 | remote.to_u64()
+            let .Some(i) = rt.host.platform.workers[worker].clients.find_index({ c => c.1 == endpoint }) else { return }
+            let port = rt.host.platform.workers[worker].clients[i].0
+            let body = shared_pack(mut rt,message)?
+            if !rt.host.platform.workers[worker].clients.any({ c => c.0 == port && c.1 == endpoint }) { return }
+            let serial = rt.host.platform.workers[worker].serial
+            // Enqueue synchronously even in departure handlers.
+            if !shared_send(mut rt.host,SharedNote { action:"send", serial, port, body:move body }) {
+                fail win_error(mut rt,"QuotaExceededError","SharedWorker queue full")
+            }
+            return
+        }
         worker_send(mut rt, worker, doc, remote, message, transfer)?
         return
     }

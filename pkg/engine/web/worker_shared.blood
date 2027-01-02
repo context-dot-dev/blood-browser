@@ -1,0 +1,190 @@
+namespace web
+
+/// Only the front process elects a host. Never put a document index,
+/// JS root or heap value on the wire. Port numbers index a client's
+/// private endpoint list; the front assigns each client a distinct link.
+@derive(std.Json)
+pub struct SharedNote {
+    pub action: str
+    pub serial: u64
+    pub origin: str = ""
+    pub url: str = ""
+    pub name: str = ""
+    pub options: u32 = 0
+    pub link: u32 = 0
+    pub port: u32 = 0
+    pub body: str = ""
+}
+
+priv const SHARED_LOCAL: u32 = 0
+priv const SHARED_PENDING: u32 = 1
+priv const SHARED_REMOTE: u32 = 2
+
+priv fn claim_shared(mut h: Host, ix: u32) {
+    let w: view WorkerInfo = h.platform.workers[ix]
+    let options: u32 = match w.credentials { .Omit => 0, .SameOrigin => 1, .Include => 2 }
+    if w.module { options += 4 }
+    if w.extended { options += 8 }
+    let note = SharedNote { action:"claim", serial:w.serial, origin:w.creator_origin.clone(), url:w.url.clone(), name:w.name.clone(), options }
+    h.platform.workers[ix].sharing = SHARED_PENDING
+    h.platform.shared_out.push(std.json.encode<SharedNote>(note))
+}
+
+pub fn Host.take_shared(mut h: Host) -> Vec<str> {
+    h.platform.shared_bytes = 0
+    std.mem.take(mut h.platform.shared_out)
+}
+
+priv fn shared_send(mut h: Host, move note: SharedNote) -> bool {
+    if h.platform.shared_out.len() >= 4096 || h.platform.shared_bytes + note.body.len() > 8388608 {
+        return false
+    }
+    h.platform.shared_bytes += note.body.len()
+    h.platform.shared_out.push(std.json.encode<SharedNote>(note))
+    true
+}
+
+priv fn relay_client(mut h: Host, ix: u32, doc: u32, root: u32, move body: str) -> bool {
+    let serial = h.platform.workers[ix].serial
+    if body.is_empty() {
+        let port = h.platform.workers[ix].next_client
+        h.platform.workers[ix].next_client += 1
+        h.platform.workers[ix].clients.push((port,doc.to_u64() << 32 | root.to_u64()))
+        // Setup must not be dropped behind bulk data. A pending batch
+        // is bounded by the mail limit; later constructors check capacity.
+        h.platform.shared_out.push(std.json.encode<SharedNote>(SharedNote { action:"connect", serial, port }))
+        return true
+    } else if h.platform.workers[ix].clients.find_index({ p => p.1 == (doc.to_u64() << 32 | root.to_u64()) }) is .Some(i) {
+        let port = h.platform.workers[ix].clients[i].0
+        return shared_send(mut h, SharedNote { action:"send", serial, port, body:move body })
+    }
+    false
+}
+
+/// Remove only this endpoint; the link can still carry other ports.
+/// Like link teardown, close is control traffic, not a bulk message.
+priv fn release_client(mut h: Host, ix: u32, doc: u32, root: u32, notify: bool = true) -> bool {
+    let endpoint = doc.to_u64() << 32 | root.to_u64()
+    let .Some(i) = h.platform.workers[ix].clients.find_index({ p => p.1 == endpoint }) else { return false }
+    let port = h.platform.workers[ix].clients[i].0
+    let _ = try h.platform.workers[ix].clients.remove(i)
+    if !notify { return true }
+    let serial = h.platform.workers[ix].serial
+    h.platform.shared_out.push(std.json.encode<SharedNote>(SharedNote { action:"close", serial, port }))
+    true
+}
+
+priv fn shared_port_close(mut rt: js.Runtime, ix: u32, doc: u32, remote: u32) {
+    if ix >= rt.host.platform.workers.len() || !rt.host.platform.workers[ix].shared { return }
+    if doc & 0x80000000 != 0 {
+        let code = doc.to_u64() << 32 | remote.to_u64()
+        if rt.host.platform.realm.connections.remove(code) is .Some(root) {
+            rt.unroot(root)
+            let serial = rt.host.platform.workers[ix].serial
+            let note = SharedNote { action:"closed", serial, link:doc & 0x7fffffff, port:remote }
+            rt.host.platform.shared_out.push(std.json.encode<SharedNote>(note))
+        }
+    } else if rt.host.platform.workers[ix].sharing == SHARED_REMOTE {
+        let sender = rt.host.at
+        if release_client(mut rt.host,ix,sender,remote) { rt.unroot(js.Root { ix:remote }) }
+    } else if rt.host.platform.workers[ix].sharing == SHARED_PENDING {
+        let sender = rt.host.at
+        post_worker(mut rt.host,doc,WorkerMail { kind:.Disconnect, worker:ix, sender, target:remote })
+    }
+}
+
+/// While the front decides, the normal paused-worker inbox preserves
+/// constructor/postMessage order. A remote proxy never loads a script.
+pub fn Page.receive_shared(mut p: Page, move note: SharedNote) needs { jsjit.RunGenerated } {
+    let serial = note.serial
+    let .Some(i) = p.host.platform.workers.find_index({ w => !w.stopped && w.serial == serial }) else { return }
+    let ix = i.to_u32()
+    let doc = p.host.platform.workers[ix].doc
+    if note.action == "gone" { retire_worker(mut p.host,ix); return }
+    if p.host.platform.workers[ix].sharing == SHARED_PENDING {
+        if note.action == "local" {
+            // The local worker retains just its primary error endpoint.
+            let ids = p.host.platform.workers[ix].inbox.clone()
+            for id in ids {
+                let .Some(mail) = p.host.platform.mail.get_view(id) else { continue }
+                if !(mail.kind is .Connect) { continue }
+                let sender = mail.sender
+                let root = mail.constructor
+                if sender != p.host.platform.workers[ix].owner || root.ix != p.host.platform.workers[ix].endpoint {
+                    p.unroot(sender,root)
+                }
+            }
+            p.host.platform.workers[ix].sharing = SHARED_LOCAL
+            return
+        }
+        let ids = std.mem.take(mut p.host.platform.workers[ix].inbox)
+        p.host.platform.workers[ix].sharing = SHARED_REMOTE
+        for id in ids {
+            let .Some(mail) = move p.host.platform.mail.remove(id) else { continue }
+            p.host.platform.mail_bytes -= mail_size(mail)
+            if note.action == "reject" {
+                if mail.kind is .Connect { post_worker(mut p.host,mail.sender,WorkerMail { kind:.Rejected, worker:ix, constructor:mail.constructor }) }
+            } else if mail.kind is .Connect {
+                p.unroot(mail.sender,mail.constructor)
+                let _ = relay_client(mut p.host,ix,mail.sender,mail.remote,"")
+            } else if mail.kind is .Disconnect {
+                if release_client(mut p.host,ix,mail.sender,mail.target) {
+                    p.unroot(mail.sender,js.Root { ix:mail.target })
+                }
+            } else if mail.kind is .Message {
+                // Only a remote election needs IPC encoding. Use the
+                // already serialized graph, never re-read user getters.
+                if p.open_heap(mail.sender) is .Some(heap) {
+                    let body = pack_pending(mut p.runtimes[heap.ix],mut mail.graph)
+                    p.close_heap(heap)
+                    if move body is .Some(data) && relay_client(mut p.host,ix,mail.sender,mail.target,move data) { continue }
+                }
+                // postMessage already returned: report conversion and
+                // queue failures to the sender, not the receiving worker.
+                let endpoint = mail.sender.to_u64() << 32 | mail.target.to_u64()
+                if p.host.platform.workers[ix].clients.find_index({ c => c.1 == endpoint }) is .Some(k) {
+                    let remote = p.host.platform.workers[ix].clients[k].0
+                    post_worker(mut p.host,mail.sender,WorkerMail { kind:.MessageError, worker:ix, target:mail.target, remote })
+                }
+            }
+        }
+        if note.action == "reject" { retire_worker(mut p.host,ix) }
+        return
+    }
+    if p.host.platform.workers[ix].sharing == SHARED_REMOTE {
+        if !(note.action is "reply" | "failed" | "overflow" | "closed") { return }
+        let port = note.port
+        let .Some(k) = p.host.platform.workers[ix].clients.find_index({ c => c.0 == port }) else { return }
+        let endpoint = p.host.platform.workers[ix].clients[k].1
+        let to = (endpoint >> 32).to_u32()
+        let root = (endpoint & 0xffffffff).to_u32()
+        let kind: MailKind = match note.action { "closed" => .PeerClosed, "failed" => .PortFailed, "overflow" => .MessageError, _ => .Message }
+        post_worker(mut p.host,to,WorkerMail { kind:move kind, worker:ix, target:root, remote:port, packed:move note.body })
+        return
+    }
+    // Local senders are document indices. The high bit reserves a
+    // disjoint namespace in the worker's existing connections map.
+    let sender = note.link | 0x80000000
+    if note.action == "close" {
+        post_worker(mut p.host,doc,WorkerMail { kind:.Disconnect, worker:ix, sender, target:note.port })
+    } else if note.action == "disconnect" {
+        post_worker(mut p.host,doc,WorkerMail { kind:.Disconnect, worker:ix, sender })
+    } else if note.action == "connect" {
+        post_worker(mut p.host,doc,WorkerMail { kind:.Connect, worker:ix, sender, remote:note.port })
+    } else if note.action == "overflow" {
+        post_worker(mut p.host,doc,WorkerMail { kind:.MessageError, worker:ix, sender, target:note.port })
+    } else if note.action == "send" {
+        post_worker(mut p.host,doc,WorkerMail { kind:.Message, worker:ix, sender, target:note.port, packed:move note.body })
+    }
+}
+
+priv fn pack_pending(mut rt: js.Runtime, mut graph: WireGraph) -> Option<str> needs { jsjit.RunGenerated } {
+    let data = wire_decode(mut rt,mut graph) ?? return .None
+    let body = pack_broadcast(mut rt,data) ?? return .None
+    .Some(move body)
+}
+
+priv fn shared_pack(mut rt: js.Runtime, value: js.Value) -> str needs { jsjit.RunGenerated } fails { js.Throw } {
+    let data = clone_value(mut rt,value)?
+    pack_broadcast(mut rt,data) ?? fail clone_error(mut rt)
+}
