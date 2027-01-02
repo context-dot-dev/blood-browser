@@ -25,6 +25,9 @@ All notable changes to Blood Browser are documented in this file.
 - Made the first layout of a page run once, by loading the fonts its text uses
   before solving it, and made a continued layout pass over blocks that did not
   change. A small change to a large page costs up to eight times less.
+- On Windows, a page that needs fonts starts about 7 ms sooner: a font folder is read with one
+  query instead of opening every file in it.
+- The Windows release program is now linked with ThinLTO, like the Linux ones below.
 - Linux release programs are now linked with ThinLTO, which lets small functions be inlined across
   packages: a React application under Playwright takes 14% fewer CPU cycles and public pages 7% fewer.
 - Sped up regular expressions: most patterns need no matcher any more, `test`
@@ -56,6 +59,10 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Added
 
+- The Windows x64 program has every command: `serve`, `--cdp` for Playwright and Puppeteer, `--webdriver`,
+  `mcp`, `agent` and `run`, and several pages at once with `-j`. Each page has its own process, which
+  ends with the program that started it.
+- Hot JavaScript loops run as machine code on Windows x64 too.
 - `blood-browser run` takes `--storage-state-in FILE` and `--storage-state-out FILE`: cookies and
   local storage in Playwright's `storageState` form, so that one script can sign in for the next.
 - `--disable-frame-rate-limit` for the DevTools server: pages run up to 1000 frames a
