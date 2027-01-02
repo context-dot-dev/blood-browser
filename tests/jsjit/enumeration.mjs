@@ -72,6 +72,25 @@ function fuzz() {
   return out;
 }
 
+// Captures in an outer scope are predictions only. Replace both
+// the target and its call property after a long stable run.
+function captured(){
+  let target=Object.prototype.hasOwnProperty;
+  function collect(o){
+    let n=0;
+    for(const k in o)if(target.call(o,k))n+=arguments.length;
+    return n;
+  }
+  const o=Object.create({a:1});o.b=1;o.c=2;
+  let sum=0;
+  for(let i=0;i<800;i++){
+    if(i===400)target=function(k){return this[k]===1;};
+    if(i===600)target.call=function(){return false;};
+    sum+=collect(o);
+  }
+  return sum;
+}
+
 let expected;
 for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 poison=1'],['profile','heat=2 exit=0 poison=1']]){
   const browser=await chromium.launch({executablePath:resolve(process.argv[2]),
@@ -83,6 +102,7 @@ for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 p
     const stats=()=>cdp.send('Blood.getJitStats');
     const before=await stats();
     assert.deepEqual(await page.evaluate(exercise),exercise());
+    assert.equal(await page.evaluate(captured),captured());
     const got=await page.evaluate(fuzz);
     if(mode==='0')expected=got;
     else assert.equal(got,expected);
