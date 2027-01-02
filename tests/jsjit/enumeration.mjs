@@ -138,6 +138,30 @@ function projections() {
   } finally { Object.keys=old; }
 }
 
+// Beyond the first spill list: some additions need to grow the list,
+// while the next additions can reuse it. Prototype changes invalidate
+// both a cached absence and the ability to add an own property.
+function spilledAdditions(){
+  const proto={};
+  const names=Array.from({length:24},(_,i)=>'p'+i);
+  let stores=0, sum=0;
+  function fill(o){
+    for(let i=0;i<names.length;i++){
+      const k=names[i];
+      if(k in o)sum++;
+      o[k]=i;
+    }
+  }
+  for(let pass=0;pass<800;pass++){
+    if(pass===300)Object.defineProperty(proto,'p12',{configurable:true,set(v){stores+=v;}});
+    if(pass===600)delete proto.p12;
+    const o=Object.create(proto);
+    fill(o);
+    for(const k of names)sum+=o[k]||0;
+  }
+  return [stores,sum];
+}
+
 let expected;
 for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 poison=1'],['profile','heat=2 exit=0 poison=1']]){
   const browser=await chromium.launch({executablePath:resolve(process.argv[2]),
@@ -152,6 +176,7 @@ for(const [mode,knobs] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 p
     assert.equal(await page.evaluate(shortWalks),shortWalks());
     assert.deepEqual(await page.evaluate(projections),projections());
     assert.equal(await page.evaluate(captured),captured());
+    assert.deepEqual(await page.evaluate(spilledAdditions),spilledAdditions());
     const got=await page.evaluate(fuzz);
     if(mode==='0')expected=got;
     else assert.equal(got,expected);
