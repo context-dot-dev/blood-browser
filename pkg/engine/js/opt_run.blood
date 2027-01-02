@@ -1,0 +1,465 @@
+namespace js
+
+/// The reference machine: executes a graph on the real runtime with every
+/// value in a Value container, so machine code has something to agree
+/// with other than the bytecode interpreter. A Ref keeps its boxed form;
+/// a representation only decides how a value goes home.
+pub struct OptRun {
+    pub result: Value = EMPTY
+    pub resume: u32 = NIL
+    pub reason: u32 = NIL
+    pub visits: Vec<u64> = []
+    pub checks: u64 = 0
+    pub generic: u64 = 0
+    pub entered: u64 = 0
+}
+
+priv fn opt_home(g: OptGraph, v: [Value], id: u32) -> Value {
+    let n = g.nodes[id]
+    if n.op is .Constant { return if n.rep is .F64 { Value.num((Value { bits:n.bits }).as_num()) } else { Value { bits:n.bits } } }
+    if n.rep is .F64 { Value.num(v[id].as_num()) } else { v[id] }
+}
+
+priv fn opt_publish(mut rt: Runtime, g: OptGraph, at: u32, regs: [u32], v: [Value]) {
+    for i in 0..regs.len() { if regs[i] != NIL && !g.nodes[regs[i]].dead { rt.stack[at.to_u64()+i] = opt_home(g,v,regs[i]) } }
+}
+
+/// Rebuild the activations an exit names, outermost first, the way calls
+/// push them. root is the register base of the frame that is already there.
+priv fn opt_restore(mut rt: Runtime, g: OptGraph, state: u32, v: [Value], root: u32) needs { jsjit.RunGenerated } fails { Throw } {
+    let path: Vec<u32> = []
+    let s = state
+    while s != NIL { path.push(s); s = g.states[s].parent }
+    while !path.is_empty() {
+        let id = path.pop() ?? NIL
+        let t = g.states[id].clone()
+        if t.off != 0 {
+            let from = root+t.args-2
+            if t.window != NIL {
+                opt_publish(mut rt,g,from,t.hold,v)
+                rt.top = from+t.argc+2
+            }
+            // Constructing makes an object of its own; ours replaces it.
+            push_frame(mut rt,from,t.argc,if t.ctor { rt.stack[from] } else { UNDEFINED },root+t.dst)?
+            if t.window != NIL { rt.frames[rt.frames.len()-1].window = from }
+        }
+        opt_publish(mut rt,g,root+t.off,t.regs,v)
+        let fi = rt.frames.len()-1
+        rt.frames[fi].pc = t.pc
+        if t.handler != NIL {
+            let d = decode_base(rt,g.states[g.nodes[t.handler].state].pc)
+            rt.handlers.push(Handler { frame:fi.to_u32(), pc:d.b, env:rt.stack[root+1], dst:root+d.a, cleanup:d.op == FINALLY })
+        }
+    }
+}
+
+/// The root activation of a state.
+priv fn opt_bottom(g: OptGraph, state: u32) -> u32 {
+    let s = state
+    while g.states[s].parent != NIL { s = g.states[s].parent }
+    s
+}
+
+priv fn opt_array_ok(rt: Runtime, v: Value, use: u32) -> bool {
+    if rt.class_of(v) != CLASS_ARRAY { return false }
+    let len = rt.val(v.ix()+2)
+    len.is_int() && len.as_int() >= 0 && len.ix() <= rt.list_cap(rt.elems(v.ix())) &&
+        (use != SETINDEX || rt.heap[v.ix()] & HF_FROZEN_ELEMS == 0) && (use != APPEND || rt.heap[v.ix()] & OPT_FIXED == 0)
+}
+
+/// Start at the prologue of a fresh root frame, or in a borrowed top frame
+/// at the graph's entry PC. A failed guard returns without executing its
+/// bytecode. Other operations use the interpreter's single step, with a
+/// full reload where the graph says so. A borrowed frame is handed back at
+/// the first operation that could leave it.
+pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback, borrowed: bool = false) -> OptRun needs { jsjit.RunGenerated } fails { Throw } {
+    let fi = rt.frames.len()-1
+    let frame = rt.frames[fi]
+    if g.blocks.is_empty() || frame.func != g.func || frame.pc != g.blocks[0].pc ||
+        rt.top.to_u64()+g.total.to_u64() > rt.max_stack || rt.frames.len() > 15000 || rt.host.tools.recording_coverage {
+        return OptRun { resume:frame.pc }
+    }
+    // tier_step may set a spare-frame hint. Give this test-only
+    // invocation a header but no descriptors or machine addresses.
+    let temporary = rt.tier.is_empty()
+    if temporary { init_tier(mut rt) }
+    defer { if temporary { rt.tier = [] } }
+    let base = frame.base
+    let own = rt.top
+    let v = Vec.filled(g.nodes.len(),UNDEFINED)
+    let incoming = Vec.filled(g.total.to_u64(),UNDEFINED)
+    let run = OptRun { visits:Vec.filled(g.blocks.len(),0u64) }
+    let b = 0u32
+    let pred = NIL
+    loop {
+        run.visits[b] += 1
+        let taken = false
+        // Parallel edge copies: read all sources before replacing any.
+        if pred != NIL {
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                if !(n.op is .Phi) { break }
+                incoming[n.imm] = opt_home(g,v,g.blocks[pred].out[n.imm])
+            }
+        }
+        for id in g.blocks[b].code {
+            let n = g.nodes[id]
+            if n.dead { continue }
+            let x = if n.x == NIL { UNDEFINED } else { v[n.x] }
+            let y = if n.y == NIL { UNDEFINED } else { v[n.y] }
+            let val = x
+            let miss = false
+            if opt_guard(n.op) { run.checks += 1 }
+            match n.op {
+                .Input => { val = rt.stack[base+n.imm] }
+                .Phi => { val = incoming[n.imm]; if n.rep is .F64 { val = Value.double(val.as_num()) } }
+                .Constant => { val = Value { bits:n.bits } }
+                .Is => { val = Value.bool(x.bits == n.bits) }
+                .Not => { val = Value.bool(x == FALSE) }
+                .Truth => { val = Value.bool(rt.truthy(x)) }
+                .Nullish => {
+                    let yes = if n.imm == 20 { x.is_nullish() } else if n.imm >= 14 { x.is_null() } else { x.is_nullish() || rt.class_of(x) == CLASS_HOST_ALL }
+                    val = Value.bool(yes != (n.imm < 20 && n.imm&1 != 0))
+                }
+                .AtomEqual => {
+                    miss = x.bits != n.bits && x.is_string() && rt.heap[x.ix()] & HF_ATOM == 0
+                    val = Value.bool((x.bits == n.bits) == (n.imm == 14))
+                }
+                .Same => {
+                    let equal = false
+                    if n.imm < 14 && x != y && !(x.is_number() && y.is_number()) {
+                        equal = x.is_nullish() && y.is_nullish()
+                        // Coercions stay in the interpreter.
+                        let kin = x.bits>>48 == y.bits>>48
+                        miss = !equal && !kin && !((x.is_nullish() && rt.class_of(y) != CLASS_HOST_ALL) || (y.is_nullish() && rt.class_of(x) != CLASS_HOST_ALL))
+                    }
+                    miss = miss || x != y && ((x.is_string() && y.is_string() && (rt.heap[x.ix()] & rt.heap[y.ix()] & HF_ATOM) == 0) || (x.is_bigint() && y.is_bigint()))
+                    val = Value.bool((equal || (if x.is_number() && y.is_number() { x.as_num() == y.as_num() } else { x == y })) == (n.imm&1 == 0))
+                }
+                .IsFunc => { val = Value.bool(rt.class_of(x) == CLASS_FUNCTION && rt.heap[x.ix()+2].to_u32() == n.imm) }
+                .Box => { if g.nodes[n.x].rep is .F64 { val = Value.num(x.as_num()) } }
+                .Unbox => { val = Value.double(x.as_num()) }
+                .Int => { miss = !x.is_int() }
+                .Number => { miss = !x.is_number(); if !miss { val = Value.double(x.as_num()) } }
+                .Trunc => {
+                    let d = x.as_num()
+                    miss = !(d > -9223372036854775808.0 && d < 9223372036854775808.0)
+                    if !miss { val = Value.int(d.to_i64().to_i32()) }
+                }
+                .Object => {
+                    miss = !x.is_object()
+                    if !miss && n.imm == 1 { miss = rt.class_of(x) != CLASS_STATE || rt.val(x.ix()+4).bits != n.bits }
+                    if !miss && n.imm == 2 { miss = !rt.is_state(x,STATE_ARRAY_ITERATOR) || rt.val(x.ix()+5).bits != 3 }
+                }
+                .Text => { miss = !x.is_string() }
+                .Plain => { miss = x.is_double() || x.is_bigint() || (x.is_string() && rt.heap[x.ix()] & HF_ATOM == 0) }
+                .Never => { miss = true }
+                .Poly => {
+                    let site = g.poly[n.imm]
+                    miss = true
+                    if x.is_object() {
+                        let shape = rt.shape_of(x.ix())
+                        if site.holder != 0 && site.inherited == shape { val = rt.val(site.holder); miss = false }
+                        else {
+                            for i in 0u32..4 {
+                                if site.shapes[i] == 0 || site.shapes[i] != shape { continue }
+                                val = rt.val(if site.watched & (1u8 << i.to_u8()) != 0 { site.slots[i] } else { own_address(rt,x.ix(),site.slots[i]) })
+                                miss = false
+                                break
+                            }
+                        }
+                    }
+                }
+                .Exact => { miss = x.bits != n.bits }
+                .New => { val = Value.object(rt.new_cell(n.bits.to_u32())) }
+                .Extend => {
+                    rt.heap[x.ix()+n.imm] = opt_home(g,v,n.y).bits
+                    rt.set_shape(x.ix(),n.bits.to_u32())
+                }
+                .Append => { let last = opt_home(g,v,n.y); rt.array_push(x,last); val = rt.val(x.ix()+2) }
+                .Fixed => { miss = rt.shape_of(x.ix()).to_u64() != n.bits || (n.imm == 1 && rt.elems(x.ix()) != 0) }
+                .Shape => { miss = !x.is_object() || rt.shape_of(x.ix()).to_u64() != n.bits }
+                .Epoch => { miss = rt.epoch != n.imm }
+                .Callee => { miss = rt.class_of(x) != CLASS_FUNCTION || rt.heap[x.ix()+2].to_u32() != n.imm }
+                .Enter => { run.entered += 1 }
+                .Environment => { val = rt.val(x.ix()+n.imm) }
+                .Advance => { val = Value.raw(x.bits+(1u64<<32)) }
+                .Outer => { val = Value { bits:rt.heap[x.ix()+2] } }
+                .Dense => { miss = !opt_array_ok(rt,x,n.imm) }
+                .Bounds => { miss = x.as_int() < 0 || x.as_int() >= y.as_int() }
+                .Present => { miss = x.is_empty() }
+                .Checked | .CheckedPair => {
+                    miss = !x.is_int() || !y.is_int()
+                    if !miss { val = opt_number(n.imm,x,y,false); miss = val.is_empty() }
+                }
+                .Arithmetic | .Compare => {
+                    val = if n.imm == 20 { Value.bool(x.as_int().to_u32() < y.as_int().to_u32()) }
+                        else if n.imm == 21 { Value.int((x.as_int().to_i64()*y.as_int().to_i64()).to_i32()) }
+                        else if n.rep is .I32 && n.imm < 2 {
+                            // Modulo 2^32: whoever reads it does not mind.
+                            let l = x.as_int().to_i64()
+                            let r = y.as_int().to_i64()
+                            Value.int((if n.imm == 0 { l+r } else { l-r }).to_i32())
+                        }
+                        else { opt_number(n.imm,x,y,g.nodes[n.x].rep is .F64) }
+                    if val.is_empty() { fail rt.type_error("optimizer dropped a check") }
+                }
+                .Length => { val = rt.val(x.ix()+2) }
+                .TextLength => { val = Value.int(rt.str_len(x).to_i32()) }
+                .Elements => { val = Value.raw(rt.elems(x.ix()).to_u64()) }
+                .Element => { val = rt.list_get(x.ix(),y.ix()) }
+                .Cell => {}
+                .WriteElement => { rt.list_set(x.ix(),y.ix(),opt_home(g,v,n.z)) }
+                .Scope => { val = rt.val(env_slot(rt,scope_out(rt,x,n.imm),n.bits.to_u32())) }
+                .WriteScope => { let at = env_slot(rt,scope_out(rt,x,n.imm),n.bits.to_u32()); rt.heap[at] = opt_home(g,v,n.y).bits }
+                .Slot => { val = rt.val(own_address(rt,x.ix(),n.imm)) }
+                .Holder => { val = rt.val(n.imm) }
+                .WriteSlot => { let at = own_address(rt,x.ix(),n.imm); rt.heap[at] = opt_home(g,v,n.y).bits }
+                .Branch => { taken = (x == TRUE) == (n.imm == JT) }
+                .Poll => {
+                    if rt.fuel <= 1 { opt_restore(mut rt,g,n.state,v,base)?; opt_drop(mut rt,fi,own) }
+                    opt_charge(mut rt)?
+                }
+                .Leave | .Return => {
+                    if n.op is .Return && !borrowed && fi == 0 && rt.handlers.len() == frame.handler && frame.flags == 0 { run.result = opt_home(g,v,n.x) }
+                    else {
+                        opt_restore(mut rt,g,n.state,v,base)?
+                        run.resume = g.states[n.state].pc
+                    }
+                    return move run
+                }
+                .Op if opt_makes(n) => {
+                    // Only its operands are certain to be there.
+                    let reads: Vec<u32> = []
+                    opt_operands(g,n,mut reads)
+                    let d = decode_base(rt,g.states[n.state].pc)
+                    if n.imm == RECORD {
+                        let o = rt.new_cell(d.b)
+                        for i in 0..reads.len() { rt.heap[o.to_u64()+2+i] = opt_home(g,v,reads[i]).bits }
+                        val = Value.object(o)
+                    } else if n.imm == ARRAY {
+                        val = rt.new_array_sized(n.hi.to_u32())
+                        let list = rt.elems(val.ix())
+                        for i in 0..reads.len() { rt.heap[list.to_u64()+1+i] = opt_home(g,v,reads[i]).bits }
+                    } else if n.imm == CLOSURE { val = closure(mut rt,d.b,opt_home(g,v,reads[0])) }
+                    else { val = new_scope(mut rt,opt_home(g,v,reads[0]),d.b,d.c) }
+                }
+                .Op if n.imm == ENUM_NEXT => {
+                    // The interpreter takes the read that follows along.
+                    let t = g.states[n.state]
+                    let d = decode_base(rt,t.pc)
+                    let at = opt_home(g,v,t.regs[d.c])
+                    let o = opt_home(g,v,t.regs[d.c+1])
+                    if at.bits>>48 != 0 || !o.is_object() || rt.heap[o.ix()].to_u32() != at.ix() { miss = true }
+                    else {
+                        let i = (at.bits>>32).to_u32()
+                        let shape = rt.shapes[at.ix()]
+                        val = if i < shape.count { Value { bits:rt.tables[shape.table].props[i].key } } else { EMPTY }
+                    }
+                }
+                .Op if opt_deferred(n) => {}
+                .Op => {
+                    let pc = g.states[n.state].pc
+                    let d = decode_base(rt,pc)
+                    let open = rt.handlers.len()
+                    opt_restore(mut rt,g,n.state,v,base)?
+                    let top = rt.frames[rt.frames.len()-1]
+                    let depth = rt.frames.len()
+                    let next = opt_through(mut rt) catch {
+                        Throw { v } => {
+                            if borrowed || fi != 0 || rt.handlers.is_empty() { fail Throw { v } }
+                            run.result = opt_unwind(mut rt,v)?
+                            return move run
+                        }
+                    }
+                    if next == STEP_OTHER { run.resume = pc; return move run }
+                    if rt.frames.len() != depth || next != d.next {
+                        fail rt.type_error("optimizer lost an operation")
+                    }
+                    if !(n.rep is .Effect) { val = rt.stack[top.base+d.a] }
+                    if g.states[opt_bottom(g,n.state)].handler != NIL { rt.handlers.truncate(open) }
+                    opt_drop(mut rt,fi,own)
+                }
+                .Step => {
+                    opt_restore(mut rt,g,n.state,v,base)?
+                    let pc = g.states[n.state].pc
+                    let d = decode_base(rt,pc)
+                    if borrowed || fi != 0 { run.resume = pc; return move run }
+                    run.generic += 1
+                    let depth = rt.frames.len()
+                    let at = rt.frames[depth-1].base
+                    let handlers = rt.handlers.len()
+                    // A script callee runs to its end first.
+                    let next = opt_through(mut rt) catch {
+                        Throw { v } => { run.result = opt_unwind(mut rt,v)?; return move run }
+                    }
+                    if next == STEP_OTHER { run.resume = pc; return move run }
+                    if rt.frames.len() != depth || next != d.next || rt.handlers.len() != handlers {
+                        fail rt.type_error("optimizer lost a step")
+                    }
+                    if !(n.rep is .Effect) { val = rt.stack[at+d.a] }
+                    opt_drop(mut rt,fi,own)
+                }
+                .Generic | .Call => {
+                    opt_restore(mut rt,g,n.state,v,base)?
+                    let pc = g.states[n.state].pc
+                    if borrowed || fi != 0 { run.resume = pc; return move run }
+                    run.generic += 1
+                    let d = decode_base(rt,pc)
+                    let result = opt_step(mut rt,frame,d)?
+                    if !result.is_empty() { run.result = result; return move run }
+                    taken = rt.frames[0].pc != d.next
+                }
+            }
+            if miss {
+                let numeric = (x.is_number() || n.x == NIL) && (y.is_number() || n.y == NIL)
+                opt_failed(mut feedback,n.origin,n.op,n.hoisted,numeric)
+                opt_restore(mut rt,g,n.state,v,base)?
+                run.reason = id
+                run.resume = g.states[n.state].pc
+                return move run
+            }
+            v[id] = val
+        }
+        pred = b
+        b = if taken { g.blocks[b].taken } else { g.blocks[b].next }
+        if b == NIL { fail rt.type_error("optimizer lost its way") }
+    }
+    move run
+}
+
+/// Take back the activations an operation needed: they are part of the
+/// graph again.
+priv fn opt_drop(mut rt: Runtime, fi: u64, top: u32) {
+    rt.frames.truncate(fi+1)
+    rt.top = top
+}
+
+/// Differential driver for ordinary zero-argument roots, not a page hook.
+/// A miss resumes the real interpreter, including its exception machinery.
+pub fn opt_invoke(mut rt: Runtime, f: Value, g: OptGraph, mut feedback: OptFeedback) -> OptRun needs { jsjit.RunGenerated } fails { Throw } {
+    if !rt.frames.is_empty() || !rt.handlers.is_empty() || rt.class_of(f) != CLASS_FUNCTION ||
+        rt.heap[f.ix()+2].to_u32() != g.func || g.blocks.is_empty() || rt.funcs[g.func].generator ||
+        rt.funcs[g.func].async_fn || rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+        !jsjit.RunGenerated.stack_room() || rt.top.to_u64()+2 > rt.max_stack {
+        let result = rt.call_open(f,UNDEFINED,[])?
+        return OptRun { result }
+    }
+    let top = rt.top
+    let realm = rt.realm
+    let target = rt.new_target
+    rt.tick()?
+    rt.depth += 1
+    rt.new_target = UNDEFINED
+    defer {
+        rt.depth -= 1
+        rt.top = top
+        rt.new_target = target
+        rt.realm = realm
+        rt.frames.truncate(0)
+        rt.handlers.truncate(0)
+    }
+    let _ = rt.push(f)
+    let _ = rt.push(UNDEFINED)
+    baseline_start(mut rt,top)?
+    // The graph starts behind the parameters a full call would copy.
+    let g_pc = if g.blocks.is_empty() { NIL } else { g.blocks[0].pc }
+    if rt.frames[0].pc != g_pc && g_pc >= rt.frames[0].pc && g_pc <= rt.funcs[g.func].start+rt.funcs[g.func].prefix.to_u32() {
+        let base = rt.frames[0].base
+        for i in 0u32..g_pc-rt.frames[0].pc { rt.stack[base+5+i] = UNDEFINED }
+        rt.frames[0].pc = g_pc
+    }
+    let run = opt_run(mut rt,g,mut feedback)?
+    if run.resume != NIL { run.result = run_frames(mut rt,0,0)? }
+    let _ = rt.push(run.result)
+    rt.tick()?
+    move run
+}
+
+priv fn opt_charge(mut rt: Runtime) needs { jsjit.RunGenerated } fails { Throw } {
+    rt.fuel -= 1
+    if rt.fuel <= 0 { rt.safepoint(); rt.poll()?; rt.refuel() }
+}
+
+/// One operation of the top activation, as the driver runs it after an
+/// exit: where it goes on, STEP_FRAME if that is in another activation, or
+/// STEP_OTHER with nothing done.
+@inline(never)
+priv fn opt_one(mut rt: Runtime) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let fi = rt.frames.len()-1
+    let frame = rt.frames[fi]
+    // Reference execution needs no address table or decoded row.
+    // Re-read bytecode after every operation which can run script.
+    let pc = frame.pc
+    let ins = rt.code[pc]
+    let d = decode_base(rt,pc)
+    let step = Step { fi, pc, base:frame.base, ins, op:ins&127, dst:frame.base+d.a,
+        b:d.b, c:d.c, next:d.next, learn:false, blind:false }
+    let next = tier_step(mut rt,step)?
+    if next < STEP_FRAME { rt.frames[fi].pc = next }
+    next
+}
+
+/// Any operation, including the callee frames it makes. What goes elsewhere
+/// finishes in the interpreter.
+priv fn opt_step(mut rt: Runtime, frame: Frame, d: BaselineOp) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let next = opt_one(mut rt) catch {
+        Throw { v } => { return opt_unwind(mut rt,v)? }
+    }
+    if next == STEP_OTHER { return run_frames(mut rt,0,0)? }
+    if rt.frames.len() == 2 && rt.frames[1].flags == 0 && rt.frames[1].window == NIL && rt.handlers.is_empty() {
+        // An ordinary call: run it to its end as one activation.
+        let callee = rt.frames[1]
+        rt.frames[1].flags = 0
+        let value = opt_finish(mut rt)?
+        rt.top = callee.base
+        rt.frames.truncate(1)
+        rt.realm = frame.realm
+        rt.stack[callee.dst] = value
+    }
+    let current = rt.frames[0]
+    if rt.frames.len() != 1 || current.func != frame.func || current.base != frame.base || current.window != frame.window ||
+        (current.pc != d.next && !(opt_cond(d.op) && current.pc == d.b)) {
+        return run_frames(mut rt,0,0)?
+    }
+    EMPTY
+}
+
+/// One operation of the top activation, with any script it calls.
+priv fn opt_through(mut rt: Runtime) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let depth = rt.frames.len()
+    let next = opt_one(mut rt)?
+    if next != STEP_FRAME || rt.frames.len() <= depth { return next }
+    let callee = rt.frames[depth]
+    let realm = rt.frames[depth-1].realm
+    let floor = rt.handlers.len()
+    let value = unwind_frames(mut rt,depth,floor)?
+    rt.frames.truncate(depth)
+    rt.top = if callee.window == NIL { callee.base } else { callee.window }
+    rt.realm = realm
+    rt.stack[callee.dst] = value
+    rt.frames[depth-1].pc
+}
+
+/// Dispatch from the activation just pushed until it returns.
+priv fn opt_finish(mut rt: Runtime) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let depth = rt.handlers.len()
+    unwind_frames(mut rt,1,depth)?
+}
+
+/// To the innermost handler, and on in the interpreter to the end.
+priv fn opt_unwind(mut rt: Runtime, v: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if rt.terminated || rt.handlers.is_empty() { fail Throw { v } }
+    let last = rt.handlers.len()-1
+    let h = rt.handlers[last]
+    rt.handlers.truncate(last)
+    rt.frames.truncate(h.frame.to_u64()+1)
+    rt.frames[h.frame].pc = h.pc
+    let f = rt.frames[h.frame]
+    rt.realm = f.realm
+    rt.top = f.base + rt.funcs[f.func].regs
+    rt.stack[f.base+1] = h.env
+    rt.stack[h.dst] = v
+    if h.cleanup { rt.stack[h.dst+1] = FALSE }
+    run_frames(mut rt,0,0)?
+}

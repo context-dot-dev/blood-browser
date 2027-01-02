@@ -1,0 +1,317 @@
+namespace js
+
+/// Every run has fresh local state. Include a mutation in the checksum
+/// so replay of the instruction preceding a side exit is observable.
+priv fn opt_pair(src: str, fail_inside: bool = false, train: bool = false) needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+30000000000)
+    let result = try {
+        let f = rt.eval_script(src,"ssa")?
+        let _ = rt.push(f)
+        let expected = rt.call_open(f,UNDEFINED,[])?
+        let _ = rt.push(expected)
+        let index = rt.heap[f.ix()+2].to_u32()
+        let feedback = OptFeedback {}
+        let failed = false
+        let inlined = false
+        for turn in 0..4 {
+            // A first compilation has not seen a site's later shapes yet.
+            let g = opt_build(rt,index,feedback.sites,NIL,OptAsk { fun:f, mono:fail_inside })
+            assert opt_fault(g) == ""
+            opt_optimize(mut g,feedback.sites)
+            let fault = opt_fault(g)
+            assert fault == ""
+            // The interpreter answers for tiny callees without compiling them.
+            for t in g.called { if rt.funcs[t].start == NIL { compile(mut rt,t)? } }
+            let run = opt_invoke(mut rt,f,g,mut feedback)?
+            assert rt.same_value(run.result,expected)
+            assert rt.frames.is_empty() && rt.handlers.is_empty()
+            if run.reason != NIL {
+                let b = g.nodes[run.reason].block
+                failed = failed || run.visits[b] > 1
+            }
+            if run.entered > 0 { inlined = true }
+        }
+        assert !fail_inside || failed
+        assert !train || inlined
+        true
+    } catch { Throw { .. } => false }
+    assert result
+}
+
+test "SSA arithmetic, parallel phis, sign of zero and side effects" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let x=2,y=3;for(let i=0;i<101;i++){let t=x;x=y;y=t}return x*10+y}")?
+    opt_pair("()=>{let o={a:1};for(let i=0;i<80;i++)o.a=o.a+2;return o.a}")?
+    opt_pair("()=>{let x=3;for(let i=0;i<20;i++)x=x/2;return x}")?
+    opt_pair("()=>{let x=0;for(let i=0;i<10;i++)x=x*-1;return 1/x}")?
+    opt_pair("()=>{let x=1;try{for(let i=0;i<9;i++){if(i===7)throw x;x+=3}}catch(e){x+=e}return x}")?
+    }
+}
+
+test "SSA overflow at iteration 900 restores all loop registers" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let n=2147482747,t=0;for(let i=0;i<920;i++){t++;n++}return n+t}",true)?
+    }
+}
+
+test "SSA observed closure inlining" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("(()=>{function twice(x){return x+x}return ()=>{let t=0;for(let i=0;i<20;i++)t+=twice(i);return t}})()",false,true)?
+    }
+}
+
+test "SSA verifier rejects unguarded exits and non-dominating state values" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ok = try {
+        let f = rt.eval_script("()=>{let n=1;for(let i=0;i<10;i++)n+=i;return n}","verify")?
+        let _ = rt.call_open(f,UNDEFINED,[])?
+        let g = opt_build(rt,rt.heap[f.ix()+2].to_u32(),[])
+        assert opt_verify(g)
+        let found = false
+        for i in 0..g.nodes.len() {
+            if opt_guard(g.nodes[i].op) {
+                let s = g.nodes[i].state
+                g.nodes[i].state = NIL
+                assert !opt_verify(g)
+                g.nodes[i].state = s
+                g.states[s].regs[1] = i.to_u32()
+                assert !opt_verify(g)
+                found = true
+                break
+            }
+        }
+        found
+    } catch { Throw { .. } => false }
+    assert ok
+    }
+}
+
+// Different failure sites, not just different trip counts. The helper
+// requires a miss at a PC executed successfully on an earlier iteration.
+test "SSA midpoint signed arithmetic" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let x=-2147483640;for(let i=0;i<16;i++)x--;return x}",true)?
+    opt_pair("()=>{let x=1000000000;for(let i=0;i<10;i++)x+=200000000;return x}",true)?
+    opt_pair("()=>{let x=-1000000000;for(let i=0;i<10;i++)x-=200000000;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=0;i<21;i++)x*=3;return x}",true)?
+    opt_pair("()=>{let x=-1;for(let i=0;i<18;i++)x*=4;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=-5;i<=0;i++)x=i * -2;return 1/x}",true)?
+    opt_pair("()=>{let n=2147483643,t=0;for(let i=0;i<12;i++){let k=n++;t+=k&3}return t+n}",true)?
+    opt_pair("()=>{let n=-2147483644,t=0;for(let i=0;i<12;i++){let k=n--;t+=k&7}return t+n}",true)?
+    }
+}
+
+test "SSA midpoint numeric to nonnumeric" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let x=0,a=[0.25];for(let i=0;i<12;i++)x+=i===8?a[0]:i;return x}",true)?
+    opt_pair("()=>{let x=1,a=[1.5];for(let i=0;i<12;i++)x*=i===4?a[0]:2;return x}",true)?
+    opt_pair("()=>{let x=50;for(let i=0;i<12;i++)x-=i===4?'7':1;return x}",true)?
+    opt_pair("()=>{let x=0;for(let i=0;i<12;i++)x+=i===4?'a':1;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=0;i<12;i++)x|=i===4?true:i;return x}",true)?
+    opt_pair("()=>{let x=127;for(let i=0;i<12;i++)x&=i===4?null:7;return x}",true)?
+    opt_pair("()=>{let x=31;for(let i=0;i<12;i++)x^=i===4?undefined:i;return x}",true)?
+    opt_pair("()=>{let t=0;for(let i=0;i<12;i++){let x=i===4?'5':i;if(x<8)t++}return t}",true)?
+    opt_pair("()=>{let t=0;for(let i=0;i<12;i++){let x=i===4?false:i;if(x===4)t++}return t}",true)?
+    opt_pair("()=>{let t=0;for(let i=0;i<12;i++){let x=i===4?[0.1][0]:i;t+=x>=3?1:2}return t}",true)?
+    }
+}
+
+test "SSA midpoint object 1" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let x={v:2},t=0;for(let i=0;i<9;i++){if(i===4)Object.defineProperty(x,'v',{get(){return 5}});t+=x.v}return t}",true)?
+    }
+}
+
+test "SSA midpoint object 2" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let x={v:0};for(let i=0;i<9;i++){if(i===4)x={a:1,v:7};x.v=i}return x.v}",true)?
+    }
+}
+
+test "SSA midpoint object 3" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a={v:2},b={z:0,v:5},t=0;for(let i=0;i<9;i++){let p=i===4?b:a;t+=p.v}return t}",true)?
+    }
+}
+
+test "SSA midpoint object 4" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a=[1,2,3,4],t=0;for(let i=0;i<6;i++)t+=a[i]||0;return t}",true)?
+    }
+}
+
+test "SSA midpoint object 5" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a=[1,2,3,4],t=0;for(let i=3;i>=-2;i--)t+=a[i]||0;return t}",true)?
+    }
+}
+
+test "SSA midpoint object 6" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a=[1,2,,4],t=0;for(let i=0;i<4;i++)t+=a[i]||8;return t}",true)?
+    }
+}
+
+test "SSA midpoint object 7" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a=[1,2,3],t=0;for(let i=0;i<6;i++){let k=i===4?'1':0;t+=a[k]}return t}",true)?
+    }
+}
+
+test "SSA midpoint object 8" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a=[1,2,3];for(let i=0;i<6;i++)a[i]=i+5;return a.length+a[5]}",true)?
+    }
+}
+
+test "SSA midpoint object 9" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a=[1,2,3,4],k='length';for(let i=0;i<4;i++){if(i===2)a[k]=2;a[i]=i+1}return a[3]}",true)?
+    }
+}
+
+test "SSA midpoint object 10" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a=[1,2,3],t=0;for(let i=0;i<6;i++){if(i===3)a='abc';t+=a.length}return t}",true)?
+    }
+}
+
+test "SSA midpoint object 11" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a=[1,2,3],t=0;for(let i=0;i<26;i++){if(i===19)a={0:7};t+=a[0]}return t}",true)?
+    }
+}
+
+test "SSA midpoint getter, disappearing element and callee replacement" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let p={},o=Object.create(p),t=0;for(let i=0;i<8;i++){if(i===4)Object.defineProperty(p,'x',{get(){return 9}});t+=o.x||1}return t}")?
+    opt_pair("()=>{let a=[2,4,6],t=0;for(let i=0;i<8;i++){if(i===4)Reflect.deleteProperty(a,1);t+=a[1]||3}return t}",true)?
+    opt_pair("(()=>{function f(i){return i+1}function g(i){return i*2}const b={h:f};return ()=>{let t=0;b.h=f;for(let i=0;i<10;i++){if(i===4)b.h=g;t+=(0,b.h)(i)}b.h=f;return t}})()",true,true)?
+    opt_pair("(()=>{function f(x){return x*2}return ()=>{let s=0;for(let i=0;i<8;i++)s+=f(i===5?[0.5][0]:i);return s}})()",true,true)?
+    }
+}
+
+test "SSA prototype method and mid-loop prototype getter" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("(()=>{class P{m(x){return this.k+x}}const p=new P();p.k=3;return ()=>{let t=0;for(let i=0;i<24;i++)t+=p.m(i);return t}})()",false,true)?
+    opt_pair("()=>{let p={},o={x:2},t=0;for(let i=0;i<8;i++){if(i===4){Object.defineProperty(p,'x',{get:()=>9});Object.setPrototypeOf(o,p);Reflect.deleteProperty(o,'x')}t+=o.x}return t}",true)?
+    }
+}
+
+test "SSA optimized reloads, existing-slot stores, holes and aliases" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let a={v:2}, b=a,s=0;for(let i=0;i<50;i++){let x=a.v;b.v=x+1;s+=a.v}return s}")?
+    opt_pair("()=>{let a=[3,4,5,6];let s=0;for(let i=0;i<8;i++){s+=a[3];a[2]=s;s+=a[2]}return s}")?
+    opt_pair("()=>{let a={v:0};function change(x){x.v++}let t=0;for(let i=0;i<12;i++){t+=a.v;change(a);t+=a.v}return t}")?
+    opt_pair("()=>{let t=0;for(let i=0;i<50;i++){switch(i&3){case 0:t+=1;break;case 1:t+=3;break;case 2:t+=5;break;default:t+=9}}return t}")?
+    }
+}
+
+/// Guards and loads left in the innermost loop of a function that src
+/// evaluates to, after one run in the interpreter.
+priv fn opt_census(src: str, mut guards: u32, mut loads: u32) needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ok = try {
+        let f = rt.eval_script(src,"census")?
+        let _ = rt.push(f)
+        let _ = rt.call_open(f,UNDEFINED,[])?
+        let g = opt_build(rt,rt.heap[f.ix()+2].to_u32(),[],NIL,OptAsk { fun:f })
+        opt_optimize(mut g,[])
+        assert opt_fault(g) == ""
+        let deep = 0u32
+        for b in g.order { deep = std.num.max(deep,g.blocks[b].depth) }
+        for b in g.order {
+            if g.blocks[b].depth != deep { continue }
+            for id in g.blocks[b].code {
+                if opt_guard(g.nodes[id].op) { guards += 1 }
+                if g.nodes[id].op is .Slot | .Element | .Scope | .Length { loads += 1 }
+            }
+        }
+        true
+    } catch { Throw { .. } => false }
+    assert ok
+}
+
+test "SSA loop motion and range proofs remove checks" {
+    provide { jsjit.RunGenerated.Off } {
+    let guards = 0u32
+    let loads = 0u32
+    opt_census("(()=>{let o={x:2};return ()=>{let t=0;for(let i=0;i<40;i++){t+=o.x;t+=o.x}return t}})()",mut guards,mut loads)?
+    // Both sums can overflow. The property and its checks are in front.
+    assert guards <= 2 && loads == 0
+    guards = 0
+    loads = 0
+    opt_census("(()=>{let a=[1,2,3];return ()=>{let t=0;for(let i=0;i<a.length;i++)t=(t+a[i])|0;return t}})()",mut guards,mut loads)?
+    // Not a hole, a number, and the sum: neither bounds nor the array.
+    assert guards <= 3 && loads == 1
+    }
+}
+
+test "SSA midpoint signed remainder and unsigned shift" {
+    provide { jsjit.RunGenerated.Off } {
+    opt_pair("()=>{let x=1;for(let i=3;i>=-2;i--)x=i%2;return 1/x}",true)?
+    opt_pair("()=>{let x=1;for(let i=3;i>=-2;i--)x=i>>>0;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=4;i>=0;i--)x=7%i;return x}",true)?
+    }
+}
+
+test "SSA feedback widens only the failed site" {
+    let f = OptFeedback {}
+    opt_failed(mut f,30,.Checked,false,true)
+    assert opt_mode(f.sites,30) == 1
+    assert opt_mode(f.sites,31) == 0 && opt_mode(f.sites,29) == 0
+    opt_failed(mut f,30,.Number,false,false)
+    assert opt_mode(f.sites,30) == 2
+    // A hoisted check first loses the right to move.
+    opt_failed(mut f,31,.Shape,true,true)
+    assert opt_mode(f.sites,31) == 0 && f.sites[31] == OPT_STAY
+    opt_failed(mut f,31,.Shape,true,true)
+    assert opt_mode(f.sites,31) == 1
+}
+
+test "SSA rejects OSR into an operand and hands a borrowed return back intact" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ok = try {
+        let f = rt.eval_script("()=>{let x=0;while(x<3)x++;return x}","borrowed")?
+        let top = rt.push(f)
+        let _ = rt.push(UNDEFINED)
+        baseline_start(mut rt,top)?
+        let n = rt.frames[0].func
+        let info = rt.funcs[n]
+        let wide = false
+        let pc = info.start
+        while pc < info.end {
+            let d = decode_base(rt,pc)
+            if d.next == pc+4 {
+                assert opt_build(rt,n,[],pc+1).blocks.is_empty()
+                wide = true
+            }
+            if d.op == RET { break }
+            pc = d.next
+        }
+        assert wide && pc < info.end
+        assert opt_build(rt,n,[],info.end).blocks.is_empty()
+        let frame = rt.frames[0]
+        let dst = frame.base+decode_base(rt,pc).a
+        rt.stack[dst] = Value.int(73)
+        rt.frames[0].pc = pc
+        let g = opt_build(rt,n,[],pc)
+        assert opt_verify(g)
+        opt_optimize(mut g,[])
+        assert opt_verify(g)
+        let feedback = OptFeedback {}
+        let run = opt_run(mut rt,g,mut feedback,true)?
+        assert run.resume == pc && run.result.is_empty()
+        assert rt.frames.len() == 1 && rt.frames[0].pc == pc && rt.stack[dst] == Value.int(73)
+        run_frames(mut rt,0,0)? == Value.int(73)
+    } catch { Throw { .. } => false }
+    assert ok
+    }
+}

@@ -1,0 +1,162 @@
+namespace js
+
+/// A natural loop with one way in, through pre.
+pub struct OptLoop {
+    pub head: u32
+    pub pre: u32
+    pub body: Vec<bool>
+    pub size: u32 = 0
+    /// A call or a round trip through the interpreter: registers do not
+    /// survive a turn.
+    pub barrier: bool = false
+}
+
+/// Find the loops, innermost first, and give each a block in front that
+/// runs once per entry: the place for checks that hold for every turn.
+priv fn opt_loops(mut g: OptGraph) -> Vec<OptLoop> {
+    let heads: Vec<u32> = []
+    for b in g.order {
+        for p in g.blocks[b].pred { if g.blocks[p].rank != NIL && opt_dom(g,b,p) { heads.push(b); break } }
+    }
+    let count = g.blocks.len()
+    for h in heads {
+        let entries: Vec<u32> = []
+        let latches: Vec<u32> = []
+        for p in g.blocks[h].pred {
+            if g.blocks[p].rank == NIL { continue }
+            if opt_dom(g,h,p) { latches.push(p) } else { entries.push(p) }
+        }
+        if entries.len() == 1 && g.blocks[entries[0]].taken == NIL && entries[0] < count { continue }
+        let pre = g.blocks.len().to_u32()
+        let out = g.blocks[entries[0]].out.clone()
+        let pc = g.blocks[h].pc
+        g.blocks.push(OptBlock { pc, bridge:true })
+        if entries.len() > 1 {
+            for id in g.blocks[h].code.clone() {
+                let n = g.nodes[id]
+                if !(n.op is .Phi) { break }
+                out[n.imm] = opt_emit(mut g,pre,OptNode { op:.Phi, imm:n.imm })
+            }
+        }
+        for e in entries {
+            if g.blocks[e].next == h { g.blocks[e].next = pre }
+            if g.blocks[e].taken == h { g.blocks[e].taken = pre }
+            g.blocks[pre].pred.push(e)
+        }
+        g.blocks[pre].next = h
+        g.blocks[pre].out = move out
+        latches.push(pre)
+        g.blocks[h].pred = move latches
+    }
+    opt_reorder(mut g)
+    let loops: Vec<OptLoop> = []
+    for h in heads {
+        let pre = NIL
+        let work: Vec<u32> = []
+        let body = Vec.filled(g.blocks.len(),false)
+        body[h] = true
+        for p in g.blocks[h].pred {
+            if g.blocks[p].rank == NIL { continue }
+            if opt_dom(g,h,p) { work.push(p) } else { pre = p }
+        }
+        if pre == NIL { continue }
+        while !work.is_empty() {
+            let b = work.pop() ?? NIL
+            if body[b] || g.blocks[b].rank == NIL { continue }
+            body[b] = true
+            for p in g.blocks[b].pred { work.push(p) }
+        }
+        let l = OptLoop { head:h, pre, body:move body }
+        for b in 0..l.body.len() {
+            if !l.body[b] { continue }
+            l.size += 1
+            g.blocks[b].depth += 1
+            for id in g.blocks[b].code { if opt_barrier(g.nodes[id].op) { l.barrier = true } }
+        }
+        let before = opt_state_before(mut g,h,pre)
+        g.blocks[pre].state = before
+        g.pinned.push(before)
+        // Insertion by size: an inner loop is a proper subset.
+        let at = loops.len()
+        while at > 0 && loops[at-1].size > l.size { at -= 1 }
+        loops.push(move l)
+        let k = loops.len()-1
+        while k > at { loops.swap(k,k-1); k -= 1 }
+    }
+    move loops
+}
+
+/// Registers as they are at the end of pre for whoever resumes at the PC
+/// of block h: the merges of h take their value from this edge.
+priv fn opt_state_before(mut g: OptGraph, h: u32, pre: u32) -> u32 {
+    let from = g.blocks[h].state
+    let s = g.states[from].clone()
+    for i in 0..s.regs.len() {
+        let v = s.regs[i]
+        if v != NIL && g.nodes[v].op is .Phi && g.nodes[v].block == h { s.regs[i] = g.blocks[pre].out[g.nodes[v].imm] }
+    }
+    let id = g.states.len().to_u32()
+    g.states.push(move s)
+    id
+}
+
+/// Move what does not change out of loops, inner ones first. A check may
+/// only go where it would have run anyway on every turn, and resumes at
+/// the loop's start; a load whose checks are outside may run early.
+priv fn opt_hoist(mut g: OptGraph, sites: [u64], loops: [OptLoop]) {
+    for l in loops {
+        if l.barrier { continue }
+        let writers: Vec<u32> = []
+        let latches: Vec<u32> = []
+        for p in g.blocks[l.head].pred { if g.blocks[p].rank != NIL && p != l.pre { latches.push(p) } }
+        for b in 0..l.body.len() {
+            if !l.body[b] || g.blocks[b].rank == NIL { continue }
+            for id in g.blocks[b].code { if opt_writer(g.nodes[id]) { writers.push(id) } }
+        }
+        for i in 0..g.order.len() {
+            let b = g.order[i]
+            if b >= l.body.len() || !l.body[b] { continue }
+            let always = true
+            for p in latches { if !opt_dom(g,b,p) { always = false } }
+            let keep: Vec<u32> = []
+            for j in 0..g.blocks[b].code.len() {
+                let id = g.blocks[b].code[j]
+                let n = g.nodes[id]
+                let go = !n.dead && opt_pure(n.op) && !(n.op is .Constant && !(n.rep is .F64))
+                // A remainder may have lost its check to a branch in front of
+                // it, the loop's own condition included. Dividing by zero
+                // early would be a fault, not just a value nobody wants.
+                if n.op is .Arithmetic && n.rep is .I32 && n.imm == 4 &&
+                    !(g.nodes[n.y].op is .Constant && (Value { bits:g.nodes[n.y].bits }).as_int() > 0) { go = false }
+                if opt_guard(n.op) && (!always || (n.origin < sites.len() && sites[n.origin] & OPT_STAY != 0)) { go = false }
+                for v in [n.x,n.y,n.z] {
+                    if go && v != NIL {
+                        let from = g.nodes[v].block
+                        // Constants have no place; they are made where used.
+                        if from < l.body.len() && l.body[from] && !(g.nodes[v].op is .Constant) { go = false }
+                    }
+                }
+                if go { for w in writers { if opt_clobbers(g,g.nodes[w],n) { go = false; break } } }
+                if !go { keep.push(id); continue }
+                for v in [n.x,n.y,n.z] {
+                    if v != NIL && g.nodes[v].op is .Constant && g.nodes[v].block < l.body.len() && l.body[g.nodes[v].block] {
+                        // The original stays for other users in the loop.
+                        let c = g.nodes[v]
+                        c.block = l.pre
+                        let copy = g.nodes.len().to_u32()
+                        g.nodes.push(c)
+                        g.blocks[l.pre].code.push(copy)
+                        if n.x == v { n.x = copy }
+                        if n.y == v { n.y = copy }
+                        if n.z == v { n.z = copy }
+                    }
+                }
+                if n.state != NIL { n.state = g.blocks[l.pre].state; n.hoisted = true }
+                n.block = l.pre
+                g.nodes[id] = n
+                g.blocks[l.pre].code.push(id)
+            }
+            g.blocks[b].code = move keep
+        }
+    }
+}

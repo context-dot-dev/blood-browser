@@ -1,0 +1,287 @@
+/// Pure indexed SSA. A block per bytecode boundary permits precise exits.
+/// No native pointers, worker ports or executable memory.
+namespace js
+
+/// Ref is the bare heap index of a cell whose tag was checked. Bool is a
+/// boxed true or false.
+@derive(Copy, Eq, Show)
+pub enum OptRep { Tagged, I32, F64, Bool, Ref, Effect }
+@derive(Copy, Eq, Show)
+pub enum OptOp {
+    Input, Phi, Constant, Box, Unbox,
+    Int, Number, Trunc, Object, Text, Cell, Exact, Shape, Fixed, Poly, Callee, Dense, Bounds, Present, Epoch, Plain, Never,
+    Checked, CheckedPair, Arithmetic, Compare, Is, Same, Nullish, AtomEqual, Truth, Not, IsFunc,
+    Environment, Outer, Length, TextLength, Elements, Element, WriteElement,
+    Slot, WriteSlot, Extend, Append, New, Holder, Scope, WriteScope,
+    /// A for-in position one key on.
+    Advance,
+    Op, Step, Enter, Poll, Call, Generic, Leave, Branch, Return
+}
+
+@derive(Copy)
+pub struct OptNode {
+    pub op: OptOp
+    pub rep: OptRep = .Tagged
+    pub x: u32 = NIL, pub y: u32 = NIL, pub z: u32 = NIL
+    pub imm: u32 = 0
+    pub bits: u64 = 0
+    /// Original feedback site, independent of a relocated exit PC.
+    pub origin: u32 = NIL
+    pub state: u32 = NIL
+    pub block: u32 = NIL
+    /// Range of an int32. Of a literal (Op) its operand registers: the
+    /// first one and how many.
+    pub lo: i64 = -2147483648
+    pub hi: i64 = 2147483647
+    /// Known never to be the hole.
+    pub present: bool = false
+    pub hoisted: bool = false
+    pub dead: bool = false
+}
+
+/// What the VM's registers hold if execution goes on in the lower tier at
+/// pc: SSA definitions in any representation, NIL for a register nothing
+/// reads any more. off is the first register of this activation counted
+/// from the root's, exactly where a pushed frame would put it. parent is
+/// the suspended caller, already past its call. window, args and dst are
+/// counted from the root too; hold is what a strict tail call slid down
+/// to window.
+pub struct OptState {
+    pub func: u32
+    pub pc: u32
+    pub regs: Vec<u32>
+    pub off: u32 = 0
+    pub parent: u32 = NIL
+    pub window: u32 = NIL
+    pub args: u32 = 0
+    pub argc: u32 = 0
+    pub dst: u32 = 0
+    pub hold: Vec<u32> = []
+    /// Called with new: the frame says so and names the function again.
+    pub ctor: bool = false
+    /// The TRY or FINALLY of the root that is open here but was not pushed.
+    pub handler: u32 = NIL
+}
+
+pub struct OptBlock {
+    pub pc: u32
+    pub pred: Vec<u32> = []
+    pub next: u32 = NIL
+    pub taken: u32 = NIL
+    pub code: Vec<u32> = []
+    /// Incoming value for Phi(r) along edge p -> b is blocks[p].out[r].
+    pub out: Vec<u32> = []
+    /// Registers on entry, for exits that move in front of the block.
+    pub state: u32 = NIL
+    pub dom: u32 = NIL
+    pub rank: u32 = NIL
+    pub before: u32 = 0
+    pub depth: u32 = 0
+    pub bridge: bool = false
+}
+
+pub struct OptGraph {
+    pub func: u32
+    /// Registers of the root activation, and with every inlined one.
+    pub regs: u32
+    pub total: u32 = 0
+    pub blocks: Vec<OptBlock> = []
+    pub nodes: Vec<OptNode> = []
+    pub states: Vec<OptState> = []
+    pub order: Vec<u32> = []
+    pub poly: Vec<Site> = []
+    /// Functions whose bodies are part of the graph, and how deep they nest.
+    pub inlined: Vec<u32> = []
+    pub frames: u32 = 0
+    /// Layouts objects move between here, old and new. Two objects whose
+    /// layouts are both on the list cannot be told apart by them.
+    pub grown: Vec<u32> = []
+    /// States in front of loops, which checks may still move to.
+    pub pinned: Vec<u32> = []
+    /// Calls not expanded: PC and a code for why, see opt_refuse.
+    pub refused: Vec<u32> = []
+    /// Script functions called for real.
+    pub called: Vec<u32> = []
+}
+
+/// Feedback is a word per PC, indexed like the code: failed guesses so far
+/// in the low three bits, OPT_STAY for a check that must not leave its
+/// bytecode again. See opt_mode for what a count means.
+pub struct OptFeedback { pub sites: Vec<u64> = [] }
+
+priv const OPT_STAY: u64 = 8
+/// Code was made again because of what this call turned out to be.
+priv const OPT_REMADE: u64 = 16
+/// Flags of an array that push has to respect.
+priv const OPT_FIXED: u64 = HF_FROZEN_ELEMS | HF_SEALED_ELEMS | HF_NO_EXTEND | HF_FIXED_LENGTH
+
+priv fn opt_mode(sites: [u64], pc: u32) -> u32 {
+    if pc < sites.len() { (sites[pc] & 7).to_u32() } else { 0 }
+}
+
+/// One failure of the check that belongs to origin. Arithmetic: 0 assumes
+/// int32, 1 numbers, 2 the operator's inline sequence, 3 the interpreter.
+/// Properties and elements get more chances, with what the site has learned
+/// since: a few misses while an object is being filled are normal. A check that failed away from its bytecode only loses
+/// the right to move: the operation itself may never have run.
+pub fn opt_failed(mut f: OptFeedback, origin: u32, op: OptOp, moved: bool, numeric: bool) {
+    while f.sites.len() <= origin { f.sites.push(0) }
+    f.sites[origin] = opt_learn(f.sites[origin],op,moved,numeric)
+}
+
+priv fn opt_learn(word: u64, op: OptOp, moved: bool, numeric: bool) -> u64 {
+    if moved && word & OPT_STAY == 0 { return word | OPT_STAY }
+    let mode = word & 7
+    if op is .Int | .Number | .Trunc | .Checked | .CheckedPair {
+        return (word & ~7u64) | std.num.min(3u64,std.num.max(mode+1,if numeric { 1 } else { 2 }))
+    }
+    let count = (word>>8)+1
+    let next = if count >= 24 { 3u64 } else if count >= 8 { 2 } else { 1 }
+    (count<<8) | (word & 248) | std.num.max(mode,next)
+}
+
+priv fn opt_guard(op: OptOp) -> bool {
+    op is .Int | .Number | .Trunc | .Object | .Text | .Exact | .Shape | .Fixed | .Poly | .Callee | .Dense | .Bounds | .Present | .Epoch | .Plain |
+        .Never | .Checked | .CheckedPair | .Same | .AtomEqual
+}
+
+/// Everything in registers goes home and comes back from there.
+priv fn opt_barrier(op: OptOp) -> bool { op is .Generic | .Call }
+
+/// Anything may happen to the heap meanwhile. A step leaves the graph's own
+/// values alone: they wait next to the VM's registers.
+priv fn opt_outside(op: OptOp) -> bool { op is .Generic | .Call | .Step }
+
+/// Nothing after it in its block, and no way on inside the graph.
+priv fn opt_last(op: OptOp) -> bool { op is .Never | .Leave | .Return }
+
+/// A call of the built-in that takes the last element off an array.
+priv fn opt_pops(n: OptNode) -> bool { n.op is .Op && (n.imm == CALL || n.imm == BARE_CALL || n.imm == INVOKE) && n.bits & 255 == Q_POP }
+
+/// An operation of the baseline that can change a layout or a list.
+priv fn opt_stores(n: OptNode) -> bool {
+    opt_pops(n) || n.op is .Op && (n.imm == PUT || n.imm == NAME_VALUE || n.imm == SETINDEX || n.imm == APPEND || n.imm == DEL || n.imm == DEFINE || n.imm == SH_CREATE)
+}
+
+/// An operation that changes elements, and nothing else, of a list.
+priv fn opt_fills(n: OptNode) -> bool { n.op is .Op && (n.imm == SH_PUT || n.imm == SH_SHIFT) }
+
+/// Whether the baseline's sequence for an operation looks at the words of
+/// the entry on the native stack: the frames, and the text of strings. Said
+/// of all but those known not to.
+priv fn opt_asks_entry(n: OptNode) -> bool {
+    if !(n.op is .Op) { return false }
+    let op = n.imm
+    if op == CALL || op == BARE_CALL || op == INVOKE {
+        let q = (n.bits & 255).to_u8()
+        return !(q == Q_IMUL || q == Q_FLOOR || q == Q_CEIL || q == Q_ROUND || q == Q_ABS || q == Q_MIN || q == Q_MAX || q == Q_IS_ARRAY || q == Q_POP)
+    }
+    !(op == GET || op == PUT || op == SETINDEX || op == RECORD || op == ARRAY || op == OBJECT || op == CLOSURE || op == ENV || op == TOP ||
+        op == NAME_VALUE || op == SCOPED || op == SET_SCOPED || op == NEXT || op == APPEND || op == DEL || op == DEFINE || op == FOR_KEYS || op == ENUM_NEXT ||
+        op == CHECK || op == COERCIBLE || op == CLOSE_ITER || op == TO_KEY || op == TO_TEXT || op == TRY || op == FINALLY || op == RESUME ||
+        op == UN || (op >= BIN && op < BIN+12) || (op >= SH_NATIVE && op <= SH_SHIFT && op != SH_ARGC))
+}
+
+/// Makes a cell nobody else knows yet, and does nothing if nobody asks.
+priv fn opt_makes(n: OptNode) -> bool {
+    n.op is .New || (n.op is .Op && (n.imm == RECORD || n.imm == ARRAY || n.imm == CLOSURE || n.imm == ENV))
+}
+
+/// What a maker reads. Its state is no exit: when it has to wait for room
+/// it goes on in place, so nothing else in there needs to be known.
+priv fn opt_operands(g: OptGraph, n: OptNode, mut out: Vec<u32>) {
+    if n.op is .New { return }
+    let t = g.states[n.state]
+    if n.imm == CLOSURE { out.push(t.regs[1]); return }
+    let first = n.lo.to_u32()
+    let count = if n.imm == ENV { 1u32 } else { n.hi.to_u32() }
+    for i in 0u32..count { out.push(t.regs[first+i]) }
+}
+
+priv fn opt_emit(mut g: OptGraph, b: u32, node: OptNode) -> u32 {
+    let n = node
+    let id = g.nodes.len().to_u32()
+    n.block = b
+    if n.state != NIL { n.origin = g.states[n.state].pc }
+    g.nodes.push(n)
+    g.blocks[b].code.push(id)
+    id
+}
+
+priv fn opt_dom(g: OptGraph, a: u32, start: u32) -> bool {
+    let b = start
+    while b != NIL && g.blocks[b].rank > g.blocks[a].rank { b = g.blocks[b].dom }
+    a == b
+}
+
+priv fn opt_meet(g: OptGraph, left: u32, right: u32) -> u32 {
+    let a = left
+    let b = right
+    while a != b {
+        if g.blocks[a].rank > g.blocks[b].rank { a = g.blocks[a].dom }
+        else { b = g.blocks[b].dom }
+    }
+    a
+}
+
+/// Reverse postorder and iterated immediate dominators, including loops
+/// with more than one latch. Do not recurse on untrusted function size.
+priv fn opt_order(mut g: OptGraph) {
+    let work: Vec<u32> = [0]
+    let post: Vec<u32> = []
+    while !work.is_empty() {
+        let b = work.pop() ?? NIL
+        if b & 0x8000_0000 != 0 { post.push(b & 0x7fff_ffff); continue }
+        if g.blocks[b].rank != NIL { continue }
+        g.blocks[b].rank = 0
+        work.push(b | 0x8000_0000)
+        let x = g.blocks[b].taken
+        let y = g.blocks[b].next
+        if x != NIL { work.push(x) }
+        if y != NIL { work.push(y) }
+    }
+    while !post.is_empty() {
+        let b = post.pop() ?? NIL
+        g.blocks[b].rank = g.order.len().to_u32()
+        g.order.push(b)
+    }
+    g.blocks[0].dom = 0
+    loop {
+        let changed = false
+        for b in g.order {
+            if b == 0 { continue }
+            let d = NIL
+            for p in g.blocks[b].pred {
+                if g.blocks[p].dom != NIL { d = if d == NIL { p } else { opt_meet(g,d,p) } }
+            }
+            if d != g.blocks[b].dom { g.blocks[b].dom = d; changed = true }
+        }
+        if !changed { break }
+    }
+}
+
+pub fn opt_print(g: OptGraph) -> str {
+    let s = ""
+    for b in g.order {
+        s.push("B$b pc=${g.blocks[b].pc} idom=${g.blocks[b].dom} depth=${g.blocks[b].depth}\n")
+        for i in g.blocks[b].code {
+            let n = g.nodes[i]
+            if n.dead { continue }
+            s.push("  v$i = ${n.op}:${n.rep}")
+            for v in [n.x,n.y,n.z] { if v != NIL { s.push(" v$v") } }
+            s.push(" #${n.imm} bits=${n.bits}")
+            if n.rep is .I32 { s.push(" [${n.lo},${n.hi}]") }
+            if n.op is .Phi { for p in g.blocks[b].pred { if g.blocks[p].rank != NIL { s.push(" B$p:v${g.blocks[p].out[n.imm]}") } } }
+            if n.state != NIL { s.push(" @${n.state} from=${n.origin}") }
+            s.push("\n")
+        }
+        s.push("  -> ${g.blocks[b].next} / ${g.blocks[b].taken}\n")
+    }
+    for i in 0..g.states.len() {
+        let t = g.states[i]
+        s.push("@$i f${t.func}:${t.pc} off=${t.off} parent=${t.parent} args=${t.args}+${t.argc} dst=${t.dst}")
+        for r in 0..t.regs.len() { if t.regs[r] != NIL { s.push(" $r:v${t.regs[r]}") } }
+        s.push("\n")
+    }
+    move s
+}

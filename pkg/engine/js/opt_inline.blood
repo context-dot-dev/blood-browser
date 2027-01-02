@@ -1,0 +1,450 @@
+namespace js
+
+// Calls. A callee whose code fits becomes part of the graph behind a
+// guard on which function it is; its exits push the frames a real call
+// would have pushed. Anything else is called for real.
+
+/// A cheap look before building: no operation that must leave the graph on
+/// every pass, not too long, not already being expanded.
+priv fn opt_fits(rt: Runtime, ask: OptAsk, body: OptBody, number: u32, ctor: bool = false) -> bool {
+    if number >= rt.funcs.len() || body.depth >= 3 { return false }
+    let f = rt.funcs[number]
+    if f.start == NIL || f.generator || f.async_fn || f.regs > 64 || f.index == 0 || body.chain.contains(number) ||
+        !(if ctor { f.ctor && f.kind is .Normal | .ClassConstructor } else { f.kind is .Normal | .Method | .Arrow }) || rt.units[f.unit].realm != rt.realm { return false }
+    let count = 0u32
+    let doomed = opt_liveness(rt,f)
+    let pc = f.start
+    while pc < f.end {
+        let d = decode_base(rt,pc)
+        let op = d.op
+        if doomed.doomed[pc-f.start] { pc = d.next + (if op == SWITCH { (d.c+1)*2 } else { 0 }); continue }
+        count += 1
+        if op == TRY || op == FINALLY || op == ENUM_NEXT || op == DIRECT || op == RESUME || op == EXIT { return false }
+        pc = d.next
+        if op == SWITCH { pc += (d.c+1)*2 }
+    }
+    count <= (if body.depth == 0 { 160u32 } else { 80 }) && count+8 < ask.budget
+}
+
+/// The function of a closure made in this graph, also when it went through
+/// a property of a literal made here. NIL if it is not one.
+priv fn opt_made(g: OptGraph, id: u32) -> u32 {
+    let v = id
+    for _ in 0..8 {
+        if v == NIL { return NIL }
+        let n = g.nodes[v]
+        if n.op is .Op && n.imm == CLOSURE { return n.bits.to_u32() }
+        if n.op is .Present { v = n.x; continue }
+        if !(n.op is .Slot) || !(g.nodes[n.x].op is .Shape) { return NIL }
+        let made = g.nodes[g.nodes[n.x].x]
+        if !(made.op is .Op) || made.imm != RECORD || made.bits != g.nodes[n.x].bits || n.imm < 2 || n.imm.to_i64() >= made.hi+2 { return NIL }
+        v = g.states[made.state].regs[made.lo.to_u32()+n.imm-2]
+    }
+    NIL
+}
+
+/// Script functions a callee value has been, as far as the site or the
+/// current value of whatever it is loaded from can tell. False if a
+/// native or something else is among them.
+priv fn opt_targets(rt: Runtime, g: OptGraph, ask: OptAsk, id: u32, mut out: Vec<u32>) -> bool {
+    let made = opt_made(g,id)
+    if made != NIL { out.push(made); return true }
+    let n = g.nodes[id]
+    let seen: Vec<Value> = []
+    if n.op is .Poly {
+        let site = g.poly[n.imm]
+        if site.holder != 0 { seen.push(rt.val(site.holder)) }
+        for i in 0u32..4 {
+            if site.shapes[i] != 0 && site.watched & (1u8 << i.to_u8()) != 0 { seen.push(rt.val(site.slots[i])) }
+        }
+        if seen.is_empty() { seen.push(opt_peek(rt,g,ask,id)) }
+    } else { seen.push(opt_peek(rt,g,ask,id)) }
+    for v in seen {
+        if rt.class_of(v) != CLASS_FUNCTION { return false }
+        let number = rt.heap[v.ix()+2].to_u32()
+        if !out.contains(number) { out.push(number) }
+    }
+    !out.is_empty()
+}
+
+priv fn opt_call(mut g: OptGraph, b: u32, rt: Runtime, sites: [u64], mut ask: OptAsk, mut body: OptBody, pc: u32, d: BaselineOp, state: u32, mut r: Vec<u32>, mode: u32) -> OptFlow {
+    let f = rt.funcs[body.func]
+    let off = body.off
+    let args = d.b
+    let argc = d.c
+    let target: Vec<u32> = []
+    let native = false
+    // What a failed attempt has to take back.
+    let nodes = g.nodes.len()
+    let code = g.blocks[b].code.len()
+    let blocks = g.blocks.len()
+    let states = g.states.len()
+    let polys = g.poly.len()
+    let inlined = g.inlined.len()
+    let calls = g.called.len()
+    let total = g.total
+    let frames = g.frames
+    let budget = ask.budget
+    let before = r.clone()
+    if mode < 2 && d.next < f.end {
+        let callee = NIL
+        let recv = NIL
+        if d.op == INVOKE {
+            let number = f.first_site+d.c
+            let site = rt.sites[number]
+            args = site.scratch.to_u32()
+            argc = if site.parameter == 0 { 0 } else { 1 }
+            recv = r[off+d.b]
+            let cold = false
+            callee = opt_property(mut g,b,rt,ask,state,number,recv,NIL,mut cold)
+            if cold {
+                let _ = opt_emit(mut g,b,OptNode { op:.Never, rep:.Effect, state })
+                return OptFlow {}
+            }
+            if callee != NIL {
+                r[off+args] = callee
+                r[off+args+1] = recv
+                if argc != 0 { r[off+args+2] = r[off+site.parameter.to_u32()-1] }
+            }
+        } else {
+            callee = r[off+args]
+            if d.op == BARE_CALL { r[off+args+1] = opt_const(mut g,b,UNDEFINED) }
+            recv = r[off+args+1]
+        }
+        let done = if callee == NIL { NIL } else { opt_builtin(mut g,b,rt,ask,state,r,off+args,argc,callee,recv) }
+        if done == NIL && callee != NIL { done = opt_native_op(mut g,b,rt,ask,state,d,argc,callee,recv) }
+        if done != NIL { r[off+d.a] = done; return OptFlow { block:b } }
+        let known = callee != NIL && opt_targets(rt,g,ask,callee,mut target)
+        if callee != NIL && !known {
+            let v = opt_peek(rt,g,ask,callee)
+            native = !v.is_empty() && rt.class_of(v) == CLASS_NATIVE && d.next < f.end
+        }
+        let fits = known && target.len() <= 4
+        for t in target { if !opt_fits(rt,ask,body,t) { fits = false } }
+        if fits {
+            let join = opt_expand(mut g,b,rt,sites,mut ask,body,d,state,r,target,callee,recv,off+args,argc)
+            if !ask.failed {
+                for t in target { g.inlined.push(t) }
+                r = g.blocks[join].out.clone()
+                return OptFlow { block:join }
+            }
+        }
+    }
+    if mode >= 2 && d.next < f.end {
+        // Its checks kept failing. A built-in is still better run by the
+        // driver in a step than refused by the call stub every time.
+        let v = if d.op != INVOKE { opt_peek(rt,g,ask,r[off+args]) }
+            else { Value { bits:guess_property(rt,opt_peek(rt,g,ask,r[off+d.b]),rt.sites[f.first_site+d.c].key) } }
+        native = v.is_object() && rt.class_of(v) == CLASS_NATIVE
+    }
+    let direct = NIL
+    if target.len() == 1 && !(f.strict && tail_return(rt.code,d.next,d.a)) && body.depth == 0 && mode < 2 && opt_plain_callee(rt,target[0]) { direct = target[0] }
+    if ask.failed { g.refused.push(pc); g.refused.push(ask.why) } else if !target.is_empty() { g.refused.push(pc); g.refused.push(1005) }
+    ask.failed = false
+    ask.budget = budget
+    // Whatever a rejected body linked was new, except b's own edges.
+    g.nodes.truncate(nodes)
+    g.blocks[b].code.truncate(code)
+    g.blocks[b].next = NIL
+    g.blocks[b].taken = NIL
+    g.blocks.truncate(blocks)
+    g.states.truncate(states)
+    g.poly.truncate(polys)
+    g.inlined.truncate(inlined)
+    g.called.truncate(calls)
+    g.total = total
+    g.frames = frames
+    r = move before
+    if native {
+        // A built-in: the driver runs it and comes back. INVOKE and the
+        // bare form also fill their window, which nothing reads later.
+        let v = opt_emit(mut g,b,OptNode { op:.Step, imm:d.op, state, present:true })
+        r[off+d.a] = v
+        return OptFlow { block:b }
+    }
+    if body.depth != 0 || d.next >= f.end { return opt_other(mut g,b,rt,mut ask,body,d,state,mut r,3) }
+    for t in target { if !g.called.contains(t) { g.called.push(t) } }
+    if direct != NIL && opt_direct(mut g,b,rt,ask,body,d,state,r,direct) {
+        opt_reload(mut g,b,mut r,f.regs)
+        return OptFlow { block:b }
+    }
+    let _ = opt_emit(mut g,b,OptNode { op:.Call, rep:.Effect, state, imm:d.op })
+    opt_reload(mut g,b,mut r,f.regs)
+    OptFlow { block:b }
+}
+
+/// One arm per function, the last behind a guard instead of a test, and a
+/// block where they meet. Its registers are the caller's with the result.
+priv fn opt_expand(mut g: OptGraph, b: u32, rt: Runtime, sites: [u64], mut ask: OptAsk, body: OptBody, d: BaselineOp, state: u32, r: [u32],
+        target: [u32], callee: u32, recv: u32, window: u32, argc: u32, ctor: bool = false) -> u32 {
+    let f = rt.funcs[body.func]
+    let off = body.off
+    let ends: Vec<u32> = []
+    let cur = b
+    // The caller as it waits: already behind the call, its result pending.
+    // The window stays readable for the callee's parameters.
+    let parent = opt_save(mut g,body,d.next,r)
+    if d.a < f.regs { g.states[parent].regs[d.a] = NIL }
+    for i in 0u32..argc+2 { g.states[parent].regs[window-off+i] = r[window+i] }
+    let tail = !ctor && f.strict && tail_return(rt.code,d.next,d.a)
+    // A built-in with text keeps its caller's frame.
+    let own = 0u64
+    for t in target { if is_selfhosted(rt,t) { own += 1 } }
+    if tail && own != 0 {
+        if own != target.len() { ask.failed = true; ask.why = 1009; return NIL }
+        tail = false
+    }
+    if tail && body.depth == 0 { ask.failed = true; ask.why = 1002; return NIL }
+    for k in 0..target.len() {
+        let t = target[k]
+        let h = rt.funcs[t]
+        let pc = g.blocks[b].pc
+        if k+1 < target.len() {
+            let is = opt_emit(mut g,cur,OptNode { op:.IsFunc, rep:.Bool, x:callee, imm:t })
+            let _ = opt_emit(mut g,cur,OptNode { op:.Branch, rep:.Effect, x:is, imm:JT })
+        }
+        let arm = cur
+        let other = NIL
+        if k+1 < target.len() {
+            g.blocks[cur].out = r.to_vec()
+            arm = g.blocks.len().to_u32()
+            g.blocks.push(OptBlock { pc, bridge:true, state })
+            opt_edge(mut g,cur,arm,true)
+            other = g.blocks.len().to_u32()
+            g.blocks.push(OptBlock { pc, bridge:true, state })
+            opt_edge(mut g,cur,other,false)
+        }
+        let ref = if k+1 < target.len() { opt_emit(mut g,arm,OptNode { op:.Cell, rep:.Ref, x:callee }) }
+            else { opt_emit(mut g,arm,OptNode { op:.Callee, rep:.Ref, x:callee, imm:t, state }) }
+        let this = recv
+        let global = h.kind is .Arrow || (!h.strict && d.op == BARE_CALL)
+        if ctor {}
+        else if h.kind is .Arrow && rt.units[h.unit].tree.is_module { this = opt_const(mut g,arm,UNDEFINED) }
+        else if global { this = opt_const(mut g,arm,rt.global()) }
+        else if !h.strict { let _ = opt_emit(mut g,arm,OptNode { op:.Object, rep:.Ref, x:recv, state }) }
+        // A strict tail call replaces the caller's frame, sliding callee,
+        // receiver and arguments down to where that began.
+        let start = if body.window == NIL { off } else { body.window }
+        let base = if tail { start+argc+2 } else { off+f.regs }
+        let hold: Vec<u32> = []
+        if tail { for i in 0u32..argc+2 { hold.push(r[window+i]) } }
+        let argv: Vec<u32> = []
+        for i in 0u32..argc { argv.push(r[window+2+i]) }
+        let regs: Vec<u32> = r[0..(if tail { start } else { off }).to_u64()].to_vec()
+        while regs.len() < base+h.regs { regs.push(NIL) }
+        if !tail { for i in 0u32..f.regs { regs[off+i] = r[off+i] } }
+        let undef = opt_const(mut g,arm,UNDEFINED)
+        regs[base] = undef
+        regs[base+1] = opt_emit(mut g,arm,OptNode { op:.Environment, x:ref, imm:3, present:true })
+        regs[base+2] = this
+        regs[base+3] = callee
+        regs[base+4] = if ctor { callee } else { undef }
+        let copied = std.num.min(h.prefix.to_u32(),argc)
+        for i in 0u32..copied { regs[base+5+i] = argv[i] }
+        g.total = std.num.max(g.total,base+h.regs)
+        g.frames = std.num.max(g.frames,body.depth+1)
+        let _ = opt_emit(mut g,arm,OptNode { op:.Enter, rep:.Effect, imm:t })
+        g.blocks[arm].out = move regs
+        let chain = body.chain.clone()
+        chain.push(t)
+        let inner = OptBody { func:t, off:base, depth:body.depth+1, parent:if tail { body.parent } else { parent }
+            window:if tail { start } else { NIL }, args:if tail { start+2 } else { window+2 }
+            dst:if tail { body.dst } else { off+d.a }, hold:move hold, ctor, argv:move argv, live:opt_liveness(rt,h), chain:move chain }
+        opt_region(mut g,rt,sites,mut ask,mut inner,h.start+copied,arm)
+        if ask.failed { return NIL }
+        for e in inner.ends { ends.push(e) }
+        cur = other
+    }
+    if ends.is_empty() { ask.failed = true; ask.why = 1003; return NIL }
+    let join = g.blocks.len().to_u32()
+    // For a tail call the value also is this activation's result: the
+    // caller's own RET follows and hands it on.
+    let at = off+d.a
+    let from = if tail { body.dst } else { at }
+    g.blocks.push(OptBlock { pc:d.next, bridge:true, state:parent })
+    let out = r.to_vec()
+    for e in ends {
+        let v = g.blocks[e].out[from]
+        if ctor {
+            // Only a constructor that visibly returns no object of its own.
+            if !(g.nodes[v].op is .Constant) || (Value { bits:g.nodes[v].bits }).is_object() { ask.failed = true; ask.why = 1004; return NIL }
+            v = recv
+        }
+        g.blocks[e].out = r.to_vec()
+        g.blocks[e].out[at] = v
+        opt_edge(mut g,e,join,false)
+    }
+    out[at] = if ends.len() == 1 { g.blocks[ends[0]].out[at] } else { opt_emit(mut g,join,OptNode { op:.Phi, imm:at }) }
+    g.blocks[join].out = move out
+    join
+}
+
+/// Whether a known callee can get its frame from here.
+priv fn opt_plain_callee(rt: Runtime, t: u32) -> bool {
+    let h = rt.funcs[t]
+    h.start != NIL && !h.generator && !h.async_fn && h.index != 0 && h.regs < 4096 &&
+        h.kind is .Normal | .Method | .Arrow && rt.units[h.unit].realm == rt.realm
+}
+
+/// A real call to one known function: x is its checked cell, y the
+/// receiver it will see, z the callee as a value. bits holds its number.
+priv fn opt_direct(mut g: OptGraph, b: u32, rt: Runtime, ask: OptAsk, body: OptBody, d: BaselineOp, state: u32, r: [u32], t: u32) -> bool {
+    let f = rt.funcs[body.func]
+    let h = rt.funcs[t]
+    let callee = NIL
+    let recv = NIL
+    if d.op == INVOKE {
+        let cold = false
+        recv = r[d.b]
+        callee = opt_property(mut g,b,rt,ask,state,f.first_site+d.c,recv,NIL,mut cold)
+        if callee == NIL { return false }
+    } else {
+        callee = r[d.b]
+        recv = if d.op == BARE_CALL { opt_const(mut g,b,UNDEFINED) } else { r[d.b+1] }
+    }
+    let ref = opt_emit(mut g,b,OptNode { op:.Callee, rep:.Ref, x:callee, imm:t, state })
+    let this = recv
+    if h.kind is .Arrow && rt.units[h.unit].tree.is_module { this = opt_const(mut g,b,UNDEFINED) }
+    else if h.kind is .Arrow || (!h.strict && d.op == BARE_CALL) { this = opt_const(mut g,b,rt.global()) }
+    else if !h.strict { let _ = opt_emit(mut g,b,OptNode { op:.Object, rep:.Ref, x:recv, state }) }
+    let _ = opt_emit(mut g,b,OptNode { op:.Call, rep:.Effect, state, imm:d.op, x:ref, y:this, z:callee, bits:t.to_u64()+1 })
+    true
+}
+
+/// new with a known base constructor: the object is made here with the
+/// layout the interpreter would start it with, and the body follows. NIL
+/// if that is not possible; the graph is then as before.
+priv fn opt_new(mut g: OptGraph, b: u32, rt: Runtime, sites: [u64], mut ask: OptAsk, body: OptBody, d: BaselineOp, state: u32, before: [u32]) -> u32 {
+    let off = body.off
+    let r = before.to_vec()
+    let callee = r[off+d.b]
+    let v = opt_peek(rt,g,ask,callee)
+    if rt.class_of(v) != CLASS_FUNCTION { return NIL }
+    let t = rt.heap[v.ix()+2].to_u32()
+    if !opt_fits(rt,ask,body,t,true) { g.refused.push(g.states[state].pc); g.refused.push(1006); return NIL }
+    let h = rt.funcs[t]
+    let class = h.kind is .ClassConstructor
+    let proto = EMPTY
+    let at = 0u32
+    let shape = rt.shape_of(v.ix())
+    if class {
+        proto = rt.hidden(v,2)
+        // The initializers are complete once there is a class to construct.
+        if rt.hidden(v,3).is_object() && rt.array_len(rt.hidden(v,3).ix()) != 0 { g.refused.push(g.states[state].pc); g.refused.push(1007); return NIL }
+    } else {
+        let pos = rt.find_prop(shape,js.sym.PROTOTYPE)
+        if pos == NIL || rt.shapes[shape].flags & SF_DICT != 0 { return NIL }
+        let p = rt.prop_at(shape,pos)
+        if p.flags & ACCESSOR != 0 { return NIL }
+        let inside = rt.shapes[shape].inline_slots.to_u32()
+        at = if p.slot < inside { 2+rt.shapes[shape].hidden.to_u32()+p.slot } else { OVERFLOW_OFFSET | (1+p.slot-inside) }
+        proto = rt.val(own_address(rt,v.ix(),at))
+    }
+    if !proto.is_object() { return NIL }
+    let words = (2+std.num.max(4u32,h.slots.to_u32())+1) & 0xFFFE
+    if words > 40 { return NIL }
+    let root = find_transition(rt,proto.ix() | 0x8000_0000,0,(words<<16) | CLASS_OBJECT.to_u32())
+    if root == 0 { g.refused.push(g.states[state].pc); g.refused.push(1008); return NIL }
+    let nodes = g.nodes.len()
+    let code = g.blocks[b].code.len()
+    let blocks = g.blocks.len()
+    let states = g.states.len()
+    let polys = g.poly.len()
+    let inlined = g.inlined.len()
+    let calls = g.called.len()
+    let total = g.total
+    let frames = g.frames
+    let budget = ask.budget
+    let ref = opt_emit(mut g,b,OptNode { op:.Callee, rep:.Ref, x:callee, imm:t, state })
+    if class {
+        let from = opt_emit(mut g,b,OptNode { op:.Environment, x:ref, imm:4, present:true })
+        let _ = opt_emit(mut g,b,OptNode { op:.Exact, rep:.Ref, x:from, bits:proto.bits, state })
+        let fields = opt_emit(mut g,b,OptNode { op:.Environment, x:ref, imm:5, present:true })
+        let _ = opt_emit(mut g,b,OptNode { op:.Exact, rep:.Ref, x:fields, bits:rt.hidden(v,3).bits, state })
+    } else {
+        let o = opt_emit(mut g,b,OptNode { op:.Shape, rep:.Ref, x:callee, bits:shape.to_u64(), state })
+        let from = opt_emit(mut g,b,OptNode { op:.Slot, x:o, imm:at })
+        let _ = opt_emit(mut g,b,OptNode { op:.Exact, rep:.Ref, x:from, bits:proto.bits, state })
+    }
+    let made = opt_emit(mut g,b,OptNode { op:.New, bits:root.to_u64(), state, present:true })
+    let join = opt_expand(mut g,b,rt,sites,mut ask,body,d,state,r,[t],callee,made,off+d.b,d.c,true)
+    if !ask.failed { g.inlined.push(t); return join }
+    g.refused.push(g.states[state].pc)
+    g.refused.push(ask.why)
+    ask.failed = false
+    ask.budget = budget
+    g.nodes.truncate(nodes)
+    g.blocks[b].code.truncate(code)
+    g.blocks[b].next = NIL
+    g.blocks[b].taken = NIL
+    g.blocks.truncate(blocks)
+    g.states.truncate(states)
+    g.poly.truncate(polys)
+    g.inlined.truncate(inlined)
+    g.called.truncate(calls)
+    g.total = total
+    g.frames = frames
+    NIL
+}
+
+/// Built-ins the baseline does in place, also through f.call(x, ..). The
+/// callee is checked here; what is left is an operation on registers.
+priv fn opt_native_op(mut g: OptGraph, b: u32, rt: Runtime, ask: OptAsk, state: u32, d: BaselineOp, argc: u32, callee: u32, recv: u32) -> u32 {
+    let v = opt_peek(rt,g,ask,callee)
+    let q = native_quick(rt,v.bits)
+    let count = argc.to_u64()
+    let this = if d.op == BARE_CALL { NIL } else { 0u32 }
+    let inner = EMPTY
+    if q == Q_CALL && d.op == CALL && argc > 0 {
+        inner = opt_peek(rt,g,ask,recv)
+        q = native_quick(rt,inner.bits)
+        count -= 1
+        this = 0
+    }
+    if q == 0 || q == Q_CALL || q == Q_PUSH || !in_place(rt,q,this,count) { return NIL }
+    let _ = opt_emit(mut g,b,OptNode { op:.Exact, rep:.Ref, x:callee, bits:v.bits, state })
+    if !inner.is_empty() { let _ = opt_emit(mut g,b,OptNode { op:.Exact, rep:.Ref, x:recv, bits:inner.bits, state }) }
+    opt_emit(mut g,b,OptNode { op:.Op, imm:d.op, bits:q.to_u64() | (if inner.is_empty() { 0u64 } else { 256 }), state, present:true })
+}
+
+/// Built-ins that are an operation of the graph. Which one a callee is
+/// comes from the number the engine gives it, and the code checks that it
+/// is still that very function. NIL for all others.
+priv fn opt_builtin(mut g: OptGraph, b: u32, rt: Runtime, ask: OptAsk, state: u32, r: [u32], window: u32, argc: u32, callee: u32, recv: u32) -> u32 {
+    let v = opt_peek(rt,g,ask,callee)
+    if v.is_empty() || rt.class_of(v) != CLASS_NATIVE { return NIL }
+    let q = quick_number(rt,v)
+    let pin = OptNode { op:.Exact, rep:.Ref, x:callee, bits:v.bits, state }
+    if q == Q_PUSH && argc == 1 {
+        let o = opt_peek(rt,g,ask,recv)
+        let made = opt_new_array(g,recv)
+        // What a plain array inherits is known by the layout of two objects
+        // that have no elements; a setter there would see the new element.
+        let array = rt.proto(P_ARRAY)
+        let object = rt.proto(P_OBJECT)
+        let shape = find_transition(rt,array.ix()|0x8000_0000,0,(4<<16)|(1<<8)|CLASS_ARRAY.to_u32())
+        if shape == 0 || (!made && (rt.class_of(o) != CLASS_ARRAY || rt.shape_of(o.ix()) != shape)) { return NIL }
+        if rt.shapes[rt.shape_of(array.ix())].proto != object.ix() || rt.shapes[rt.shape_of(object.ix())].proto != 0 { return NIL }
+        for p in [array,object] {
+            if rt.shapes[rt.shape_of(p.ix())].flags & (SF_DICT|SF_INDEXES) != 0 || rt.elems(p.ix()) != 0 { return NIL }
+        }
+        let _ = opt_emit(mut g,b,pin)
+        if !made { let _ = opt_emit(mut g,b,OptNode { op:.Shape, rep:.Ref, x:recv, bits:shape.to_u64(), state }) }
+        for p in [array,object] {
+            let at = opt_emit(mut g,b,OptNode { op:.Constant, rep:.Ref, bits:p.bits })
+            let _ = opt_emit(mut g,b,OptNode { op:.Fixed, rep:.Ref, x:at, bits:rt.shape_of(p.ix()).to_u64(), imm:1, state })
+        }
+        let a = opt_emit(mut g,b,OptNode { op:.Dense, rep:.Ref, x:recv, imm:APPEND, state })
+        return opt_box(mut g,b,opt_emit(mut g,b,OptNode { op:.Append, rep:.I32, x:a, y:r[window+2], state, lo:0 }))
+    }
+    if q == Q_IMUL && argc == 2 {
+        let l = opt_sort(rt,g,ask,r[window+2])
+        let s = opt_sort(rt,g,ask,r[window+3])
+        if l == 2 || s == 2 { return NIL }
+        let _ = opt_emit(mut g,b,pin)
+        let x = opt_to_int(mut g,b,state,r[window+2],l != 1)
+        let y = opt_to_int(mut g,b,state,r[window+3],s != 1)
+        return opt_box(mut g,b,opt_emit(mut g,b,OptNode { op:.Arithmetic, rep:.I32, x, y, imm:21 }))
+    }
+    NIL
+}

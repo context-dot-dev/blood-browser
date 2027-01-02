@@ -1,0 +1,132 @@
+namespace js
+
+priv fn opt_types(g: OptGraph, n: OptNode) -> bool {
+    let a = if n.x == NIL { OptRep.Effect } else { g.nodes[n.x].rep }
+    let b = if n.y == NIL { OptRep.Effect } else { g.nodes[n.y].rep }
+    let c = if n.z == NIL { OptRep.Effect } else { g.nodes[n.z].rep }
+    let r = n.rep
+    // A boolean is a boxed value already.
+    let boxed = a is .Tagged | .Bool
+    let other = b is .Tagged | .Bool
+    match n.op {
+        .Input => n.imm < g.regs && r is .Tagged
+        .Phi => n.imm < g.total && r is .Tagged | .I32 | .F64 | .Bool
+        .Constant => r is .Tagged || (r is .Ref && (Value { bits:n.bits }).is_object()) || (r is .I32 && (Value { bits:n.bits }).is_int()) ||
+            (r is .Bool && (Value { bits:n.bits }).is_bool()) || (r is .F64 && (Value { bits:n.bits }).is_number())
+        .Box => a is .I32 | .F64 && r is .Tagged
+        .Unbox => a is .I32 && r is .F64
+        .Trunc => a is .F64 && r is .I32
+        .Int => boxed && r is .I32
+        .Number => boxed && r is .F64
+        .Poly => boxed && r is .Tagged && n.imm < g.poly.len()
+        .Object | .Text | .Shape | .Dense | .Callee | .Cell => boxed && r is .Ref
+        .Epoch | .Never | .Poll | .Generic | .Call | .Leave | .Enter => r is .Effect
+        .Op | .Step => r is .Tagged | .Effect
+        .Exact => boxed && r is .Ref
+        .New => r is .Tagged && n.bits != 0
+        .Extend => a is .Ref && !(b is .Effect) && r is .Ref
+        .Append => a is .Ref && !(b is .Effect) && r is .I32
+        .Fixed => a is .Ref && r is .Ref && g.nodes[n.x].op is .Constant
+        .Present | .Plain | .Outer | .Advance => boxed && r is .Tagged
+        .Bounds => a is .I32 && b is .I32 && r is .I32
+        .CheckedPair => boxed && other && r is .I32 && n.imm <= 1
+        .Checked => a is .I32 && b is .I32 && r is .I32 && (n.imm <= 2 || n.imm == 4 || n.imm == 8)
+        .Arithmetic => a == b && r == a && ((a is .I32 && (n.imm <= 2 || n.imm == 4 || n.imm == 21 || n.imm >= 6 && n.imm <= 11)) || (a is .F64 && n.imm <= 3))
+        .Compare => a == b && (a is .I32 | .F64) && r is .Bool && n.imm >= 12 && (n.imm <= 19 || n.imm == 20 && a is .I32)
+        .Is | .Nullish | .AtomEqual | .Truth | .IsFunc => boxed && r is .Bool
+        .Same => boxed && other && r is .Bool
+        .Not => a is .Bool && r is .Bool
+        .Elements => a is .Ref && r is .Ref
+        .Length | .TextLength => a is .Ref && r is .I32
+        .Environment | .Slot => a is .Ref && r is .Tagged
+        .Holder => r is .Tagged
+        .Scope => boxed && r is .Tagged
+        .WriteScope => boxed && !(b is .Effect) && r is .Effect
+        .Element => a is .Ref && b is .I32 && r is .Tagged
+        .WriteElement => a is .Ref && b is .I32 && !(c is .Effect) && r is .Effect
+        .WriteSlot => a is .Ref && !(b is .Effect) && r is .Effect
+        .Branch => r is .Effect && a is .Bool && (n.imm == JF || n.imm == JT)
+        .Return => !(a is .Effect) && r is .Effect
+    }
+}
+
+priv fn opt_available(g: OptGraph, pos: [u32], id: u32, b: u32, at: u32) -> bool {
+    if id >= g.nodes.len() || g.nodes[id].dead || pos[id] == NIL || g.nodes[id].rep is .Effect { return false }
+    let owner = g.nodes[id].block
+    if owner == b { pos[id] < at } else { opt_dom(g,owner,b) }
+}
+
+/// Validate schedules and recompute dominance from edges (not node IDs:
+/// a hoisted definition can have a larger id than its users). Returns ""
+/// or what is wrong, for tests.
+pub fn opt_fault(g: OptGraph) -> str {
+    if g.blocks.is_empty() || g.order.is_empty() || g.order[0] != 0 { return "no entry" }
+    let copy = OptGraph { func:g.func, regs:g.regs }
+    for block in g.blocks { copy.blocks.push(OptBlock { pc:block.pc, next:block.next, taken:block.taken }) }
+    for i in 0..g.blocks.len() {
+        let b = i.to_u32()
+        for to in [g.blocks[b].next,g.blocks[b].taken] {
+            if to == NIL { continue }
+            if to >= g.blocks.len() { return "B$b leaves the graph" }
+            if !copy.blocks[to].pred.contains(b) { copy.blocks[to].pred.push(b) }
+        }
+    }
+    opt_order(mut copy)
+    if copy.order.len() != g.order.len() { return "order" }
+    let pos = Vec.filled(g.nodes.len(),NIL)
+    for i in 0..g.order.len() {
+        let b = g.order[i]
+        if copy.order[i] != b || g.blocks[b].dom != copy.blocks[b].dom || g.blocks[b].rank != i { return "dominators of B$b" }
+        for p in copy.blocks[b].pred { if copy.blocks[p].rank != NIL && !g.blocks[b].pred.contains(p) { return "B$b misses predecessor $p" } }
+        for p in g.blocks[b].pred { if g.blocks[p].rank != NIL && !copy.blocks[b].pred.contains(p) { return "B$b has no edge from $p" } }
+        for j in 0..g.blocks[b].code.len() {
+            let id = g.blocks[b].code[j]
+            if id >= g.nodes.len() || pos[id] != NIL || g.nodes[id].block != b { return "schedule of B$b at $j: v$id" }
+            pos[id] = j.to_u32()
+        }
+    }
+    for b in g.order {
+        for id in g.blocks[b].code {
+            let n = g.nodes[id]
+            if n.dead { continue }
+            for v in [n.x,n.y,n.z] { if v != NIL && !opt_available(g,pos,v,b,pos[id]) { return "v$id uses v$v" } }
+            if !opt_types(g,n) { return "types of v$id ${n.op}" }
+            if n.op is .Phi {
+                if b == 0 { return "merge at the entry" }
+                for p in g.blocks[b].pred {
+                    if g.blocks[p].rank == NIL { continue }
+                    let v = g.blocks[p].out[n.imm]
+                    if v == NIL || !opt_available(g,pos,v,p,NIL) { return "v$id from B$p" }
+                    let from = if g.nodes[v].op is .Phi && g.nodes[v].rep is .Tagged { 4 } else { opt_kind_of(g,[],v) }
+                    if !(n.rep is .Tagged) && !(from == 1 && n.rep is .I32 | .F64) && !(from == 2 && n.rep is .F64) &&
+                        !(from == 3 && n.rep is .Bool) { return "v$id cannot hold v$v" }
+                }
+            }
+            if (opt_guard(n.op) || opt_barrier(n.op) || opt_last(n.op) || n.op is .Poll | .Op | .Step | .New | .Append) && n.state == NIL { return "v$id has no exit" }
+            if n.op is .Slot | .WriteSlot && !(g.nodes[n.x].op is .Shape | .Object | .Cell | .Fixed | .Extend) { return "v$id has no layout" }
+            if n.op is .Element | .WriteElement && !(g.nodes[n.x].op is .Elements) { return "v$id has no list" }
+            if n.op is .Length | .Elements && !(g.nodes[n.x].op is .Dense | .Cell) { return "v$id has no array" }
+            if n.op is .Environment && !(g.nodes[n.x].op is .Callee | .Cell | .Object) { return "v$id has no function" }
+            let s = n.state
+            if opt_makes(n) {
+                let reads: Vec<u32> = []
+                opt_operands(g,n,mut reads)
+                for v in reads { if v == NIL || !opt_available(g,pos,v,b,pos[id]) { return "v$id reads v$v" } }
+                s = NIL
+            }
+            while s != NIL {
+                if s >= g.states.len() { return "v$id has no state" }
+                let up = g.states[s].parent
+                if up == NIL && (g.states[s].func != g.func || g.states[s].off != 0) { return "@$s is not rooted" }
+                if up != NIL && (up >= g.states.len() || g.states[s].off <= g.states[up].off) { return "@$s overlaps @$up" }
+                if g.states[s].off.to_u64()+g.states[s].regs.len() > g.total { return "@$s is too wide" }
+                for v in g.states[s].regs { if v != NIL && !opt_available(g,pos,v,b,pos[id]) { return "@$s of v$id names v$v" } }
+                for v in g.states[s].hold { if v != NIL && !opt_available(g,pos,v,b,pos[id]) { return "@$s of v$id holds v$v" } }
+                s = up
+            }
+        }
+    }
+    ""
+}
+
+pub fn opt_verify(g: OptGraph) -> bool { opt_fault(g).is_empty() }

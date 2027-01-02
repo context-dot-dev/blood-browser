@@ -1,0 +1,925 @@
+namespace js
+
+priv fn opt_root(link: [u32], v: u32) -> u32 {
+    let i = v
+    while i != NIL && link[i] != NIL { i = link[i] }
+    i
+}
+
+priv fn opt_rewrite(mut g: OptGraph, link: [u32]) {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        g.nodes[i].x = opt_root(link,n.x)
+        g.nodes[i].y = opt_root(link,n.y)
+        g.nodes[i].z = opt_root(link,n.z)
+        if link[i] != NIL { g.nodes[i].dead = true }
+    }
+    for i in 0..g.states.len() {
+        for j in 0..g.states[i].regs.len() { g.states[i].regs[j] = opt_root(link,g.states[i].regs[j]) }
+        for j in 0..g.states[i].hold.len() { g.states[i].hold[j] = opt_root(link,g.states[i].hold[j]) }
+    }
+    for i in 0..g.blocks.len() {
+        for j in 0..g.blocks[i].out.len() { g.blocks[i].out[j] = opt_root(link,g.blocks[i].out[j]) }
+    }
+}
+
+/// Objects nobody looks at: only filled in, never read, passed on or named
+/// by an exit. The stores go with them, which can free further ones.
+priv fn opt_unseen(mut g: OptGraph) {
+    let count = g.nodes.len()
+    for _ in 0..4 {
+        // Which object a definition is another name of.
+        let name = Vec.filled(count,NIL)
+        let seen = Vec.filled(count,false)
+        let any = false
+        for b in g.order {
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                if opt_makes(n) { name[id] = id; any = true }
+                else if n.op is .Cell | .Extend && n.x != NIL { name[id] = name[n.x] }
+            }
+        }
+        if !any { return }
+        let known = Vec.filled(g.states.len(),false)
+        for b in g.order {
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                let own = n.op is .Cell | .Extend | .WriteSlot || (n.op is .WriteScope && n.imm == 0)
+                if n.x != NIL && name[n.x] != NIL && !own { seen[name[n.x]] = true }
+                for v in [n.y,n.z] { if v != NIL && name[v] != NIL { seen[name[v]] = true } }
+                if opt_makes(n) {
+                    let reads: Vec<u32> = []
+                    opt_operands(g,n,mut reads)
+                    for v in reads { if v != NIL && name[v] != NIL { seen[name[v]] = true } }
+                    continue
+                }
+                let s = n.state
+                while s != NIL && !known[s] {
+                    known[s] = true
+                    for v in g.states[s].regs { if v != NIL && name[v] != NIL { seen[name[v]] = true } }
+                    for v in g.states[s].hold { if v != NIL && name[v] != NIL { seen[name[v]] = true } }
+                    s = g.states[s].parent
+                }
+                if n.op is .Phi {
+                    for p in g.blocks[b].pred {
+                        if g.blocks[p].rank == NIL { continue }
+                        let v = g.blocks[p].out[n.imm]
+                        if v != NIL && name[v] != NIL { seen[name[v]] = true }
+                    }
+                }
+            }
+        }
+        let changed = false
+        for b in g.order {
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                let of = if name[id] != NIL { name[id] } else if n.op is .WriteSlot | .WriteScope && n.x != NIL { name[n.x] } else { NIL }
+                if of != NIL && !seen[of] { g.nodes[id].dead = true; changed = true }
+            }
+        }
+        if !changed { return }
+        opt_sweep(mut g)
+        opt_dead(mut g)
+    }
+}
+
+/// Drop swept nodes from the schedules: every later walk gets shorter.
+priv fn opt_sweep(mut g: OptGraph) {
+    for b in g.order {
+        let keep: Vec<u32> = Vec.with_capacity(g.blocks[b].code.len())
+        for id in g.blocks[b].code { if !g.nodes[id].dead { keep.push(id) } }
+        g.blocks[b].code = move keep
+    }
+}
+
+// ---- merges ----
+
+/// Nested loops can form a cycle of forwarding phis even for a completely
+/// invariant register. Follow only phi operands; any other producer is a
+/// leaf, including a register reload after a call.
+priv fn opt_unique(g: OptGraph, link: [u32], id: u32) -> u32 {
+    let todo: Vec<u32> = [id]
+    let seen: Vec<u32> = []
+    let one = NIL
+    while !todo.is_empty() {
+        let v = todo.pop() ?? NIL
+        if seen.contains(v) { continue }
+        if seen.len() >= 64 { return NIL }
+        seen.push(v)
+        let n = g.nodes[v]
+        if n.op is .Phi {
+            for p in g.blocks[n.block].pred {
+                if g.blocks[p].rank == NIL { continue }
+                let from = opt_root(link,g.blocks[p].out[n.imm])
+                if from == NIL { return NIL }
+                todo.push(from)
+            }
+        } else {
+            if one != NIL && !opt_alike(g,one,v) { return NIL }
+            if one == NIL { one = v }
+        }
+    }
+    one
+}
+
+/// The same definition, or the same constant.
+priv fn opt_alike(g: OptGraph, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if a == NIL || b == NIL { return false }
+    let x = g.nodes[a]
+    let y = g.nodes[b]
+    x.op is .Constant && y.op is .Constant && x.bits == y.bits && x.rep == y.rep
+}
+
+/// Ignore self edges: an unchanged register in a loop often has a phi
+/// with inputs (initial, itself), not (initial, initial).
+priv fn opt_phis(mut g: OptGraph) {
+    let link = Vec.filled(g.nodes.len(),NIL)
+    let any = false
+    loop {
+        let changed = false
+        for b in g.order {
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                if !(n.op is .Phi) { break }
+                if n.dead || link[id] != NIL { continue }
+                let one = NIL
+                let mixed = false
+                for p in g.blocks[b].pred {
+                    if g.blocks[p].rank == NIL { continue }
+                    let v = opt_root(link,g.blocks[p].out[n.imm])
+                    if v == id { continue }
+                    if v == NIL || (one != NIL && one != v) { mixed = true; break }
+                    one = v
+                }
+                if mixed { one = opt_unique(g,link,id) }
+                if one != NIL && g.nodes[one].block != b && opt_dom(g,g.nodes[one].block,b) {
+                    link[id] = one
+                    changed = true
+                    any = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    if any { opt_rewrite(mut g,link); opt_sweep(mut g) }
+}
+
+// ---- values ----
+
+priv fn opt_literal(n: OptNode, v: Value) -> OptNode {
+    let c = OptNode { op:.Constant, block:n.block, rep:n.rep, bits:v.bits, present:!v.is_empty() }
+    if v.is_int() { c.lo = v.as_int().to_i64(); c.hi = c.lo }
+    c
+}
+
+/// Constants through the reference semantics. A check that would fail
+/// stays and fails when it runs.
+priv fn opt_fold(n: OptNode, a: OptNode, b: OptNode) -> OptNode {
+    let x = Value { bits:a.bits }
+    if !(a.op is .Constant) { return n }
+    match n.op {
+        .Int => if x.is_int() { return opt_literal(n,x) }
+        .Number => if x.is_number() { return opt_literal(n,Value.double(x.as_num())) }
+        .Unbox => { return opt_literal(n,Value.double(x.as_num())) }
+        .Box => { return opt_literal(n,if a.rep is .F64 { Value.num(x.as_num()) } else { x }) }
+        .Present => if !x.is_empty() { return opt_literal(n,x) }
+        .Is => { return opt_literal(n,Value.bool(a.bits == n.bits)) }
+        .Not => { return opt_literal(n,Value.bool(x == FALSE)) }
+        .Truth => {
+            if x.is_int() { return opt_literal(n,Value.bool(x.as_int() != 0)) }
+            if x.bits >= SPECIAL_BITS && x.bits < OBJECT_BITS { return opt_literal(n,Value.bool(x == TRUE)) }
+        }
+        .Nullish => {
+            if n.imm == 20 || x.bits < OBJECT_BITS {
+                let yes = if n.imm == 14 || n.imm == 15 { x.is_null() } else { x.is_nullish() }
+                return opt_literal(n,Value.bool(yes != (n.imm < 20 && n.imm&1 != 0)))
+            }
+        }
+        .Checked | .Arithmetic | .Compare => {
+            if b.op is .Constant && n.imm < 20 {
+                let v = opt_number(n.imm,x,Value { bits:b.bits },a.rep is .F64)
+                if !v.is_empty() { return opt_literal(n,v) }
+            }
+        }
+        _ => {}
+    }
+    n
+}
+
+/// Whether running w can change what n would find. Existing slots, cells
+/// of dense lists and scope slots are disjoint kinds of memory; only calls
+/// and the inline stores (a property store can add one) change layouts.
+priv fn opt_clobbers(g: OptGraph, w: OptNode, n: OptNode) -> bool {
+    let all = opt_outside(w.op)
+    // No register survives a call. What depends on the VM's registers is
+    // read anew behind it, but what a constant gave has to be made again.
+    if opt_barrier(w.op) && !(n.op is .Constant | .Fixed) { return true }
+    let store = opt_stores(w)
+    match n.op {
+        .Shape | .Fixed => all || store || (w.op is .Extend && w.bits>>32 == n.bits)
+        .Epoch => all || store
+        .Dense | .Length | .Elements => all || store || w.op is .Append
+        .Slot => all || store || (w.op is .WriteSlot | .Extend && w.imm == n.imm && !opt_apart(g,w.x,n.x))
+        .Poly => all || store || w.op is .WriteSlot | .Extend
+        .Holder => all || store || w.op is .Extend || (w.op is .WriteSlot && (n.bits == 0 || !(g.nodes[w.x].op is .Shape) || g.nodes[w.x].bits == n.bits))
+        .Element => all || opt_pops(w) || opt_fills(w) || w.op is .WriteElement | .Append || (w.op is .Op && (w.imm == SETINDEX || w.imm == APPEND || w.imm == SH_CREATE))
+        .Scope => all || (w.op is .WriteScope && w.bits == n.bits) || (w.op is .Op && w.imm == SET_SCOPED)
+        .Input => all
+        _ => false
+    }
+}
+
+/// The first name of an object that has grown since.
+priv fn opt_first(g: OptGraph, id: u32) -> u32 {
+    let v = id
+    while g.nodes[v].op is .Extend { v = g.nodes[v].x }
+    v
+}
+
+priv fn opt_layout(g: OptGraph, id: u32) -> u64 {
+    let n = g.nodes[id]
+    if n.op is .Shape | .Fixed { return n.bits }
+    if n.op is .Cell {
+        let made = g.nodes[n.x]
+        if made.op is .New || (made.op is .Op && made.imm == RECORD) { return made.bits }
+    }
+    0
+}
+
+/// Two objects known to have different layouts at the same time are two
+/// objects, and so are two that were made separately. Nothing but a call
+/// or a property store changes a layout behind the graph's back, and those
+/// count as writers of every slot; layouts it moves objects between itself
+/// tell nothing.
+priv fn opt_apart(g: OptGraph, a: u32, b: u32) -> bool {
+    let i = opt_first(g,a)
+    let j = opt_first(g,b)
+    if i == j { return false }
+    let x = g.nodes[i]
+    let y = g.nodes[j]
+    if x.op is .Cell && y.op is .Cell && opt_makes(g.nodes[x.x]) && opt_makes(g.nodes[y.x]) { return x.x != y.x }
+    let l = opt_layout(g,i)
+    let r = opt_layout(g,j)
+    l != 0 && r != 0 && l != r && !g.grown.contains(l.to_u32()) && !g.grown.contains(r.to_u32())
+}
+
+priv fn opt_writer(n: OptNode) -> bool {
+    opt_outside(n.op) || n.op is .WriteSlot | .WriteElement | .WriteScope | .Extend | .Append ||
+        opt_stores(n) || opt_fills(n) || (n.op is .Op && n.imm == SET_SCOPED)
+}
+
+/// A definition that only depends on its operands and, for loads, memory.
+priv fn opt_pure(op: OptOp) -> bool {
+    op is .Constant | .Box | .Unbox | .Int | .Number | .Trunc | .Object | .Text | .Exact | .Shape | .Fixed | .Poly | .Callee | .Dense | .Bounds |
+        .Present | .Epoch | .Plain | .Checked | .CheckedPair | .Arithmetic | .Compare | .Is | .Same | .Nullish | .AtomEqual |
+        .Cell | .Advance | .Truth | .Not | .IsFunc | .Environment | .Outer | .Length | .TextLength | .Elements | .Element | .Slot | .Holder | .Scope
+}
+
+/// Memory writes by block, and for a block where paths meet those on any
+/// path from its dominator, loops included.
+priv struct OptWrites { own: Vec<Vec<u32>> = [], join: Vec<Vec<u32>> = [], pos: Vec<u32> = [] }
+
+priv fn opt_writes_of(g: OptGraph) -> OptWrites {
+    let w = OptWrites { pos:Vec.filled(g.nodes.len(),0u32) }
+    for _ in 0..g.blocks.len() { w.own.push([]); w.join.push([]) }
+    let any = false
+    for b in g.order {
+        for j in 0..g.blocks[b].code.len() {
+            let id = g.blocks[b].code[j]
+            w.pos[id] = j.to_u32()
+            if !g.nodes[id].dead && opt_writer(g.nodes[id]) { w.own[b].push(id); any = true }
+        }
+    }
+    if !any { return move w }
+    let seen = Vec.filled(g.blocks.len(),NIL)
+    for b in g.order {
+        if g.blocks[b].pred.len() < 2 { continue }
+        let work = g.blocks[b].pred.clone()
+        while !work.is_empty() {
+            let p = work.pop() ?? NIL
+            if seen[p] == b || p == g.blocks[b].dom || g.blocks[p].rank == NIL { continue }
+            seen[p] = b
+            for id in w.own[p] { w.join[b].push(id) }
+            for prev in g.blocks[p].pred { work.push(prev) }
+        }
+    }
+    move w
+}
+
+/// Nothing between definition c and the place (b, at) disturbs n.
+priv fn opt_intact(g: OptGraph, w: OptWrites, c: u32, b: u32, at: u32, n: OptNode) -> bool {
+    let from = g.nodes[c].block
+    let block = b
+    loop {
+        for id in w.own[block] {
+            if (block != b || w.pos[id] < at) && (block != from || w.pos[id] > w.pos[c]) && opt_clobbers(g,g.nodes[id],n) { return false }
+        }
+        if block == from { return true }
+        for id in w.join[block] { if opt_clobbers(g,g.nodes[id],n) { return false } }
+        if block == 0 { return false }
+        block = g.blocks[block].dom
+    }
+    false
+}
+
+/// Value numbering along the dominator tree. chain links the definitions
+/// that share a first operand, newest first; those without one start from
+/// the last entry.
+priv fn opt_simplify(mut g: OptGraph, settled: bool = true) {
+    let count = g.nodes.len()
+    let link = Vec.filled(count,NIL)
+    let head = Vec.filled(count+1,NIL)
+    let next = Vec.filled(count,NIL)
+    let w = opt_writes_of(g)
+    for i in 0..g.order.len() {
+        let b = g.order[i]
+        for j in 0..g.blocks[b].code.len() {
+            let id = g.blocks[b].code[j]
+            let n = g.nodes[id]
+            if n.dead || n.op is .Phi { continue }
+            n.x = opt_root(link,n.x)
+            n.y = opt_root(link,n.y)
+            n.z = opt_root(link,n.z)
+            if n.x != NIL {
+                let a = g.nodes[n.x]
+                let rhs = if n.y == NIL { a } else { g.nodes[n.y] }
+                n = opt_fold(n,a,rhs)
+                if n.op is .Number && a.op is .Box && g.nodes[a.x].rep is .I32 { n = OptNode { op:.Unbox, rep:.F64, x:a.x, block:b } }
+                if n.op is .Trunc && a.op is .Unbox { link[id] = a.x }
+                if settled && n.op is .Arithmetic && n.imm == 10 && rhs.op is .Constant && rhs.lo == 0 && rhs.rep is .I32 { link[id] = n.x }
+                if n.op is .Present && (a.present || a.op is .Box) { link[id] = n.x }
+                if (n.op is .Int | .Number) && a.op is .Box && n.rep == g.nodes[a.x].rep { link[id] = a.x }
+                if n.op is .Truth && a.rep is .Bool { link[id] = n.x }
+                if n.op is .Box && a.rep is .Tagged | .Bool { link[id] = n.x }
+                // A literal's layout and contents are known until something
+                // can change them.
+                if ((n.op is .Shape && a.bits == n.bits && (a.op is .New || a.op is .Op && a.imm == RECORD)) || (n.op is .Dense && a.op is .Op && a.imm == ARRAY)) &&
+                    opt_intact(g,w,n.x,b,j.to_u32(),n) { n = OptNode { op:.Cell, rep:.Ref, x:n.x, block:b } }
+                if opt_makes(a) && n.op is .Truth { n = opt_literal(n,TRUE) }
+                // A closure made here is a known function in a known scope,
+                // and a scope made here has a known parent.
+                if a.op is .Op && a.imm == CLOSURE {
+                    if n.op is .Callee && a.bits == n.imm.to_u64() { n = OptNode { op:.Cell, rep:.Ref, x:n.x, block:b } }
+                    if n.op is .IsFunc { n = opt_literal(n,Value.bool(a.bits == n.imm.to_u64())) }
+                }
+                if a.op is .Cell && n.op is .Environment && n.imm == 3 && g.nodes[a.x].op is .Op && g.nodes[a.x].imm == CLOSURE {
+                    link[id] = opt_root(link,g.states[g.nodes[a.x].state].regs[1])
+                }
+                for _ in 0..8 {
+                    if n.x == NIL { break }
+                    let e = g.nodes[n.x]
+                    if !(e.op is .Op) || e.imm != ENV || !(n.op is .Outer || (n.op is .Scope | .WriteScope && n.imm > 0)) { break }
+                    let up = opt_root(link,g.states[e.state].regs[e.lo.to_u32()])
+                    if up == NIL { break }
+                    if n.op is .Outer { link[id] = up; break }
+                    n.x = up
+                    n.imm -= 1
+                }
+                if a.op is .Constant && n.op is .Exact && a.bits == n.bits { n = opt_literal(n,Value { bits:n.bits }) }
+                if a.op is .Cell {
+                    let made = g.nodes[a.x]
+                    if n.op is .Length && made.op is .Op && made.imm == ARRAY && opt_intact(g,w,a.x,b,j.to_u32(),n) { n = opt_literal(n,Value.int(made.hi.to_i32())) }
+                    if n.op is .Slot && made.op is .New && opt_intact(g,w,a.x,b,j.to_u32(),n) { n = opt_literal(n,UNDEFINED) }
+                    if n.op is .Slot && made.op is .Op && made.imm == RECORD && n.imm.to_i64() < made.hi+2 && opt_intact(g,w,a.x,b,j.to_u32(),n) {
+                        link[id] = opt_root(link,g.states[made.state].regs[made.lo.to_u32()+n.imm-2])
+                    }
+                }
+                if n.op is .Nullish && a.op is .Box { n = opt_literal(n,Value.bool(n.imm < 20 && n.imm&1 != 0)) }
+            }
+            g.nodes[id] = n
+            if link[id] != NIL || !opt_pure(n.op) && !(n.op is .WriteSlot | .WriteScope | .Extend) { continue }
+            let key = if n.x == NIL { count } else { n.x.to_u64() }
+            // Constants match by value, so theirs is a chain per pass over
+            // a bounded number of entries like any other.
+            let c = head[key]
+            for _ in 0..48 {
+                if c == NIL || n.op is .WriteSlot | .WriteScope | .Extend { break }
+                let old = g.nodes[c]
+                let hit = NIL
+                if n.op is .Slot && old.op is .WriteSlot && old.imm == n.imm { hit = old.y }
+                else if n.op is .Scope && old.op is .WriteScope && old.imm == n.imm && old.bits == n.bits { hit = old.y }
+                else if n.op == old.op && n.rep == old.rep && n.imm == old.imm && n.bits == old.bits && opt_alike(g,n.y,old.y) { hit = c }
+                else if n.op is .Object && n.imm == 0 && old.op is .Shape | .Dense | .Callee | .Object | .Cell { hit = c }
+                else if n.op is .Number && old.op is .Int {
+                    if opt_dom(g,old.block,b) { g.nodes[id] = OptNode { op:.Unbox, rep:.F64, x:c, block:b }; break }
+                }
+                else if n.op is .Present && old.op is .Shape | .Dense | .Callee | .Object | .Int | .Number | .Text { hit = n.x }
+                else if n.op is .Bounds && old.op is .Bounds && old.y == n.y && g.nodes[n.x].lo >= 0 && g.nodes[n.x].hi <= g.nodes[old.x].lo { hit = n.x }
+                if hit != NIL && opt_dom(g,old.block,b) && opt_intact(g,w,c,b,j.to_u32(),n) { link[id] = hit; break }
+                c = next[c]
+            }
+            if link[id] == NIL && n.op is .Shape {
+                // The same object may have grown into this layout here.
+                let c = head[key]
+                for _ in 0..16 {
+                    if c == NIL { break }
+                    let cur = c
+                    if g.nodes[c].op is .Shape | .Cell {
+                        for _ in 0..40 {
+                            let e = head[cur]
+                            while e != NIL && !(g.nodes[e].op is .Extend) { e = next[e] }
+                            if e == NIL { break }
+                            cur = e
+                        }
+                    }
+                    if g.nodes[cur].op is .Extend && g.nodes[cur].bits & 0xffff_ffff == n.bits && opt_dom(g,g.nodes[cur].block,b) &&
+                        opt_intact(g,w,cur,b,j.to_u32(),n) { link[id] = cur; break }
+                    c = next[c]
+                }
+            }
+            if link[id] == NIL && n.op is .Slot {
+                // Under the names the object had before it grew.
+                let from = n.x
+                while g.nodes[from].op is .Extend && link[id] == NIL {
+                    let e = g.nodes[from]
+                    if e.imm == n.imm { if opt_intact(g,w,from,b,j.to_u32(),n) { link[id] = e.y }; break }
+                    from = e.x
+                    let c = head[from]
+                    for _ in 0..24 {
+                        if c == NIL { break }
+                        let old = g.nodes[c]
+                        if old.op is .Slot | .WriteSlot && old.imm == n.imm && opt_dom(g,old.block,b) && opt_intact(g,w,c,b,j.to_u32(),n) {
+                            link[id] = if old.op is .Slot { c } else { old.y }
+                            break
+                        }
+                        c = next[c]
+                    }
+                    if link[id] == NIL && g.nodes[from].op is .Cell {
+                        let base = g.nodes[from].x
+                        let made = g.nodes[base]
+                        if opt_intact(g,w,base,b,j.to_u32(),n) {
+                            if made.op is .New { g.nodes[id] = opt_literal(n,UNDEFINED); break }
+                            if made.op is .Op && made.imm == RECORD && n.imm.to_i64() < made.hi+2 {
+                                link[id] = opt_root(link,g.states[made.state].regs[made.lo.to_u32()+n.imm-2])
+                            }
+                        }
+                    }
+                }
+            }
+            if link[id] == NIL { next[id] = head[key]; head[key] = id }
+        }
+    }
+    opt_rewrite(mut g,link)
+    opt_sweep(mut g)
+}
+
+/// A branch whose condition is a constant goes one way.
+priv fn opt_straighten(mut g: OptGraph) -> bool {
+    let changed = false
+    for i in 0..g.order.len() {
+        let b = g.order[i]
+        for id in g.blocks[b].code {
+            let n = g.nodes[id]
+            if n.dead || !(n.op is .Branch) || !(g.nodes[n.x].op is .Constant) { continue }
+            let take = (g.nodes[n.x].bits == TRUE.bits) == (n.imm == JT)
+            let drop = if take { g.blocks[b].next } else { g.blocks[b].taken }
+            if take { g.blocks[b].next = g.blocks[b].taken }
+            g.blocks[b].taken = NIL
+            g.nodes[id].dead = true
+            if drop != g.blocks[b].next && drop != NIL {
+                let keep: Vec<u32> = []
+                for p in g.blocks[drop].pred { if p != b { keep.push(p) } }
+                g.blocks[drop].pred = move keep
+            }
+            changed = true
+        }
+    }
+    if changed { opt_reorder(mut g) }
+    changed
+}
+
+priv fn opt_reorder(mut g: OptGraph) {
+    for i in 0..g.blocks.len() { g.blocks[i].rank = NIL; g.blocks[i].dom = NIL }
+    g.order.clear()
+    opt_order(mut g)
+}
+
+priv fn opt_dead(mut g: OptGraph) {
+    let work: Vec<u32> = []
+    let live = Vec.filled(g.nodes.len(),false)
+    let known = Vec.filled(g.states.len(),false)
+    for b in g.order {
+        for id in g.blocks[b].code {
+            let n = g.nodes[id]
+            if !n.dead && (n.rep is .Effect || opt_guard(n.op) || n.op is .Op | .Step | .Extend | .Append) && !opt_makes(n) { work.push(id) }
+        }
+    }
+    for p in g.pinned {
+        let s = p
+        while s != NIL {
+            for v in g.states[s].regs { if v != NIL { work.push(v) } }
+            for v in g.states[s].hold { if v != NIL { work.push(v) } }
+            s = g.states[s].parent
+        }
+    }
+    while !work.is_empty() {
+        let id = work.pop() ?? NIL
+        if live[id] { continue }
+        live[id] = true
+        let n = g.nodes[id]
+        for v in [n.x,n.y,n.z] { if v != NIL { work.push(v) } }
+        if n.op is .Phi {
+            for p in g.blocks[n.block].pred {
+                if g.blocks[p].rank != NIL && g.blocks[p].out[n.imm] != NIL { work.push(g.blocks[p].out[n.imm]) }
+            }
+        }
+        if opt_makes(n) {
+            let reads: Vec<u32> = []
+            opt_operands(g,n,mut reads)
+            for v in reads { if v != NIL { work.push(v) } }
+            continue
+        }
+        let s = n.state
+        while s != NIL && !known[s] {
+            known[s] = true
+            for v in g.states[s].regs { if v != NIL { work.push(v) } }
+            for v in g.states[s].hold { if v != NIL { work.push(v) } }
+            s = g.states[s].parent
+        }
+    }
+    for i in 0..live.len() { g.nodes[i].dead = !live[i] }
+    opt_sweep(mut g)
+}
+
+// ---- representations ----
+
+/// Every use of a merge sees a boxed value; the merge itself, and what
+/// exits and edges name, are the bare ones. Edges convert.
+priv fn opt_kinds(g: OptGraph) -> Vec<u8> {
+    // 0 nothing yet, 1 int32, 2 double, 3 boolean, 4 any value
+    let kind = Vec.filled(g.nodes.len(),0u8)
+    loop {
+        let changed = false
+        for b in g.order {
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                if !(n.op is .Phi) { break }
+                let k = 0u8
+                for p in g.blocks[b].pred {
+                    if g.blocks[p].rank == NIL { continue }
+                    let v = g.blocks[p].out[n.imm]
+                    k = opt_kind_join(k,opt_kind_of(g,kind,v))
+                }
+                if k != kind[id] { kind[id] = k; changed = true }
+            }
+        }
+        if !changed { break }
+    }
+    move kind
+}
+
+priv fn opt_kind_of(g: OptGraph, kind: [u8], v: u32) -> u8 {
+    if v == NIL { return 4 }
+    let n = g.nodes[v]
+    if n.op is .Phi { return if n.rep is .Tagged { kind[v] } else if n.rep is .I32 { 1 } else if n.rep is .F64 { 2 } else { 3 } }
+    let r = if n.op is .Box { g.nodes[n.x].rep } else { n.rep }
+    if n.op is .Constant {
+        let c = Value { bits:n.bits }
+        return if c.is_int() { 1 } else if c.is_number() { 2 } else if c.is_bool() { 3 } else { 4 }
+    }
+    match r { .I32 => 1, .F64 => 2, .Bool => 3, _ => 4 }
+}
+
+priv fn opt_kind_join(a: u8, b: u8) -> u8 {
+    if a == 0 || a == b { return b }
+    if b == 0 { return a }
+    if a <= 2 && b <= 2 { 2 } else { 4 }
+}
+
+/// Entering a loop with a value of unknown type that every turn turns into
+/// a number: check it once in front, not each time round.
+priv fn opt_seed(mut g: OptGraph, sites: [u64], loops: [OptLoop]) {
+    let need = Vec.filled(g.nodes.len(),NIL)
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !n.dead && n.op is .Int | .Number && g.nodes[n.x].op is .Phi && need[n.x] == NIL &&
+            (n.origin >= sites.len() || sites[n.origin] & OPT_STAY == 0) { need[n.x] = i.to_u32() }
+    }
+    let k = loops.len()
+    while k > 0 {
+        k -= 1
+        let l = loops[k]
+        let pre = l.pre
+        let kind = opt_kinds(g)
+        for j in 0..g.blocks[l.head].code.len() {
+            let id = g.blocks[l.head].code[j]
+            let n = g.nodes[id]
+            if !(n.op is .Phi) { break }
+            if kind[id] != 4 || id >= need.len() { continue }
+            let around = 0u8
+            for p in g.blocks[l.head].pred {
+                if p == pre || g.blocks[p].rank == NIL { continue }
+                let v = g.blocks[p].out[n.imm]
+                // A path that leaves it alone says nothing either way.
+                if v != id { around = opt_kind_join(around,opt_kind_of(g,kind,v)) }
+            }
+            let guard = need[id]
+            if guard == NIL { continue }
+            if around == 0 { around = if g.nodes[guard].op is .Int { 1 } else { 2 } }
+            if around > 2 { continue }
+            let from = g.blocks[pre].out[n.imm]
+            if from == NIL || opt_kind_of(g,kind,from) != 4 || g.nodes[from].op is .Phi && kind[from] != 4 { continue }
+            let state = g.blocks[pre].state
+            let v = opt_emit(mut g,pre,OptNode { op:if around == 1 { .Int } else { .Number }, rep:if around == 1 { .I32 } else { .F64 }, x:from, state, hoisted:true })
+            g.nodes[v].origin = g.nodes[guard].origin
+            g.blocks[pre].out[n.imm] = opt_box(mut g,pre,v)
+        }
+    }
+}
+
+priv fn opt_reps(mut g: OptGraph) {
+    let kind = opt_kinds(g)
+    let link = Vec.filled(g.nodes.len(),NIL)
+    let any = false
+    for i in 0..g.order.len() {
+        let b = g.order[i]
+        let made: Vec<u32> = []
+        let count = 0u64
+        for id in g.blocks[b].code {
+            if !(g.nodes[id].op is .Phi) { break }
+            count += 1
+            let k = kind[id]
+            if k == 0 || k == 4 || !(g.nodes[id].rep is .Tagged) { continue }
+            any = true
+            g.nodes[id].rep = if k == 1 { .I32 } else if k == 2 { .F64 } else { .Bool }
+            g.nodes[id].present = true
+            if k != 3 { made.push(id) }
+        }
+        if made.is_empty() { continue }
+        let code: Vec<u32> = g.blocks[b].code.slice(0,count)
+        for id in made {
+            let box = g.nodes.len().to_u32()
+            g.nodes.push(OptNode { op:.Box, x:id, block:b, present:true })
+            link[id] = box
+            code.push(box)
+        }
+        for j in count..g.blocks[b].code.len() { code.push(g.blocks[b].code[j]) }
+        g.blocks[b].code = move code
+    }
+    if any {
+        let size = link.len()
+        for i in 0..size {
+            let n = g.nodes[i]
+            if n.op is .Phi { continue }
+            if n.x != NIL && n.x < size && link[n.x] != NIL { g.nodes[i].x = link[n.x] }
+            if n.y != NIL && n.y < size && link[n.y] != NIL { g.nodes[i].y = link[n.y] }
+            if n.z != NIL && n.z < size && link[n.z] != NIL { g.nodes[i].z = link[n.z] }
+        }
+    }
+}
+
+/// Exits and edges name the value under a box.
+priv fn opt_lean(mut g: OptGraph) {
+    let bare = Vec.filled(g.nodes.len(),NIL)
+    for i in 0..g.nodes.len() { if g.nodes[i].op is .Box { bare[i] = g.nodes[i].x } }
+    for i in 0..g.states.len() {
+        for j in 0..g.states[i].regs.len() { let v = g.states[i].regs[j]; if v != NIL && bare[v] != NIL { g.states[i].regs[j] = bare[v] } }
+        for j in 0..g.states[i].hold.len() { let v = g.states[i].hold[j]; if v != NIL && bare[v] != NIL { g.states[i].hold[j] = bare[v] } }
+    }
+    for i in 0..g.blocks.len() {
+        for j in 0..g.blocks[i].out.len() { let v = g.blocks[i].out[j]; if v != NIL && bare[v] != NIL { g.blocks[i].out[j] = bare[v] } }
+    }
+    // So can whatever stores a value or returns it: it boxes there.
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.op is .Return && bare[n.x] != NIL { g.nodes[i].x = bare[n.x] }
+        if n.op is .WriteSlot | .WriteScope | .Extend | .Append && bare[n.y] != NIL { g.nodes[i].y = bare[n.y] }
+        if n.op is .WriteElement && bare[n.z] != NIL { g.nodes[i].z = bare[n.z] }
+    }
+}
+
+pub fn opt_optimize(mut g: OptGraph, sites: [u64]) {
+    if g.blocks.is_empty() { return }
+    opt_phis(mut g)
+    opt_simplify(mut g,false)
+    if opt_straighten(mut g) { opt_phis(mut g); opt_simplify(mut g,false) }
+    let loops = opt_loops(mut g)
+    opt_phis(mut g)
+    opt_seed(mut g,sites,loops)
+    opt_reps(mut g)
+    opt_simplify(mut g,false)
+    opt_dead(mut g)
+    opt_wrap(mut g)
+    opt_hoist(mut g,sites,loops)
+    opt_simplify(mut g)
+    opt_ranges(mut g)
+    opt_simplify(mut g)
+    opt_hoist(mut g,sites,loops)
+    g.pinned.clear()
+    opt_simplify(mut g)
+    opt_dead(mut g)
+    opt_fuse(mut g)
+    opt_narrow(mut g)
+    opt_lean(mut g)
+    opt_dead(mut g)
+    opt_unseen(mut g)
+    opt_defer(mut g)
+}
+
+priv fn opt_opens(n: OptNode) -> bool { n.op is .Op && (n.imm == TRY || n.imm == FINALLY) }
+
+/// Neither pushed nor popped, as opt_defer found.
+priv fn opt_deferred(n: OptNode) -> bool { n.op is .Op && n.bits == 1 && (n.imm == TRY || n.imm == FINALLY || n.imm == END_TRY) }
+
+/// Nobody sees a handler whose body is only ever left through exits of this
+/// graph: no call, no poll, nothing that comes back. So the exits push it,
+/// and the way through does not. Last, as nothing may move across its ends
+/// afterwards.
+priv fn opt_defer(mut g: OptGraph) {
+    for i in 0..g.order.len() {
+        let b = g.order[i]
+        for j in 0..g.blocks[b].code.len() {
+            let id = g.blocks[b].code[j]
+            if !g.nodes[id].dead && opt_opens(g.nodes[id]) { opt_defer_one(mut g,b,j.to_u32()) }
+        }
+    }
+}
+
+priv fn opt_defer_one(mut g: OptGraph, start: u32, at: u32) {
+    let id = g.blocks[start].code[at]
+    let env = g.states[g.nodes[id].state].regs[1]
+    let inside = Vec.filled(g.blocks.len(),false)
+    let through = Vec.filled(g.blocks.len(),false)
+    let work: Vec<u32> = [start]
+    let body: Vec<u32> = []
+    let ends: Vec<u32> = []
+    while !work.is_empty() {
+        let b = work.pop() ?? NIL
+        let ended = false
+        for j in 0..g.blocks[b].code.len() {
+            if b == start && j <= at.to_u64() { continue }
+            let v = g.blocks[b].code[j]
+            let n = g.nodes[v]
+            if n.dead { continue }
+            if n.op is .Op && n.imm == END_TRY { ends.push(v); ended = true; break }
+            if opt_opens(n) || n.op is .Op && n.imm == RESUME || n.op is .Poll | .Step | .Append | .Generic | .Call | .Return | .Enter { return }
+            if n.state == NIL || opt_makes(n) { continue }
+            // The scope to go back to is found in its register.
+            if g.states[opt_bottom(g,n.state)].regs[1] != env { return }
+            body.push(v)
+        }
+        if ended { continue }
+        through[b] = true
+        for to in [g.blocks[b].next,g.blocks[b].taken] {
+            if to == start { return }
+            if to != NIL && !inside[to] { inside[to] = true; work.push(to) }
+        }
+    }
+    for b in g.order {
+        if inside[b] { for p in g.blocks[b].pred { if g.blocks[p].rank != NIL && !through[p] { return } } }
+    }
+    let copy = Vec.filled(g.states.len(),NIL)
+    for v in body {
+        let s = g.nodes[v].state
+        g.nodes[v].state = opt_open_state(mut g,mut copy,s,id)
+    }
+    g.nodes[id].bits = 1
+    for v in ends { g.nodes[v].bits = 1 }
+}
+
+/// The same state with that handler open, and its callers' as well.
+priv fn opt_open_state(mut g: OptGraph, mut copy: Vec<u32>, s: u32, handler: u32) -> u32 {
+    if copy[s] != NIL { return copy[s] }
+    let t = g.states[s].clone()
+    if t.parent == NIL { t.handler = handler } else { t.parent = opt_open_state(mut g,mut copy,t.parent,handler) }
+    let id = g.states.len().to_u32()
+    g.states.push(t)
+    copy[s] = id
+    id
+}
+
+/// A sum or difference that is only ever read modulo 2^32, by an operator
+/// that takes ToInt32 of it or by another such sum, needs no overflow
+/// check: all of them stay far below 2^53. An exit that would name it
+/// keeps the check, unless that exit goes with it.
+priv fn opt_wrap(mut g: OptGraph) {
+    let free = Vec.filled(g.nodes.len(),false)
+    let any = false
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !n.dead && n.op is .Checked && n.imm < 2 { free[i] = true; any = true }
+    }
+    loop {
+        if !any { return }
+        let changed = false
+        for b in g.order {
+            for id in g.blocks[b].code {
+                let u = g.nodes[id]
+                let takes = free[id] || ((u.op is .Arithmetic | .Checked) && u.rep is .I32 && u.imm >= 6 && u.imm <= 11)
+                if !takes && !(u.op is .Box) {
+                    for v in [u.x,u.y,u.z] {
+                        if v == NIL { continue }
+                        let at = opt_bare(g,v)
+                        if free[at] { free[at] = false; changed = true }
+                    }
+                }
+                if free[id] { continue }
+                if opt_makes(u) {
+                    let reads: Vec<u32> = []
+                    opt_operands(g,u,mut reads)
+                    for v in reads { if v != NIL && free[opt_bare(g,v)] { free[opt_bare(g,v)] = false; changed = true } }
+                    continue
+                }
+                let s = u.state
+                while s != NIL {
+                    for v in g.states[s].regs { if v != NIL && free[opt_bare(g,v)] { free[opt_bare(g,v)] = false; changed = true } }
+                    for v in g.states[s].hold { if v != NIL && free[opt_bare(g,v)] { free[opt_bare(g,v)] = false; changed = true } }
+                    s = g.states[s].parent
+                }
+                if u.op is .Phi {
+                    for p in g.blocks[b].pred {
+                        if g.blocks[p].rank == NIL { continue }
+                        let v = opt_bare(g,g.blocks[p].out[u.imm])
+                        if free[v] { free[v] = false; changed = true }
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+    for i in 0..g.nodes.len() { if free[i] { g.nodes[i].op = .Arithmetic; g.nodes[i].state = NIL } }
+}
+
+/// No hole passes a check of a type. If that check follows with nothing
+/// in between, it can stand in for the test for a hole, resuming before
+/// the load instead.
+priv fn opt_fuse(mut g: OptGraph) {
+    let link = Vec.filled(g.nodes.len(),NIL)
+    for i in 0..g.order.len() {
+        let from = g.order[i]
+        for j in 0..g.blocks[from].code.len() {
+            let id = g.blocks[from].code[j]
+            let p = g.nodes[id]
+            if !(p.op is .Present) || p.dead || p.hoisted || g.nodes[p.x].op is .Constant { continue }
+            let b = from
+            let k = j+1
+            let hit = NIL
+            for _ in 0..40 {
+                if k >= g.blocks[b].code.len() {
+                    let to = g.blocks[b].next
+                    if g.blocks[b].taken != NIL || to == NIL || g.blocks[to].pred.len() != 1 { break }
+                    b = to
+                    k = 0
+                    continue
+                }
+                let n = g.nodes[g.blocks[b].code[k]]
+                if n.x == id && n.op is .Int | .Number | .Object | .Shape | .Dense | .Callee | .Text { hit = g.blocks[b].code[k]; break }
+                // Loads cannot fail; what can, or what can be seen, ends it.
+                if opt_guard(n.op) || n.rep is .Effect || n.op is .Op | .Step | .Extend | .Append { break }
+                k += 1
+            }
+            if hit == NIL { continue }
+            g.nodes[hit].state = p.state
+            link[id] = p.x
+        }
+    }
+    opt_rewrite(mut g,link)
+    opt_sweep(mut g)
+}
+
+/// Behind a check of a value, exits can name what the check made of it.
+/// The boxed form then need not outlive the check.
+priv fn opt_narrow(mut g: OptGraph) {
+    let made = Vec.filled(g.nodes.len(),NIL)
+    let pos = Vec.filled(g.nodes.len(),0u32)
+    for b in g.order {
+        for j in 0..g.blocks[b].code.len() {
+            let id = g.blocks[b].code[j]
+            let n = g.nodes[id]
+            pos[id] = j.to_u32()
+            if n.op is .Int | .Number | .Object | .Shape | .Dense | .Callee | .Text && made[n.x] == NIL && !(g.nodes[n.x].op is .Constant) { made[n.x] = id }
+        }
+    }
+    // Several nodes can share a state, a suspended caller even from
+    // different branches: only what holds for all of them counts.
+    let top = Vec.filled(g.states.len(),NIL)
+    let at = Vec.filled(g.states.len(),0u32)
+    for b in g.order {
+        for id in g.blocks[b].code {
+            let s = g.nodes[id].state
+            while s != NIL {
+                if top[s] == NIL { top[s] = b; at[s] = pos[id] }
+                else if top[s] == b { at[s] = std.num.min(at[s],pos[id]) }
+                else {
+                    let m = opt_meet(g,top[s],b)
+                    if m != top[s] { top[s] = m; at[s] = NIL }
+                }
+                s = g.states[s].parent
+            }
+        }
+    }
+    for s in 0..g.states.len() {
+        if top[s] == NIL { continue }
+        for list in 0..2 {
+            let n = if list == 0 { g.states[s].regs.len() } else { g.states[s].hold.len() }
+            for i in 0..n {
+                let v = if list == 0 { g.states[s].regs[i] } else { g.states[s].hold[i] }
+                if v == NIL || made[v] == NIL { continue }
+                let c = g.nodes[made[v]].block
+                if if c == top[s] { pos[made[v]] >= at[s] } else { !opt_dom(g,c,top[s]) } { continue }
+                if list == 0 { g.states[s].regs[i] = made[v] } else { g.states[s].hold[i] = made[v] }
+            }
+        }
+    }
+}

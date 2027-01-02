@@ -1,0 +1,898 @@
+namespace js
+
+priv fn opt_cond(op: u32) -> bool {
+    op == ENUM_NEXT || op == JFCMP || op == LOOP_LT || op == LOOP_GT || (op >= JF && op <= JDEF) || op == JEMPTY
+}
+
+/// One activation that is part of the graph. Its registers are entries
+/// off.. of the vectors that carry SSA names, above those of its callers,
+/// which nothing in here can change.
+priv struct OptBody {
+    func: u32
+    off: u32 = 0
+    depth: u32 = 0
+    parent: u32 = NIL
+    window: u32 = NIL
+    args: u32 = 0
+    dst: u32 = 0
+    hold: Vec<u32> = []
+    ctor: bool = false
+    argv: Vec<u32> = []
+    live: OptLive
+    /// Block per PC, and the blocks whose return leaves this activation.
+    map: Vec<u32> = []
+    heads: Vec<bool> = []
+    ends: Vec<u32> = []
+    chain: Vec<u32> = []
+}
+
+/// The rest of the question put to the builder. base is where the live
+/// root frame keeps its registers: what is there now are hints for calls
+/// and number types, each guarded in the code.
+pub struct OptAsk {
+    pub base: u32 = NIL
+    pub fun: Value = EMPTY
+    /// The graph starts at the beginning, base is an activation further on.
+    pub start: bool = false
+    /// Only the first shape of a site: provokes misses in tests.
+    pub mono: bool = false
+    pub budget: u32 = 700
+    /// Set while building: a body turned out not to fit after all.
+    pub failed: bool = false
+    /// The operation that made it not fit, plus 1000 for a reason that is none.
+    pub why: u32 = 0
+}
+
+priv fn opt_const(mut g: OptGraph, b: u32, v: Value) -> u32 {
+    let n = OptNode { op:.Constant, bits:v.bits, present:!v.is_empty() }
+    if v.is_int() { n.lo = v.as_int().to_i64(); n.hi = n.lo }
+    opt_emit(mut g,b,n)
+}
+
+/// An unboxed constant, without a folding pass over it.
+priv fn opt_int(mut g: OptGraph, b: u32, i: i32) -> u32 {
+    opt_emit(mut g,b,OptNode { op:.Constant, rep:.I32, bits:Value.int(i).bits, lo:i.to_i64(), hi:i.to_i64(), present:true })
+}
+
+priv fn opt_box(mut g: OptGraph, b: u32, x: u32) -> u32 {
+    if g.nodes[x].rep is .Bool | .Tagged { return x }
+    opt_emit(mut g,b,OptNode { op:.Box, x, present:true })
+}
+
+priv fn opt_save(mut g: OptGraph, body: OptBody, pc: u32, r: [u32]) -> u32 {
+    let id = g.states.len().to_u32()
+    let f = body.func
+    let n = body.live.words.to_u64()*64
+    let regs: Vec<u32> = Vec.with_capacity(r.len()-body.off.to_u64())
+    for i in body.off.to_u64()..r.len() {
+        let k = (i-body.off.to_u64()).to_u32()
+        regs.push(if k < n && opt_alive(body.live,pc,k) { r[i] } else { NIL })
+    }
+    g.states.push(OptState { func:f, pc, regs:move regs, off:body.off, parent:body.parent, window:body.window,
+        args:body.args, argc:body.argv.len().to_u32(), dst:body.dst, hold:body.hold.clone(), ctor:body.ctor })
+    id
+}
+
+priv fn opt_edge(mut g: OptGraph, b: u32, to: u32, jump: bool) {
+    if jump { g.blocks[b].taken = to } else { g.blocks[b].next = to }
+    if !g.blocks[to].pred.contains(b) { g.blocks[to].pred.push(b) }
+}
+
+// ---- hints ----
+
+/// What a definition would hold if it ran now, or EMPTY. Only ever a
+/// guess: heap reads go through values the VM itself keeps alive.
+priv fn opt_peek(rt: Runtime, g: OptGraph, ask: OptAsk, id: u32, depth: u32 = 0) -> Value {
+    if id == NIL || depth > 12 { return EMPTY }
+    let n = g.nodes[id]
+    match n.op {
+        .Constant => Value { bits:n.bits }
+        .Input | .Phi => {
+            if n.op is .Phi && !g.blocks[n.block].pred.is_empty() {
+                // What it is entered with, rather than whatever its
+                // register was last used for.
+                let p = g.blocks[n.block].pred[0]
+                let v = if n.imm < g.blocks[p].out.len() { opt_peek(rt,g,ask,g.blocks[p].out[n.imm],depth+1) } else { EMPTY }
+                if !v.is_empty() { return v }
+            }
+            if n.imm >= g.regs { return EMPTY }
+            if ask.base != NIL && !(ask.start && n.imm == 1) && !(ask.mono && n.imm > 3) { return rt.stack[ask.base+n.imm] }
+            if n.imm == 3 { return ask.fun }
+            if n.imm == 1 && rt.class_of(ask.fun) == CLASS_FUNCTION { return rt.val(ask.fun.ix()+3) }
+            EMPTY
+        }
+        .Present | .Callee | .Cell | .Object | .Shape | .Dense | .Text => opt_peek(rt,g,ask,n.x,depth+1)
+        .Environment => {
+            let f = opt_peek(rt,g,ask,n.x,depth+1)
+            if rt.class_of(f) == CLASS_FUNCTION { rt.val(f.ix()+n.imm) } else { EMPTY }
+        }
+        .Outer => {
+            let e = opt_peek_scope(rt,opt_peek(rt,g,ask,n.x,depth+1),1)
+            if e == 0 { EMPTY } else { Value.cell(e) }
+        }
+        .Scope => {
+            let e = opt_peek_scope(rt,opt_peek(rt,g,ask,n.x,depth+1),n.imm)
+            let at = e.to_u64()+(ENV_FIRST+n.bits.to_u32()).to_u64()
+            if e == 0 || at >= rt.heap.len() { EMPTY } else { Value { bits:rt.heap[at] } }
+        }
+        .Slot => {
+            let o = opt_peek(rt,g,ask,n.x,depth+1)
+            let from = g.nodes[n.x]
+            if from.op is .Object && from.imm != 0 && rt.class_of(o) == CLASS_STATE { return rt.val(o.ix()+n.imm) }
+            if from.op is .Fixed { return rt.val(own_address(rt,(Value { bits:g.nodes[from.x].bits }).ix(),n.imm)) }
+            if from.op is .Shape && o.is_object() && rt.shape_of(o.ix()).to_u64() == from.bits { rt.val(own_address(rt,o.ix(),n.imm)) } else { EMPTY }
+        }
+        .Holder => rt.val(n.imm)
+        .Poly => {
+            let o = opt_peek(rt,g,ask,n.x,depth+1)
+            let site = g.poly[n.imm]
+            if !o.is_object() { return EMPTY }
+            for i in 0u32..4 {
+                if site.shapes[i] == rt.shape_of(o.ix()) {
+                    return rt.val(if site.watched & (1u8 << i.to_u8()) != 0 { site.slots[i] } else { own_address(rt,o.ix(),site.slots[i]) })
+                }
+            }
+            if site.inherited == rt.shape_of(o.ix()) && site.holder != 0 { rt.val(site.holder) } else { EMPTY }
+        }
+        .Element => {
+            // Any element says what kind of list this is.
+            let o = opt_peek(rt,g,ask,g.nodes[n.x].x,depth+1)
+            if rt.class_of(o) != CLASS_ARRAY || rt.array_len(o.ix()) == 0 || rt.list_cap(rt.elems(o.ix())) == 0 { return EMPTY }
+            rt.list_get(rt.elems(o.ix()),0)
+        }
+        _ => EMPTY
+    }
+}
+
+/// Made by an array literal here, so there is no value to look at yet.
+priv fn opt_new_array(g: OptGraph, id: u32) -> bool {
+    let v = id
+    for _ in 0..4 {
+        if v == NIL { return false }
+        let n = g.nodes[v]
+        if n.op is .Op { return n.imm == ARRAY }
+        if !(n.op is .Phi) || g.blocks[n.block].pred.is_empty() { return false }
+        let p = g.blocks[n.block].pred[0]
+        v = if n.imm < g.blocks[p].out.len() { g.blocks[p].out[n.imm] } else { NIL }
+    }
+    false
+}
+
+priv fn opt_peek_scope(rt: Runtime, env: Value, levels: u32) -> u32 {
+    if env.is_empty() || env.is_undefined() || env.is_number() { return 0 }
+    let e = env.bits.to_u32()
+    for _ in 0u32..levels {
+        if e == 0 || e.to_u64()+2 >= rt.heap.len() { return 0 }
+        e = rt.heap[e+2].to_u32()
+    }
+    e
+}
+
+/// 0 int32, 1 double, 2 another type, 3 unknown. Register hints can be
+/// what an earlier use of the register left, so they only widen.
+priv fn opt_sort(rt: Runtime, g: OptGraph, ask: OptAsk, id: u32) -> u32 {
+    let n = g.nodes[id]
+    if n.op is .Box { return if g.nodes[n.x].rep is .I32 { 0 } else { 1 } }
+    if n.rep is .Bool { return 2 }
+    let v = opt_peek(rt,g,ask,id)
+    if v.is_empty() { return 3 }
+    if v.is_int() { return 0 }
+    if v.is_double() { return 1 }
+    if n.op is .Input | .Phi { 3 } else { 2 }
+}
+
+// ---- operators ----
+
+/// c as BIN and JFCMP encode it: a register, a small int or a constant.
+priv fn opt_rhs(mut g: OptGraph, b: u32, rt: Runtime, r: [u32], off: u32, c: u32) -> u32 {
+    if c < 128 { return r[off+c] }
+    if c < RHS_CONST { return opt_const(mut g,b,Value.int((c-128).to_i32())) }
+    if c < 0x8000_0000 { return opt_const(mut g,b,rt.consts[c & ~RHS_CONST]) }
+    r[off+(c & 0x7fff_ffff)]
+}
+
+priv fn opt_math(mut g: OptGraph, b: u32, state: u32, x: u32, y: u32, k: u32, fp: bool) -> u32 {
+    let rep = if fp { OptRep.F64 } else { OptRep.I32 }
+    let guard = if fp { OptOp.Number } else { OptOp.Int }
+    let left = opt_emit(mut g,b,OptNode { op:guard, rep, x, state })
+    let right = if x == y { left } else { opt_emit(mut g,b,OptNode { op:guard, rep, x:y, state }) }
+    let check = !fp && (k <= 2 || k == 4 || k == 8)
+    opt_emit(mut g,b,OptNode {
+        op:if k >= 12 { .Compare } else if check { .Checked } else { .Arithmetic }
+        rep:if k >= 12 { .Bool } else { rep }
+        x:left, y:right, imm:k, state:if check { state } else { NIL }
+    })
+}
+
+priv fn opt_to_int(mut g: OptGraph, b: u32, state: u32, x: u32, plain: bool) -> u32 {
+    if plain || g.nodes[x].op is .Constant { return opt_emit(mut g,b,OptNode { op:.Int, rep:.I32, x, state }) }
+    let n = opt_emit(mut g,b,OptNode { op:.Number, rep:.F64, x, state })
+    opt_emit(mut g,b,OptNode { op:.Trunc, rep:.I32, x:n, state })
+}
+
+/// A binary operator or comparison on two boxed values. NIL if only the
+/// general sequence will do.
+priv fn opt_binary(mut g: OptGraph, b: u32, rt: Runtime, ask: OptAsk, state: u32, x: u32, y: u32, k: u32, mode: u32) -> u32 {
+    if k > 19 || k == 5 || mode > 2 { return NIL }
+    let l = opt_sort(rt,g,ask,x)
+    let r = opt_sort(rt,g,ask,y)
+    if k >= 14 && k <= 15 {
+        for side in 0..2 {
+            let c = g.nodes[if side == 0 { y } else { x }]
+            let other = if side == 0 { x } else { y }
+            if !(c.op is .Constant) { continue }
+            let v = Value { bits:c.bits }
+            let atom = v.is_string() && rt.heap[v.ix()] & HF_ATOM != 0
+            if atom { return opt_emit(mut g,b,OptNode { op:.AtomEqual, rep:.Bool, x:other, imm:k, bits:v.bits, state }) }
+            if v.is_undefined() || v.is_null() || v.is_bool() {
+                let same = opt_emit(mut g,b,OptNode { op:.Is, rep:.Bool, x:other, bits:v.bits })
+                return if k == 14 { same } else { opt_emit(mut g,b,OptNode { op:.Not, rep:.Bool, x:same }) }
+            }
+        }
+        if mode == 2 || l == 2 || r == 2 {
+            return opt_emit(mut g,b,OptNode { op:.Same, rep:.Bool, x, y, imm:k, state })
+        }
+    }
+    if k >= 12 && k <= 13 && (mode == 2 || l == 2 || r == 2) {
+        return opt_emit(mut g,b,OptNode { op:.Same, rep:.Bool, x, y, imm:k, state })
+    }
+    if mode == 2 || l == 2 || r == 2 { return NIL }
+    let fp = mode == 1 || k == 3 || l == 1 || r == 1
+    if fp && k == 4 { return NIL }
+    if fp && k >= 6 && k <= 11 {
+        // ToInt32 of a double that is not huge.
+        let left = opt_to_int(mut g,b,state,x,l == 0 && mode == 0)
+        let right = if x == y { left } else { opt_to_int(mut g,b,state,y,r == 0 && mode == 0) }
+        return opt_emit(mut g,b,OptNode { op:if k == 8 { .Checked } else { .Arithmetic }, rep:.I32, x:left, y:right, imm:k, state:if k == 8 { state } else { NIL } })
+    }
+    opt_math(mut g,b,state,x,y,k,fp)
+}
+
+priv fn opt_truth(mut g: OptGraph, b: u32, x: u32) -> u32 {
+    if g.nodes[x].rep is .Bool { return x }
+    opt_emit(mut g,b,OptNode { op:.Truth, rep:.Bool, x })
+}
+
+// ---- properties ----
+
+/// Own data slot offsets that fit an instruction, or NIL.
+priv fn opt_own_slot(site: Site, i: u32, write: bool) -> u32 {
+    let bit = 1u8 << i.to_u8()
+    if site.shapes[i] == 0 || site.slots[i] == 0 || site.watched & bit != 0 ||
+        (write && site.watched & (bit << 4) != 0) { return NIL }
+    site.slots[i]
+}
+
+/// Read (value NIL) or write through what the site has seen. NIL if no
+/// inline form covers it; ask.failed never set here. cold is set when the
+/// site has never run at all.
+priv fn opt_property(mut g: OptGraph, b: u32, rt: Runtime, ask: OptAsk, state: u32, number: u32, recv: u32, value: u32, mut cold: bool) -> u32 {
+    let site = rt.sites[number]
+    let read = value == NIL
+    if ask.mono {
+        for k in 1..4 { site.shapes[k] = 0 }
+        if site.shapes[0] != 0 { site.inherited = 0; site.holder = 0; site.slot = 0 }
+    }
+    if read && site.key == js.sym.LENGTH {
+        let v = opt_peek(rt,g,ask,recv)
+        let array = opt_new_array(g,recv)
+        if v.is_string() && !array {
+            let t = opt_emit(mut g,b,OptNode { op:.Text, rep:.Ref, x:recv, state })
+            let n = opt_emit(mut g,b,OptNode { op:.TextLength, rep:.I32, x:t, lo:0 })
+            return opt_box(mut g,b,n)
+        }
+        if array || v.is_empty() && site.shapes[0] == 0 || rt.class_of(v) == CLASS_ARRAY {
+            let a = opt_emit(mut g,b,OptNode { op:.Dense, rep:.Ref, x:recv, state })
+            let n = opt_emit(mut g,b,OptNode { op:.Length, rep:.I32, x:a, lo:0 })
+            return opt_box(mut g,b,n)
+        }
+    }
+    let epoch = rt.epoch
+    let fresh = site.epoch == epoch
+    // Drop what a changed prototype has made stale.
+    let shapes = 0u32
+    let first = NIL
+    for i in 0u32..4 {
+        if site.shapes[i] == 0 { continue }
+        let near = opt_own_slot(site,i,!read) != NIL
+        // Today's displaced cache entries include accessor pairs and
+        // receiver-relative accessor offsets, not just data addresses.
+        let bit = 1u8 << i.to_u8()
+        let far = read && fresh && site.watched & bit != 0 && site.accessors & bit == 0 && site.slots[i] != 0
+        if !near && !far { return NIL }
+        shapes += 1
+        if first == NIL { first = i }
+    }
+    let up = site.inherited != 0 && (site.holder != 0 || !read)
+    if up && (!read || !fresh || site.slot != DATA_SLOT || site.inherited == OF_STRING) {
+        if shapes == 0 || !read || fresh { return NIL }
+        up = false
+    }
+    if shapes == 0 && !up { cold = true; return NIL }
+    if shapes == 1 && !up && site.watched & (1u8 << first.to_u8()) == 0 {
+        let obj = opt_emit(mut g,b,OptNode { op:.Shape, rep:.Ref, x:recv, bits:site.shapes[first].to_u64(), state })
+        if read { return opt_emit(mut g,b,OptNode { op:.Slot, x:obj, imm:site.slots[first] }) }
+        return opt_emit(mut g,b,OptNode { op:.WriteSlot, rep:.Effect, x:obj, y:value, imm:site.slots[first] })
+    }
+    if !read { return NIL }
+    if up || site.watched & 15 != 0 { let _ = opt_emit(mut g,b,OptNode { op:.Epoch, rep:.Effect, imm:epoch, state }) }
+    if shapes == 0 {
+        let _ = opt_emit(mut g,b,OptNode { op:.Shape, rep:.Ref, x:recv, bits:site.inherited.to_u64(), state })
+        return opt_emit(mut g,b,OptNode { op:.Holder, imm:site.holder })
+    }
+    if !up { site.inherited = 0; site.holder = 0 }
+    let ix = g.poly.len().to_u32()
+    g.poly.push(site)
+    opt_emit(mut g,b,OptNode { op:.Poly, x:recv, state, imm:ix })
+}
+
+/// A new property of an object made here: the layout before and after are
+/// both known to the site, and the epoch vouches for the prototypes.
+priv fn opt_extend(mut g: OptGraph, b: u32, rt: Runtime, state: u32, number: u32, recv: u32, value: u32) -> bool {
+    let site = rt.sites[number]
+    if !(g.nodes[recv].op is .New) || site.inherited == 0 || site.holder != 0 || site.slot == 0 ||
+        site.slot >= rt.shapes.len() || site.inherited >= rt.shapes.len() || site.epoch != rt.epoch { return false }
+    let before = rt.shapes[site.inherited]
+    if before.hidden != 0 || before.count >= before.inline_slots.to_u32() || before.flags & (SF_DICT | SF_NO_EXTEND) != 0 { return false }
+    let obj = opt_emit(mut g,b,OptNode { op:.Shape, rep:.Ref, x:recv, bits:site.inherited.to_u64(), state })
+    let _ = opt_emit(mut g,b,OptNode { op:.Epoch, rep:.Effect, imm:rt.epoch, state })
+    let _ = opt_emit(mut g,b,OptNode { op:.Extend, rep:.Ref, x:obj, y:value, imm:2+before.count, bits:site.slot.to_u64() | (site.inherited.to_u64()<<32) })
+    for s in [site.inherited,site.slot] { if !g.grown.contains(s) { g.grown.push(s) } }
+    true
+}
+
+/// The inline sequence the baseline has for one operation, between a
+/// store of its operands and a load of its result.
+priv fn opt_plain_op(rt: Runtime, f: Func, pc: u32, d: BaselineOp, root: bool) -> bool {
+    let op = d.op
+    let fine = (op >= BIN && op < UN) || op == UN || op == GET || op == PUT || op == INDEX || op == SETINDEX || op == TO_KEY ||
+        op == RECORD || op == ARRAY || op == CLOSURE || op == ENV || op == TOP || op == NAME_VALUE || op == SCOPED ||
+        op == SET_SCOPED || op == NEXT || op == FOR_KEYS || op == DEL || op == DEFINE || op == APPEND || op == CLOSE_ITER || op == COERCIBLE || op == CHECK ||
+        op == TO_TEXT || (op >= SH_OBJECT && op <= SH_VALUE && op != SH_ARGC && op != SH_THROW) || op == SH_NATIVE || op == SH_GOING || op == SH_PLAIN || op == SH_INT || op == SH_AT || op == SH_PUT || op == SH_SHIFT ||
+        (root && (op == ARG || op == TO_ARGS || op == SH_ARGC || op == TRY || op == FINALLY || op == END_TRY || op == RESUME))
+    fine && opt_inline(rt,f,pc,d)
+}
+
+/// Whether the baseline does an operation without leaving.
+priv fn opt_inline(rt: Runtime, f: Func, pc: u32, d: BaselineOp) -> bool {
+    let op = d.op
+    if rt.lookup == 0 && (op == GET || op == PUT) { return false }
+    // Those with a target can only be tried with one of their own.
+    if op == SWITCH || op == EXIT || op == JMP || opt_cond(op) && op != ENUM_NEXT { return true }
+    if op == CALL || op == BARE_CALL || op == INVOKE || op == NEW { return false }
+    // Ask the current baseline selector, not a second list of its
+    // supported forms. The scratch labels and bytes are never published.
+    let c = Lower { m:jsjit.X64.new(), id:0, epoch:rt.epoch }
+    let miss = c.m.label()
+    c.shared = c.m.label()
+    for _ in 0..4 { let _ = c.m.label() }
+    c.routines = c.m.label()
+    for _ in 1u32..ROUTINES { let _ = c.m.label() }
+    c.pool = c.m.label()
+    for _ in 1..POOL.len() { let _ = c.m.label() }
+    c.guess = Vec.filled(f.regs.to_u64(),0u64)
+    c.pc = pc
+    c.next = NIL
+    c.miss = miss
+    let g = f
+    let e = d
+    if op == ENUM_NEXT { g.start = 0; g.end = 0x7fff_ffff; e.b = miss }
+    c.instruction(rt,g,e) >= 2 && c.poll == NIL
+}
+
+priv struct OptFlow {
+    block: u32 = NIL
+    /// Also continue at the operation's jump target.
+    both: bool = false
+}
+
+/// Everything else: an inline sequence if there is one and it has not kept
+/// failing, or a round trip through the interpreter.
+priv fn opt_other(mut g: OptGraph, b: u32, rt: Runtime, mut ask: OptAsk, body: OptBody, d: BaselineOp, state: u32, mut r: Vec<u32>, mode: u32) -> OptFlow {
+    let f = rt.funcs[body.func]
+    let pc = g.states[state].pc
+    let off = body.off
+    if mode < 3 && opt_plain_op(rt,f,pc,d,body.depth == 0) {
+        let gone = opt_writes(d)
+        let v = opt_emit(mut g,b,OptNode { op:.Op, rep:if gone == NIL { .Effect } else { .Tagged }, imm:d.op, state,
+            present:!opt_maybe_nothing(d.op) && d.op != INDEX && d.op != GET })
+        if d.op == RECORD { g.nodes[v].bits = d.b.to_u64(); g.nodes[v].lo = d.c.to_i64(); g.nodes[v].hi = rt.shapes[d.b].count.to_i64() }
+        if d.op == CLOSURE { g.nodes[v].bits = d.b.to_u64() }
+        if d.op == ENV { g.nodes[v].lo = d.a.to_i64(); g.nodes[v].bits = d.b.to_u64() }
+        if d.op == ARRAY { g.nodes[v].lo = d.c.to_i64(); g.nodes[v].hi = d.b.to_i64() }
+        if gone != NIL { r[off+gone] = v }
+        if d.op == RESUME { r[off] = r[off+d.a] }
+        return OptFlow { block:b }
+    }
+    // What a round trip costs more than the baseline's way, for opt_compile.
+    let bits = if mode < 3 && opt_inline(rt,f,pc,d) { 1u64 } else { 0 }
+    if d.next < f.end && opt_steps(d) {
+        let gone = opt_writes(d)
+        let v = opt_emit(mut g,b,OptNode { op:.Step, rep:if gone == NIL { .Effect } else { .Tagged }, imm:d.op, bits, state, present:!opt_maybe_nothing(d.op) })
+        if gone != NIL { r[off+gone] = v }
+        return OptFlow { block:b }
+    }
+    if d.op == RAISE || d.op == SH_THROW || body.depth != 0 || d.op == SWITCH || d.op == EXIT || d.op == RESUME || d.next >= f.end {
+        // Leaves through the exits. In an inlined body only a throw may do
+        // that: anything likelier makes the call worth its frame.
+        if body.depth != 0 && d.op != RAISE && d.op != SH_THROW { ask.failed = true; ask.why = d.op }
+        let _ = opt_emit(mut g,b,OptNode { op:.Leave, rep:.Effect, state, imm:d.op })
+        return OptFlow {}
+    }
+    let _ = opt_emit(mut g,b,OptNode { op:.Generic, rep:.Effect, state, imm:d.op, bits })
+    opt_reload(mut g,b,mut r,f.regs)
+    OptFlow { block:b, both:opt_cond(d.op) }
+}
+
+/// Fresh definitions even for apparently unrelated registers: re-entrant
+/// JS and mapped arguments may change them.
+priv fn opt_reload(mut g: OptGraph, b: u32, mut r: Vec<u32>, regs: u32) {
+    for i in 0u32..regs { r[i] = opt_emit(mut g,b,OptNode { op:.Input, imm:i }) }
+}
+
+/// The most arguments a rest parameter takes along in place.
+priv const REST_MOST: u32 = 32
+
+/// The literal a rest parameter of an inlined call is: how many arguments
+/// there are is known, and no register of the function holds them, so they
+/// get some behind its own.
+priv fn opt_rest_literal(mut f: Func, mut d: BaselineOp, count: u32) {
+    d = BaselineOp { op:ARRAY, a:d.a, b:count, c:f.regs, next:d.next, extra:d.extra }
+    f.regs += count
+}
+
+priv fn opt_rest(mut g: OptGraph, b: u32, rt: Runtime, body: OptBody, pc: u32, d: BaselineOp, state: u32) -> u32 {
+    let f = rt.funcs[body.func]
+    let count = body.argv.len().to_u32().saturating_sub(d.b)
+    if count > REST_MOST { return NIL }
+    let first = f.regs
+    let wide = f
+    let made = d
+    opt_rest_literal(mut wide,mut made,count)
+    if !opt_inline(rt,wide,pc,made) { return NIL }
+    let regs: Vec<u32> = Vec.filled(first.to_u64(),NIL)
+    for i in 0u32..count { regs.push(body.argv[d.b+i]) }
+    let up = g.states[state].parent
+    let own = g.states.len().to_u32()
+    g.states.push(OptState { func:body.func, pc, regs:move regs, off:body.off, parent:up })
+    g.total = std.num.max(g.total,body.off+first+count)
+    opt_emit(mut g,b,OptNode { op:.Op, rep:.Tagged, imm:ARRAY, state:own, lo:first.to_i64(), hi:count.to_i64(), present:true })
+}
+
+priv fn opt_lower(mut g: OptGraph, b: u32, rt: Runtime, sites: [u64], mut ask: OptAsk, mut body: OptBody, pc: u32, d: BaselineOp, mut r: Vec<u32>) -> OptFlow {
+    let op = d.op
+    let off = body.off
+    let a = off+d.a
+    let f = rt.funcs[body.func]
+    let mode = opt_mode(sites,pc)
+    let state = g.blocks[b].state
+    let on = OptFlow { block:b }
+    let both = OptFlow { block:b, both:true }
+    if (op == JMP || opt_cond(op)) && d.b <= pc { let _ = opt_emit(mut g,b,OptNode { op:.Poll, rep:.Effect, state }) }
+    // Optional accelerator hints have a complete unfused fall-through.
+    if op == JMP || op == NATIVE_LOOP || op == NATIVE_ITER || op == NATIVE_MASK || op == LOOP_ENV { return on }
+    if op == MOV { r[a] = r[off+d.b]; return on }
+    if op == LOAD { r[a] = opt_const(mut g,b,rt.consts[d.b | (d.c << 8)]); return on }
+    if op == ARG && body.depth != 0 {
+        r[a] = if d.b < body.argv.len() { body.argv[d.b] } else { opt_const(mut g,b,UNDEFINED) }
+        return on
+    }
+    if op == REST && body.depth != 0 && mode < 3 {
+        let v = opt_rest(mut g,b,rt,body,pc,d,state)
+        if v != NIL { r[a] = v; return on }
+    }
+    if op == CLEAR {
+        let v = opt_const(mut g,b,if d.c == 0 { UNDEFINED } else { EMPTY })
+        for i in 0u32..d.b { r[a+i] = v }
+        return on
+    }
+    if op == RET {
+        if body.depth != 0 {
+            g.blocks[b].out = r.slice(0,off.to_u64())
+            let v = opt_box(mut g,b,r[a])
+            while g.blocks[b].out.len() <= body.dst { g.blocks[b].out.push(NIL) }
+            g.blocks[b].out[body.dst] = v
+            body.ends.push(b)
+        } else { let _ = opt_emit(mut g,b,OptNode { op:.Return, rep:.Effect, x:r[a], state, imm:if body.live.handlers { 1 } else { 0 } }) }
+        return OptFlow {}
+    }
+    if op == JF || op == JT {
+        let x = opt_truth(mut g,b,r[a])
+        let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, x, imm:op })
+        return both
+    }
+    if op == JNULL || op == JDEF || op == JEMPTY {
+        let x = if op == JNULL { opt_emit(mut g,b,OptNode { op:.Nullish, rep:.Bool, x:r[a], imm:20 }) }
+            else { opt_emit(mut g,b,OptNode { op:.Is, rep:.Bool, x:r[a], bits:if op == JDEF { UNDEFINED.bits } else { EMPTY.bits } }) }
+        let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, x, imm:if op == JDEF { JF } else { JT } })
+        return both
+    }
+    if op == JFCMP || (op >= BIN && op < UN) {
+        let k = if op == JFCMP { d.extra } else { op-BIN }
+        let x = r[if op == JFCMP { a } else { off+d.b }]
+        let v = if op == JFCMP && d.c == NIL { opt_emit(mut g,b,OptNode { op:.Nullish, rep:.Bool, x, imm:k }) }
+            else {
+                let y = opt_rhs(mut g,b,rt,r,off,d.c)
+                opt_binary(mut g,b,rt,ask,state,x,y,k,mode)
+            }
+        if v == NIL { return opt_other(mut g,b,rt,mut ask,body,d,state,mut r,mode) }
+        if op == JFCMP { let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, x:v, imm:JF }); return both }
+        r[a] = opt_box(mut g,b,v)
+        return on
+    }
+    if op == LOOP_LT || op == LOOP_GT || op == UPDATE || op == STEP_LOCAL {
+        let counted = op == LOOP_LT || op == LOOP_GT
+        let dec = op == LOOP_GT || (!counted && d.c != 0)
+        let x = r[if op == UPDATE { off+d.b } else { a }]
+        let one = opt_const(mut g,b,Value.int(1))
+        let sort = opt_sort(rt,g,ask,x)
+        if mode > 1 || sort == 2 { return opt_other(mut g,b,rt,mut ask,body,d,state,mut r,3) }
+        let v = opt_math(mut g,b,state,x,one,if dec { 1 } else { 0 },mode == 1 || sort == 1)
+        r[a] = opt_box(mut g,b,v)
+        if !counted { return on }
+        // Read after the step: the bound may alias the counter. Both
+        // guards still resume with the registers from before it.
+        let rhs = opt_rhs(mut g,b,rt,r,off,d.c)
+        let cond = opt_math(mut g,b,state,r[a],rhs,if dec { 18 } else { 16 },mode == 1 || sort == 1 || opt_sort(rt,g,ask,rhs) == 1)
+        let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, x:cond, imm:JT })
+        return both
+    }
+    if (op == AS_NUM || op == SH_NUMBER) && mode < 3 {
+        let sort = opt_sort(rt,g,ask,r[off+d.b])
+        let _ = if mode == 0 && sort != 1 { opt_emit(mut g,b,OptNode { op:.Int, rep:.I32, x:r[off+d.b], state }) }
+            else { opt_emit(mut g,b,OptNode { op:.Number, rep:.F64, x:r[off+d.b], state }) }
+        r[a] = r[off+d.b]
+        return on
+    }
+    if op == UN {
+        let x = r[off+d.b]
+        if d.c == 2 {
+            let t = opt_truth(mut g,b,x)
+            r[a] = opt_emit(mut g,b,OptNode { op:.Not, rep:.Bool, x:t })
+            return on
+        }
+        if d.c == 5 { r[a] = opt_const(mut g,b,UNDEFINED); return on }
+        if d.c == 3 && mode == 0 {
+            let v = opt_binary(mut g,b,rt,ask,state,x,opt_const(mut g,b,Value.int(-1)),11,0)
+            if v != NIL { r[a] = opt_box(mut g,b,v); return on }
+        }
+        if d.c == 0 && mode < 2 {
+            let v = opt_binary(mut g,b,rt,ask,state,x,opt_const(mut g,b,Value.int(-1)),2,mode)
+            if v != NIL { r[a] = opt_box(mut g,b,v); return on }
+        }
+    }
+    if op == SCOPED && d.c < ENV_INLINE {
+        let v = opt_emit(mut g,b,OptNode { op:.Scope, x:r[off+1], imm:d.b, bits:d.c.to_u64() })
+        r[a] = opt_emit(mut g,b,OptNode { op:.Present, x:v, state, present:true })
+        return on
+    }
+    if op == SET_SCOPED && d.c < ENV_INLINE {
+        if d.b&1 == 0 {
+            let v = opt_emit(mut g,b,OptNode { op:.Scope, x:r[off+1], imm:d.b>>1, bits:d.c.to_u64() })
+            let _ = opt_emit(mut g,b,OptNode { op:.Present, x:v, state, present:true })
+        }
+        let _ = opt_emit(mut g,b,OptNode { op:.WriteScope, rep:.Effect, x:r[off+1], y:r[a], imm:d.b>>1, bits:d.c.to_u64() })
+        return on
+    }
+    if (op == TOP || op == SET_TOP) && mode < 2 && d.c & 127 == 0 {
+        // A global scope variable: a slot of the lexical scope or of the
+        // global object, both at fixed places with a layout to check.
+        let unit = f.unit
+        if rt.units[unit].bindings.is_empty() || rt.units[unit].bindings[d.b].scope == 0 {
+            let _ = opt_emit(mut g,b,OptNode { op:.Never, rep:.Effect, state })
+            return OptFlow {}
+        }
+        let h = rt.units[unit].bindings[d.b]
+        if !h.accessor && h.module == 0 && (op == TOP || h.writable) {
+            let lexical = rt.realms[rt.realm].lexical
+            let at = opt_emit(mut g,b,OptNode { op:.Constant, rep:.Ref, bits:lexical.bits })
+            let o = opt_emit(mut g,b,OptNode { op:.Fixed, rep:.Ref, x:at, bits:h.scope.to_u64(), state })
+            let shape = h.scope
+            if h.owner != 0 {
+                let global = opt_emit(mut g,b,OptNode { op:.Constant, rep:.Ref, bits:rt.global().bits })
+                o = opt_emit(mut g,b,OptNode { op:.Fixed, rep:.Ref, x:global, bits:h.owner.to_u64(), state })
+                shape = h.owner
+            }
+            let inside = rt.shapes[shape].inline_slots.to_u32()
+            let slot = if h.slot < inside { 2+rt.shapes[shape].hidden.to_u32()+h.slot } else { OVERFLOW_OFFSET | (1+h.slot-inside) }
+            let v = opt_emit(mut g,b,OptNode { op:.Slot, x:o, imm:slot })
+            v = opt_emit(mut g,b,OptNode { op:.Present, x:v, state, present:true })
+            if op == TOP { r[a] = v } else { let _ = opt_emit(mut g,b,OptNode { op:.WriteSlot, rep:.Effect, x:o, y:r[a], imm:slot }) }
+            return on
+        }
+    }
+    if op == LEAVE { r[a] = opt_emit(mut g,b,OptNode { op:.Outer, x:r[a], present:true }); return on }
+    if op == NAME_VALUE && d.c == 0 && g.nodes[r[a]].op is .Op && g.nodes[r[a]].imm == CLOSURE {
+        // A closure made here still waits for its name.
+        let name = rt.units[f.unit].names[d.b]
+        if !is_unmade(name.bits) && name.is_string() {
+            let v = opt_const(mut g,b,name)
+            let o = opt_emit(mut g,b,OptNode { op:.Cell, rep:.Ref, x:r[a] })
+            let _ = opt_emit(mut g,b,OptNode { op:.WriteSlot, rep:.Effect, x:o, y:v, imm:6 })
+            return on
+        }
+    }
+    // Built-ins with text. Part of another function, they are here because
+    // compiled code runs, and what they were called with is known.
+    if op == SH_BEGIN || (op == SH_NATIVE && body.depth != 0) { r[a] = opt_const(mut g,b,EMPTY); return on }
+    if op == SH_ARGC && body.depth != 0 { r[a] = opt_const(mut g,b,Value.uint(body.argv.len())); return on }
+    if op == SH_CALLABLE && opt_made(g,r[off+d.b]) != NIL { r[a] = opt_const(mut g,b,TRUE); return on }
+    if op == SH_OBJECT && mode < 2 {
+        let _ = opt_emit(mut g,b,OptNode { op:.Object, rep:.Ref, x:r[off+d.b], state })
+        r[a] = r[off+d.b]
+        return on
+    }
+    if (op == SH_LENGTH || op == SH_ELEMENT) && mode < 2 {
+        let o = opt_peek(rt,g,ask,r[off+d.b])
+        if o.is_empty() || rt.class_of(o) == CLASS_ARRAY || opt_new_array(g,r[off+d.b]) {
+            let obj = opt_emit(mut g,b,OptNode { op:.Dense, rep:.Ref, x:r[off+d.b], state })
+            let len = opt_emit(mut g,b,OptNode { op:.Length, rep:.I32, x:obj, lo:0 })
+            if op == SH_LENGTH { r[a] = opt_box(mut g,b,len); return on }
+            let i = opt_emit(mut g,b,OptNode { op:.Int, rep:.I32, x:r[off+d.c], state })
+            let at = opt_emit(mut g,b,OptNode { op:.Bounds, rep:.I32, x:i, y:len, state, lo:0 })
+            let list = opt_emit(mut g,b,OptNode { op:.Elements, rep:.Ref, x:obj })
+            r[a] = opt_emit(mut g,b,OptNode { op:.Present, x:opt_emit(mut g,b,OptNode { op:.Element, x:list, y:at }), state, present:true })
+            return on
+        }
+    }
+    if op == PUT && mode < 2 && opt_extend(mut g,b,rt,state,f.first_site+d.c,r[off+d.b],r[a]) { return on }
+    if (op == GET || op == PUT) && mode < 2 {
+        let cold = false
+        let v = opt_property(mut g,b,rt,ask,state,f.first_site+d.c,r[off+d.b],if op == GET { NIL } else { r[a] },mut cold)
+        if cold {
+            // No receiver has ever come by. Learn from the first.
+            let _ = opt_emit(mut g,b,OptNode { op:.Never, rep:.Effect, state })
+            return OptFlow {}
+        }
+        if v != NIL { if op == GET { r[a] = v }; return on }
+    }
+    if (op == INDEX || op == SETINDEX) && mode < 2 {
+        let o = opt_peek(rt,g,ask,r[off+d.b])
+        let key = opt_sort(rt,g,ask,r[off+d.c])
+        if (o.is_empty() || rt.class_of(o) == CLASS_ARRAY || opt_new_array(g,r[off+d.b])) && (key == 0 || key == 3) {
+            let obj = opt_emit(mut g,b,OptNode { op:.Dense, rep:.Ref, x:r[off+d.b], imm:if op == SETINDEX { op } else { 0 }, state })
+            let i = opt_emit(mut g,b,OptNode { op:.Int, rep:.I32, x:r[off+d.c], state })
+            let len = opt_emit(mut g,b,OptNode { op:.Length, rep:.I32, x:obj, lo:0 })
+            let at = opt_emit(mut g,b,OptNode { op:.Bounds, rep:.I32, x:i, y:len, state, lo:0 })
+            let list = opt_emit(mut g,b,OptNode { op:.Elements, rep:.Ref, x:obj })
+            let old = opt_emit(mut g,b,OptNode { op:.Element, x:list, y:at })
+            let v = opt_emit(mut g,b,OptNode { op:.Present, x:old, state, present:true })
+            if op == INDEX { r[a] = v }
+            else { let _ = opt_emit(mut g,b,OptNode { op:.WriteElement, rep:.Effect, x:list, y:at, z:r[a] }) }
+            return on
+        }
+    }
+    if op == NEXT && d.c == 0 && mode < 2 { return opt_iterate(mut g,b,rt,ask,body,d,state,mut r) }
+    if op == ENUM_NEXT && mode < 3 && opt_inline(rt,f,pc,d) { opt_enumerate(mut g,b,rt,body,d,state,mut r); return OptFlow {} }
+    if op == SWITCH && mode < 3 && opt_switch(mut g,b,rt,body,d,state,r) { return OptFlow {} }
+    if op == CALL || op == BARE_CALL || op == INVOKE { return opt_call(mut g,b,rt,sites,mut ask,mut body,pc,d,state,mut r,mode) }
+    if op == NEW && mode < 2 && d.next < f.end {
+        let join = opt_new(mut g,b,rt,sites,mut ask,body,d,state,r)
+        if join != NIL { r = g.blocks[join].out.clone(); return OptFlow { block:join } }
+    }
+    if op == NEW && body.depth == 0 && d.next < f.end {
+        let _ = opt_emit(mut g,b,OptNode { op:.Call, rep:.Effect, state, imm:op })
+        opt_reload(mut g,b,mut r,f.regs)
+        return on
+    }
+    opt_other(mut g,b,rt,mut ask,body,d,state,mut r,mode)
+}
+
+/// A step of the array values iterator. The guard on the state object
+/// covers the original next method and an array behind it; list, index and
+/// length are read as memory. Finishing marks both objects as the
+/// interpreter does.
+priv fn opt_iterate(mut g: OptGraph, b: u32, rt: Runtime, ask: OptAsk, body: OptBody, d: BaselineOp, state: u32, mut r: Vec<u32>) -> OptFlow {
+    let next = rt.intrinsics[rt.realm*INTRINSICS+F_ARRAY_ITERATOR_NEXT]
+    let s = opt_emit(mut g,b,OptNode { op:.Object, rep:.Ref, x:r[body.off+d.b], state, imm:1, bits:next.bits })
+    let link = opt_emit(mut g,b,OptNode { op:.Slot, x:s, imm:3 })
+    let it = opt_emit(mut g,b,OptNode { op:.Object, rep:.Ref, x:link, state, imm:2 })
+    let from = opt_emit(mut g,b,OptNode { op:.Slot, x:it, imm:3 })
+    let obj = opt_emit(mut g,b,OptNode { op:.Dense, rep:.Ref, x:from, state })
+    let at = opt_emit(mut g,b,OptNode { op:.Slot, x:it, imm:4 })
+    let i = opt_emit(mut g,b,OptNode { op:.Int, rep:.I32, x:at, state })
+    let len = opt_emit(mut g,b,OptNode { op:.Length, rep:.I32, x:obj, lo:0 })
+    let more = opt_emit(mut g,b,OptNode { op:.Compare, rep:.Bool, x:i, y:len, imm:20 })
+    let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, x:more, imm:JT })
+    let pc = g.blocks[b].pc
+    g.blocks[b].out = r.clone()
+    let end = g.blocks.len().to_u32()
+    g.blocks.push(OptBlock { pc, bridge:true, state })
+    let step = end+1
+    g.blocks.push(OptBlock { pc, bridge:true, state })
+    opt_edge(mut g,b,end,false)
+    opt_edge(mut g,b,step,true)
+    let done = opt_const(mut g,end,TRUE)
+    let none = opt_const(mut g,end,UNDEFINED)
+    let _ = opt_emit(mut g,end,OptNode { op:.WriteSlot, rep:.Effect, x:s, y:done, imm:5 })
+    let _ = opt_emit(mut g,end,OptNode { op:.WriteSlot, rep:.Effect, x:it, y:none, imm:3 })
+    let hole = opt_const(mut g,end,EMPTY)
+    r[body.off+d.a] = hole
+    g.blocks[end].out = r.clone()
+    opt_goto(mut g,rt,body,end,d.next,false)
+    let list = opt_emit(mut g,step,OptNode { op:.Elements, rep:.Ref, x:obj })
+    let old = opt_emit(mut g,step,OptNode { op:.Element, x:list, y:i })
+    r[body.off+d.a] = opt_emit(mut g,step,OptNode { op:.Present, x:old, state, present:true })
+    let one = opt_int(mut g,step,1)
+    // i is below a length, so the sum is an int32.
+    let sum = opt_emit(mut g,step,OptNode { op:.Arithmetic, rep:.I32, x:i, y:one, imm:0 })
+    let _ = opt_emit(mut g,step,OptNode { op:.WriteSlot, rep:.Effect, x:it, y:opt_box(mut g,step,sum), imm:4 })
+    OptFlow { block:step }
+}
+
+/// The next key of a for-in walk, or EMPTY behind the last one, where the
+/// target keeps its value.
+priv fn opt_enumerate(mut g: OptGraph, b: u32, rt: Runtime, body: OptBody, d: BaselineOp, state: u32, mut r: Vec<u32>) {
+    let off = body.off
+    let v = opt_emit(mut g,b,OptNode { op:.Op, imm:ENUM_NEXT, state })
+    let done = opt_emit(mut g,b,OptNode { op:.Is, rep:.Bool, x:v, bits:EMPTY.bits })
+    let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, x:done, imm:JT })
+    g.blocks[b].out = r.clone()
+    let more = g.blocks.len().to_u32()
+    g.blocks.push(OptBlock { pc:g.blocks[b].pc, bridge:true, state })
+    opt_edge(mut g,b,more,false)
+    opt_goto(mut g,rt,body,b,d.b,true)
+    r[off+d.c] = opt_emit(mut g,more,OptNode { op:.Advance, x:r[off+d.c], present:true })
+    r[off+d.a] = opt_emit(mut g,more,OptNode { op:.Present, x:v, state, present:true })
+    g.blocks[more].out = r.clone()
+    opt_goto(mut g,rt,body,more,d.next,false)
+}
+
+/// Cases one after the other: strict equality with a constant is identity
+/// once doubles, BigInts and strings that are not interned are out.
+priv fn opt_switch(mut g: OptGraph, b: u32, rt: Runtime, body: OptBody, d: BaselineOp, state: u32, r: [u32]) -> bool {
+    let live = 0u32
+    for i in 0u32..d.c+1 { if rt.code[d.next+i*2] != NIL { live += 1 } }
+    if live > 24 { return false }
+    let x = opt_emit(mut g,b,OptNode { op:.Plain, x:r[body.off+d.a], state })
+    let pc = g.blocks[b].pc
+    let cur = b
+    for i in 0u32..d.c+1 {
+        let c = rt.code[d.next+i*2]
+        if c == NIL { continue }
+        let hit = opt_emit(mut g,cur,OptNode { op:.Is, rep:.Bool, x, bits:rt.consts[c].bits })
+        let _ = opt_emit(mut g,cur,OptNode { op:.Branch, rep:.Effect, x:hit, imm:JT })
+        g.blocks[cur].out = r.to_vec()
+        opt_goto(mut g,rt,body,cur,rt.code[d.next+i*2+1],true)
+        let more = g.blocks.len().to_u32()
+        g.blocks.push(OptBlock { pc, bridge:true, state })
+        opt_edge(mut g,cur,more,false)
+        cur = more
+    }
+    g.blocks[cur].out = r.to_vec()
+    opt_goto(mut g,rt,body,cur,d.b,false)
+    true
+}
+
+/// Connect a finished block to a PC of its function. Tests of a value this
+/// edge knows are decided here, so the edge goes straight to their target.
+/// Forward jumps only, and not past the head of a loop: a back edge has a
+/// poll of its own, and a head must be entered to be built.
+priv fn opt_goto(mut g: OptGraph, rt: Runtime, body: OptBody, from: u32, target: u32, jump: bool) {
+    let f = rt.funcs[body.func]
+    let pc = target
+    for _ in 0..8 {
+        if pc >= f.end || body.heads[pc-f.start] { break }
+        let d = decode_base(rt,pc)
+        if d.op == JMP && d.b > pc { pc = d.b; continue }
+        if !(d.op == JF || d.op == JT || d.op == JNULL || d.op == JDEF || d.op == JEMPTY) || d.b <= pc { break }
+        let id = g.blocks[from].out[body.off+d.a]
+        if id == NIL { break }
+        let n = g.nodes[id]
+        if d.op == JEMPTY && n.present { pc = d.next; continue }
+        if !(n.op is .Constant) { break }
+        let v = Value { bits:n.bits }
+        if !v.is_int() && v.bits < SPECIAL_BITS || v.bits >= OBJECT_BITS { break }
+        let yes = if v.is_int() { v.as_int() != 0 } else { v == TRUE }
+        let take = match d.op { JF => !yes, JT => yes, JNULL => v.is_nullish(), JDEF => !v.is_undefined(), _ => v.is_empty() }
+        pc = if take { d.b } else { d.next }
+    }
+    if pc >= f.end || body.map[pc-f.start] == NIL { pc = target }
+    opt_edge(mut g,from,body.map[pc-f.start],jump)
+}
+
+/// Add a function's code reachable from entry, continuing block from,
+/// whose registers are r. Blocks come in reverse postorder, so only loop
+/// heads have to wait for a predecessor.
+priv fn opt_region(mut g: OptGraph, rt: Runtime, sites: [u64], mut ask: OptAsk, mut body: OptBody, entry: u32, from: u32) {
+    let f = rt.funcs[body.func]
+    let n = (f.end-f.start).to_u64()
+    body.map = Vec.filled(n,NIL)
+    body.heads = Vec.filled(n,false)
+    let rank = Vec.filled(n,NIL)
+    let work: Vec<u32> = [entry]
+    let post: Vec<u32> = []
+    let to: Vec<u32> = []
+    while !work.is_empty() {
+        let top = work.pop() ?? NIL
+        if top & 0x8000_0000 != 0 { post.push(top & 0x7fff_ffff); continue }
+        if rank[top-f.start] != NIL { continue }
+        rank[top-f.start] = 0
+        work.push(top | 0x8000_0000)
+        to.clear()
+        opt_after_op(rt,f,decode_base(rt,top),mut to)
+        for t in to { if t >= f.start && t < f.end { work.push(t) } }
+    }
+    post.reverse()
+    if post.len() > ask.budget.to_u64() { ask.failed = true; ask.why = 1001; return }
+    ask.budget -= post.len().to_u32()
+    for i in 0..post.len() {
+        rank[post[i]-f.start] = i.to_u32()
+        body.map[post[i]-f.start] = g.blocks.len().to_u32()
+        g.blocks.push(OptBlock { pc:post[i] })
+    }
+    for pc in post {
+        to.clear()
+        opt_after_op(rt,f,decode_base(rt,pc),mut to)
+        for t in to { if t >= f.start && t < f.end && rank[t-f.start] <= rank[pc-f.start] { body.heads[t-f.start] = true } }
+    }
+    opt_edge(mut g,from,body.map[entry-f.start],false)
+    for pc in post {
+        let b = body.map[pc-f.start]
+        if g.blocks[b].pred.is_empty() { continue }
+        let p = g.blocks[b].pred[0]
+        let r = g.blocks[p].out.clone()
+        if g.blocks[b].pred.len() > 1 || body.heads[pc-f.start] {
+            for i in 0u32..f.regs {
+                if !opt_alive(body.live,pc,i) { r[body.off+i] = NIL; continue }
+                // All ways in are known unless one is a back edge. What
+                // they agree on needs no merge, and calls stay visible.
+                let one = r[body.off+i]
+                let differ = body.heads[pc-f.start]
+                for q in g.blocks[b].pred { if g.blocks[q].out[body.off+i] != one { differ = true } }
+                if differ { r[body.off+i] = opt_emit(mut g,b,OptNode { op:.Phi, imm:body.off+i }) }
+            }
+        }
+        let state = opt_save(mut g,body,pc,r)
+        g.blocks[b].state = state
+        let d = decode_base(rt,pc)
+        let first = g.blocks[b].code.len()
+        if body.live.doomed[pc-f.start] {
+            // On its way to a throw: rare enough for the interpreter.
+            let _ = opt_emit(mut g,b,OptNode { op:.Leave, rep:.Effect, state, imm:d.op })
+            continue
+        }
+        let flow = opt_lower(mut g,b,rt,sites,mut ask,mut body,pc,d,mut r)
+        if ask.failed { return }
+        let count = 0u32
+        for i in first..g.blocks[b].code.len() { if opt_guard(g.nodes[g.blocks[b].code[i]].op) { count += 1 } }
+        g.blocks[b].before = count
+        if flow.block == NIL { continue }
+        g.blocks[flow.block].out = move r
+        if d.op == JMP { opt_goto(mut g,rt,body,flow.block,d.b,false); continue }
+        if d.next < f.end { opt_goto(mut g,rt,body,flow.block,d.next,false) }
+        if flow.both && d.b >= f.start && d.b < f.end { opt_goto(mut g,rt,body,flow.block,d.b,true) }
+    }
+}
+
+/// Func is an already compiled Func index. The graph is valid only for
+/// this unit and code generation. start defaults to the PC a call with
+/// all its declared leading arguments begins at.
+pub fn opt_build(rt: Runtime, func: u32, sites: [u64], start: u32 = NIL, move ask: OptAsk = OptAsk {}) -> OptGraph {
+    if func >= rt.funcs.len() { return OptGraph { func, regs:0 } }
+    let f = rt.funcs[func]
+    let g = OptGraph { func, regs:f.regs, total:f.regs }
+    if f.end > rt.code.len() || f.generator || f.async_fn || rt.units[f.unit].realm != rt.realm { return move g }
+    if f.start == NIL || f.start >= f.end || f.regs > 200 || f.end-f.start > 8192 { return move g }
+    let entry = if start == NIL { f.start+f.prefix.to_u32() } else { start }
+    // Reject OSR into an operand or a SWITCH table.
+    if entry < f.start || entry >= f.end { return move g }
+    let at = f.start
+    while at < entry {
+        let d = decode_base(rt,at)
+        at = d.next
+        if d.op == SWITCH { at += 2*(d.c+1) }
+    }
+    if at != entry { return move g }
+    g.blocks.push(OptBlock { pc:entry })
+    let r: Vec<u32> = []
+    for i in 0u32..f.regs { r.push(opt_emit(mut g,0,OptNode { op:.Input, imm:i })) }
+    let body = OptBody { func, live:opt_liveness(rt,f), chain:[func] }
+    let state = opt_save(mut g,body,entry,r)
+    g.blocks[0].state = state
+    g.blocks[0].out = move r
+    opt_region(mut g,rt,sites,mut ask,mut body,entry,0)
+    if ask.failed { return OptGraph { func, regs:f.regs } }
+    opt_order(mut g)
+    move g
+}

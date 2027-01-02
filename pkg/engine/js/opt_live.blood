@@ -1,0 +1,205 @@
+namespace js
+
+/// Which registers the rest of a function can still read, by PC. An exit
+/// only has to restore those, and a merge only needs those. Every operation
+/// without a model here reads everything.
+pub struct OptLive {
+    pub start: u32
+    pub words: u32
+    pub bits: Vec<u64> = []
+    /// Every way on from here ends in a throw.
+    pub doomed: Vec<bool> = []
+    /// Has a TRY or FINALLY: a return may go on in there.
+    pub handlers: bool = false
+}
+
+priv fn opt_alive(l: OptLive, pc: u32, r: u32) -> bool {
+    let at = (pc-l.start).to_u64()*l.words.to_u64() + (r>>6).to_u64()
+    at >= l.bits.len() || l.bits[at] & (1u64 << (r&63)) != 0
+}
+
+priv fn opt_rhs_reg(c: u32) -> u32 {
+    if c < 128 { c } else if c >= 0x8000_0000 && c != NIL { c & 0x7fff_ffff } else { NIL }
+}
+
+/// Registers an operation reads before it can leave its bytecode. False
+/// for an operation without a model.
+priv fn opt_reads(rt: Runtime, f: Func, d: BaselineOp, mut out: Vec<u32>) -> bool {
+    let op = d.op
+    if op == MOV || op == GET || op == UN || op == UPDATE || op == AS_NUM || op == TO_KEY || op == TO_TEXT || op == NEXT {
+        out.push(d.b)
+        return true
+    }
+    if op == LOAD || op == ARG || op == JMP || op == CLEAR || op == END_TRY || op == NATIVE_LOOP || op == NATIVE_MASK ||
+        op == NATIVE_ITER || op == LOOP_ENV { return true }
+    if op == SCOPED || op == CLOSURE || op == TOP || op == TRY || op == FINALLY || op == REENV { out.push(1); return true }
+    if op == SET_SCOPED || op == SET_TOP { out.push(d.a); out.push(1); return true }
+    if op == PUT || op == APPEND { out.push(d.a); out.push(d.b); return true }
+    if op == INDEX { out.push(d.b); out.push(d.c); return true }
+    if op == SETINDEX { out.push(d.a); out.push(d.b); out.push(d.c); return true }
+    if op == STEP_LOCAL || op == RET || op == RAISE || op == ENV || op == LEAVE || op == COERCIBLE || op == CHECK || op == SWITCH ||
+        op == JEMPTY || (op >= JF && op <= JDEF) || (op == NAME_VALUE && d.c == 0) { out.push(d.a); return true }
+    if (op >= BIN && op < UN) || op == JFCMP || op == LOOP_LT || op == LOOP_GT {
+        out.push(if op >= BIN && op < UN { d.b } else { d.a })
+        let rhs = opt_rhs_reg(d.c)
+        if rhs != NIL { out.push(rhs) }
+        return true
+    }
+    if op == RECORD || op == ARRAY {
+        let count = if op == ARRAY { d.b } else { rt.shapes[d.b].count }
+        for i in 0u32..count { out.push(d.c+i) }
+        return true
+    }
+    if op == CALL || op == BARE_CALL || op == NEW {
+        for i in 0u32..d.c+2 { if i != 1 || op == CALL { out.push(d.b+i) } }
+        return true
+    }
+    if op == INVOKE {
+        out.push(d.b)
+        let p = rt.sites[f.first_site+d.c].parameter.to_u32()
+        if p != 0 { out.push(p-1) }
+        return true
+    }
+    if op == OBJECT || op == REST || op == REGEXP_LITERAL || op == BIG { return true }
+    if op == ITER || op == FOR_KEYS { out.push(d.b); return true }
+    if op == SPREAD || op == COPY { out.push(d.a); out.push(d.b); return true }
+    if op == DEL || op == UNPACK { out.push(d.b); out.push(d.c); return true }
+    if op == DEFINE || op == ACCESS || op == METHOD || op == PROTO { out.push(d.a); out.push(d.c); if op != PROTO { out.push(d.b) }; return true }
+    if op == CALL_LIST || op == NEW_LIST { out.push(d.b); out.push(d.b+1); out.push(d.c); return true }
+    if op == CLOSE_ITER { out.push(d.a); if d.c != 0 { out.push(d.b) }; return true }
+    if op == RESUME { out.push(d.a); out.push(d.a+1); return true }
+    if op == ENUM_NEXT { out.push(d.c); out.push(d.c+1); return true }
+    // Those of built-ins with text. The callback is their first argument.
+    // The native also finds its receiver and itself by this activation.
+    if op == SH_NATIVE || op == SH_SORT || op == SH_ONLY || op == SH_BEGIN {
+        out.push(2); out.push(3)
+        if f.prefix > 0 { out.push(5) }
+        return true
+    }
+    if op == SH_ARGC { return true }
+    if op == SH_CREATE || op == SH_STORE || op == SH_FINISH || op == SH_PUT || op == SH_SHIFT { out.push(d.a); out.push(d.b); out.push(d.c); return true }
+    if op == SH_ELEMENT || op == SH_AT || op == SH_SPECIES || op == SH_NEXT || op == SH_KEY || op == SH_VALUE { out.push(d.b); out.push(d.c); return true }
+    if op > SH_NATIVE && op <= SH_SHIFT { out.push(d.b); return true }
+    false
+}
+
+/// Whether its answer can be the hole, which stands for nothing.
+priv fn opt_maybe_nothing(op: u32) -> bool {
+    op == NEXT || op == SH_NATIVE || op == SH_SORT || op == SH_ELEMENT || op == SH_NEXT || op == SH_KEY || op == SH_VALUE
+}
+
+/// The register an operation always replaces, or NIL.
+priv fn opt_writes(d: BaselineOp) -> u32 {
+    let op = d.op
+    if op == MOV || op == LOAD || op == ARG || op == SCOPED || op == TOP || op == GET || op == INDEX || op == UN || op == UPDATE ||
+        op == AS_NUM || op == TO_KEY || op == TO_TEXT || op == STEP_LOCAL || op == LOOP_LT || op == LOOP_GT || op == RECORD ||
+        op == ARRAY || op == CLOSURE || op == ENV || op == LEAVE || op == REENV || op == NEXT || op == CALL || op == BARE_CALL ||
+        op == INVOKE || op == NEW || op == OBJECT || op == REST || op == ITER || op == FOR_KEYS || op == UNPACK || op == DEL ||
+        op == REGEXP_LITERAL || op == BIG || op == CALL_LIST || op == NEW_LIST || op == TO_ARGS || op == SUPER_GET || (op >= BIN && op < UN) ||
+        (op >= SH_NATIVE && op <= SH_SHIFT && op != SH_CREATE && op != SH_STORE && op != SH_FINISH && op != SH_PUT && op != SH_SHIFT && op != SH_THROW) { d.a } else { NIL }
+}
+
+/// Operations the interpreter does in one go, that change no register but
+/// the one opt_writes names and go on behind themselves.
+priv fn opt_steps(d: BaselineOp) -> bool {
+    let op = d.op
+    (op >= BIN && op < UN) || op == UN || op == GET || op == PUT || op == INDEX || op == SETINDEX || op == DEL || op == OBJECT ||
+        op == ARRAY || op == APPEND || op == SPREAD || op == DEFINE || op == CLOSURE || op == REST || op == ITER || op == UNPACK ||
+        op == TO_TEXT || op == TO_KEY || op == PROTO || op == ACCESS || op == METHOD || op == AS_NUM || op == UPDATE || op == CALL_LIST ||
+        op == NEW_LIST || op == CLOSE_ITER || op == CHECK || op == TOP || op == SET_TOP || op == FOR_KEYS || op == SCOPED || op == SET_SCOPED ||
+        op == SUPER_GET || op == SUPER_SET || op == REGEXP_LITERAL || op == NAME_VALUE || op == COERCIBLE || op == BIG ||
+        op == TO_ARGS || op == RECORD || op == COPY || op == NEXT || op == STEP_LOCAL || op == ENV || op == REENV ||
+        (op >= SH_NATIVE && op <= SH_SHIFT && op != SH_THROW)
+}
+
+/// Where control can go from an operation inside its function. A switch
+/// has its table's targets, its default and the code behind it.
+priv fn opt_after_op(rt: Runtime, f: Func, d: BaselineOp, mut out: Vec<u32>) {
+    let op = d.op
+    if op == JMP { out.push(d.b); return }
+    if op == RET || op == RAISE || op == SH_THROW || op == EXIT { return }
+    if op == SWITCH {
+        out.push(d.b)
+        for i in 0u32..d.c+1 {
+            if rt.code[d.next+i*2] != NIL { out.push(rt.code[d.next+i*2+1]) }
+        }
+        out.push(d.next+(d.c+1)*2)
+        return
+    }
+    if d.next < f.end { out.push(d.next) }
+    if opt_cond(op) { out.push(d.b) }
+}
+
+priv fn opt_liveness(rt: Runtime, f: Func) -> OptLive {
+    let words = (f.regs+63)>>6
+    let n = (f.end-f.start).to_u64()
+    let l = OptLive { start:f.start, words, bits:Vec.filled(n*words.to_u64(),0u64), doomed:Vec.filled(n,false) }
+    let pcs: Vec<u32> = []
+    let catches: Vec<u32> = []
+    // Where a break or continue goes on once the finally blocks are done.
+    let leaves: Vec<u32> = []
+    let pc = f.start
+    while pc < f.end {
+        let d = decode_base(rt,pc)
+        pcs.push(pc)
+        if d.op == TRY || d.op == FINALLY { catches.push(d.b) }
+        if d.op == EXIT { leaves.push(d.b) }
+        pc = d.next
+        if d.op == SWITCH { pc += (d.c+1)*2 }
+    }
+    let wide = words.to_u64()
+    let set = Vec.filled(wide,0u64)
+    let regs: Vec<u32> = []
+    let to: Vec<u32> = []
+    loop {
+        let changed = false
+        let j = pcs.len()
+        while j > 0 {
+            j -= 1
+            let at = pcs[j]
+            let d = decode_base(rt,at)
+            for w in 0..wide { set[w] = 0 }
+            to.clear()
+            opt_after_op(rt,f,d,mut to)
+            if d.op == RESUME { for t in leaves { to.push(t) } }
+            for t in to {
+                if t < f.start || t >= f.end { continue }
+                for w in 0..wide { set[w] |= l.bits[(t-f.start).to_u64()*wide+w] }
+            }
+            let gone = opt_writes(d)
+            if gone != NIL && gone < f.regs { set[gone>>6] &= ~(1u64 << (gone&63)) }
+            // A throw may enter any handler of the function, and does so
+            // before the operation has written anything.
+            for t in catches { for w in 0..wide { set[w] |= l.bits[(t-f.start).to_u64()*wide+w] } }
+            regs.clear()
+            // The end of a finally block takes up the completion it was
+            // entered with, all five registers of it.
+            let known = if d.op == RESUME { for i in 0u32..5 { regs.push(d.a+i) }; true } else { opt_reads(rt,f,d,mut regs) }
+            if known {
+                for r in regs { if r < f.regs { set[r>>6] |= 1u64 << (r&63) } }
+            } else { for w in 0..wide { set[w] = ~0u64 } }
+            // Environment, receiver, callee and new.target belong to the frame.
+            set[0] |= 30
+            for w in 0..wide {
+                let k = (at-f.start).to_u64()*wide+w
+                if l.bits[k] != set[w] { l.bits[k] = set[w]; changed = true }
+            }
+        }
+        if !changed { break }
+    }
+    // Handlers can bring control back, so only without any.
+    if catches.is_empty() {
+        let j = pcs.len()
+        while j > 0 {
+            j -= 1
+            let d = decode_base(rt,pcs[j])
+            to.clear()
+            opt_after_op(rt,f,d,mut to)
+            let all = !to.is_empty()
+            for t in to { if t < f.start || t >= f.end || !l.doomed[t-f.start] { all = false } }
+            l.doomed[pcs[j]-f.start] = d.op == RAISE || all
+        }
+    }
+    l.handlers = !catches.is_empty()
+    move l
+}

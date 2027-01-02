@@ -1,0 +1,231 @@
+namespace js
+
+/// What the branches on the way to block b say about int32 definition v.
+/// Walks the dominators; a block entered over one edge of a comparison
+/// knows its outcome.
+priv fn opt_narrowed(g: OptGraph, b: u32, v: u32, lo: i64, hi: i64) -> (i64,i64) {
+    let l = lo
+    let h = hi
+    let child = b
+    for _ in 0..24 {
+        if child == 0 { break }
+        let p = g.blocks[child].dom
+        if g.blocks[child].pred.len() == 1 && g.blocks[child].pred[0] == p {
+            let (x,y) = opt_edge_range(g,p,child,v,l,h)
+            l = x
+            h = y
+        }
+        child = p
+    }
+    (l,h)
+}
+
+/// The comparison that ends block p, and whether edge p -> to means it
+/// held. NIL if p does not branch on one.
+priv fn opt_edge_test(g: OptGraph, p: u32, to: u32) -> (u32,bool) {
+    if g.blocks[p].taken == NIL || g.blocks[p].taken == g.blocks[p].next { return (NIL,false) }
+    let n = g.blocks[p].code.len()
+    if n == 0 { return (NIL,false) }
+    let br = g.nodes[g.blocks[p].code[n-1]]
+    if !(br.op is .Branch) || br.dead { return (NIL,false) }
+    let held = (g.blocks[p].taken == to) == (br.imm == JT)
+    let cond = br.x
+    if g.nodes[cond].op is .Not { cond = g.nodes[cond].x; held = !held }
+    if g.nodes[cond].op is .Compare { (cond,held) } else { (NIL,false) }
+}
+
+priv fn opt_edge_range(g: OptGraph, p: u32, to: u32, v: u32, lo: i64, hi: i64) -> (i64,i64) {
+    let (cond,held) = opt_edge_test(g,p,to)
+    if cond == NIL { return (lo,hi) }
+    let c = g.nodes[cond]
+    if !(g.nodes[c.x].rep is .I32) || (c.x != v && c.y != v) || c.imm < 12 { return (lo,hi) }
+    // Normalize to v OP other.
+    let k = c.imm
+    let other = g.nodes[if c.x == v { c.y } else { c.x }]
+    if k == 20 {
+        // Unsigned below something that is never negative.
+        if other.lo < 0 || !held || c.x != v { return (lo,hi) }
+        return (std.num.max(lo,0i64),std.num.min(hi,other.hi-1))
+    }
+    if c.x != v { k = match k { 16 => 18, 17 => 19, 18 => 16, 19 => 17, _ => k } }
+    if !held { k = match k { 16 => 19, 17 => 18, 18 => 17, 19 => 16, 12 => 13, 13 => 12, 14 => 15, 15 => 14, _ => k } }
+    match k {
+        16 => (lo,std.num.min(hi,other.hi-1))
+        17 => (lo,std.num.min(hi,other.hi))
+        18 => (std.num.max(lo,other.lo+1),hi)
+        19 => (std.num.max(lo,other.lo),hi)
+        12 | 14 => (std.num.max(lo,other.lo),std.num.min(hi,other.hi))
+        _ => (lo,hi)
+    }
+}
+
+priv fn opt_span(n: OptNode, a: (i64,i64), b: (i64,i64)) -> (i64,i64) {
+    let (al,ah) = a
+    let (bl,bh) = b
+    let lo = -2147483648i64
+    let hi = 2147483647i64
+    match n.imm {
+        0 => { lo = al+bl; hi = ah+bh }
+        1 => { lo = al-bh; hi = ah-bl }
+        2 => {
+            lo = std.num.min(std.num.min(al*bl,al*bh),std.num.min(ah*bl,ah*bh))
+            hi = std.num.max(std.num.max(al*bl,al*bh),std.num.max(ah*bl,ah*bh))
+        }
+        4 => {
+            // The sign of a remainder is the dividend's.
+            let m = std.num.max(if bl < 0 { -bl } else { bl },if bh < 0 { -bh } else { bh })-1
+            if m >= 0 {
+                lo = if al >= 0 { 0 } else { std.num.max(al,-m) }
+                hi = if ah <= 0 { 0 } else { std.num.min(ah,m) }
+            }
+        }
+        7 => if bl == bh && bl >= 0 && bl < 32 { lo = al >> bl; hi = ah >> bl }
+        8 => if bl == bh && bl > 0 && bl < 32 { lo = 0; hi = 4294967295i64 >> bl } else { lo = 0 }
+        9 => { if bl >= 0 { lo = 0; hi = bh }; if al >= 0 { lo = 0; hi = if bl >= 0 { std.num.min(ah,bh) } else { ah } } }
+        10 | 11 => if al >= 0 && bl >= 0 {
+            // No bit above the highest of either.
+            let top = 1i64
+            while top <= std.num.max(ah,bh) { top *= 2 }
+            lo = 0
+            hi = top-1
+        }
+        _ => {}
+    }
+    // A sum without a check may have gone round.
+    if n.op is .Arithmetic && (lo < -2147483648 || hi > 2147483647) { return (-2147483648i64,2147483647i64) }
+    (std.num.max(lo,-2147483648i64),std.num.min(hi,2147483647i64))
+}
+
+/// Intervals of int32 definitions, optimistic from below: a merge starts
+/// empty and grows until nothing changes, in a few big steps if it has
+/// not settled soon. Then drop the overflow checks and bounds that hold.
+priv fn opt_ranges(mut g: OptGraph) {
+    for b in g.order { for id in g.blocks[b].code { if g.nodes[id].op is .Phi | .Checked | .Arithmetic && g.nodes[id].rep is .I32 { g.nodes[id].lo = 1; g.nodes[id].hi = 0 } } }
+    let settled = false
+    // Once it has settled, going round again without joining in the old
+    // bounds can only tighten them, and every step of that is sound: it
+    // takes back what a big step overshot, up to the loop's own limit.
+    let tighten = 0u32
+    for turn in 0..16 {
+        let changed = false
+        for i in 0..g.order.len() {
+            let b = g.order[i]
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                if n.dead || !(n.rep is .I32) { continue }
+                let lo = n.lo
+                let hi = n.hi
+                if n.op is .Phi {
+                    let first = true
+                    for p in g.blocks[b].pred {
+                        if g.blocks[p].rank == NIL { continue }
+                        let v = opt_bare(g,g.blocks[p].out[n.imm])
+                        let c = Value { bits:g.nodes[v].bits }
+                        let l = if g.nodes[v].op is .Constant { c.as_int().to_i64() } else { g.nodes[v].lo }
+                        let h = if g.nodes[v].op is .Constant { l } else { g.nodes[v].hi }
+                        if l > h { continue }
+                        let (x,y) = opt_edge_range(g,p,b,v,l,h)
+                        let (s,e) = opt_narrowed(g,p,v,x,y)
+                        if s > e { continue }
+                        if first && turn == 0 { lo = s; hi = e }
+                        else if first && tighten != 0 { lo = s; hi = e }
+                        else { lo = std.num.min(lo,s); hi = std.num.max(hi,e) }
+                        if lo > hi { lo = s; hi = e }
+                        first = false
+                    }
+                    if tighten == 0 && turn > 2 && lo < n.lo { lo = if lo >= 0 { 0 } else { -2147483648i64 } }
+                    if tighten == 0 && turn > 2 && hi > n.hi { hi = 2147483647i64 }
+                } else if n.op is .Checked | .Arithmetic {
+                    let x = g.nodes[n.x]
+                    let y = g.nodes[n.y]
+                    if x.lo > x.hi || y.lo > y.hi { continue }
+                    let (s,e) = opt_span(n,opt_narrowed(g,b,n.x,x.lo,x.hi),opt_narrowed(g,b,n.y,y.lo,y.hi))
+                    lo = s
+                    hi = e
+                    if lo > hi { lo = -2147483648i64; hi = 2147483647i64 }
+                } else { continue }
+                if lo != n.lo || hi != n.hi { g.nodes[id].lo = lo; g.nodes[id].hi = hi; changed = true }
+            }
+        }
+        if tighten != 0 { tighten += 1; if tighten > 4 || !changed { break } }
+        else if !changed { settled = true; tighten = 1 }
+    }
+    if !settled {
+        for i in 0..g.nodes.len() {
+            if g.nodes[i].op is .Phi | .Checked | .Arithmetic { g.nodes[i].lo = -2147483648i64; g.nodes[i].hi = 2147483647i64 }
+        }
+    }
+    for i in 0..g.nodes.len() {
+        // Nothing ever reached it with a value.
+        if g.nodes[i].rep is .I32 && g.nodes[i].lo > g.nodes[i].hi { g.nodes[i].lo = -2147483648i64; g.nodes[i].hi = 2147483647i64 }
+    }
+    let link = Vec.filled(g.nodes.len(),NIL)
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.dead { continue }
+        if n.op is .Checked {
+            let x = g.nodes[n.x]
+            let y = g.nodes[n.y]
+            let (al,ah) = opt_narrowed(g,n.block,n.x,x.lo,x.hi)
+            let (bl,bh) = opt_narrowed(g,n.block,n.y,y.lo,y.hi)
+            let fine = match n.imm {
+                0 => al+bl >= -2147483648 && ah+bh <= 2147483647
+                1 => al-bh >= -2147483648 && ah-bl <= 2147483647
+                2 => opt_product_fits(al,ah,bl,bh)
+                4 => al >= 0 && bl > 0
+                8 => bl == bh && bl&31 != 0 || al >= 0
+                _ => false
+            }
+            if fine {
+                g.nodes[i].op = .Arithmetic
+                g.nodes[i].state = NIL
+            }
+        }
+        if n.op is .Bounds {
+            let x = g.nodes[n.x]
+            let (lo,hi) = opt_narrowed(g,n.block,n.x,x.lo,x.hi)
+            if lo >= 0 && (hi < g.nodes[n.y].lo || opt_below(g,n.x,n.y,n.block,0)) { link[i] = n.x }
+        }
+    }
+    opt_rewrite(mut g,link)
+}
+
+priv fn opt_product_fits(al: i64, ah: i64, bl: i64, bh: i64) -> bool {
+    let most = std.num.max(std.num.max(al*bl,al*bh),std.num.max(ah*bl,ah*bh))
+    let least = std.num.min(std.num.min(al*bl,al*bh),std.num.min(ah*bl,ah*bh))
+    // Zero times a negative number is -0.
+    let signless = !(al <= 0 && ah >= 0 && bl < 0) && !(bl <= 0 && bh >= 0 && al < 0)
+    most <= 2147483647 && least >= -2147483648 && signless
+}
+
+priv fn opt_bare(g: OptGraph, v: u32) -> u32 { if g.nodes[v].op is .Box { g.nodes[v].x } else { v } }
+
+/// v < len holds in block b: a comparison on the way says so, or v is a
+/// merge and it holds for what comes in over each edge.
+priv fn opt_below(g: OptGraph, v: u32, len: u32, b: u32, depth: u32) -> bool {
+    let child = b
+    for _ in 0..24 {
+        if child == 0 { break }
+        let p = g.blocks[child].dom
+        if g.blocks[child].pred.len() == 1 && g.blocks[child].pred[0] == p && opt_says_below(g,p,child,v,len) { return true }
+        child = p
+    }
+    let n = g.nodes[v]
+    if !(n.op is .Phi) || depth > 3 || !opt_dom(g,g.nodes[len].block,n.block) { return false }
+    for p in g.blocks[n.block].pred {
+        if g.blocks[p].rank == NIL { continue }
+        let from = opt_bare(g,g.blocks[p].out[n.imm])
+        if from == v || opt_says_below(g,p,n.block,from,len) { continue }
+        if !opt_dom(g,g.nodes[len].block,p) || !opt_below(g,from,len,p,depth+1) { return false }
+    }
+    true
+}
+
+priv fn opt_says_below(g: OptGraph, p: u32, to: u32, v: u32, len: u32) -> bool {
+    let (cond,held) = opt_edge_test(g,p,to)
+    if cond == NIL { return false }
+    let c = g.nodes[cond]
+    if opt_alike(g,c.x,v) && c.y == len { return (c.imm == 16 || c.imm == 20) && held || c.imm == 19 && !held }
+    if opt_alike(g,c.y,v) && c.x == len { return c.imm == 18 && held || c.imm == 17 && !held }
+    false
+}
