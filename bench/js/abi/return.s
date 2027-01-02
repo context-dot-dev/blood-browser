@@ -66,7 +66,10 @@ mov r10d,[rax-36]
 cmp r10,[r9+272]
 jae fail
 mov r11,[r9+264]
-lea r11,[r11+r10*8]
+add r11,r10
+mov r11,[r9+r11*8]
+test r11,r11
+jz fail
 test BYTE PTR [r9+r11*8+56],2
 jz fail
 mov r10,rsi

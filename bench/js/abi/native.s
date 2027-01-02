@@ -92,9 +92,7 @@ commit\special:
 	mov DWORD PTR [rbp],-1
 	# Credit the callee for both boundaries avoided (call and return).
 	# Public call counts still advance by one at the jump.
-	mov esi,[rbp+20]
-	shl rsi,5
-	add QWORD PTR [r9+rsi+360],2
+	add QWORD PTR [r12-24],2
 	mov esi,[r9+48]
 	mov [rbp+8],esi
 	mov esi,[r12+8]
@@ -217,7 +215,10 @@ parameter\special:
 	jae fail
 	mov [rbp+20],r12d
 	mov r11,[r9+264]
-	lea r12,[r11+r12*8]
+	add r11,r12
+	mov r12,[r9+r11*8]
+	test r12,r12
+	jz fail
 	lea r12,[r9+r12*8]
 	mov r11d,[r9+120]
 	cmp [r12+16],r11d
@@ -277,9 +278,7 @@ tail:
 	# register that was ours before any tail call. Everything moves down or
 	# stays, lowest first, so nothing is overwritten before it is read; our
 	# caller's registers are below.
-	mov esi,[rbp+20]
-	shl rsi,5
-	add QWORD PTR [r9+rsi+360],2
+	add QWORD PTR [r12-24],2
 	# r10: two registers in front of the arguments
 	mov esi,r10d
 	shr esi,24
