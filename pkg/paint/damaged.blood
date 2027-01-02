@@ -1,4 +1,4 @@
-/// PNG and JPEG files that lost their end, or have more bytes after it. Browsers draw what is there.
+/// PNG, JPEG and BMP files that lost their end, or have more bytes after it. Browsers draw what is there.
 namespace paint
 
 /// With more pixels than this, rows aren't looked for in a cut file: a JPEG is decoded up to 14 times for them.
@@ -12,7 +12,8 @@ priv struct JpegWalk {
     /// Where the markers of the frame header and of the last scan are, 0 for none.
     frame: u64 = 0
     scan: u64 = 0
-    restarts: bool = false
+    /// How many blocks are between two restart marks, 0 for a file without them.
+    every: u64 = 0
     /// Where a header begins that isn't all there, or else the end of the file.
     good: u64 = 0
 }
@@ -27,22 +28,58 @@ priv fn jpeg_walk(b: [u8]) -> JpegWalk {
         let code = b[at + 1]
         if code == 0xFF { at += 1; continue }
         if code == 0xD9 { out.ended = true; break }
-        let restart = code >= 0xD0 && code <= 0xD7
-        if restart { out.restarts = true }
-        if restart || code <= 1 { at += 2; continue }
+        if (code >= 0xD0 && code <= 0xD7) || code <= 1 { at += 2; continue }
         let size: u64 = if at + 4 <= n { tiff_int(b, at + 2, 2, false) } else { 0 }
         if size < 2 || at + 2 + size > n { break }
         if code >= 0xC0 && code <= 0xC2 { out.frame = at }
         if code == 0xDA { out.scan = at }
+        if code == 0xDD && size == 4 { out.every = tiff_int(b, at + 4, 2, false) }
         at += 2 + size
     }
     out.good = if at + 1 == n && b[at] != 0xFF { n } else { at }
     out
 }
 
+/// What the header of an uncompressed BMP says, and how many whole rows of pixels come after it.
+@derive(Copy)
+priv struct BmpWalk {
+    w: u64
+    h: u64
+    /// The first row in the file is the top one. Most files begin with the bottom one.
+    top_down: bool
+    /// The header has 16 bits for each size, not 32.
+    short: bool
+    start: u64
+    stride: u64
+    rows: u64
+}
+
+priv fn bmp_walk(b: [u8]) -> Option<BmpWalk> {
+    let n = b.len()
+    if n < 26 || b[0] != 'B' || b[1] != 'M' { return .None }
+    let header = tiff_int(b, 14, 4, true)
+    let short = header == 12
+    if !short {
+        if header < 40 || n < 54 { return .None }
+        // 0 and 3 are plain pixels, the others are packed.
+        let packing = tiff_int(b, 30, 4, true)
+        if packing != 0 && packing != 3 { return .None }
+    }
+    let size: u64 = if short { 2 } else { 4 }
+    let w = tiff_int(b, 18, size, true)
+    let high = tiff_int(b, 18 + size, size, true)
+    let top_down = high > 0x7FFF_FFFF
+    let h = if top_down { 0x1_0000_0000 - high } else { high }
+    let stride = (w * tiff_int(b, if short { 24 } else { 28 }, 2, true) + 31) / 32 * 4
+    let start = tiff_int(b, 10, 4, true)
+    if stride == 0 || h == 0 || start > n { return .None }
+    .Some(BmpWalk { w, h, top_down, short, start, stride, rows: std.num.min(h, (n - start) / stride) })
+}
+
 /// Give a file that was cut its end back, and drop what follows the end of a PNG. True when the end was missing.
 priv fn mend(mut b: Vec<u8>) -> bool {
     let n = b.len()
+    if bmp_walk(b) is .Some(walk) { return walk.rows < walk.h }
     if n > 4 && b[0] == 0xFF && b[1] == 0xD8 {
         if b[n - 2] == 0xFF && b[n - 1] == 0xD9 { return false }
         let walk = jpeg_walk(b)
@@ -86,20 +123,37 @@ priv fn mend(mut b: Vec<u8>) -> bool {
     !ended
 }
 
-/// The rows of a damaged PNG or JPEG that can be decoded. The rest of the picture is transparent.
+/// The rows of a damaged PNG, JPEG or BMP that can be decoded. The rest of the picture is transparent.
 priv fn decode_part(b: [u8]) -> Option<image.Image> {
     if b.len() > 41 && b[0..8].eq(b"\x89PNG\r\n\x1a\n") { return png_part(b) }
     if b.len() > 4 && b[0] == 0xFF && b[1] == 0xD8 { return jpeg_part(b) }
-    .None
+    bmp_part(b)
 }
 
-/// `top` is the upper part of a picture that is `h` high.
-priv fn fill_up(move top: image.Image, h: u32) -> image.Image {
-    if top.h >= h { return top }
-    let n = top.pixels.len()
-    let px = Vec.zeroed_u8(top.w.to_u64() * h.to_u64() * 4)
-    let _ = std.slice.copy_bytes(mut px[0..n], top.pixels)
-    image.Image { w: top.w, h, pixels: move px }
+/// `part` is the upper part of a picture that is `h` high, or the lower one.
+priv fn fill_up(move part: image.Image, h: u32, lower: bool = false) -> image.Image {
+    if part.h >= h { return part }
+    let n = part.pixels.len()
+    let px = Vec.zeroed_u8(part.w.to_u64() * h.to_u64() * 4)
+    let at = if lower { px.len() - n } else { 0 }
+    let _ = std.slice.copy_bytes(mut px[at..at + n], part.pixels)
+    image.Image { w: part.w, h, pixels: move px }
+}
+
+/// Decode the whole rows as a picture of that height. Without any, all of it is transparent.
+priv fn bmp_part(b: [u8]) -> Option<image.Image> {
+    let .Some(walk) = bmp_walk(b) else { return .None }
+    if walk.rows == walk.h || walk.w == 0 || walk.h > MAX_PART / walk.w { return .None }
+    let part = image.Image { w: walk.w.to_u32(), h: 0, pixels: [] }
+    if walk.rows > 0 {
+        let file = b[0..walk.start + walk.rows * walk.stride].to_vec()
+        let high = if walk.top_down { 0x1_0000_0000 - walk.rows } else { walk.rows }
+        let size: u64 = if walk.short { 2 } else { 4 }
+        for i in 0..size { file[18 + size + i] = ((high >> (8 * i)) & 255).to_u8() }
+        let .Some(img) = (try image.decode(file, IMAGE_CAPS)).ok() else { return .None }
+        part = move img
+    }
+    .Some(fill_up(move part, walk.h.to_u32(), !walk.top_down))
 }
 
 priv fn recovery_chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
@@ -170,25 +224,45 @@ priv fn jpeg_part(b: [u8]) -> Option<image.Image> {
     let h = tiff_int(b, f + 5, 2, false)
     let w = tiff_int(b, f + 7, 2, false)
     let channels = b[f + 9].to_u64()
-    // The decoder also wants just as many restart marks as the height asks for.
-    if walk.restarts || w == 0 || h == 0 || w * h > MAX_PART || f + 10 + 3 * channels > b.len() { return .None }
+    if w == 0 || h == 0 || w * h > MAX_PART || f + 10 + 3 * channels > b.len() || walk.scan + 5 > b.len() { return .None }
+    let wide: u64 = 8
     let step: u64 = 8
-    for i in 0..channels { step = std.num.max(step, (b[f + 11 + 3 * i] & 15).to_u64() * 8) }
+    for i in 0..channels {
+        wide = std.num.max(wide, (b[f + 11 + 3 * i] >> 4).to_u64() * 8)
+        step = std.num.max(step, (b[f + 11 + 3 * i] & 15).to_u64() * 8)
+    }
+    let marks: Vec<u64> = []
+    for i in walk.scan..b.len() - 1 { if b[i] == 0xFF && b[i + 1] & 0xF8 == 0xD0 { marks.push(i) } }
+    // With a scan for each colour, the last one has no whole rows of the picture. Browsers draw nothing of it either.
+    if !marks.is_empty() && (walk.every == 0 || b[walk.scan + 4].to_u64() != channels) { return .None }
+    // A scan of one colour counts single blocks, whatever its sampling.
+    let blocks = if channels == 1 { (w + 7) / 8 * (step / 8) } else { (w + wide - 1) / wide }
     let good: u64 = 0
     let bad = (h + step - 1) / step
     while good + 1 < bad {
         let mid = (good + bad) / 2
-        set_height(mut file, f, mid * step)
+        jpeg_top(mut file, b, f, mid * step, marks, mid * blocks, walk.every)
         if (try image.jpeg_decode_with(file, IMAGE_CAPS, image.JpegOptions { scale: 1 })) is .Ok(_) { good = mid } else { bad = mid }
     }
     if good == 0 { return .None }
-    set_height(mut file, f, good * step)
+    jpeg_top(mut file, b, f, good * step, marks, good * blocks, walk.every)
     let .Some(img) = (try image.decode(file, IMAGE_CAPS)).ok() else { return .None }
     .Some(fill_up(move img, h.to_u32()))
 }
 
-/// Write the height into the JPEG frame header at `f`.
-priv fn set_height(mut b: Vec<u8>, f: u64, h: u64) {
-    b[f + 5] = ((h >> 8) & 255).to_u8()
-    b[f + 6] = (h & 255).to_u8()
+/// Make `file` the JPEG `b` with the height `h` in its frame header at `f`. The decoder wants just as many restart marks as
+/// the `blocks` of that height ask for, so the file ends where the next one is.
+priv fn jpeg_top(mut file: Vec<u8>, b: [u8], f: u64, h: u64, marks: [u64], blocks: u64, every: u64) {
+    if !marks.is_empty() {
+        let last = (blocks + every - 1) / every - 1
+        let end = if last < marks.len() { marks[last] } else { b.len() }
+        file.clear()
+        file.push_bytes(b[0..end])
+        if last < marks.len() {
+            file.push_byte(0xFF)
+            file.push_byte(0xD9)
+        }
+    }
+    file[f + 5] = ((h >> 8) & 255).to_u8()
+    file[f + 6] = (h & 255).to_u8()
 }
