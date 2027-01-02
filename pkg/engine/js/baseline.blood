@@ -2972,10 +2972,76 @@ priv fn Lower.guard_native(mut c:Lower, raw:u64, fallback:u32) {
     c.m.jump(NOT_EQUAL,fallback)
 }
 
+/// Materialize a fresh plain array from a private shape result.
+/// No allocation is committed until every guard, including room for
+/// the odd-capacity list, succeeds. No interpreter or native frame.
+priv fn Lower.key_vector(mut c:Lower, rt:Runtime, key:u32, arg:u32, dst:u32, pad:u32) {
+    c.object(arg,pad)
+    c.m.alu_mem(jsjit.CMP,false,cell(RAX,8),0)
+    c.m.jump(NOT_EQUAL,pad)
+    c.m.test_byte(cell(RAX,5),(HF_LAZY>>40).to_u8())
+    c.m.jump(NOT_EQUAL,pad)
+    c.m.load(false,R10,cell(RAX,0))
+    c.m.alu_imm(jsjit.OR,false,R10,LOOK_VECTOR)
+    c.m.imm32(RSI,key)
+    c.call(FIND)
+    c.m.jump(BELOW,pad)
+    let length = c.looked(rt,8)
+    let src = c.looked(rt,16)
+    c.m.load(false,RSI,length)
+    c.m.load(false,R11,src)
+    c.m.load(false,RAX,control(18))
+    c.m.lea(R10,jsjit.at(RAX,4))
+    let check = c.m.label()
+    c.m.test(false,RSI,RSI)
+    c.m.hop(EQUAL,check)
+    c.m.alu(jsjit.ADD,true,R10,RSI)
+    c.m.alu_imm(jsjit.OR,true,R10,1)
+    c.m.inc(true,R10)
+    c.m.bind(check)
+    c.m.alu_load(jsjit.CMP,true,R10,control(19))
+    c.m.jump(ABOVE,pad)
+    c.inside_end(R10,pad)
+    c.m.store(true,control(18),R10)
+    c.m.imm(R10,head(CLASS_ARRAY,plain_array_shape(rt),4))
+    c.m.store(true,cell(RAX,0),R10)
+    c.m.alu(jsjit.XOR,false,R10,R10)
+    c.m.store(true,cell(RAX,8),R10)
+    c.m.mov(false,R10,RSI)
+    c.m.alu_load(jsjit.OR,true,R10,c.pooled(POOL_INT))
+    c.m.store(true,cell(RAX,16),R10)
+    c.constant(R10,UNDEFINED.bits)
+    c.m.store(true,cell(RAX,24),R10)
+    let finish = c.m.label()
+    c.m.test(false,RSI,RSI)
+    c.m.jump(EQUAL,finish)
+    c.m.lea(R10,jsjit.at(RAX,4))
+    c.m.store(true,cell(RAX,8),R10)
+    c.m.imm(R10,(KIND_LIST.to_u64()<<32)|1)
+    c.m.alu(jsjit.OR,true,R10,RSI)
+    c.m.store(true,cell(RAX,32),R10)
+    // Copy the padding hole too. Source lists have capacity n|1.
+    c.m.alu_imm(jsjit.OR,false,RSI,1)
+    c.m.push(RAX)
+    let again = c.m.label()
+    c.m.bind(again)
+    c.m.load(true,R10,cell(R11,8))
+    c.m.store(true,cell(RAX,40),R10)
+    c.m.inc(true,RAX)
+    c.m.inc(true,R11)
+    c.m.dec(false,RSI)
+    c.m.hop(NOT_EQUAL,again)
+    c.m.pop(RAX)
+    c.m.bind(finish)
+    c.m.alu_load(jsjit.OR,true,RAX,c.pooled(7))
+    c.m.slot(false,RAX,dst)
+}
+
 /// A generated-to-native tail transfer, separate from the script call
 /// template. Only the declared native descriptor is specialized: no
 /// function, property site or heap address becomes part of the guard.
-priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, argc:u32, parameter:u32, fallback:u32) {
+priv fn Lower.native_pad(mut c:Lower, rt:Runtime, d:BaselineOp, raw:u64, quick:u8, window:u32, argc:u32, parameter:u32, fallback:u32) {
+    let q = pad_projection(rt,raw,quick,argc)
     c.guard_native(raw,fallback)
     if c.poll == NIL { c.poll = c.m.label() }
     c.m.alu_imm(jsjit.CMP,false,R8,1)
@@ -2994,7 +3060,14 @@ priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, a
         c.m.slot(false,RSI,window+1)
     }
     let converted = NIL
-    if converts_primitive(q,argc.to_u64()) {
+    if q == PAD_KEY_VECTOR && argc > 0 && rt.lookup != 0 && plain_array_shape(rt) != 0 {
+        converted = c.m.label()
+        let pad = c.m.label()
+        c.key_vector(rt,raw.to_u32() & 0x0fff_ffff,window+2,d.a,pad)
+        c.charge_builtin()
+        c.m.jump(ALWAYS,converted)
+        c.m.bind(pad)
+    } else if converts_primitive(q,argc.to_u64()) {
         converted = c.m.label()
         c.convert_window(q,window+2,d.a,converted)
     }
@@ -3132,7 +3205,7 @@ priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
         if pad_form(raw,observed_q,rt.realm) && (primitive || in_place(rt,observed_q,this,args.len())) {
             let receiver = if this == NIL { fixed(UNDEFINED.bits) } else { reg_operand(this) }
             let generic = c.defer_to(LATER_CALL,mode,Operand { known:true, reg:parameter, bits:argc.to_u64() },receiver,d.a,window,miss)
-            if primitive { c.native_pad(d,raw,observed_q,window,argc,parameter,generic) }
+            if primitive { c.native_pad(rt,d,raw,observed_q,window,argc,parameter,generic) }
             else {
                 c.guard_native(raw,generic)
                 c.write_builtin(rt,observed_q,this,args,d.a)
@@ -3151,7 +3224,7 @@ priv fn Lower.call_site(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) -> bool {
         if method || pad_form(raw,quick,rt.realm) {
             let receiver = if this == NIL { fixed(UNDEFINED.bits) } else { reg_operand(this) }
             let generic = c.defer_to(LATER_CALL,mode,Operand { known:true, reg:parameter, bits:argc.to_u64() },receiver,d.a,window,miss)
-            c.native_pad(d,raw,if method { PAD_METHOD } else { quick },window,argc,parameter,generic)
+            c.native_pad(rt,d,raw,if method { PAD_METHOD } else { quick },window,argc,parameter,generic)
             return true
         }
     }
