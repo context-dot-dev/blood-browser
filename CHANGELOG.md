@@ -60,6 +60,9 @@ All notable changes to Blood Browser are documented in this file.
   local storage in Playwright's `storageState` form, so that one script can sign in for the next.
 - `--disable-frame-rate-limit` for the DevTools server: pages run up to 1000 frames a
   second instead of 60, so tests that wait for frames wait less.
+- `--disable-webgl-draw-time-limit` for the DevTools server: WebGL draws have no time
+  limit of their own, only a fixed instruction budget, so a heavy scene no longer loses
+  pixels when the machine is slow or busy. The default limits are unchanged.
 - `--urls-file` for page commands reads URLs from a text file, one per line, or
   from standard input with `-`.
 - GitHub community files: issue forms for bugs, features, and site
