@@ -70,12 +70,9 @@ priv const TF_SETTLED:u64 = 0x1_0000_0000
 priv const TF_EXTEND:u64 = 0x2_0000_0000
 
 priv const ROW_CONTROL:u64 = 0
-/// After the shared rows each published function owns its own decoded
-/// operands. Word zero is the bias 1-3*start, so exits can index
-/// directly by absolute PC without another Func lookup.
-priv const ROW_DECODED:u64 = 6
-/// Function bytes published by this runtime since the arena reset.
-/// TW_BYTES, unlike this count, is drained when statistics are read.
+/// Word zero counts published bytes independently of the stats
+/// drain. The suffix holds one bit per PC through the last call
+/// compiled without a target. No operand rows or per-function Vec.
 priv const ROW_ARENA:u64 = 5
 priv const ROW_TRIAL_NS:u64 = 2
 /// Shared routines by realm: what they hold, then their addresses.
@@ -172,19 +169,28 @@ priv fn tier_room(mut rt:Runtime,n:u32) {
         grow_sites(mut rt,count,0)
     }
     target_room(mut rt.tier[ROW_CONTROL],rt.funcs[n].start,rt.funcs[n].end,rt.code.len())
-    let row = ROW_DECODED+n.to_u64()
-    while rt.tier.len() <= row { rt.tier.push([]) }
-    let start = rt.funcs[n].start
-    rt.tier[row] = Vec.filled((rt.funcs[n].end-start).to_u64()*3+1,0)
-    rt.tier[row][0] = 1u64-start.to_u64()*3
+}
+
+@inline(always)
+priv fn blind_call(bits:[u64],pc:u32) -> bool {
+    let i = 1+(pc.to_u64()>>6)
+    i < bits.len() && bits[i] & (1u64<<(pc&63)) != 0
+}
+
+priv fn mark_blind(mut bits:Vec<u64>,pc:u32) {
+    let i = 1+(pc.to_u64()>>6)
+    while bits.len() <= i { bits.push(0) }
+    bits[i] |= 1u64<<(pc&63)
 }
 
 /// Take back the addresses of one function.
 priv fn unpublish(mut rt:Runtime,n:u32) {
-    rt.tier[ROW_DECODED+n.to_u64()] = []
     for pc in rt.funcs[n].start..rt.funcs[n].end {
         let ix = target_index(rt.tier[ROW_CONTROL],pc)
         rt.tier[ROW_CONTROL][ix] = 0
+        if blind_call(rt.tier[ROW_ARENA],pc) {
+            rt.tier[ROW_ARENA][1+(pc.to_u64()>>6)] &= ~(1u64<<(pc&63))
+        }
     }
     let at = rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()*TD_WORDS
     for i in 0..TD_WORDS { rt.tier[ROW_CONTROL][at+i] = 0 }
@@ -370,7 +376,7 @@ priv fn forget_addresses(mut rt:Runtime) {
     // a forced collection before that copy resumes through the interpreter.
     rt.tier[ROW_CONTROL][TW_TARGET] = 0
     rt.tier[ROW_CONTROL][TW_LAUNCHER] = 0
-    rt.tier.truncate(ROW_DECODED)
+    rt.tier[ROW_ARENA].truncate(1)
     rt.tier[ROW_BUILT].clear()
     forget_common(mut rt)
 }
@@ -463,21 +469,14 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
     rt.tier[ROW_CONTROL][TW_BYTES] += plan.asm64.bytes.len()
     rt.tier[ROW_ARENA][0] += plan.asm64.bytes.len()
     rt.tier[ROW_CONTROL][TW_OPS] += plan.instructions.to_u64()
-    let row = ROW_DECODED+n.to_u64()
     for i in f.start..f.end {
         let off = plan.asm64.labels[i-f.start]
         if off >= plan.asm64.bytes.len() { continue }
-        let idx = (i-f.start).to_u64()*3+1
-        let d = decode_base(rt,i)
-        let ins = rt.code[i].to_u64()
-        rt.tier[row][idx] = ins | (d.a.to_u64()<<32)
-        rt.tier[row][idx+1] = d.b.to_u64() | (d.c.to_u64()<<32)
-        rt.tier[row][idx+2] = (ins&127) | (d.next.to_u64()<<32)
         let ix = target_index(rt.tier[ROW_CONTROL],i)
         rt.tier[ROW_CONTROL][ix] = p+off.to_u64()
     }
     for v in plan.built { if !rt.tier[ROW_BUILT].contains(v) { rt.tier[ROW_BUILT].push(v) } }
-    for pc in plan.blind { rt.tier[row][(pc-f.start).to_u64()*3+3] |= STEP_BLIND }
+    for pc in plan.blind { mark_blind(mut rt.tier[ROW_ARENA],pc) }
     let ix = rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()*TD_WORDS
     let mode = if f.kind is .Normal | .Method { if f.strict { 1u64 } else { 2u64 } }
         else if f.kind is .Arrow { if rt.units[f.unit].tree.is_module { 4u64 } else { 3u64 } }
@@ -759,7 +758,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                     rt.tier[ROW_CONTROL][TW_STRESS] = count+1
                     if count <= 200 || count%512 == 0 {
                         rt.collect()
-                        // A release hook may have invalidated all operand rows.
+                        // A release hook may have invalidated code.
                         if rt.tier.is_empty() || tier_target(rt,at) == 0 { return EMPTY }
                         ran = rt.frames[live].func
                         running_base = rt.frames[live].base
@@ -781,9 +780,9 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                 let flags = rt.frames[fi].flags
                 if rt.handlers.len() == rt.frames[fi].handler &&
                     (flags == 0 || (flags == FRAME_CONSTRUCT && !(rt.funcs[func].kind is .DerivedConstructor))) {
-                    let row:view Vec<u64> = rt.tier[ROW_DECODED+func.to_u64()]
-                    let dst = row[at.to_u64()*3+row[0]]>>32
-                    let result = rt.stack[base+dst.to_u32()]
+                    // The return stub wrote RSI over the consumed
+                    // target. The stack still roots the value.
+                    let result = Value { bits:rt.tier[ROW_CONTROL][TW_TARGET] }
                     // A constructor gives its object unless it returns one.
                     if flags != 0 && !result.is_object() { result = rt.stack[base+2] }
                     let args = rt.frames[fi].window
@@ -797,11 +796,11 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                     break
                 }
             } else {
-                // Trial retirement can discard the decoded row. Only a
+                // Trial retirement can unpublish this function. Only a
                 // committed native pad must still run after retirement.
                 if (misses >> left.settled) >= window || (misses == window >> 2 && left.settled == 0) {
                     judge_trial(mut rt,func,misses < window)
-                    if reason != PAD_REASON && rt.tier[ROW_DECODED+func.to_u64()].is_empty() {
+                    if reason != PAD_REASON && rt.funcs[func].heat < HEAT_SPARES {
                         rt.frames[fi].pc = at
                         return EMPTY
                     }
@@ -812,8 +811,7 @@ priv fn tier_dispatch(mut rt:Runtime,entry:u64,first:u64,source:u64) -> Value ne
                     hot = false
                     continue
                 }
-                let row = ROW_DECODED+func.to_u64()
-                let step = step_at(rt.tier[row],at,fi,base,misses <= window>>2)
+                let step = step_at(rt.code,at,fi,base,misses <= window>>2)
                 next = tier_step(mut rt,step)?
             }
             if next == STEP_OTHER {
@@ -970,9 +968,7 @@ priv fn retire_tier(mut rt:Runtime,n:u32,counter:u64,early:bool) needs { jsjit.R
 /// path, not by interrupting this transfer or consuming a trial.
 @cold
 priv fn now_known(mut rt:Runtime,n:u32,pc:u32,q:u8,raw:u64,argc:u32,bare:bool) needs { jsjit.RunGenerated } {
-    let row = ROW_DECODED+n.to_u64()
-    if rt.tier[row].is_empty() { return }
-    rt.tier[row][(pc-rt.funcs[n].start).to_u64()*3+3] &= ~STEP_BLIND
+    rt.tier[ROW_ARENA][1+(pc.to_u64()>>6)] &= ~(1u64<<(pc&63))
     let leaf = converts_primitive(q,argc.to_u64()) || in_place(rt,q,if bare { NIL } else { 0 },argc.to_u64())
     let slot = find_call(rt,pc)
     if slot != NIL {
