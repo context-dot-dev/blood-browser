@@ -154,8 +154,9 @@ broad working set more time to distinguish frequently called functions.
 Immediate mode (heat=1) is unchanged.
 
 Publication charges the size of the function's machine code to allocation
-debt and growth once. It is not live JS heap. Once per chunk of combined scratch and published
-function bytes (two copies), after dropping the plan, ask the allocator to
+debt and growth once. It is not live JS heap. Once per chunk of publication traffic
+(body, temporary assembler storage and control row growth), after
+dropping the plan, ask the allocator to
 return unused pages. This does not reset or unmap generated code.
 
 Every side exit is charged to it in
@@ -248,7 +249,7 @@ No slice borrow survives a poll, callback, exception or collection.
 
 Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
 control row, the call-slot index, trial times (profiling only), common routines
-and built-ins, then the publication byte count for this generation.
+and built-ins, then the publication traffic count for this generation.
 That last row also has a bitmap through the last call compiled blind.
 There are no per-function operand rows. A step copies its narrow or wide
 instruction from live bytecode before permitting any callbacks. A RET
