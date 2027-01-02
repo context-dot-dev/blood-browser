@@ -9,12 +9,15 @@ async function site() {
     const script = req.url.endsWith('.js');
     res.setHeader('content-type', script ? 'text/javascript' : 'text/html');
     res.end(script ? `
-      let count = 0, first;
+      let count = 0, first, secondRef;
       onconnect = e => {
         const port = e.ports[0], id = ++count;
         first ??= port;
+        if (id === 2) secondRef = new WeakRef(port);
         port.onmessage = m => {
-          if (m.data === 'departed') first.postMessage('departed');
+          if (m.data === 'peer-collected') port.postMessage(secondRef.deref() === undefined);
+          else if (m.data === 'close-peer') { port.postMessage('last'); port.close(); }
+          else if (m.data === 'departed') first.postMessage('departed');
           else if (m.data === 'reply-burst') {
             const data = 'x'.repeat(3 * 1024 * 1024);
             try { for (let i = 0; i < 3; i++) port.postMessage(data); }
@@ -113,6 +116,7 @@ try {
       const closed = new SharedWorker('/errors-remote.js').port;
       const late = new SharedWorker('/errors-remote.js').port;
       const events = [];
+      late.onmessageerror = () => events.push('late error');
       late.postMessage(new Error('before start'));
       closed.onmessageerror = () => events.push('closed');
       closed.postMessage(new Error('closed'));
@@ -120,14 +124,47 @@ try {
       port.onmessageerror = e => events.push(e.type);
       port.onmessage = e => {
         if (!Array.isArray(e.data)) return;
-        late.onmessageerror = () => events.push('late error');
+        events.push('starting');
         late.onmessage = m => { if (Array.isArray(m.data)) resolve(events); };
         late.start();
         late.postMessage(2);
       };
       port.postMessage(new Error('unsupported'));
       port.postMessage(1);
-    })`), ['messageerror', 'late error']);
+    })`), ['messageerror', 'starting', 'late error']);
+    // Keep a sibling alive as a delivery barrier. Closing a remote port
+    // must release both roots without disconnecting the whole link.
+    await connect(sessionId, '/close.js');
+    await run(second, `new Promise(resolve => {
+      const port = new SharedWorker('/close.js').port;
+      window.closedRef = new WeakRef(port);
+      port.onmessage = () => {
+        port.close();
+        port.close();
+        resolve(true);
+      };
+    })`);
+    assert.deepEqual(await connect(second, '/close.js'), expected(3));
+    await send('HeapProfiler.collectGarbage', {}, second);
+    assert.equal(await run(second, 'closedRef.deref() === undefined'), true);
+    await send('HeapProfiler.collectGarbage', {}, sessionId);
+    assert.equal(await run(second, `new Promise(resolve => {
+      const port = workers.at(-1).port;
+      port.onmessage = e => resolve(e.data);
+      port.postMessage('peer-collected');
+    })`), true);
+    // A worker-initiated close must be ordered after its last reply.
+    await run(second, `new Promise(resolve => {
+      const port = new SharedWorker('/close.js').port;
+      window.peerClosedRef = new WeakRef(port);
+      port.onmessage = e => {
+        if (e.data === 'last') resolve(true);
+        else port.postMessage('close-peer');
+      };
+    })`);
+    assert.deepEqual(await connect(second, '/close.js'), expected(5));
+    await send('HeapProfiler.collectGarbage', {}, second);
+    assert.equal(await run(second, 'peerClosedRef.deref() === undefined'), true);
     // A transfer cannot be committed while the destination is unknown.
     const third = await tab(origin);
     const transfer = await send('Runtime.evaluate', { expression: `(() => {

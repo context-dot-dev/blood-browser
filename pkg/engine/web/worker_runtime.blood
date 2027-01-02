@@ -33,7 +33,9 @@ priv struct WorkerInfo {
     name: str
     shared: bool
     sharing: u32 = SHARED_LOCAL
-    clients: Vec<u64> = []
+    // Stable port IDs must not alias late replies after close or root reuse.
+    next_client: u32 = 0
+    clients: Vec<(u32,u64)> = []
     module: bool
     credentials: RequestCredentials
     extended: bool
@@ -44,7 +46,7 @@ priv struct WorkerInfo {
     loaded: bool = false
     source: Option<str> = .None
 }
-priv enum MailKind { Disconnect, PortFailed, MessageError, Rejected, Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
+priv enum MailKind { PeerClosed, Disconnect, PortFailed, MessageError, Rejected, Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
 priv struct WorkerMail {
     kind: MailKind
     worker: u32
@@ -396,6 +398,11 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
     let ix = mail.worker
     if ix >= rt.host.platform.workers.len() { return }
     if mail.kind is .Disconnect {
+        if mail.target != NO_SLOT {
+            let code = mail.sender.to_u64() << 32 | mail.target.to_u64()
+            if rt.host.platform.realm.connections.remove(code) is .Some(root) { rt.unroot(root) }
+            return
+        }
         let keys = rt.host.platform.realm.connections.keys()
         for code in keys {
             if (code >> 32) == mail.sender.to_u64() && rt.host.platform.realm.connections.remove(code) is .Some(root) {
@@ -474,9 +481,21 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
             let .Some(root) = rt.host.platform.realm.connections.lookup(code) else { return }
             target = rt.rooted(root)
         } else {
+            if rt.host.platform.workers[ix].sharing == SHARED_REMOTE {
+                // A close may have freed and recycled this root since receipt.
+                let port = mail.remote
+                let endpoint = rt.host.at.to_u64() << 32 | mail.target.to_u64()
+                if !rt.host.platform.workers[ix].clients.any({ c => c.0 == port && c.1 == endpoint }) { return }
+            }
             if mail.target >= rt.roots.len() { return }
             target = rt.rooted(js.Root { ix: mail.target })
         }
+    }
+    if mail.kind is .PeerClosed {
+        // Keep the root until close runs behind earlier message events.
+        // Its acknowledgement is harmless if the peer already closed.
+        win_job(mut rt,15,[target],0)
+        return
     }
     if mail.kind is .PortFailed | .MessageError {
         // Queue behind earlier deliveries and recheck close at dispatch.
