@@ -558,9 +558,8 @@ priv fn FontDb.select_in(mut db: FontDb, q: Query, ch: u32, lang: str, primary:b
         if primary || (ch == 32 && p.web.is_none()) || db.has_glyph(p.face, ch) { return p.face }
     }
     if east_asian(ch) && !(std.os.target() is .MacOs) {
-        let family = cjk_fallback(q,lang)
-        if db.nearest(family,q.weight.to_f32(),q.slant,q.stretch) is .Some(e) && entry_covers(db, e.to_u64(), ch) {
-            return db.styled(e,q.weight.to_f32(),q.slant,q.stretch)
+        if cjk_fallback_face(mut db, q, ch, lang, std.os.target() is .Windows) is .Some(face) {
+            return face
         }
     }
     db.fall_back(s, q, ch)
@@ -605,6 +604,69 @@ priv fn cjk_fallback(q:Query,lang:str) -> str {
         if f == "sans-serif" || f == "system-ui" { break }
     }
     "noto sans cjk $suffix"
+}
+
+priv fn cjk_fallbacks_for(q: Query, lang: str, windows: bool) -> Vec<str> {
+    let primary = cjk_fallback(q, lang)
+    if !windows { return [move primary] }
+    let tag = std.text.lower(lang[..lang.floor_char_boundary(std.num.min(32, lang.len()))])
+    let main = tag.split("-")[0]
+    let has_cjk_lang = main == "ja" || main == "ko" || main == "zh" || !sinitic(main).is_empty()
+    let serif = false
+    let mono = false
+    for f in q.families {
+        if f == "serif" || f == "ui-serif" { serif = true; break }
+        if f == "monospace" || f == "ui-monospace" { mono = true; break }
+        if f == "sans-serif" || f == "system-ui" || f == "ui-sans-serif" { break }
+    }
+    let out: Vec<str> = [move primary]
+    if !has_cjk_lang {
+        if mono { out.push("ms gothic") }
+        if serif {
+            for f in ["simsun", "pmingliu", "yu mincho", "ms pmincho", "batang", "noto serif sc", "noto serif tc", "noto serif jp", "noto serif kr", "microsoft yahei", "microsoft jhenghei"] { out.push(f.clone()) }
+        } else {
+            for f in ["microsoft yahei", "microsoft jhenghei", "yu gothic", "meiryo", "malgun gothic", "noto sans sc", "noto sans tc", "noto sans jp", "noto sans kr", "simsun", "pmingliu", "ms pgothic"] { out.push(f.clone()) }
+        }
+        return out
+    }
+    let suffix = cjk_region(tag)
+    if suffix == "tc" || suffix == "hk" {
+        if serif {
+            for f in ["pmingliu", "mingliu", "noto serif tc", "microsoft jhenghei", "simsun", "microsoft yahei"] { out.push(f.clone()) }
+        } else if suffix == "hk" {
+            for f in ["microsoft jhenghei", "microsoft jhenghei ui", "noto sans hk", "noto sans tc", "pmingliu", "mingliu", "microsoft yahei"] { out.push(f.clone()) }
+        } else {
+            for f in ["microsoft jhenghei", "microsoft jhenghei ui", "noto sans tc", "pmingliu", "mingliu", "microsoft yahei"] { out.push(f.clone()) }
+        }
+    } else if suffix == "sc" {
+        if serif {
+            for f in ["simsun", "nsimsun", "noto serif sc", "microsoft yahei", "pmingliu", "microsoft jhenghei"] { out.push(f.clone()) }
+        } else {
+            for f in ["microsoft yahei", "microsoft yahei ui", "noto sans sc", "simsun", "nsimsun", "microsoft jhenghei"] { out.push(f.clone()) }
+        }
+    } else if suffix == "kr" {
+        if serif {
+            for f in ["batang", "noto serif kr", "malgun gothic", "gulim"] { out.push(f.clone()) }
+        } else {
+            for f in ["malgun gothic", "noto sans kr", "gulim", "dotum", "batang"] { out.push(f.clone()) }
+        }
+    } else if mono {
+        for f in ["ms gothic", "yu gothic", "meiryo", "ms pgothic"] { out.push(f.clone()) }
+    } else if serif {
+        for f in ["yu mincho", "ms pmincho", "noto serif jp", "yu gothic", "meiryo"] { out.push(f.clone()) }
+    } else {
+        for f in ["yu gothic", "meiryo", "ms pgothic", "yu gothic ui", "noto sans jp", "microsoft yahei", "microsoft jhenghei"] { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn cjk_fallback_face(mut db: FontDb, q: Query, ch: u32, lang: str, windows: bool) -> Option<FaceId> {
+    for family in cjk_fallbacks_for(q, lang, windows) {
+        if db.nearest(family, q.weight.to_f32(), q.slant, q.stretch) is .Some(e) && entry_covers(db, e.to_u64(), ch) {
+            return .Some(db.styled(e, q.weight.to_f32(), q.slant, q.stretch))
+        }
+    }
+    .None
 }
 
 /// Every face `select` would try for this query before the system's fallbacks, in order.
@@ -667,14 +729,25 @@ priv fn FontDb.fall_back(mut db: FontDb, stack: u32, q: Query, ch: u32) -> FaceI
 /// returned face still receives the query's style: bold is synthesized when that fallback has no bold face.
 /// Extra faces stay in the list, regular ones first: coverage differs between weights.
 priv fn ensure_order(mut db: FontDb, stack: u32, q: Query) {
+    ensure_order_for(mut db, stack, q, std.os.target() is .MacOs, std.os.target() is .Windows)
+}
+
+priv fn ensure_order_for(mut db: FontDb, stack: u32, q: Query, mac: bool, windows: bool) {
     if !db.stacks[stack].order.is_empty() { return }
     let order: Vec<u32> = []
     // Resolve script families by style before the PostScript-name tie
     // breaker: otherwise Bold sorts before Regular even for normal text.
-    let mac = std.os.target() is .MacOs
     if mac {
         for family in ["helvetica", "apple symbols", "apple color emoji", "pingfang sc", "hiragino sans", "apple sd gothic neo"] {
-            if db.nearest(family, q.weight.to_f32(), q.slant, q.stretch) is .Some(e) { order.push(e) }
+            if db.nearest(family, q.weight.to_f32(), q.slant, q.stretch) is .Some(e) && !order.contains(e) { order.push(e) }
+        }
+    }
+    if windows {
+        for family in ["segoe ui", "arial", "tahoma", "microsoft yahei", "microsoft jhenghei",
+            "yu gothic", "meiryo", "malgun gothic", "noto sans sc", "noto sans tc", "noto sans jp", "noto sans kr",
+            "simsun", "pmingliu", "mingliu", "ms pgothic",
+            "nirmala ui", "leelawadee ui", "segoe ui symbol", "segoe ui emoji"] {
+            if db.nearest(family, q.weight.to_f32(), q.slant, q.stretch) is .Some(e) && !order.contains(e) { order.push(e) }
         }
     }
     for family in ["noto sans", "noto sans arabic", "noto sans armenian", "noto sans bengali",
@@ -687,7 +760,7 @@ priv fn ensure_order(mut db: FontDb, stack: u32, q: Query) {
         "lato", "noto sans mono", "noto sans symbols2", "noto sans symbols 2", "noto serif cjk jp", "noto sans symbols",
         "d050000l", "standard symbols ps", "noto color emoji"] {
         let found = db.nearest(family, q.weight.to_f32(), q.slant, q.stretch)
-        if found is .Some(e) { order.push(e) }
+        if found is .Some(e) && !order.contains(e) { order.push(e) }
     }
     db.stacks[stack].order = move order
 }
@@ -712,6 +785,10 @@ priv fn ensure_fallback_tail(mut db: FontDb) {
 /// Effective list for a character, including system substitutes and the embedded Latin face.
 /// Does not mark any web rules as wanted or request file bytes.
 pub fn FontDb.fallback_order(mut db: FontDb, q: Query, ch: u32) -> Vec<FaceId> {
+    fallback_order_for(mut db, q, ch, std.os.target() is .MacOs, std.os.target() is .Windows)
+}
+
+priv fn fallback_order_for(mut db: FontDb, q: Query, ch: u32, mac: bool, windows: bool) -> Vec<FaceId> {
     let s = db.resolve(q)
     let out: Vec<FaceId> = []
     for p in db.stacks[s].picks {
@@ -722,7 +799,7 @@ pub fn FontDb.fallback_order(mut db: FontDb, q: Query, ch: u32) -> Vec<FaceId> {
         if out.is_empty() { out.push(db.fall_back(s,q,ch)) }
         return out
     }
-    ensure_order(mut db,s,q)
+    ensure_order_for(mut db,s,q,mac,windows)
     for j in 0..db.stacks[s].order.len() {
         let e = db.stacks[s].order[j]
         if entry_covers(db, e.to_u64(), ch) {
