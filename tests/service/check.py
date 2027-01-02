@@ -75,8 +75,12 @@ def check_cli(tmp):
     cli("text", "--urls-file", tmp/"missing", expect=3)
     cli("text", "about:blank", "--urls-file", "-", stdin=b"# none\n\n", expect=2)
     cli("text", "--urls-file", "-", stdin=b"\xff\xfea\0", expect=2)
-    for option, path in [("--output", "same"), ("--cookie-jar", tmp/"unused")]:
-        cli("html", "--urls-file", "-", option, path, stdin=b"localhost\nlocalhost\n", expect=2)
+    # --output same can't serve two URLs; --cookie-jar with multiple URLs now
+    # runs sequentially (concurrency 1) and shares one jar.
+    cli("html", "--urls-file", "-", "--output", "same", stdin=b"localhost\nlocalhost\n", expect=2)
+    jar = tmp/"jar"
+    jar.write_text('{"saved":"1"}')
+    cli("html", "--urls-file", "-", "--cookie-jar", jar, stdin=b"localhost\nlocalhost\n")
     cli("serve", "--host", "0.0.0.0", expect=2)
     cli("serve", "--host", "127.0.0.2", expect=2)
     cli("serve", "--token", "", expect=2)
