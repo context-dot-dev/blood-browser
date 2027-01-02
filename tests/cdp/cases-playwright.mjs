@@ -321,6 +321,126 @@ t('click a long name that its box cuts off', async ({ page, eq }) => { await pag
 
 // Pictures
 t('screenshot', async ({ page, base, eq }) => { await page.setViewportSize({ width: 400, height: 250 }); await page.goto(base + '/boxes'); eq(size(await page.screenshot()), [400, 250]); });
+t('screenshot presents a pending frame before reading pixels', async ({ context, page, ok }) => {
+  const { decode } = await import('../lab/png.mjs');
+  const session = await context.newCDPSession(page);
+  await page.setViewportSize({ width: 240, height: 160 });
+  await page.setContent(`<style>
+    body { background: black }
+    #panel { position: fixed; inset: 20px; background: lime; opacity: 0 }
+    #panel.enter { animation: reveal 1ms linear both }
+    @keyframes reveal { from { opacity: 0 } to { opacity: 1 } }
+  </style><div id="panel"></div>`);
+  // Opacity zero still has a visible box. Arm the entry from a frame so
+  // the change is pending at the next rendering opportunity.
+  await page.locator('#panel').waitFor({ state: 'visible' });
+  await session.send('Runtime.evaluate', { awaitPromise: true, expression: `
+    new Promise(resolve => requestAnimationFrame(() => {
+      requestAnimationFrame(() => document.getElementById('panel').className = 'enter');
+      resolve(true);
+    }))` });
+  const { data } = await session.send('Page.captureScreenshot', { format: 'png' });
+  const image = decode(Buffer.from(data, 'base64'));
+  ok(image.data[4 * (80 * image.w + 120) + 1] > 200, 'captured the transparent preparation frame');
+});
+// Arm from inside the previous frame: the callback is pending when
+// the command returns, rather than eligible for an unused refresh tick.
+async function armCaptureFrame(session, body) {
+  const result = await session.send('Runtime.evaluate', { awaitPromise: true, expression: `
+    new Promise(resolve => requestAnimationFrame(() => {
+      requestAnimationFrame(() => { ${body} });
+      resolve(true);
+    }))` });
+  if (result.exceptionDetails) throw Error(result.exceptionDetails.text);
+}
+
+t('capture turn: slow frame finishes and the page remains live', async ({ context, page, ok, eq }) => {
+  const { decode } = await import('../lab/png.mjs');
+  await page.setViewportSize({ width: 240, height: 160 });
+  await page.setContent('<body style="background:black">');
+  const session = await context.newCDPSession(page);
+  await armCaptureFrame(session, `
+    const start = performance.now();
+    while (performance.now() - start < 150) {}
+    document.body.style.background = 'lime';
+    window.finished = true;
+  `);
+  const start = performance.now();
+  const { data } = await session.send('Page.captureScreenshot');
+  ok(performance.now() - start >= 130, 'capture returned before the frame');
+  const image = decode(Buffer.from(data, 'base64'));
+  eq(image.data[4 * (80 * image.w + 120) + 1], 255);
+  eq(await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(window.finished)))), true);
+});
+
+for (const capture of [false, true]) {
+  t('capture turn: script watchdog with capture=' + capture, async ({ context, page, eq }) => {
+    const session = await context.newCDPSession(page);
+    // The per-turn script budget is Blood-specific. Never hang Chrome.
+    if (!await session.send('Blood.getJitStats').catch(() => null)) return;
+    await armCaptureFrame(session, `
+      window.ran = 1;
+      requestAnimationFrame(() => window.recovered = true);
+      while (true) {}
+      window.ran = 2;
+    `);
+    if (capture) await session.send('Page.captureScreenshot');
+    await page.waitForFunction(() => window.recovered === true);
+    eq(await page.evaluate(() => window.ran), 1);
+    eq(await page.evaluate(() => new Promise(r => setTimeout(() => r(42), 0))), 42);
+  });
+}
+
+t('capture turn: a repeating frame does not starve readback', async ({ page, ok }) => {
+  await page.setViewportSize({ width: 160, height: 100 });
+  await page.evaluate(() => new Promise(resolve => {
+    window.framesSeen = 0;
+    requestAnimationFrame(function tick() {
+      window.framesSeen++;
+      requestAnimationFrame(tick);
+      resolve();
+    });
+  }));
+  const start = performance.now();
+  await page.screenshot();
+  // Allow for transport and image encoding, not an unbounded RAF drain.
+  ok(performance.now() - start < 1000, 'capture waited for an idle page');
+  ok(await page.evaluate(() => window.framesSeen > 1));
+});
+
+t('capture turn: dialog from the pending callback', async ({ page, context, eq }) => {
+  const session = await context.newCDPSession(page);
+  const seen = [];
+  page.on('dialog', async d => { seen.push(d.message()); await d.accept(); });
+  await armCaptureFrame(session, "alert('paint'); window.done = true;");
+  await session.send('Page.captureScreenshot');
+  await page.waitForFunction(() => window.done);
+  eq(seen, ['paint']);
+});
+
+t('capture turn: navigation from the pending callback', async ({ page, context, base, eq }) => {
+  await page.goto(base + '/');
+  const session = await context.newCDPSession(page);
+  const arrived = page.waitForURL('**/second');
+  await armCaptureFrame(session, "location.href = '/second';");
+  await session.send('Page.captureScreenshot');
+  await arrived;
+  eq(await page.title(), 'Second');
+});
+
+t('capture turn: pending callback closes its popup', async ({ page, context, eq }) => {
+  const popup = page.waitForEvent('popup');
+  await page.evaluate(() => { window.open('about:blank'); });
+  const child = await popup;
+  const session = await context.newCDPSession(child);
+  const closed = child.waitForEvent('close');
+  await armCaptureFrame(session, 'window.close();');
+  await session.send('Page.captureScreenshot').catch(e => {
+    if (!/closed|detached/i.test(e.message)) throw e;
+  });
+  await closed;
+  eq(await page.evaluate(() => 21 * 2), 42);
+});
 t('full page and element screenshots', async ({ page, base, eq, ok }) => { await page.goto(base + '/tall'); const [, h] = size(await page.screenshot({ fullPage: true })); ok(h > 3000 && h < 3100, h); await page.goto(base + '/boxes'); eq(size(await page.locator('#box').screenshot()), [100, 50]); });
 t('clip and JPEG screenshots', async ({ page, base, eq }) => { await page.goto(base + '/boxes'); eq(size(await page.screenshot({ clip: { x: 0, y: 0, width: 50, height: 20 } })), [50, 20]); eq((await page.screenshot({ type: 'jpeg' })).subarray(0, 2).toString('hex'), 'ffd8'); });
 t('screencast updates do not consume child resize events', async ({ context, page, eq }) => {
