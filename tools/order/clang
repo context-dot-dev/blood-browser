@@ -3,8 +3,53 @@
 # first, in that order, so that a process maps few pages of the program (README.md). Everything else is passed on.
 real=${ORDER_CLANG:-clang}
 for arg; do case $arg in -c|-S|-E|-fsyntax-only|-v|-###|--version|-print*|--print*|-dump*) exec "$real" "$@";; esac; done
-list=${ORDER_LIST:-$(dirname "$(realpath "$0")")/functions.txt}
-[ "$(uname -s)" = Linux ] && [ -s "$list" ] || exec "$real" "$@"
+list=${ORDER_LIST:-$(cd "$(dirname "$0")" && pwd)/functions.txt}
+os=$(uname -s)
+[ -s "$list" ] || exec "$real" "$@"
+if [ "$os" = Darwin ]; then
+  tmp=$(mktemp -d) || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  case "$* ${BLOOD_LTO:+-flto}" in *-flto*) cache=-Wl,-cache_path_lto,$tmp/cache;; *) cache=;; esac
+  "$real" "$@" $cache "-Wl,-map,$tmp/map" || exit
+  LC_ALL=C awk '
+    function bare(s) {
+      sub(/\$[0-9a-f]+$/, "", s)
+      if (match(s, /[_.][0-9a-f]+$/) && RLENGTH > 20) s = substr(s, 1, RSTART - 1)
+      return s
+    }
+    function hex_ge(a, b) { return length(a) != length(b) ? length(a) > length(b) : a >= b }
+    function hex_lt(a, b) { return length(a) != length(b) ? length(a) < length(b) : a < b }
+    NR == FNR { place[$1] = ++n; plain[n] = bare($1); next }
+    /^# Sections:/ { in_sec = 1; next }
+    /^# Symbols:/ { in_sec = 0; in_sym = 1; next }
+    /^# Dead Stripped Symbols:/ { exit }
+    in_sec && /^0x/ {
+      if (after_text) { text_hi = $1; after_text = 0 }
+      if ($3 == "__TEXT" && $4 == "__text") { text_lo = $1; after_text = 1 }
+      next
+    }
+    in_sym && /^0x/ && $2 != "0x00000000" {
+      if (text_lo != "" && !hex_ge($1, text_lo)) next
+      if (text_hi != "" && !hex_lt($1, text_hi)) exit
+      line = $0
+      if (!sub(/^[^\]]*\] /, "", line)) next
+      raw = line
+      name = raw; sub(/^_/, "", name)
+      known = name; sub(/\.llvm\.[0-9]+$/, "", known)
+      if (known in place) { if (!(place[known] in found)) found[place[known]] = raw }
+      else { b = bare(known); if (!seen[raw]++) { other[b] = other[b] raw "\n"; count[b]++ } }
+    }
+    # A listed function that is gone gives its place to new ones of the same name, unless that is a crowd of
+    # instances of one generic function.
+    END { for (i = 1; i <= n; i++) {
+      if (i in found) { if (!emitted[found[i]]++) print found[i] }
+      else if (plain[i] in other && count[plain[i]] <= 8) { printf "%s", other[plain[i]]; delete other[plain[i]] }
+    } }' "$list" "$tmp/map" >"$tmp/list" || exit
+  [ -s "$tmp/list" ] || exit 0
+  "$real" "$@" $cache "-Wl,-order_file,$tmp/list"
+  exit
+fi
+[ "$os" = Linux ] || exec "$real" "$@"
 # Only lld takes a list of names. With another linker the program is the same, its pages just don't lie together.
 case " $* " in
   *" -fuse-ld=lld "*|*" --ld-path="*lld*) ;;

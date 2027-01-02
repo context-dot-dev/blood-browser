@@ -9,8 +9,9 @@ in that order. Nothing else about the program changes. `install.sh` and `bench/p
 
     BLOOD_DIRECT_LD=0 BLOOD_CC=$PWD/tools/order/clang blood build pkg/app --release -o OUT
 
-(`BLOOD_DIRECT_LD=0`, because Blood otherwise calls the linker itself. `ORDER_CLANG` names another Clang.) Linux
-only; on macOS it passes everything on. It links twice, which takes a few seconds: the first time to read the
+(`BLOOD_DIRECT_LD=0`, because Blood otherwise calls the linker itself. `ORDER_CLANG` names another Clang.) Works
+on Linux (via `lld --symbol-ordering-file`) and macOS (via Apple `ld -order_file`); elsewhere it passes
+everything on. It links twice, which takes a few seconds: the first time to read the
 real names, because the hash in a name changes with the function's types, and link-time optimization adds a
 suffix of its own.
 

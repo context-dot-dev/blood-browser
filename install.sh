@@ -200,9 +200,11 @@ if test -n "$compiler"; then
     export BLOOD_CC="$compiler"
     echo "Clang $major: $BLOOD_CC"
     # Links what ordinary use calls together: a page process maps far less of the program (tools/order).
-    if test "$(uname -s)" = Linux && test -x tools/order/clang; then
-        "$BLOOD_CC" -fuse-ld=lld -Wl,--version >/dev/null 2>&1 ||
-            echo "Without lld the browser works the same but each page process takes more memory. To get it: install the package lld."
+    if test -x tools/order/clang && { test "$os" = Linux || test "$os" = Darwin; }; then
+        if test "$os" = Linux; then
+            "$BLOOD_CC" -fuse-ld=lld -Wl,--version >/dev/null 2>&1 ||
+                echo "Without lld the browser works the same but each page process takes more memory. To get it: install the package lld."
+        fi
         export ORDER_CLANG="$BLOOD_CC" BLOOD_CC="$PWD/tools/order/clang" BLOOD_DIRECT_LD=0
     fi
 else
