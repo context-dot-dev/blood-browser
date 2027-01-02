@@ -16,6 +16,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const arg = (name, or) => { const i = process.argv.indexOf('--' + name); return i < 0 ? or : process.argv[i + 1]; };
 const engines = JSON.parse(fs.readFileSync(arg('engines', 'engines.json'), 'utf8')).filter((e) => !/chrome/.test(e.executablePath));
 const kernels = fs.readFileSync(arg('kernels', path.join(here, 'kernels.js')), 'utf8');
+// Standalone suites (e.g. exits-kernels.js) only provide the factories.
+const runner = kernels.includes('globalThis.__tg') ? '' : fs.readFileSync(path.join(here, 'factories.js'), 'utf8');
 const only = arg('only', '').split(',').filter(Boolean);
 if (!engines.length) throw Error('no Blood engines');
 const calls = +arg('calls', 40), repeats = +arg('repeats', 1), ref = arg('ref', engines[0].label), out = arg('out', '');
@@ -28,7 +30,7 @@ if (!names.length || names.some(n => !available.includes(n)) || new Set(names).s
 if (!labels.includes(ref) || labels.some(l => !l) || new Set(labels).size !== labels.length) throw Error('expected unique labels and a known reference');
 const fixtures = path.join(here, '..', 'fixtures');
 const file = (name) => fs.readFileSync(path.join(fixtures, name), 'utf8');
-const files = { '/richards.js': file('richards.js'), '/deltablue.js': file('deltablue.js'), '/react.js': file('react.js'), '/react-dom.js': file('react-dom.js'), '/kernels.js': kernels };
+const files = { '/richards.js': file('richards.js'), '/deltablue.js': file('deltablue.js'), '/react.js': file('react.js'), '/react-dom.js': file('react-dom.js'), '/kernels.js': kernels + '\n' + runner };
 const html = `<!doctype html><meta charset="utf-8"><body><script>function BenchmarkSuite(){} function Benchmark(){} function alert(msg){throw Error(msg)}</script>
 ${Object.keys(files).map((f) => `<script src="${f}"></script>`).join('')}</body>`;
 const server = http.createServer((q, s) => { s.setHeader('content-type', q.url === '/' ? 'text/html' : 'text/javascript'); s.end(q.url === '/' ? html : files[q.url] ?? ''); });

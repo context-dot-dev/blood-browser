@@ -498,26 +498,106 @@ priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
     if ins & 127 == RET { pc - (if ins & 128 == 0 { 1 } else { 4 }) } else { target }
 }
 
-/// With permission to run generated code the driver takes turns with the loop below. Without it, there is only the
-/// loop, and nothing of the tier in it: `enabled` is a constant of the provider, and each has its own instance.
+/// The two loops are peers: neither keeps its machine frame on the
+/// stack while the other can call back into script. Without permission
+/// enabled() is constant false and only the interpreter remains.
+@overflow(wrap)
 priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if jsjit.RunGenerated.enabled() {
         let fi = rt.frames.len() - 1
-        let pc = rt.frames[fi].pc
-        if !(heat_event(mut rt.funcs[rt.frames[fi].func], true) && tier_check(mut rt, fi, pc, true)) {
+        let n = rt.frames[fi].func
+        // Decide cold entries before the borrow. Neither function
+        // metadata nor the heat counter is needed on return.
+        if rt.funcs[n].heat != HEAT_DONE {
+            if rt.frames[fi].flags & FRAME_RESUMED == 0 && heat_event(mut rt.funcs[n], true) {
+                return dispatch_turns(mut rt, entry, std.u64.MAX, 0)?
+            }
             let v = interpret(mut rt, entry)?
             if !v.is_empty() { return v }
+            return dispatch_turns(mut rt, entry, std.u64.MAX, 1)?
         }
-        return tier_dispatch(mut rt, entry)?
+        let pc = rt.frames[fi].pc
+        let packet = std.u64.MAX
+        // At the return floor a single live frame needs no room for
+        // native calls until it has actually made one. The stubs guard
+        // capacity and depth before moving (including for tail calls).
+        if fi == entry && rt.frames[fi].flags == 0 &&
+            rt.frames[fi].window == NIL && rt.frames[fi].handler == rt.handlers.len() &&
+            rt.funcs[n].realm == rt.realm && rt.fuel > 0 && !rt.host.tools.recording_coverage && !rt.tier.is_empty() {
+            let count = rt.tier[ROW_CONTROL].len()
+            let c = rt.tier[ROW_CONTROL].items.slice_mut(0, count)
+            if count >= TW_FUNCTIONS && c[TW_STRESS] == 0 && c[TW_POLICY] >> 63 == 0 &&
+                pc < c[TW_TARGETS] {
+                // Use the table's own generation. The gate at the
+                // actual call compares it with both live and launcher.
+                let generation = c[TW_GENERATION]
+                let target = c[target_index(c,pc)]
+                if generation != 0 && generation == c[TW_LAUNCHER] && target != 0 {
+                    let base = rt.frames[fi].base
+                    let bump = rt.bump.to_u64()
+                    c[TW_DEPTH] = 1
+                    c[TW_BASE] = base.to_u64()
+                    c[TW_TARGET] = target
+                    c[TW_TOP] = rt.top.to_u64()
+                    c[TW_HANDLERS] = rt.handlers.len()
+                    c[TW_EPOCH] = rt.epoch.to_u64()
+                    c[TW_BUMP] = bump
+                    c[TW_BUMP_END] = rt.bump_end.to_u64()
+                    // No second frame: neither stub can reach the limit,
+                    // global or realm. Fail closed even at the stack limit.
+                    c[TW_LIMIT] = 0
+                    packet = jsjit.RunGenerated.enter(generation, mut rt.stack, mut rt.heap, rt.fuel.to_u64(),
+                        mut c, mut rt.frames[fi..], rt.latin, rt.wide)
+                    // No call, frame change, pending handler, allocation
+                    // or side exit. MAX (generation refused) fails too.
+                    if ((packet & 0xff00_0000) | c[TW_HANDLER] | (c[TW_BUMP] ^ bump)) == 0 {
+                        c[TW_EXITS] += 1
+                        rt.fuel = (packet & 0xffffff).to_i32()
+                        // The floor return left RSI in the consumed
+                        // target word. No callback or collection intervenes.
+                        let result = Value { bits: c[TW_TARGET] }
+                        rt.top = base
+                        rt.frames.truncate(entry)
+                        return result
+                    }
+                }
+            }
+        }
+        return dispatch_turns(mut rt, entry, packet, 0)?
     }
     interpret(mut rt, entry)?
+}
+
+/// Keep the interpreter continuation out of the launcher's live set.
+/// A supplied packet is already an exit, never a request to start over.
+@inline(never)
+priv fn dispatch_turns(mut rt: Runtime, entry: u64, first: u64, source: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let fi = rt.frames.len() - 1
+    let pc = rt.frames[fi].pc
+    let packet = first
+    let origin = source
+    loop {
+        // A side exit from the first entry must be consumed exactly
+        // once, before any more code can be published or executed.
+        if packet != std.u64.MAX || tier_check(mut rt, fi, pc, true) {
+            let v = tier_dispatch(mut rt, entry, packet, origin)?
+            if !v.is_empty() { return v }
+        }
+        let v = interpret(mut rt, entry)?
+        if !v.is_empty() { return v }
+        fi = rt.frames.len() - 1
+        pc = rt.frames[fi].pc
+        packet = std.u64.MAX
+        origin = 1
+    }
+    UNDEFINED
 }
 
 /// Set for a private build to count what is interpreted, and why, in profile mode: a test at every instruction.
 priv const COUNT_FETCHES: bool = false
 
-/// Runs until the activation at `entry` returns, or gives EMPTY when a call, a return or a backedge comes to a place
-/// that has generated code. Anything tested at every instruction costs all of them 1% per machine instruction, and a
+/// Runs until the activation at `entry` returns, or gives EMPTY for a pending tier check.
+/// Anything tested at every instruction costs all of them 1% per machine instruction, and a
 /// type parameter is no way around that: a large program gets one body for all types with the test at run time.
 ///
 /// Register and PC offsets are VM-generated, bounded by the stack and
@@ -525,7 +605,7 @@ priv const COUNT_FETCHES: bool = false
 /// address arithmetic. JS integer calculations below widen before use.
 @inline(never)
 @overflow(wrap)
-priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated, EntryMeter } fails { Throw } {
     let cold = jsjit.RunGenerated.enabled()
     let fi = rt.frames.len() - 1
     let frame = rt.frames[fi]
@@ -652,7 +732,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     rt.frames[fi].pc = pc
                     if binary(mut rt, 16, left, right)? == TRUE { pc = b }
                 }
-                if cold && pc == b && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
+                if cold && pc == b && tier_event(mut rt.frames[fi], mut rt.funcs, pc, true) { return EMPTY }
             }
             STEP_LOCAL => {
                 let x = rt.stack[dst]
@@ -683,7 +763,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 rt.realm = frame.realm
                 base = frame.base
                 pc = frame.pc
-                if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
+                if cold && tier_event(mut rt.frames[fi], mut rt.funcs, pc, false) { return EMPTY }
             }
             REJECT_ASYNC => {
                 let g = frame.new_target
@@ -721,7 +801,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             rt.refuel()
                         }
                     }
-                    if cold && b < pc && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, b, true) { return EMPTY }
+                    if cold && b < pc && tier_event(mut rt.frames[fi], mut rt.funcs, b, true) { return EMPTY }
                     pc = b
                 }
             }
@@ -798,7 +878,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             rt.stack[base + ((c >> 8) & 255)] = limit
                             rt.fuel -= 1
                             pc = if next < limit.as_int() { b + 5 } else { rt.code[b + 3] }
-                            if cold && next < limit.as_int() && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
+                            if cold && next < limit.as_int() && tier_event(mut rt.frames[fi], mut rt.funcs, pc, true) { return EMPTY }
                         }
                     }
                     break
@@ -828,7 +908,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.frames[fi].pc = pc
                         if binary(mut rt, 18, left, right)? == TRUE { pc = b }
                     }
-                    if cold && pc == b && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
+                    if cold && pc == b && tier_event(mut rt.frames[fi], mut rt.funcs, pc, true) { return EMPTY }
                     break
                 }
                 if (ins >> 8) & 255 == SWITCH {
@@ -1076,6 +1156,9 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 }
                 let target = if op == NEW { f } else { UNDEFINED }
                 let kind = if f.is_object() { (rt.heap[f.ix()] >> 32).to_u8() } else { 0 }
+                if cold && kind != CLASS_NATIVE && rt.funcs[frame.func].heat <= SAMPLE_CALLS {
+                    observe_call(mut rt,pc - (if ins & 128 == 0 { 1 } else { 4 }),f,op == NEW)
+                }
                 if kind == CLASS_FUNCTION {
                     let n = rt.heap[f.ix() + 2].to_u32()
                     if op != NEW && rt.units[rt.funcs[n].unit].realm == rt.realm && (rt.funcs[n].leaf != 0 || rt.funcs[n].expression.op != 0) &&
@@ -1141,7 +1224,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                             fi += 1
                             base = top
                             pc = frame.pc
-                            if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
+                            if cold && tier_event(mut rt.frames[fi], mut rt.funcs, pc, true) { return EMPTY }
                             break
                         }
                         push_frame(mut rt, args, c, target, dst)?
@@ -1150,7 +1233,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                     frame = rt.frames[fi]
                     base = frame.base
                     pc = frame.pc
-                    if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
+                    if cold && tier_event(mut rt.frames[fi], mut rt.funcs, pc, true) { return EMPTY }
                 } else if kind == CLASS_NATIVE {
                     let q = if op != NEW { quick_number(rt, f) } else { 0u8 }
                     if op != NEW {
@@ -1196,7 +1279,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         frame = rt.frames[fi]
                         base = frame.base
                         pc = frame.pc
-                        if cold && heat_event(mut rt.funcs[frame.func], true) && tier_check(mut rt, fi, pc, true) { return EMPTY }
+                        if cold && tier_event(mut rt.frames[fi], mut rt.funcs, pc, true) { return EMPTY }
                     } else {
                         let raw = rt.heap[f.ix() + 2]
                         let result = native_window(mut rt, raw, base + b + 2, c, target)?
@@ -1224,7 +1307,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.realm = frame.realm
                         base = frame.base
                         pc = frame.pc
-                        if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
+                        if cold && tier_event(mut rt.frames[fi], mut rt.funcs, pc, false) { return EMPTY }
                         break
                     }
                     if frame.flags == FRAME_CONSTRUCT && rt.funcs[frame.func].kind != js.ast.FuncKind.DerivedConstructor {
@@ -1237,7 +1320,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                         rt.realm = frame.realm
                         base = frame.base
                         pc = frame.pc
-                        if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
+                        if cold && tier_event(mut rt.frames[fi], mut rt.funcs, pc, false) { return EMPTY }
                         break
                     }
                 }
@@ -1315,7 +1398,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 rt.realm = frame.realm
                 base = frame.base
                 pc = frame.pc
-                if cold && heat_event(mut rt.funcs[frame.func], false) && tier_check(mut rt, fi, pc, false) { return EMPTY }
+                if cold && tier_event(mut rt.frames[fi], mut rt.funcs, pc, false) { return EMPTY }
             }
             RAISE => {
                 if b == 1 { fail rt.reference_error("Invalid left-hand side in assignment") }
@@ -1347,6 +1430,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 return result
             }
             if cold && pc == HOT_CODE { return EMPTY }
+            if EntryMeter.sampled() && rt.fuel == 1 && sample_heat(mut rt,pc) { return EMPTY }
             fi = rt.frames.len() - 1
             frame = rt.frames[fi]
             base = frame.base
@@ -2030,4 +2114,40 @@ priv fn switch_target(rt:Runtime,x:Value,table:u32,otherwise:u32,mask:u32) -> u3
         i = (i+1) & mask
     }
     otherwise
+}
+
+/// Select the polling variant statically, independently of the
+/// permission that hot_run and its helpers use.
+pub service EntryMeter {
+    fn sampled() -> bool
+    fn threshold() -> u32
+}
+pub layer EntryMeter.Ordinary: EntryMeter {
+    fn sampled() -> bool { false }
+    fn threshold() -> u32 { 0 }
+}
+
+pub fn warm_interpreter(mut rt:Runtime,entry:u64) -> Result<Value,Value> needs { jsjit.RunGenerated, EntryMeter } {
+    match try interpret_all(mut rt,entry) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(e.v)
+    }
+}
+
+/// Attribute a poll's work to the observed activation. A sample is
+/// just a heat hint; hand off the actual live PC, never a guess.
+@cold
+priv fn sample_heat(mut rt:Runtime,pc:u32) -> bool needs { EntryMeter } {
+    let fi = rt.frames.len()-1
+    let n = rt.frames[fi].func
+    let left = rt.funcs[n].heat
+    if left >= HEAT_NEVER { return false }
+    if left == 0 {
+        if rt.funcs[n].generator || rt.funcs[n].async_fn { rt.funcs[n].heat = HEAT_NEVER; return false }
+        left = EntryMeter.threshold()
+    }
+    if left > FUEL_QUANTUM { rt.funcs[n].heat = left-FUEL_QUANTUM; return false }
+    rt.funcs[n].heat = 1
+    rt.frames[fi].pc = pc
+    true
 }
