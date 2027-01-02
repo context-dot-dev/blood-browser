@@ -2,9 +2,7 @@
 
 Every function in Blood Browser that can reach JavaScript carries the row
 `needs { jsjit.RunGenerated }`. It is the permission to run machine code this process generated. The
-browser does not yet publish or enter code through this permission. Only package tests exercise
-the [assembler's code memory](JS-JIT.md#code-memory-for-the-assembler); the existing arithmetic
-worker is separate.
+baseline compiler of docs/JS-TIERS.md uses it; with the tier off it changes nothing at run time.
 
 ## What you have to do
 
@@ -72,6 +70,21 @@ inside it, make it an operation of the service, as `RunGenerated.sync_network` i
 the page (`page.sync_hook`). Do not provide `jsjit.RunGenerated.Off` inside the hook: everything it calls
 would stay in the interpreter for good. No code of the application provides `Off`; keep it so.
 
+### Where `Off` is provided
+
+Nowhere in `pkg/app` or in the engine's own code. A search for `RunGenerated.Off` may find only:
+
+| Where | Why |
+|---|---|
+| tests (`test` blocks and their callbacks) | they check the engine, and have no right to executable memory |
+| `RunGenerated.Off` itself (`pkg/engine/js/generated.blood`) | keeps a native under the provider it was called with |
+| `bench/js/main.blood`, `tests/test262/main.blood` | the root's choice when the tier is not asked for |
+| `plain` in `bench/js/baseline.blood`, `realms` in `bench/js/lifetime.blood` | the interpreter's answer, which the compiled one is compared with |
+| `bench/js/dom`, `bench/memory` | probes of the interpreter and of memory |
+| `tests/apps`, `canvas`, `fetchapi`, `layout/sites`, `platform`, `relayout`, `sites`, `wasm` | roots of test programs |
+
+Anywhere else it takes the compiled tier from every script below it.
+
 ### Do not call `std.perf.rss_bytes` in the engine
 
 Use `jsjit.RunGenerated.resident_bytes()`. The reason is below.
@@ -112,9 +125,10 @@ operations reach the interpreter would be refused (`cannot provide ...: package 
 | Where | What |
 |---|---|
 | `pkg/engine/js/generated.blood` | the service `jsjit.RunGenerated` and its layer `Off` |
-| `pkg/app/generated.blood` | `Generated`, the layer of a page; it has no state, which would travel as a hidden argument through every call |
-| `pkg/jsjit/generated.blood` | `PageProcess`, what a page's layer may ask of its process, over the raw ABI |
-| `pkg/app/main.blood` | the browser root that provides them; it calls `GeneratedABI.allow` once, and `BLOOD_JS_JIT=0` makes that a no |
+| `pkg/app/generated.blood` | `Generated` and `Interpreted`, the layers of a page with the tier on and off; neither has state, which would travel as a hidden argument through every call |
+| `pkg/jsjit/generated.blood` | `PageProcess`, what a page's layer may ask of its process, over the extern services |
+| `pkg/jsjit/process.c` | the state of the process: whether the tier is on, its tuning, the generation number, the arena's chunks |
+| `pkg/app/main.blood` | provides them and calls `jsjit.begin_process` once, from `BLOOD_JS_JIT` and `BLOOD_JS_TIER`; `bench/js` and `tests/test262` do the same for their roots |
 | `pkg/engine/js/native_modules.blood` | the match from module to dispatcher |
 
 The service is declared in the engine, though its name is in `jsjit`, because its operations name
@@ -135,6 +149,15 @@ Blood 0.0.21:
 service, and Blood charges `.Ffi` and `.Unsafe` to every layer whose operations can reach that call. The
 collector makes it, so the engine could not provide `Off` around a native. Under `Off` the reading is a
 fixed small number: the heap limit applies in tests, the resident limit does not.
+
+**The root chooses between two layers.** `enabled` is a constant in each, so the interpreter is compiled once
+without any of the tier and once with it. One instance that asks at run time was tried: the test sits in the
+interpreter's loop and cost the React flow 3 % with the tier off and 1 % with it on.
+
+**No layer has state.** A field of a layer, even one flag, is reached through a pointer that every function
+able to reach the interpreter then takes and passes on, tier on or off. So the settings, the generation
+number and the arena are variables of `process.c`, and an operation asks for them. `Machine` in the root's
+`generated.blood` puts the typed entry behind a safe service for the same reason as `PageProcess`.
 
 What would remove these detours is a stored function type that carries effects, such as
 `fn(mut Runtime, u32, u32, u32) -> bool needs { RunGenerated }`, checked where it is called.

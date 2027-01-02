@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 // Exercise the ownership rule at the OS thread boundary. Use a C leaf as
 // the entry so that the test also works on hosts that forbid executable maps.
 #include <assert.h>
@@ -8,6 +11,11 @@
 #include <pthread.h>
 
 int32_t bb_kernel_permitted(void) { return 1; }
+
+static void *small_stack(void *unused) {
+    assert(!bb_process_stack_room());
+    return NULL;
+}
 
 static uint64_t leaf(void) {
     uint64_t w[WORDS];
@@ -52,6 +60,14 @@ int main(void) {
     pthread_t workers[7];
     uint64_t w[WORDS];
     assert(!bb_code_invoke(&code).ok);
+    assert(bb_process_stack_room());
+    pthread_attr_t small;
+    pthread_t thread;
+    assert(!pthread_attr_init(&small));
+    assert(!pthread_attr_setstacksize(&small, STACK_RESERVE / 2));
+    assert(!pthread_create(&thread, &small, small_stack, NULL));
+    assert(!pthread_attr_destroy(&small));
+    assert(!pthread_join(thread, NULL));
     assert(!bb_code_install(&start) && run(1) == UINT64_MAX);
     bb_generated_allow(1);
     assert(run(1) == UINT64_MAX);
@@ -85,6 +101,7 @@ int main(void) {
     assert(!bb_generated_allowed() && !bb_process_take(w, 35));
     assert(!bb_code_invoke(&code).ok);
     assert(!bb_process_generation() && !bb_code_install(&code));
+    assert(!bb_process_stack_room());
     assert(bb_code_run(1, NULL, 0, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == UINT64_MAX);
     assert(bb_code_map(4096) == UINT64_MAX);
     assert(!bb_code_writable(0, 4096) && !bb_code_executable(0, 4096));

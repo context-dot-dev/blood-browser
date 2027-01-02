@@ -1,0 +1,121 @@
+namespace jsbench
+
+/// Executable and writable-executable bytes of this process that no file backs.
+priv fn mapped_code() -> (u64,u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let code = 0u64
+    let both = 0u64
+    for line in std.sys.Fs.read_text("/proc/self/maps")?.lines() {
+        if !line.contains(" 00:00 0") || line.contains("[") { continue }
+        let words = line.split(" ")
+        let ends = words[0].split("-")
+        let size = (std.num.parse_u64_radix(ends[1],16) ?? 0)-(std.num.parse_u64_radix(ends[0],16) ?? 0)
+        if words[1].starts_with("r-x") { code += size }
+        if words[1].contains("wx") { both += size }
+    }
+    (code,both)
+}
+
+/// `count` functions of their own text, each called until it is compiled.
+priv fn many(round:u64,count:u64) -> str {
+    let out = "'use strict';(()=>{let fs=["
+    for i in 0..count {
+        let k = round*count+i
+        out = "${out}(x)=>{let a={v:x,w:$k},b=[x,$k,3];for(let j=0;j<3;j++){a.v=a.v+b[1]-j;b[0]=b[0]+a.w;a.w=a.w*3%1000}return a.v+b[0]+a.w},"
+    }
+    "${out}];return ()=>{let t=0;for(let r=0;r<16;r++)for(let i=0;i<fs.length;i++)t=(t+fs[i](r))%1000003;return t}})()"
+}
+
+/// Many runtimes through one provider, one of them living through all of
+/// it. The arena stays within its cap, resets are noticed by the runtime
+/// that did not ask for them, and results are the interpreter's.
+priv fn lifetime(rounds:u64) -> u8 needs { jsjit.RunGenerated, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let first = web.Host.offline()?
+    let elder = js.Runtime.with_host(move first)
+    defer elder.close()
+    elder.set_deadline(std.perf.now_ns()+60000000000)
+    try {
+        let kept = elder.eval_script(many(9999,40),"elder")?
+        let _ = elder.push(kept)
+        let want = plain(mut elder,kept)?
+        let peak = 0u64
+        let begun = jsjit.RunGenerated.generation()
+        for round in 0..rounds {
+            let host = web.Host.offline()?
+            let rt = js.Runtime.with_host(move host)
+            defer rt.close()
+            rt.set_deadline(std.perf.now_ns()+60000000000)
+            let f = rt.eval_script(many(round,400),"page")?
+            let _ = rt.push(f)
+            let expected = plain(mut rt,f)?
+            for _ in 0..3 {
+                if !rt.same_value(rt.call_open(f,js.UNDEFINED,[])?,expected) { return 7 }
+                if !elder.same_value(elder.call_open(kept,js.UNDEFINED,[])?,want) { return 8 }
+            }
+            js.flush_tier(mut rt)
+            if rt.host.jit_stats[12] < 400 { return 9 }
+            let (code,both) = mapped_code()?
+            if both != 0 { return 10 }
+            peak = std.num.max(peak,code)
+        }
+        js.flush_tier(mut elder)
+        let resets = jsjit.RunGenerated.generation()-begun
+        std.sys.Stdio.write_out("$rounds runtimes\t$resets resets\t$peak peak executable bytes\t${elder.host.jit_stats[12]} compiled by the elder\n")?
+        if resets == 0 || peak > jsjit.ARENA_CHUNK*jsjit.ARENA_CHUNKS || elder.host.jit_stats[12] <= 40 { 11 } else { 0 }
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(elder.format_uncaught(v)); 6 }
+        _ => ?
+    }
+}
+
+/// Calls and returns between two realms of one runtime, in both directions
+/// and nested. Every prototype, global and lexical constant is its realm's.
+priv fn realms() -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    let host = web.Host.offline()?
+    let rt = js.Runtime.with_host(move host)
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+30000000000)
+    try {
+        let _ = rt.create_realm()?
+        // A function that is wrong about its realm in any way answers NaN.
+        let fs:Vec<js.Value> = []
+        let runs:Vec<js.Value> = []
+        for r in 0u32..2 {
+            rt.realm = r
+            let f = rt.eval_script(inner_source(10+r*7),"inner")?
+            let _ = rt.push(f)
+            fs.push(f)
+            let g = rt.eval_script(outer_source(100+r),"outer")?
+            let _ = rt.push(g)
+            runs.push(g)
+        }
+        // Either realm may be the first to compile, and to be current.
+        for turn in 0u32..24 {
+            let who = (turn/3)&1
+            rt.realm = (turn/5)&1
+            let args = [fs[turn&1],fs[1-(turn&1)]]
+            let from = rt.realm
+            let expected = provide { jsjit.RunGenerated.Off } { rt.call_open(runs[who],js.UNDEFINED,args)? }
+            let got = rt.call_open(runs[who],js.UNDEFINED,args)?
+            if !rt.same_value(got,expected) {
+                std.sys.Stdio.eprintln("turn $turn: ${rt.to_text(got)?} for ${rt.to_text(expected)?}")
+                return 7
+            }
+            if rt.realm != from { return 8 }
+        }
+        js.flush_tier(mut rt)
+        std.sys.Stdio.write_out("two realms\t${rt.host.jit_stats[12]} compiled\t${rt.host.jit_stats[15]} entries\t${rt.host.jit_stats[10]} native calls\n")?
+        if rt.host.jit_stats[12] < 4 { 9 } else { 0 }
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); 6 }
+        _ => ?
+    }
+}
+
+/// Throws when it is wrong about its realm in any way.
+priv fn inner_source(tag:u32) -> str {
+    "let secret=$tag; (function(n,back){ let a=[n,n+1],o={v:n},c=()=>secret,t=0; for(let x of a)t+=x; if(Object.getPrototypeOf(a)!==Array.prototype)throw 'array $tag'; if(Object.getPrototypeOf(o)!==Object.prototype)throw 'object $tag'; if(Object.getPrototypeOf(c)!==Function.prototype)throw 'closure $tag'; if(this!==globalThis)throw 'global $tag'; if(c()!==$tag)throw 'lexical $tag'; return t+o.v+secret+(back?back(n):0) })"
+}
+
+priv fn outer_source(tag:u32) -> str {
+    "let mine=$tag; (function(f,g){ let t=0; for(let i=0;i<200;i++){ t+=f(i)+mine; t+=g(i,f); t+=f(i,g); let a=[i]; if(Object.getPrototypeOf(a)!==Array.prototype)throw 'outer $tag' } return t })"
+}

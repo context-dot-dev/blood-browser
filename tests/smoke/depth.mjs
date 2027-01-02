@@ -142,6 +142,35 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
     }),
   ]);
   server.close(); server.closeAllConnections?.();
+
+  // A direct eval re-enters the interpreter below a waiting driver. Keep
+  // the function compiled while the native stack fills. At 4 MiB even
+  // builds with smaller frames used to fault before reaching NATIVE_DEPTH.
+  if (process.platform === 'linux' && process.arch === 'x64') {
+    const html = `<!doctype html><script>
+      var depth = 0;
+      function throughEval() { ++depth; return eval('throughEval()'); }
+      try { throughEval() } catch (e) { document.title = e.name + ':' + depth; }
+    </script>`;
+    const child = spawn(limitStack, ['4096', bin, 'eval', '--html', html, '--script', 'document.title'], {
+      env: { ...process.env, BLOOD_JS_JIT: 'baseline', BLOOD_JS_TIER: 'exit=0' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let text = '', err = '';
+    child.stdout.on('data', x => { text += x; });
+    child.stderr.on('data', x => { err += x; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
+    const [code, signal] = await new Promise(done => child.on('close', (c, s) => done([c, s])));
+    clearTimeout(timer);
+    if (code === 4 && err.includes('baseline execution unavailable') &&
+        !['baseline', 'profile'].includes(process.env.BLOOD_JS_JIT)) {
+      console.error('skip compiled eval depth probe: baseline execution unavailable');
+    } else {
+      const match = /^"RangeError:(\d+)"$/.exec(text.trim());
+      check('depth: compiled direct eval on a small stack', code === 0 && match && Number(match[1]) > 64,
+        `${text.trim()} exit ${code} ${signal ?? ''} ${err.slice(-300)}`);
+    }
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
