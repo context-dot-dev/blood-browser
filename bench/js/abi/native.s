@@ -57,18 +57,24 @@
 	cmova ebx,[r12+12]
 	mov eax,[r12]
 	add rax,rbx
+	mov [rbp+12],eax
+.ifdef PAGED
 	cmp rax,[r9]
 	jae fail
-	mov [rbp+12],eax
-	.ifdef PAGED
-mov esi,eax
+	mov esi,eax
 	shr esi,6
 	add rsi,[r9+280]
 	add rax,[r9+rsi*8]
-.else
-add rax,[r9+280]
-.endif
 	mov rax,[r9+rax*8]
+.else
+	# An early caller can outlive the flat prefix. Its offset is
+	# relative to the data origin, after the shared page of zeroes.
+	cmp rax,[r9+360]
+	jae page\special
+	add rax,[r9+352]
+	mov rax,[r9+rax*8+512]
+found\special:
+.endif
 	test rax,rax
 	jz fail
 .if \special
@@ -349,6 +355,21 @@ tail:
 	pop rbp
 	pop rbx
 	jmp rax
+.ifndef PAGED
+.macro PAGE special
+page\special:
+	cmp rax,[r9]
+	jae fail
+	mov esi,eax
+	shr esi,6
+	add rsi,[r9+280]
+	add rax,[r9+rsi*8]
+	mov rax,[r9+rax*8]
+	jmp found\special
+.endm
+PAGE 0
+PAGE 1
+.endif
 fail:
 	pop r12
 	pop rbp

@@ -20,17 +20,21 @@ mov r10d,[rax-48]
 cmp r10,[r9+48]
 jne fail
 mov r10d,[rax-100]
+.ifdef PAGED
 cmp r10,[r9]
 jae fail
-.ifdef PAGED
 mov r11d,r10d
 shr r11d,6
 add r11,[r9+280]
 add r10,[r9+r11*8]
-.else
-add r10,[r9+280]
-.endif
 mov r11,[r9+r10*8]
+.else
+cmp r10,[r9+360]
+jae page
+add r10,[r9+352]
+mov r11,[r9+r10*8+512]
+found:
+.endif
 test r11,r11
 jz fail
 mov r10d,[rax-40]
@@ -78,6 +82,17 @@ cmp r10d,0xfffb
 je flags_ok
 mov rsi,[rdi+16]
 jmp flags_ok
+.ifndef PAGED
+page:
+cmp r10,[r9]
+jae fail
+mov r11d,r10d
+shr r11d,6
+add r11,[r9+280]
+add r10,[r9+r11*8]
+mov r11,[r9+r10*8]
+jmp found
+.endif
 fail:
 # The launcher consumed the target on entry. Return the value in
 # its place, without another register lookup on the way out.
