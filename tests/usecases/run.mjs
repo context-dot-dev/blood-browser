@@ -17,6 +17,7 @@ import { bundle } from './bundle.mjs';
 import { documents } from './documents.mjs';
 import { flows, sessions } from './flows.mjs';
 import { errors } from './errors.mjs';
+import { retries } from './retries.mjs';
 import { network } from './network.mjs';
 
 const {values: opts} = parseArgs({options: {
@@ -88,7 +89,7 @@ try {
   const cases = [];
   const add = (id, test) => cases.push({id, test});
   const context = {site, add, api, cli, tmp, run, bin:opts.bin, serviceURL:()=>base, shell};
-  for (const generate of [encodings,catalog,pictures,network,errors,flows,sessions,documents,bundle,printCases,examples]) {
+  for (const generate of [encodings,catalog,pictures,network,errors,retries,flows,sessions,documents,bundle,printCases,examples]) {
     generate(context);
   }
   assert.equal(new Set(cases.map(c=>c.id)).size, cases.length, 'duplicate case id');

@@ -91,7 +91,7 @@ make('flags','Command-line flags','Options from the built-in help for each mode.
   ...automationHelp(dev===wd?'DevTools and WebDriver':'DevTools',dev),
   ...(dev===wd?[]:['',...automationHelp('WebDriver',wd)]),'',
   '## DNS on Unix','',
-  'There is no CLI flag for DNS servers, retry count, or resolver timeout. Direct Unix lookups read `/etc/resolv.conf` and `/etc/hosts` once per worker. For each name, Blood Browser sends A and AAAA questions together over UDP. It waits up to 1.5 seconds per attempt and makes up to two attempts per resolver, using at most three resolvers. With one resolver, a timeout after three seconds includes a retry. If both queries return NXDOMAIN, the lookup ends without a retry. Use your system resolver configuration to choose DNS servers. `--host-resolver-rules` only maps or excludes names for browser-controlled testing and routing.','',
+  'There is no CLI flag for DNS servers, DNS retry count, or resolver timeout. Direct Unix lookups read `/etc/resolv.conf` and `/etc/hosts` once per worker. For each name, Blood Browser sends A and AAAA questions together over UDP. It waits up to 1.5 seconds per attempt and makes up to two attempts per resolver, using at most three resolvers. With one resolver, a timeout after three seconds includes a retry. If both queries return NXDOMAIN, the lookup ends without a retry. Use your system resolver configuration to choose DNS servers. `--host-resolver-rules` only maps or excludes names for browser-controlled testing and routing.','',
   'See [MCP commands and options](/docs/mcp-tools#commands) for the two MCP transports.'
 ]);
 const api = await schema();

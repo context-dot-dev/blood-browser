@@ -1,0 +1,47 @@
+/// `--retries`: loading a page again after a failure that may pass.
+namespace app
+
+/// Whether another try could end better. `status` is the page's HTTP status, 0 without one.
+/// Only for jobs without actions or a caller's script: those could send something twice.
+priv fn may_pass(job: Job, kind: FailKind, status: u32) -> bool {
+    match kind {
+        .BadJob | .BadUrl => false
+        // `Protocol` includes a server that closes the connection without answering.
+        .Dns | .Connect | .Protocol => true
+        // A page that lacks what the job waits for runs out of time too, and a worker that was
+        // stopped at its deadline can't say which of the two happened.
+        .Timeout => job.wait_selector.is_empty() && job.wait_function.is_empty()
+        _ => (status is 429 | 502 | 503 | 504)
+    }
+}
+
+/// The pause before try number `tries` after the first: 1 s, then twice as long each time, to 30 s.
+priv fn retry_wait_ms(tries: u64) -> u64 {
+    let wait: u64 = 1000 << (tries - 1)
+    std.num.min(wait, 30_000)
+}
+
+/// A rendered error page can set cookies, and the next try sends them. Without a snapshot the job keeps
+/// the jar it has. The jar holds the `--cookie` seeds too: sending those again would undo a newer value.
+priv fn carry_jar(mut job: Job, jar: Option<Vec<net.Cookie>>) {
+    if jar is .Some(cookies) {
+        job.session_jar = .Some(cookies.clone())
+        job.cookies.clear()
+    }
+}
+
+/// Renders in this process. Every try gets the job's whole time limit, as in a worker.
+/// Unlike a worker, it can't be killed at the deadline: with `strict`, a late result is
+/// discarded even if encoding finished successfully.
+priv fn render_tries(b: Batch, move job: Job, strict: bool) -> Output needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, jsjit.Native } {
+    let tries: u64 = 0
+    loop {
+        let deadline = std.perf.now_ns() + job.timeout_ms * 1_000_000
+        let out = if strict { render(job) } else { render_cli(job) }
+        if strict && std.perf.now_ns() >= deadline { out.refuse(.Timeout, "page deadline exceeded") }
+        if tries >= b.retries || !may_pass(job, out.fail, out.status) { return move out }
+        carry_jar(mut job, out.session_jar)
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(retry_wait_ms(tries).to_i64()))
+    }
+}

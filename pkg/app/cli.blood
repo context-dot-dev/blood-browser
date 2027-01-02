@@ -82,6 +82,7 @@ priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
     flag(mut s, "sync", "Flush output files and parent directories for power-loss durability")
     option(mut s, "concurrency", "j", "Parallel pages, 1..64 (default 4)")
     option(mut s, "urls-file", "", "More URLs from a text file, one per line, or - for stdin; lines starting with # are skipped")
+    option(mut s, "retries", "", "Load a page again up to this many times, 0..10 (default 0), after a timeout, a failed connection or HTTP 429, 502, 503 or 504")
     option(mut s, "html", "", "Use literal HTML; URL sets the base")
     option(mut s, "viewport", "", "WIDTHxHEIGHT in CSS pixels (1280x720)")
     option(mut s, "width", "", "Viewport width")
@@ -215,6 +216,7 @@ priv struct Batch {
     fail_http: bool = false
     json: bool
     width: u64
+    retries: u64 = 0
 }
 
 priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.Stdio } fails { ApiError, std.sys.IoError } {
@@ -282,8 +284,12 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.S
     }
     if urls.len() > 1 && output != "-" && !output.contains("{n}") { fail bad("use {n} in --output for multiple URLs") }
     let width = number(m, "concurrency", 4, 1, 64)?
+    let retries = number(m, "retries", 0, 0, 10)?
+    if retries > 0 && (r.job.source != "" || !r.job.actions.is_empty()) {
+        fail bad("--retries can't be used with eval, --script or --actions: another try could send something twice")
+    }
     let json = r.json || r.job.timings || (urls.len() > 1 && output == "-")
-    Batch { job: move r.job, urls, output, proxy_set: has(m, "proxy"), bypass_set: has(m, "no-proxy"), synced: has(m, "sync"), fail_http: has(m, "fail"), json, width }
+    Batch { job: move r.job, urls, output, proxy_set: has(m, "proxy"), bypass_set: has(m, "no-proxy"), synced: has(m, "sync"), fail_http: has(m, "fail"), retries, json, width }
 }
 
 priv fn page_exit(kind: FailKind) -> u8 {
@@ -568,7 +574,7 @@ priv fn run_batch(mut b: Batch, entered: u64, denied: bool) -> u8 needs { jsjit.
         proxy_env("all_proxy", "ALL_PROXY"), proxy_env("no_proxy", "NO_PROXY"))
     if b.urls.len() == 1 {
         let setup_us = (std.perf.now_ns() - entered) / 1000
-        let out = render_cli(b.job)
+        let out = if b.retries == 0 { render_cli(b.job) } else { render_tries(b, b.job.clone(), false) }
         save_page_jar(mut b, out)?
         if b.job.timings { out.timings.push(Timing { stage: "cli setup", us: setup_us }) }
         let code = emit(b, 1, move out)?
@@ -585,11 +591,7 @@ priv fn run_batch(mut b: Batch, entered: u64, denied: bool) -> u8 needs { jsjit.
         for i in 0..b.urls.len() {
             let job = b.job.clone()
             job.url = b.urls[i].clone()
-            // Unlike Unix workers, the in-process renderer cannot be killed at the deadline.
-            // Discard a late result even if encoding finished successfully.
-            let deadline = std.perf.now_ns() + job.timeout_ms * 1_000_000
-            let out = render(job)
-            if std.perf.now_ns() >= deadline { out.refuse(.Timeout, "page deadline exceeded") }
+            let out = render_tries(b, move job, true)
             code = std.num.max(code, finish_page(mut b, i + 1, move out, setup_us)?)
         }
         return code

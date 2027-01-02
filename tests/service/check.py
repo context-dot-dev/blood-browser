@@ -77,6 +77,9 @@ def check_cli(tmp):
     cli("text", "--urls-file", "-", stdin=b"\xff\xfea\0", expect=2)
     for option, path in [("--output", "same"), ("--cookie-jar", tmp/"unused")]:
         cli("html", "--urls-file", "-", option, path, stdin=b"localhost\nlocalhost\n", expect=2)
+    cli("text", "about:blank", "--retries", "1", "--actions", '[{"click":"a"}]', expect=2)
+    cli("eval", "about:blank", "1", "--retries", "1", expect=2)
+    cli("text", "about:blank", "--retries", "11", expect=2)
     cli("serve", "--host", "0.0.0.0", expect=2)
     cli("serve", "--host", "127.0.0.2", expect=2)
     cli("serve", "--token", "", expect=2)

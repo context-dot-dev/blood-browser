@@ -1,0 +1,86 @@
+namespace app
+
+test "only failures that may pass are worth another try" {
+    let job = Job {}
+    assert may_pass(job, .Dns, 0) && may_pass(job, .Connect, 0) && may_pass(job, .Protocol, 0) && may_pass(job, .Timeout, 0)
+    assert may_pass(job, .None, 429) && may_pass(job, .None, 502) && may_pass(job, .None, 503) && may_pass(job, .None, 504)
+    assert !may_pass(job, .None, 0) && !may_pass(job, .None, 200) && !may_pass(job, .None, 404) && !may_pass(job, .None, 500)
+    assert !may_pass(job, .BadJob, 503) && !may_pass(job, .BadUrl, 0) && !may_pass(job, .Tls, 0) && !may_pass(job, .Blocked, 0)
+    // The error page of a busy server lacks the element, but the real page may have it.
+    assert !may_pass(job, .NoSuchElement, 200) && may_pass(job, .NoSuchElement, 503)
+    let waits = Job { wait_selector: "#late" }
+    assert !may_pass(waits, .Timeout, 0) && may_pass(waits, .Connect, 0)
+}
+
+test "pauses between tries grow to a limit" {
+    assert retry_wait_ms(1) == 1000 && retry_wait_ms(2) == 2000 && retry_wait_ms(5) == 16_000
+    assert retry_wait_ms(6) == 30_000 && retry_wait_ms(10) == 30_000
+}
+
+test "retries are off by default and refused for jobs that may send something" {
+    provide { std.sys.Host } {
+        assert batch(.Text, cli.matches(page_spec(), ["example.test"])?)?.retries == 0
+        assert batch(.Text, cli.matches(page_spec(), ["example.test", "--retries", "2"])?)?.retries == 2
+        assert batch(.Evaluate, cli.matches(page_spec(), ["example.test", "1", "--retries", "0"])?)?.retries == 0
+        let too_many: Option<Batch> = try parse_batch(.Text, ["text", "example.test", "--retries", "11"])
+        let script: Option<Batch> = try parse_batch(.Evaluate, ["eval", "example.test", "1", "--retries", "1"])
+        let actions: Option<Batch> = try parse_batch(.Text, ["text", "example.test", "--retries", "1", "--actions", r#"[{"click":"a"}]"#])
+        assert too_many.is_none() && script.is_none() && actions.is_none()
+    }
+}
+
+test "a batch tries failed pages again and keeps every other result" {
+    provide { std.sys.Host, std.sys.ProcSys, Sys } {
+        let b = batch(.Text, cli.matches(page_spec(), ["a.test", "b.test", "c.test", "--retries", "1"])?)?
+        let p = Pool.new(PoolConfig { size: 3 })
+        for i in 0..p.workers.len() { p.workers[i].state = .Idle }
+        let tries: Vec<Tries> = Vec.filled(3, Tries {})
+        let again: Vec<Again> = []
+        p.finished.push(Finished { ticket: 1, end: .Answer(Output { status: 503 }), pid: 0 })
+        p.finished.push(Finished { ticket: 3, end: .Crashed("it exited"), pid: 0 })
+        p.finished.push(Finished { ticket: 2, end: .TimedOut, pid: 0 })
+        keep_trying(b, mut p, mut tries, mut again, 5)
+        assert p.finished.len() == 1 && p.finished[0].ticket == 3
+        assert again.len() == 2 && tries[0].count == 1 && tries[1].count == 1 && tries[2].count == 0
+        // Nothing is due yet, and the poller must wake for it although every worker is idle.
+        assert take_due(mut again, 5) == 0
+        assert batch_pause(p, again, 5) == .Some(1_000_000_000)
+        let due: u64 = 1_000_000_005
+        assert batch_pause(p, again, due) == .Some(0)
+        let first = take_due(mut again, due)
+        let second = take_due(mut again, due)
+        assert first + second == 3 && first != second && take_due(mut again, due) == 0
+        assert batch_pause(p, again, due).is_none()
+        // The last try's failure stays, to be printed once.
+        p.finished.push(Finished { ticket: 1, end: .Answer(Output { status: 503 }), pid: 0 })
+        keep_trying(b, mut p, mut tries, mut again, due)
+        assert p.finished.len() == 2 && again.is_empty()
+        assert batch_step(mut p, 0) is .Print(f) && f.ticket == 1
+    }
+}
+
+test "another try in a batch sends the cookies that the failed one left" {
+    provide { std.sys.Host, std.sys.ProcSys, Sys } {
+        let b = batch(.Text, cli.matches(page_spec(), ["a.test", "b.test", "-j", "1", "--cookie", "route=old", "--retries", "2"])?)?
+        b.job.session_jar = .Some([])
+        let p = Pool.new(PoolConfig { size: 1 })
+        let tries: Vec<Tries> = Vec.filled(2, Tries {})
+        let again: Vec<Again> = []
+        let first = page_job(b, 1, tries)
+        assert first.cookies.len() == 1 && first.session_jar is .Some(none) && none.is_empty()
+        let route = net.Cookie { name: "route", value: "ready", domain: "a.test" }
+        p.finished.push(Finished { ticket: 1, end: .Answer(Output { status: 503, session_jar: .Some([route.clone()]) }), pid: 0 })
+        keep_trying(b, mut p, mut tries, mut again, 5)
+        // The seed would put the old value back.
+        let second = page_job(b, 1, tries)
+        assert second.cookies.is_empty() && second.session_jar is .Some(jar) && jar.len() == 1 && jar[0] == route
+        // A try that leaves no jar keeps the last one.
+        p.finished.push(Finished { ticket: 1, end: .TimedOut, pid: 0 })
+        keep_trying(b, mut p, mut tries, mut again, 5)
+        let third = page_job(b, 1, tries)
+        assert third.session_jar is .Some(kept) && kept.len() == 1 && kept[0] == route
+        // Other pages start from the batch's own jar.
+        let other = page_job(b, 2, tries)
+        assert other.url == b.urls[1] && other.cookies.len() == 1 && other.session_jar is .Some(own) && own.is_empty()
+    }
+}
