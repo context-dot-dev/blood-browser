@@ -22,7 +22,14 @@ jne fail
 mov r10d,[rax-100]
 cmp r10,[r9]
 jae fail
+.ifdef PAGED
+mov r11d,r10d
+shr r11d,6
+add r11,[r9+280]
+add r10,[r9+r11*8]
+.else
 add r10,[r9+280]
+.endif
 mov r11,[r9+r10*8]
 test r11,r11
 jz fail
@@ -46,11 +53,9 @@ inc QWORD PTR [r9+80]
 jmp r11
 window:
 # After a tail call our registers began lower than they do now.
-mov r11d,[rax-56]
-mov [r9+32],r11
-mov r11d,[rax-100]
-add r11,[r9+280]
-mov r11,[r9+r11*8]
+mov r10d,[rax-56]
+mov [r9+32],r10
+mov r10d,[rax-40]
 jmp no_window
 constructed:
 cmp DWORD PTR [rax-24],2
@@ -71,6 +76,9 @@ je flags_ok
 mov rsi,[rdi+16]
 jmp flags_ok
 fail:
+# The launcher consumed the target on entry. Return the value in
+# its place, without another register lookup on the way out.
+mov [r9+96],rsi
 mov eax,[r9+104]
 shl rax,32
 or rax,r8

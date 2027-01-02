@@ -1,0 +1,98 @@
+namespace js
+
+/// High reason bit marks a materialized native call. The low bits
+/// continue to charge a call exit (bucket 1), including for retirement.
+priv const PAD_REASON:u64 = 0x81
+/// Outside the quick table. Invoke the existing checked projection,
+/// not a generic quick function, before falling back to native_window.
+priv const PAD_METHOD:u8 = 255
+
+/// Constructors called as ordinary functions are fine. NEW itself,
+/// forwarding, projection and self-hosted text require the call step.
+@inline
+priv fn pad_form(raw:u64,q:u8,realm:u32) -> bool {
+    raw>>40 == realm.to_u64() && raw & ((NATIVE_NODE_METHOD|NATIVE_NODE_GETTER).to_u64()<<36) == 0 &&
+        q < Q_SELFHOSTED && q != Q_CALL && q != Q_APPLY
+}
+
+/// The driver has published the common fields and charged the trial.
+/// Consume the window and publish the continuation before any GC.
+@inline(never)
+priv fn land_native(mut rt:Runtime,fi:u64) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    let spec = rt.tier[ROW_CONTROL][TW_TARGET]
+    let age = rt.tier[ROW_CONTROL][TW_GENERATION]
+    let collection = rt.gc_count
+    rt.frames[fi].pc = (spec>>32).to_u32()
+    let offsets = spec.to_u32()
+    if rt.no_gc == 0 && rt.tier[ROW_CONTROL][TW_STRESS] != 0 {
+        let count = rt.tier[ROW_CONTROL][TW_STRESS]
+        rt.tier[ROW_CONTROL][TW_STRESS] = count+1
+        if count <= 200 || count%512 == 0 { rt.collect() }
+    }
+    native_pad(mut rt,fi,offsets,age,collection)?
+}
+
+/// The permanent side of Lower.native_pad. The callee and its receiver
+/// are rooted in the committed frame, not values borrowed from the
+/// launcher. Call exactly once. Throw propagates to unwind_frames.
+/// False means the interpreter owns the already advanced continuation.
+@inline(always)
+@overflow(wrap)
+priv fn native_pad(mut rt:Runtime,fi:u64,spec:u32,age:u64,collection:u64) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+    let base = rt.frames[fi].base
+    let window = base+(spec&255)
+    let dst = base+((spec>>8)&255)
+    let argc = (spec>>16)&255
+    let q = (spec>>24).to_u8()
+    let v = if q == PAD_METHOD {
+        node_call(mut rt,rt.stack[window],rt.stack[window+1],window+2,argc)?
+    } else if q == 0 { EMPTY } else { quick_call(mut rt,q,window,argc)? }
+    if v.is_empty() { v = native_window(mut rt,rt.heap[rt.stack[window].ix()+2],window+2,argc)? }
+    rt.stack[dst] = v
+
+    // A callback can collect evaluated units, retire its own caller,
+    // change coverage, grow the table or reset the arena. Never carry
+    // a function number, PC, site or target through that call.
+    if collection != rt.gc_count || rt.host.tools.recording_coverage ||
+        rt.tier.is_empty() || rt.tier[ROW_CONTROL][TW_GENERATION] != age { return false }
+    let frame: view Frame = rt.frames[fi]
+    let f: view Func = rt.funcs[frame.func]
+    // write_entry fetches the live PC's target afresh; bb_code_run
+    // independently checks the owner and live generation.
+    frame.realm == rt.realm && f.realm == rt.realm && f.heat >= HEAT_SPARES &&
+        frame.pc >= f.start && frame.pc < f.end
+}
+
+/// Extra profile totals, outside the fixed-size per-site table.
+pub const PROFILE_CALLS:u64 = PROFILE_ORIGIN+5
+pub const PROFILE_PADS:u64 = PROFILE_CALLS+1
+pub const PROFILE_PAD_END:u64 = PROFILE_PADS+10
+
+/// Classify the old routes without invoking a getter or proxy.
+priv fn profile_call_exit(mut rt:Runtime,fi:u64,pc:u32,reason:u64,op:u32) {
+    if !(op is CALL | BARE_CALL | INVOKE | NEW) { return }
+    rt.host.jit_stats[PROFILE_CALLS] += 1
+    let kind = 0u64
+    if reason == PAD_REASON { kind = 0 }
+    else if reason == 4 { kind = 1 }
+    else if op == NEW { kind = 2 }
+    else {
+        let frame = rt.frames[fi]
+        let d = decode_base(rt,pc)
+        let x = rt.stack[frame.base+d.b]
+        let f = if op == INVOKE { Value { bits:guess_property(rt,x,rt.sites[frame.first_site+d.c].key) } } else { x }
+        let class = rt.class_of(f)
+        if class == CLASS_FUNCTION { kind = 3 }
+        else if class != CLASS_NATIVE { kind = 4 }
+        else {
+            let raw = rt.heap[f.ix()+2]
+            let q = quick_number(rt,f)
+            if raw>>40 != rt.realm.to_u64() { kind = 5 }
+            else if q == Q_CALL || q == Q_APPLY { kind = 6 }
+            else if q >= Q_SELFHOSTED { kind = 7 }
+            else if !pad_form(raw,q,rt.realm) { kind = 8 }
+            else { kind = 9 }
+        }
+    }
+    rt.host.jit_stats[PROFILE_PADS+kind] += 1
+}

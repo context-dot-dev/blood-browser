@@ -291,6 +291,11 @@ def reach():
             continue
         lines, at = text.splitlines(), None
         for n, line in enumerate(lines, 1):
+            # One file may declare several namespaces. Qualify each
+            # seed by the namespace in force at its declaration.
+            if declaration := re.match(r'^namespace (\S+)', line):
+                space, at = declaration, None
+                continue
             if m := DECL.match(line):
                 at = (n, m[1])
                 if m[1] == 'dispatch' and space[1] == 'js':

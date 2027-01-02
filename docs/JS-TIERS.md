@@ -1,8 +1,9 @@
 # A baseline for register bytecode
 
 Linux x86-64 experiment, **opt-in**. Run the browser with
-`BLOOD_JS_JIT=baseline` (0 for interpreter). This replaces the numeric packet worker, which
-remains automatic when the variable is unset. With the default setting
+`BLOOD_JS_JIT=baseline` (0 for interpreter). Normally this replaces the numeric packet worker, which
+remains automatic when the variable is unset. Long initial warm-ups can
+use the worker until the compiler is ready (see below). With the default setting
 the new compiler does not publish code or map its arena. Use Blood.getJitStats: baselineAttempts, baselineCalls and
 baselineCompileNs are cumulative; enabled refers to the old worker.
 An explicit `baseline` or `profile` request requires a supported build and
@@ -35,6 +36,9 @@ emitter, guards and lifetime protocol.
     python3 bench/js/encodings.py
     python3 bench/js/instructions.py off=BIN on=BIN:baseline keep=BIN:baseline:exit=0
     python3 bench/js/abi/templates.py
+    node tests/jsjit/boundary.mjs BIN --require-native
+    node tests/jsjit/transitions.mjs BIN --require-native
+    node bench/js/tiergap/instructions.mjs --engines engines.json --kernels bench/js/boundary-kernels.js --jobs 1
 
 The file evaluates to a repeatable zero-argument function. Setup, three
 plain warmups and three generated-mode warmups precede paired calls.
@@ -138,17 +142,62 @@ recording uses ordinary dispatch. Interpreter-only and cold cases include
 resumable functions, cross-realm activations and switch tables. Merely
 having other realms or a CDP session is not a veto.
 
+For a requested warm-up longer than an entire VM fuel quantum, the
+browser also offers the numeric worker under the same platform, worker
+capacity and process permission checks as usual. This is a choice at job
+creation; the port is not disconnected under live bytecode. Before the
+first baseline launcher, when that port is available, cold continuations
+can run the fast loop under the actual Interpreted permission. Host
+entries start normally; a handoff above the floor can go straight to
+the slow loop. The slow loop has an independent, statically provided
+EntryMeter. On an exhausted-fuel handoff (one tick left) it attributes
+a quantum to the live function. On reaching the threshold, yield EMPTY
+at the original PC before the polling instruction. The outer driver
+still checks the real activation, coverage, realm and publication.
+Throws return the actual exception. No second stack of continuations.
+
+This is sampled heat, not exact per-function tracing. A callback wholly
+inside the unmetered interval can miss a sample. The permission is
+restored on return to the owner, not inside the interpreter-only
+subtree. Once a launcher exists use the regular entry/backedge events
+so active compiled callees can run. Default heat uses that path from
+the start. Neither off mode has a dynamic meter or an enabled check.
+
 Policy is in jsjit.Tuning, which BLOOD_JS_TIER overrides for experiments
-("heat=64 exit=280 saves=48 window=256 trials=4 cooldown=65536"). A function compiles
+("heat=64 exit=448 saves=48 window=1024 trials=2 cooldown=65536"). Normally a function compiles
 after `heat` calls and backedges in the interpreter, including OSR at a loop
-latch, when its inline caches are warm. Every side exit is charged to it in
+latch, when its inline caches are warm. At first use, if a full set of counters and
+descriptors for the functions already present would take more than half a code
+chunk, use the square of that initial heat (capped at 2³¹−1). This gives a
+broad working set more time to distinguish frequently called functions.
+Immediate mode (heat=1) is unchanged.
+
+Publication charges the size of the function's machine code to allocation
+debt and growth once. It is not live JS heap. Once per chunk of published
+function bytes, after dropping the temporary plan, ask the allocator to
+return unused pages. This does not reset or unmap generated code.
+
+Every side exit is charged to it in
 machine instructions: `exit` when the driver runs the operation and goes back
 in, three times that when the interpreter goes on from there. When `window`
 exits' worth have come together it is judged, and given up if they cost more
 than its native bytecodes since the last judgement saved, at `saves` each, and
-the calls it took natively, at 700 each. It
-then compiles again at once, with the sites as the interpreter has filled them, `trials` times in
-all, before a cooldown. One thing else compiles a function again, out of the same trials: a call of which
+the driver boundaries it avoided, at 700 each. Credit an inline built-in
+once. A script call linked directly to its callee avoids the trip into
+the interpreter and the trip back; credit the callee twice. Public call
+counts still count transfers, not credits. These are estimates, not clocks.
+With exit=0, never judge or retire on cost. Still count completed and
+handed-off exits in the existing misses word (one or three units) for
+lookup training. Use the usual short learning sample and refresh it
+periodically. Otherwise a free exit would stay in training forever.
+At the quarter-window mark, if exits already cost over four times what
+the function saved, skip the immediate retries and cool down. Otherwise
+keep the evidence and judge normally. After the first profitable
+window, judge over eight times as many exits: a burst of misses may be
+only one phase of a function. After retirement, try again with the sites
+as the interpreter has filled them, `trials` times in all, before a
+cooldown. A function refused without publishing a target stops counting
+altogether, as do generators and async functions. One thing else compiles a function again, out of the same trials: a call of which
 nothing was known when it was compiled (`Baseline.blind`) leaves for a built-in that has a form in place
 (`now_known`). Heat (`Func.heat`) and the control words live in the Runtime, not
 in JS objects. Runtime.trade swaps them with their owner; checkpoints start
@@ -215,24 +264,36 @@ remaining fuel below. Debt goes in as zero and is preserved on exit.
 No slice borrow survives a poll, callback, exception or collection.
 
 Runtime.tier is packed to fit the Blood access-analysis budget. Rows: the
-control row; decoded instructions (three words each: word and a, b and
-c, opcode and next PC); compile time of the running trial, when profiling.
+control row, the call-slot index, trial times (profiling only), common routines
+and built-ins, then the publication byte count for this generation.
+From row 6 on, only published functions have operand data:
+a bias (1 minus three times the first PC), then three words per position (instruction and a, b and c, opcode
+and next PC). Retirement drops that row; a reset drops them all.
 The control row has the control words, then from word 44 four counters per
-function (native bytecodes and side exits of this window, native calls in,
-trials), then eight descriptor words per function (start/regs,
+function (native work, avoided boundary credits, side exit costs,
+trials, a settled bit and a request to extend call sites), then eight descriptor words per function (start/regs,
 first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
-object header, flags: 1 for having called a script function through the
-driver, 2 for a constructor that is not derived), then a native address per bytecode position.
+object header, flags: 2 for a constructor that is not derived), call feedback growing backwards
+from word 35's origin, a direct-transfer counter, then the target table.
+
+Up to two chunks of target addresses, this last table is flat. Beyond
+that, word 35 points to a directory indexed by PC >> 6. Adding the PC to
+the directory entry (modulo 2⁶⁴) gives the word index of the target.
+Unpopulated groups share a page of 64 zeros. A control-row resize rebases
+the directory by the change in origin. A switch of format discards the old
+addresses before publishing new stubs. Both forms use the same PC bound
+and return zero for an absent target. Change the templates in bench/js/abi
+and regenerate frames.blood if changing the directory layout.
 The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 
 | Word | Meaning |
 |---|---|
-| 0, 35 | number of native addresses, and the word they begin at |
+| 0, 35 | exclusive PC limit, and origin of the target table |
 | 34, 33 | number of functions, and the word their descriptors begin at |
 | 1, 2 and 42, 43 | inner and outer deferred handler: owner depth and PC+1, saved environment. The outer pair is used only while the inner one is |
 | 3 to 7 | relative frame depth, stack top, stack limit, handler depth, global |
 | 8, 9, 10 | call mode, native calls, native returns |
-| 11, 12, 13 | entry base, entry target, exit PC |
+| 11, 12, 13 | entry base, entry target (return value on RET, native window on 0x81), exit PC |
 | 14, 15 | epoch, realm |
 | 16, 17, 32 | call stub, return stub, launcher generation |
 | 18, 19 | bump and its end |
@@ -245,22 +306,61 @@ The constants TW_*, TF_* and TD_* in tier_driver.blood name them.
 | 39 | the policy that every entry reads: cost of an exit, window, profiling |
 | 41 | native bytecodes of closed windows |
 
-The driver writes what an entry needs in one go and enters again after a side
-exit without validating again while the activation stays the same: a new
-generation, a function given up or coverage recording show as a missing
-target. The frequent exits are run by tier_step from the decoded operands, by
-the functions the interpreter's arms use; the rest run one instruction of the
-dispatch loop. Counters are moved to the page's statistics when
+### Crossing the driver boundary
+
+A fresh ordinary activation at the return floor can run directly from
+`dispatch`. Publication supplies the target table, generation, realm,
+and a heat state of DONE. When a step has had to call script, the state
+becomes SPARES; use the full driver from then on. Both states reset with
+the generation. No entry address lives in a frame or survives a callback.
+
+The direct path exposes exactly one frame with depth one. The call stub
+therefore fails its capacity check and the return stub takes the floor
+exit. Neither can use the native call limit, realm or global. The launcher
+still gets the current frame base, top, epoch, handlers, fuel, allocation
+range, all slices and a freshly looked-up PC target. The C permission
+and generation gate and poisoned launcher are the same as for the driver.
+Profiling, exit stress, coverage and unusual frame states take the ordinary path.
+
+On RET the stub puts RSI in the already consumed target slot. For a plain
+floor return with unchanged bump and no deferred handler, count the return,
+restore fuel, pop the frame and take that value. There is no trial miss,
+no return into another activation, no code address to resolve and no GC
+between the return and the read. All other successful entries hand the actual
+packet to `tier_dispatch` **without replay**. It first publishes generated
+state and recovers pending handlers, as for any other exit. A new generation,
+a function given up or coverage recording still prevents re-entry. Apart
+from the native pad below, frequent exits are run by tier_step from the
+decoded operands, by
+the functions the interpreter's arms use; the rest return to the
+interpreter at the exit PC. Counters are moved to the page's statistics when
 Blood.getJitStats or CLI timings ask, and before a heap is parked or discarded.
 
 The attempts word is written **per block entered, not per bytecode**: when a call
-enters the function (at the bytecode after the copied arguments, which every
-call passes) and at each loop back-edge. Each adds about the number of
+enters the function (at the bytecode after the copied arguments, or
+by the caller on its behalf if the direct entry copies past that point) and at each loop back-edge. Each adds about the number of
 bytecodes of its block, at the cost of adding one (`BLOCK_LENGTHS` in
 baseline.blood), because judge_trial compares what bytecodes save with what
-exits cost.
+exits cost. A backedge adds the length of the loop, up to 100 operations,
+including forward branches not taken but excluding operand words and
+switch tables. Entry uses the larger of half the function's remaining
+words and its initial straight-line bytecode count, capped at 60.
 With `BLOOD_JS_JIT=profile` the word counts every bytecode as it used to,
 since the profile divides by it and subtracts exits from it.
+
+In profile mode, differences of Blood.getJitStats across a step partition
+`baselineEntries` (successful launcher trips) into:
+
+- `baselineFromHost`: a fresh root from the runtime, including native
+  callbacks and top-level script entry;
+- `baselineFromInterpreter`: handoffs from the interpreter, including OSR,
+  interpreter returns and handler restarts;
+- `baselineFromStep`: a callee entered by a stepped instruction;
+- `baselineResumes`: other re-entries in the driver after a side exit.
+
+Direct script transfers and returns within generated code do not launch:
+`baselineCalls` and `baselineDirectReturns` count them separately. A trip,
+a new function activation and a continuation are not interchangeable.
 
 Words 1/2 and 42/43, the waiting handlers: the low half of the first word
 is the TRY's position plus one (21 bits), then how many handlers of
@@ -277,6 +377,74 @@ to four spare vector slots are exposed. Depth is explicit in control;
 on exit truncate to live depth before anything can observe roots. GC
 continues to scan frame.new_target directly, without a second root list.
 A full suffix exits rather than growing under a live pointer.
+
+### Call selection
+
+Keep the existing inline and forwarding forms first. For an ordinary
+non-tail script call prefer a valid positive feedback chain to a guess:
+the interpreter has observed those script targets. The first can be a
+warm-up candidate; every arm requires a published target at the instant
+of transfer. If no chain is emitted, try the native pad with actual
+receiver/slot or register evidence, not a method name alone. Otherwise
+use the generic transfer, which can seed an empty script site. A veto
+disables script specialization, not native handling. Both kinds of
+specialization fall back to the generic transfer on a guard miss; do
+not cascade speculative checks or replay a committed operation.
+The return stub and feedback word layout are unchanged.
+
+### Ordinary native calls
+
+After the inline forms, a known same-realm native can use a separate
+continuation. No NEW, forwarding (call/apply), self-hosted promotion,
+projected getter or unrepresentable window. CALL and BARE_CALL
+have a byte-sized argument count; INVOKE uses its normal scratch window
+and zero or one argument. At execution the lookup must succeed and the
+object tag, heap range, native class and full descriptor must match.
+A miss still has the original operands. With fuel <= 1, poll as usual.
+Otherwise commit the receiver and arguments, charge one tick, and RET
+through the launcher with reason 0x81 (charged as exit 1), the call PC
+and remaining fuel. Word 12 now contains four bytes (relative window,
+relative destination, argument count, quick number) and the next PC in
+its high half. It never contains a callable pointer for the pad.
+
+A method projection uses quick byte 255: read the actual method's
+projection from the checked callee, try node_call with its normal
+resource and realm guards, and use native_window on refusal. Intrinsic
+predicates are marked at binding installation, not at a use of the name.
+Conversions that might call user code go through WebIDL. An observed
+or custom-element attribute mutation also stays on the ordinary path.
+
+For primitive Number and String identities and Number of one through
+nine flat Latin decimal digits the checked window can finish directly.
+Bounds cover the whole byte span. Other inputs (including minus signs,
+non-ASCII, whitespace and coercions) retain the original pad. A success
+charges the inline tick and credit and jumps past the packet; failure
+takes only the packet tick. Likewise a fused inline boolean charges on
+its taken edge, never at the pad. Neither path decrements twice.
+
+RET is the transfer to permanent code. Only after the poison frame, if
+present, and owner gate have unwound and the slice borrow has ended can
+the native run. The landing in tier_pad.blood skips call decoding and
+tier_step. All packets share the mandatory receipt. Both paths
+publish live depth, top, bump, handlers, fuel and the return PC before
+any safepoint. The rooted window supplies the callee to quick_call or
+native_window, as in step_call. A throw unwinds from this committed call;
+success writes the result at the stack offset, even if a callback has
+moved the stack. Do not retry the call. A collection, generation change,
+coverage, retired function, wrong realm or invalid PC prevents direct
+resumption. Otherwise read the current target and slices again and use
+the same gated launch. No machine address crosses the native call.
+
+In profile mode, baselineCallExits counts all exits at CALL, BARE_CALL,
+INVOKE or NEW. baselineNativePads counts transfers, **not** successes.
+baselineCallKinds partitions these exits in order: pad, poll, NEW,
+script, other/unresolved (includes wrappers), foreign native, forwarding,
+self-hosted, projected, remaining native. Unpadded method classification
+is best effort: inspect data properties without calling getters or traps.
+Use `node tests/jsjit/native-pad.mjs BIN --require-native --stress`
+to include arena rollover inside a callback.
+
+### Script transfers
 
 CALL, BARE_CALL and INVOKE validate kind, realm, fuel, capacity and
 published metadata. Copy the available argument prefix and initialize
@@ -296,6 +464,74 @@ the caller PC through the trusted table. No native return address lives
 in the JS stack or frame. See bench/js/abi for annotated reference
 assembly; templates.py checks the fixed bytes against clang/objdump.
 The runtime emits and publishes code in Blood without an external tool.
+
+### Direct script transfers
+
+The interpreter samples script callees during warmup, by bytecode PC.
+Feedback is a hint, not a proof or a complete census. One word at
+`control[control[35] - 2 - slot]` holds three 19-bit Func numbers plus one
+(zero means absent), in observation order. The sign bit is a sticky
+veto; the other high bits can distinguish native, bound, foreign and
+construct observations. The counter at `control[35] - 1` counts all
+successful direct transfers, not individual arms. An observed call or a call in a function being
+compiled gets a stable slot. The PC index can rehash without changing
+the displacement embedded in any caller. Both tables grow geometrically
+between entries. Only forget_tier releases slots for reuse. Arity and construction are fixed by the instruction/site. No
+heap object is retained.
+
+The first script can seed the site during interpreter warmup, before
+the callee has machine code. A blind site learns at its first native
+exit, and a generic call compiled before any observations can seed its
+slot for later compilation. The extra slots are for published links:
+a cold script that cannot answer in generated code takes the ordinary
+path without using up an additional arm. The fourth distinct eligible
+target permanently vetoes all three. No target is evicted or reordered.
+
+The emitted code compares the site word to zero once. If positive, it
+checks the actual closure and tries the Func numbers in order. A match
+takes one independent sequence of guards and frame stores. Lack of
+target, fuel or room takes the ordinary template with the original
+callee and receiver, not the next arm. A non-script or a sloppy receiver
+requiring boxing vetoes the site. On a new script identity the shared
+EXTEND_SITE routine records a linkable target and sets carry clear only
+for a new admission. It restores the stack before the actual call.
+
+On admission, including the first script observed in a blind generic
+template, the caller sets bit 33 of its trials word. Continue with
+the generic template, without forcing a side exit. At its next eligible
+heat check the caller can be republished for all its new targets at
+once. A further refresh in that cost window waits for at least the caller's
+length in additional work credits. Bits 34–63 remember the last refresh's
+work count (saturated, with zero reserved for no refresh).
+This does not reset its cost window or erase a retirement. The
+request is not a target or return address. The original code remains
+immutable and every continuation still resolves its PC in the current
+table. In particular, a caller can be live below a recursive invocation
+which recompiles it.
+
+The direct arm compares the live class
+and Func number, not closure identity. Realm and bytecode layout belong
+to that Func. It reads the actual environment, never a captured constant.
+It checks the entire callee range and spare frame, then installs the same
+two PCs, window, arguments, slots, handler depth and counters as an
+ordinary transfer. The generation gate is unchanged; the destination
+is read from the live target table, not a patched function address.
+
+For simple parameters, a disjoint initial undefined CLEAR and canonical
+ARGs for supplied actuals can be replayed in order at entry. Neither
+throws nor calls or polls. No original label is removed. Missing ARGs,
+defaults, TDZ initialization and parameter environments still run in the
+body. Profiling keeps its per-instruction entries. Tail calls and NEW
+remain generic. RET cannot establish how the frame was entered or that
+the caller is still published: use the same return template even after a
+direct call. There is no second frame ABI or stack of return addresses.
+
+Changing only the machine-code generation invalidates addresses but
+preserves the meaning of bytecode and Func indices. **Before reusing
+any unit, Func, site or bytecode indices, call `forget_tier` on that
+runtime**, not the internal address-only reset. This clears both the
+observations and the compiled callers that relied on them. A recycled
+number on its own is not an identity guard.
 
 Named accessors leave for `step_property`. The shape and epoch guard the
 location of a pair, not a data word or a particular function. This applies
@@ -331,6 +567,12 @@ clang and generates x64.tsv and x64_forms_tests.blood from it.
   give guesses for sites that have seen none and for callees that are
   built-ins; the code compares before relying on one.
 
+Short ropes from generated addition can retain all intermediate strings.
+During ordinary fast tracing a live Latin-1 rope of at most 16 units
+(one cell of bytes) can instead use spare character-buffer capacity.
+No character buffer grows during marking. Wide or longer ropes, a full
+buffer and the slow trace path retain the ordinary tracing rules.
+
 ### Lookup table
 
 lookup.blood keeps facts about pairs of shape and key in a cell of raw words
@@ -359,7 +601,7 @@ nothing above. `poison=1` in BLOOD_JS_TIER makes the launcher copy the arguments
 addresses, so code that still expects an argument there faults. Both differential harnesses set it, and fail if no
 compiled code ran.
 
-The regions of the control row end where the last compiled function needed them. A function number or bytecode position
+The regions of the control row can be shorter than the full program. A function number or bytecode position
 that does not come from code that just ran is compared with TW_FUNCS or TW_TARGETS before it is an index: `descriptor`
 and `target_word` in the driver, both stubs, and `selfhost_published`.
 

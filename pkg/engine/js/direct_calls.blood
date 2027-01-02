@@ -1,0 +1,434 @@
+namespace js
+
+/// One word per observed or compiled call site, counting back from the target table.
+/// Three 19-bit fields in observation order (Func + 1; zero is empty).
+/// The sign bit is a sticky veto. No closure or machine address here.
+/// Arity and call/construct mode are fixed by the bytecode and site.
+priv const TARGET_MASK:u64 = 0x7ffff
+priv const SITE_STOP:u64 = 1u64<<63
+priv const SEEN_NATIVE:u64 = SITE_STOP | (1u64<<62)
+priv const SEEN_BOUND:u64 = SITE_STOP | (1u64<<61)
+priv const SEEN_FOREIGN:u64 = SITE_STOP | (1u64<<60)
+priv const SEEN_NEW:u64 = SITE_STOP | (1u64<<59)
+priv const SITE_LIMIT:u64 = 1048576
+/// Observe the last part of the warmup, not long interpreter cooldowns.
+priv const SAMPLE_CALLS:u32 = 64
+
+@inline
+priv fn site_words(row:[u64]) -> u64 {
+    row[TW_TARGETS_AT] - 1 - (row[TW_FUNCS_AT] + row[TW_FUNCS]*TD_WORDS)
+}
+
+/// Grow counters, descriptors or feedback, retaining both sides of the
+/// target origin. Only called between machine entries.
+@cold
+@overflow(wrap)
+priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64) {
+    let old = rt.tier[ROW_CONTROL][TW_FUNCS]
+    let from_funcs = rt.tier[ROW_CONTROL][TW_FUNCS_AT]
+    let from_targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
+    let length = rt.tier[ROW_CONTROL].len()-from_targets
+    let had = site_words(rt.tier[ROW_CONTROL])
+    let size = had
+    if wanted > had { size = std.num.min(SITE_LIMIT,std.num.max(wanted,std.num.max(256u64,had*2))) }
+    let funcs = TW_FUNCTIONS+count*TF_WORDS
+    let targets = funcs+count*TD_WORDS+size+1
+    let row = Vec.filled<u64>(targets+length,0)
+    std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,TW_FUNCTIONS+old*TF_WORDS)
+    std.buf.copy_from_slice<u64>(mut row.items,funcs,rt.tier[ROW_CONTROL],from_funcs,old*TD_WORDS)
+    std.buf.copy_from_slice<u64>(mut row.items,targets-had-1,rt.tier[ROW_CONTROL],from_targets-had-1,had+1+length)
+    if row[TW_TARGETS] > FLAT_LIMIT {
+        for i in 0..(row[TW_TARGETS]+63)/64 { row[targets+i] += targets-from_targets }
+    }
+    row[TW_FUNCS] = count
+    row[TW_FUNCS_AT] = funcs
+    row[TW_TARGETS_AT] = targets
+    rt.tier[ROW_CONTROL] = move row
+}
+
+// The index can move. Slots cannot: compiled callers address them
+// relative to TW_TARGETS_AT, even after the control row grows.
+// Word zero counts assigned slots. The remaining power-of-two table
+// stores (slot + 1, PC); a zero word ends a linear probe.
+priv const ROW_CALLS:u64 = 1
+
+@overflow(wrap)
+priv fn probe_call(index:[u64],pc:u32) -> u64 {
+    let mask = index.len()-2
+    let at = ((pc.to_u64()*2654435761)>>12)&mask
+    while index[at+1] != 0 && index[at+1].to_u32() != pc { at = (at+1)&mask }
+    at+1
+}
+
+priv fn find_call(rt:Runtime,pc:u32) -> u32 {
+    if rt.tier.is_empty() || rt.tier[ROW_CALLS].is_empty() { return NIL }
+    let at = probe_call(rt.tier[ROW_CALLS],pc)
+    let id = (rt.tier[ROW_CALLS][at]>>32).to_u32()
+    if id == 0 { return NIL }
+    id-1
+}
+
+priv fn reserve_call(mut rt:Runtime,pc:u32) -> u32 {
+    if rt.tier[ROW_CALLS].is_empty() { rt.tier[ROW_CALLS] = Vec.filled(129,0) }
+    let at = probe_call(rt.tier[ROW_CALLS],pc)
+    let id = rt.tier[ROW_CALLS][at]>>32
+    if id != 0 { return id.to_u32()-1 }
+    let count = rt.tier[ROW_CALLS][0]
+    if count*2 >= rt.tier[ROW_CALLS].len()-1 {
+        let bigger = Vec.filled<u64>((rt.tier[ROW_CALLS].len()-1)*2+1,0)
+        for i in 1..rt.tier[ROW_CALLS].len() {
+            let item = rt.tier[ROW_CALLS][i]
+            if item == 0 { continue }
+            let pos = probe_call(bigger,item.to_u32())
+            bigger[pos] = item
+        }
+        rt.tier[ROW_CALLS] = move bigger
+        at = probe_call(rt.tier[ROW_CALLS],pc)
+    }
+    if count >= site_words(rt.tier[ROW_CONTROL]) {
+        let funcs = rt.tier[ROW_CONTROL][TW_FUNCS]
+        grow_sites(mut rt,funcs,count+1)
+    }
+    rt.tier[ROW_CALLS][0] = count+1
+    rt.tier[ROW_CALLS][at] = ((count+1)<<32)|pc.to_u64()
+    count.to_u32()
+}
+
+@inline(never)
+priv fn observe_call(mut rt:Runtime, pc:u32, f:Value, construct:bool) {
+    if pc >= SITE_LIMIT { return }
+    if rt.tier.is_empty() { init_tier(mut rt) }
+    let slot = reserve_call(mut rt,pc)
+    let ix = rt.tier[ROW_CONTROL][TW_TARGETS_AT]-2-slot.to_u64()
+    let old = rt.tier[ROW_CONTROL][ix]
+    if old & SITE_STOP != 0 { return }
+    let bits = if construct { SEEN_NEW } else { 0u64 }
+    match rt.class_of(f) {
+        CLASS_FUNCTION => {
+            let n = rt.hidden(f,0).ix()
+            if rt.units[rt.funcs[n].unit].realm != rt.realm { bits |= SEEN_FOREIGN }
+            if n >= 262144 { bits |= SITE_STOP }
+            else if old == 0 || tier_callable(rt,n) {
+                // Keep the monomorphic warm-up guess. Only spend the
+                // additional arms on targets that can link to code.
+                let id = n.to_u64()+1
+                let shift = 0u32
+                while shift < 57 {
+                    let prior = (old>>shift)&TARGET_MASK
+                    if prior == id { break }
+                    if prior == 0 { bits |= id<<shift; break }
+                    shift += 19
+                }
+                if shift == 57 { bits |= SITE_STOP }
+            }
+        }
+        CLASS_NATIVE => bits |= SEEN_NATIVE
+        CLASS_BOUND => bits |= SEEN_BOUND
+        _ => bits |= SITE_STOP
+    }
+    rt.tier[ROW_CONTROL][ix] |= bits
+}
+
+pub fn call_feedback(rt:Runtime,pc:u32) -> u64 {
+    let slot = find_call(rt,pc)
+    if slot == NIL { return 0 }
+    rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-2-slot.to_u64()]
+}
+
+/// Diagnostics: the last word before the targets is the total number
+/// of successful direct transfers. Not consulted in choosing an arm.
+pub fn direct_transfers(rt:Runtime) -> u64 {
+    if rt.tier.is_empty() { return 0 }
+    rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_TARGETS_AT]-1]
+}
+
+/// Cold miss on an already specialized site. R10 = address of its word,
+/// R11D = new Func. Preserve callee and receiver for the ordinary stub.
+/// Carry clear only if a new arm was added. A caller can miss repeatedly
+/// before it comes up for compilation again: don't count a target twice.
+fn Lower.extend_site(mut c:Lower) {
+    let stop = c.m.label()
+    let done = c.m.label()
+    let word = jsjit.at(R10,0)
+    c.m.push(RAX)
+    c.m.alu_imm(jsjit.CMP,false,R11,262144)
+    c.m.jump(NOT_BELOW,stop)
+    // A cold callback is not a link. The generic call still runs it,
+    // but until it publishes it consumes neither an arm nor the veto.
+    c.m.alu_load(jsjit.CMP,true,R11,control(TW_FUNCS.to_u32()))
+    c.m.jump(NOT_BELOW,done)
+    c.m.mov(true,RAX,R11)
+    c.m.shift(jsjit.SHL,true,RAX,3)
+    c.m.alu_load(jsjit.ADD,true,RAX,control(TW_FUNCS_AT.to_u32()))
+    c.m.alu_mem(jsjit.CMP,false,jsjit.indexed(R9,RAX,20),0)
+    c.m.jump(EQUAL,done)
+    c.m.inc(false,R11)
+    // The first target has already been compared in the caller.
+    for shift in [19u8,38u8] {
+        let next = c.m.label()
+        c.m.load(true,RAX,word)
+        c.m.shift(jsjit.SHR,true,RAX,shift)
+        c.m.alu_imm(jsjit.AND,false,RAX,TARGET_MASK.to_u32())
+        c.m.alu(jsjit.CMP,false,RAX,R11)
+        c.m.jump(EQUAL,done)
+        c.m.test(false,RAX,RAX)
+        c.m.jump(NOT_EQUAL,next)
+        c.m.shift(jsjit.SHL,true,R11,shift)
+        c.m.alu_store(jsjit.OR,true,word,R11) // OR clears carry
+        c.m.pop(RAX)
+        c.m.ret()
+        c.m.bind(next)
+    }
+    c.m.bind(stop)
+    c.m.alu_mem(jsjit.OR,false,jsjit.at(R10,4),0x80000000)
+    c.m.bind(done)
+    c.m.pop(RAX)
+    c.m.stc()
+    c.m.ret()
+}
+
+/// A caller can compile before reaching a site at all. Learn its first
+/// target in the generic template. Request the same deferred refresh as
+/// for subsequent targets rather than testing forever. As with all
+/// guesses a changed target will fail the guard. Keep RAX and RSI.
+@overflow(wrap)
+fn Lower.learn_target(mut c:Lower,rt:Runtime) {
+    let slot = find_call(rt,c.pc)
+    if slot == NIL { return }
+    let disp = 0u32-(slot+2)*8
+    let done = c.m.label()
+    let site = jsjit.indexed(R9,R10,disp)
+    c.m.load(true,R10,control(TW_TARGETS_AT.to_u32()))
+    c.m.alu_mem(jsjit.CMP,true,site,0)
+    c.m.jump(NOT_EQUAL,done)
+    let other = c.m.label()
+    c.tag(R11,RAX)
+    c.m.alu_imm(jsjit.CMP,false,R11,TAG_OBJECT.to_u32())
+    c.m.jump(NOT_EQUAL,other)
+    c.m.mov(false,R11,RAX)
+    c.m.alu_imm(jsjit.ADD,true,R11,3)
+    c.m.alu(jsjit.CMP,true,R11,RCX)
+    c.m.jump(NOT_BELOW,other)
+    c.m.cmp_byte(cell(R11,0u32-20),CLASS_FUNCTION)
+    c.m.jump(NOT_EQUAL,other)
+    c.m.load(false,R11,cell(R11,0u32-8))
+    c.m.alu_imm(jsjit.CMP,false,R11,262144)
+    c.m.jump(NOT_BELOW,other)
+    c.m.inc(false,R11)
+    c.m.store(false,site,R11)
+    c.request_chain()
+    c.m.jump(ALWAYS,done)
+    c.m.bind(other)
+    c.m.store_imm(jsjit.indexed(R9,R10,disp+4),0x80000000)
+    c.m.bind(done)
+}
+
+/// A positive site word names one to three script candidates. Emit
+/// nothing on refusal so the caller can still select a native window.
+/// Every run-time miss preserves RAX and RSI for generic transfer.
+@overflow(wrap)
+fn Lower.direct_call_site(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:u32,argc:u32,parameter:u32,seen:u64,this:u32) -> bool {
+    let slot = find_call(rt,c.pc)
+    if slot == NIL { return false }
+    let disp = 0u32-(slot+2)*8
+    if seen & SITE_STOP != 0 || caller.regs >= 0x1000000 ||
+        window+2+argc > caller.regs || d.a >= caller.regs { return false }
+    let count = 0u32
+    while count < 3 {
+        let id = ((seen>>(19*count))&TARGET_MASK).to_u32()
+        if id == 0 { break }
+        if id > 262144 || id > rt.funcs.len() { return false }
+        let info: view Func = rt.funcs[id-1]
+        if info.direct & 7 == 0 || info.realm != rt.realm || !(info.kind is .Normal | .Method | .Arrow) ||
+            info.start >= info.end || info.end > rt.code.len() || info.end > SITE_LIMIT ||
+            info.regs < 5 || info.regs >= 0x1000000 { return false }
+        count += 1
+    }
+    if count == 0 { return false }
+    if this == NIL { c.constant(RSI,UNDEFINED.bits) } else { c.m.slot(true,RSI,this) }
+    let generic = c.m.label()
+    let different = c.m.label()
+    let site = jsjit.indexed(R9,R10,disp)
+    // The target table is still indexed by absolute PC. tier_room has
+    // reserved every word through f.end before this caller can run.
+    // As with generic calls, publication/retirement cannot happen
+    // inside one machine entry. Always look up the live address.
+    c.m.load(true,R10,control(TW_TARGETS_AT.to_u32()))
+    // A single memory comparison gates the entire chain. A released
+    // site is zero, a generic site negative, every live chain positive.
+    c.m.alu_mem(jsjit.CMP,true,site,0)
+    c.m.jump(NOT_GREATER,generic)
+    c.tag(R11,RAX)
+    c.m.alu_imm(jsjit.CMP,false,R11,TAG_OBJECT.to_u32())
+    c.m.jump(NOT_EQUAL,different)
+    c.m.mov(false,R11,RAX)
+    c.m.alu_imm(jsjit.ADD,true,R11,3)
+    c.m.alu(jsjit.CMP,true,R11,RCX)
+    c.m.jump(NOT_BELOW,different)
+    // Index is now that of the last word of the closure.
+    c.m.cmp_byte(cell(R11,0u32-20),CLASS_FUNCTION)
+    c.m.jump(NOT_EQUAL,different)
+    for i in 0u32..count {
+        let n = ((seen>>(19*i))&TARGET_MASK).to_u32()-1
+        let next = c.m.label()
+        c.m.cmp_id(cell(R11,0u32-8),n)
+        c.m.jump(NOT_EQUAL,next)
+        c.direct_arm(rt,caller,d,window,argc,parameter,n,generic,different)
+        c.m.bind(next)
+    }
+    {
+        c.m.load(false,R11,cell(R11,0u32-8))
+        c.m.lea(R10,site)
+        c.call(EXTEND_SITE)
+        c.m.jump(BELOW,generic)
+        c.request_chain()
+        c.m.jump(ALWAYS,generic)
+    }
+    c.m.bind(different)
+    c.m.alu_mem(jsjit.OR,false,jsjit.indexed(R9,R10,disp+4),0x80000000)
+    c.m.bind(generic)
+    true
+}
+
+/// Coalesce discoveries from any number of sites. The next heat
+/// event can build the chain; never interrupt the current transfer.
+/// A veto or duplicate never gets here.
+priv fn Lower.request_chain(mut c:Lower) {
+    let trials = (TW_FUNCTIONS+c.id.to_u64()*TF_WORDS+TF_TRIALS).to_u32()
+    c.m.alu_mem(jsjit.OR,false,jsjit.at(R9,trials*8+4),2)
+}
+
+/// Each matched arm fetches its own live target and commits its own
+/// frame. A refusal here never tries a different callee's layout.
+@overflow(wrap)
+priv fn Lower.direct_arm(mut c:Lower,rt:Runtime,caller:Func,d:BaselineOp,window:u32,argc:u32,parameter:u32,n:u32,generic:u32,different:u32) {
+    let f = rt.funcs[n]
+    let mode = f.direct & 7
+    let copied = std.num.min(f.prefix.to_u32(),argc)
+    let entry = f.start+copied
+    // At ordinary entry only, replay a leading CLEAR followed by the
+    // same canonical ARGs. It must neither overwrite a parameter nor
+    // initialize the TDZ. No branching, user action or safepoint between
+    // them. Every other entry keeps the original labels and operations.
+    let clear = 0u32
+    let clear_at = 0u32
+    if !c.profile && copied == 0 && argc != 0 && rt.code[f.start]&127 == CLEAR &&
+        rt.units[f.unit].tree.funcs[f.index].simple_params {
+        let d0 = decode_base(rt,f.start)
+        if d0.c == 0 && d0.b <= 8 && d0.a <= f.regs && d0.b <= f.regs-d0.a && d0.a >= 5+argc {
+            while copied < argc && copied < 8 && d0.next+copied < f.end &&
+                rt.code[d0.next+copied] == (ARG | ((copied+5)<<8) | (copied<<16)) { copied += 1 }
+            if copied != 0 { clear_at = d0.a; clear = d0.b; entry = d0.next+copied }
+        }
+    }
+    if entry >= f.end || copied+5 > f.regs { c.m.jump(ALWAYS,generic); return }
+
+    let page = jsjit.indexed(R9,R10,(entry>>TARGET_SHIFT)*8)
+    if rt.code.len() > FLAT_LIMIT { c.m.load(true,R10,page) }
+    let target = jsjit.indexed(R9,R10,entry*8)
+    c.m.alu_mem(jsjit.CMP,true,target,0)
+    c.m.jump(EQUAL,generic)
+    c.m.alu_imm(jsjit.CMP,false,R8,1)
+    c.m.jump(NOT_ABOVE,generic)
+
+    // ABI: frames and their length live at rsp+16 and rsp+24. Depth
+    // is relative to this entry. No store until the whole frame fits.
+    c.m.load(true,R10,control(TW_DEPTH.to_u32()))
+    c.m.alu_load(jsjit.CMP,true,R10,jsjit.at(RSP,24))
+    c.m.jump(NOT_BELOW,generic)
+    c.m.mul_imm(true,R10,R10,56)
+    c.m.alu_load(jsjit.ADD,true,R10,jsjit.at(RSP,16))
+    c.m.load(false,R11,jsjit.at(R10,0u32-40))
+    c.m.alu_imm(jsjit.ADD,true,R11,caller.regs)
+    c.m.alu_load(jsjit.CMP,true,R11,control(TW_TOP.to_u32()))
+    c.m.jump(NOT_EQUAL,generic)
+    c.m.alu_imm(jsjit.ADD,true,R11,f.regs)
+    c.m.alu_load(jsjit.CMP,true,R11,control(TW_LIMIT.to_u32()))
+    c.m.jump(ABOVE,generic)
+    if mode == DIRECT_SLOPPY && d.op != BARE_CALL {
+        let ready = c.m.label()
+        c.tag(R11,RSI)
+        c.m.alu_imm(jsjit.CMP,false,R11,TAG_OBJECT.to_u32())
+        c.m.jump(EQUAL,ready)
+        c.m.alu_load(jsjit.CMP,true,RSI,c.pooled(POOL_UNDEFINED))
+        c.m.jump(EQUAL,ready)
+        c.m.alu_load(jsjit.CMP,true,RSI,c.pooled(POOL_NULL))
+        c.m.jump(EQUAL,ready)
+        // Primitive receiver requiring boxing: stop trying here.
+        c.m.load(true,R10,control(TW_TARGETS_AT.to_u32()))
+        c.m.jump(ALWAYS,different)
+        c.m.bind(ready)
+    }
+
+    // RDI still addresses caller registers. INVOKE's actuals haven't
+    // been moved into their consecutive argument window yet.
+    if d.op == INVOKE {
+        if argc != 0 {
+            c.m.slot(true,R11,parameter-1)
+            c.m.slot(false,R11,window+2)
+        }
+        c.m.slot(false,RAX,window)
+        c.m.slot(false,RSI,window+1)
+    }
+    let base = caller.regs
+    if mode == DIRECT_MODULE_ARROW { c.constant(RSI,UNDEFINED.bits) }
+    else if mode == DIRECT_ARROW || mode == DIRECT_SLOPPY && d.op == BARE_CALL {
+        c.m.load(true,RSI,control(TW_GLOBAL.to_u32()))
+    } else if mode == DIRECT_SLOPPY {
+        let keep = c.m.label()
+        c.tag(R11,RSI)
+        c.m.alu_imm(jsjit.CMP,false,R11,TAG_OBJECT.to_u32())
+        c.m.jump(EQUAL,keep)
+        c.m.load(true,RSI,control(TW_GLOBAL.to_u32()))
+        c.m.bind(keep)
+    }
+    c.m.slot(false,RSI,base+2)
+    c.m.slot(false,RAX,base+3)
+    c.m.mov(false,RAX,RAX)
+    c.m.load(true,RSI,cell(RAX,24))
+    c.m.slot(false,RSI,base+1)
+    c.constant(RAX,UNDEFINED.bits)
+    c.m.slot(false,RAX,base)
+    c.m.slot(false,RAX,base+4)
+    if clear_at != 0 {
+        for i in 0u32..clear { c.m.slot(false,RAX,base+clear_at+i) }
+        // Replace the trial credit at the skipped entry label.
+        c.m.alu_mem(jsjit.ADD,true,control((TW_FUNCTIONS+n.to_u64()*TF_WORDS).to_u32()),entry_weight(rt,f,f.start))
+    }
+    for i in 0u32..copied {
+        c.m.slot(true,RSI,window+2+i)
+        c.m.slot(false,RSI,base+5+i)
+    }
+    // Same 56-byte Frame as push_direct. Publish both PCs for handler
+    // lookup, backtraces, and side exits in the middle of the callee.
+    c.m.store_imm(jsjit.at(R10,0u32-44),d.next)
+    c.m.store_imm(jsjit.at(R10,0),NIL)
+    c.m.load(false,R11,jsjit.at(R10,0u32-40))
+    c.m.lea(RSI,jsjit.at(R11,window+2))
+    c.m.store(false,jsjit.at(R10,4),RSI)
+    c.m.load(false,RSI,control(TW_HANDLERS.to_u32()))
+    c.m.store(false,jsjit.at(R10,8),RSI)
+    c.m.store_imm(jsjit.at(R10,12),entry)
+    c.m.load(false,RSI,control(TW_TOP.to_u32()))
+    c.m.store(false,jsjit.at(R10,16),RSI)
+    c.m.store_imm(jsjit.at(R10,20),n)
+    c.m.alu_imm(jsjit.ADD,false,R11,d.a)
+    c.m.store(false,jsjit.at(R10,24),R11)
+    c.m.store_imm(jsjit.at(R10,28),argc)
+    c.m.store_imm(jsjit.at(R10,32),0)
+    c.m.store_imm(jsjit.at(R10,36),f.realm)
+    c.m.store(true,jsjit.at(R10,40),RAX)
+    c.m.store_imm(jsjit.at(R10,48),0)
+    c.m.store_imm(jsjit.at(R10,52),f.first_site)
+    c.m.inc_mem(true,control(TW_DEPTH.to_u32()))
+    c.m.alu_mem(jsjit.ADD,true,control(TW_TOP.to_u32()),f.regs)
+    c.m.inc_mem(true,control(TW_CALLS.to_u32()))
+    // Like native_stub: one transfer, two avoided crossings.
+    c.m.alu_mem(jsjit.ADD,true,control((TW_FUNCTIONS+n.to_u64()*TF_WORDS+TF_ENTRIES).to_u32()),2)
+    c.m.dec(false,R8)
+    c.m.alu_imm(jsjit.ADD,true,RDI,base*8)
+    c.m.load(true,R10,control(TW_TARGETS_AT.to_u32()))
+    c.m.inc_mem(true,jsjit.indexed(R9,R10,0u32-8))
+    if rt.code.len() > FLAT_LIMIT { c.m.load(true,R10,page) }
+    c.m.jump_mem(target)
+}
