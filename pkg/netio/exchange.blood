@@ -69,7 +69,7 @@ priv fn strip_userinfo(u: std.url.Url) -> std.url.Url {
 }
 
 /// Start the current hop of a job: check it, look in the cache, and queue it.
-pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+pub fn Io.job_send(mut io: Io, j: u32, skip_lookup: bool = false) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
     let scheme = io.jobs[ji].url.scheme.clone()
     if scheme != "http" && scheme != "https" { io.job_fail(j, .BadUrl, "URLs of type \"$scheme\" can't be fetched"); return }
@@ -129,7 +129,7 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
         io.job_fail(j, .Blocked, "Preflight blocked by a network rule")
         return
     }
-    if io.cache_try(j) { return }
+    if io.cache_try(j, skip_lookup) { return }
     let secure = scheme == "https"
     let key = "$scheme://$host:$port"
     let g: u32 = 0
@@ -264,7 +264,7 @@ pub fn Io.job_headers(mut io: Io, ji: u64, h2: bool) -> Vec<net.Header> {
     if io.jobs[ji].req.cookies is .Some(own) { cookie = own.clone() }
     request_headers(HeaderInput {
         url: io.jobs[ji].url, req: io.jobs[ji].req, method: io.jobs[ji].method, config: io.config, page: io.jobs[ji].page
-        rel: io.jobs[ji].rel, origin, cookie, h2, extra: io.jobs[ji].extra
+        rel: io.jobs[ji].rel, origin, cookie, h2, extra: io.jobs[ji].extra, cache_validation: io.jobs[ji].cache_validation
     })
 }
 
@@ -357,6 +357,21 @@ pub fn Io.job_cut(mut io: Io, j: u32, why: str) needs { std.sys.Fs, std.sys.Net,
     io.job_fail(j, .Protocol, why)
 }
 
+priv fn redirect_status(status: u16) -> bool { status is 301 | 302 | 303 | 307 | 308 }
+
+priv enum RedirectStep { Reject, Follow(str) }
+
+/// Fetch chooses the redirect mode by status. Only follow needs a target.
+/// Leave malformed nonempty targets to URL resolution so they fail the job.
+priv fn redirect_step(status: u16, headers: Vec<Header>, mode: Redirect) -> Option<RedirectStep> {
+    if !redirect_status(status) || mode == .Manual { return .None }
+    if mode == .Error { return .Some(.Reject) }
+    let .Some(raw) = header_get(headers, "location") else { return .None }
+    let location = header_value("location", raw)
+    if location.is_empty() { return .None }
+    .Some(.Follow(move location))
+}
+
 /// The head of an answer. Answers whether the job wants its body; if not, the job has already
 /// moved on (followed a redirect, taken a cached copy, failed) and is off its connection.
 pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<net.Header>, protocol: str) -> bool
@@ -381,30 +396,6 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
     }
     io.jobs[ji].hollow = false
     if status != 304 && !io.check_opaque(j,status,headers) { return false }
-    let moved = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
-    if moved && io.jobs[ji].req.redirect != .Manual && header_get(headers, "location") is .Some(loc) && !loc.is_empty() {
-        let to = net.own(loc)
-        if io.jobs[ji].req.redirect == .Error { io.job_fail(j, .TooManyRedirects, "the server redirected, which the request forbids"); return false }
-        if io.jobs[ji].cors {
-            if cors_refusal(headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) { io.job_fail(j, .Cors, why); return false }
-        }
-        if protocol != "cache" {
-            io.jobs[ji].keep = []
-            io.cache_begin(ji,status,reason,headers)
-            io.cache_end(ji)
-        }
-        // A redirect may narrow the next hop's policy but cannot recover
-        // details already stripped from the outgoing Referer.
-        if io.jobs[ji].page is .Some(page) {
-            let prev = request_referer(io.jobs[ji].req,page,io.jobs[ji].url)
-            io.jobs[ji].req.referer_source = move prev
-        }
-        let policy = response_referrer_policy(headers)
-        if !policy.is_empty() { io.jobs[ji].req.referer_policy = move policy }
-        io.jobs[ji].conn = NONE
-        io.job_redirect(j, status, to, reason, headers, protocol)
-        return false
-    }
     if status == 304 && !io.jobs[ji].keep.is_empty() {
         io.jobs[ji].conn = NONE
         if io.jobs[ji].req.inspect {
@@ -416,6 +407,10 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
     }
     if io.jobs[ji].cors {
         if cors_refusal(headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) { io.job_fail(j, .Cors, why); return false }
+    }
+    if move redirect_step(status, headers, io.jobs[ji].req.redirect) is .Some(step) {
+        job_redirect(mut io, j, status, step, reason, headers, protocol)
+        return false
     }
     io.jobs[ji].keep = []
     if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && header_get(headers, "content-length") is .Some(n) {
@@ -556,8 +551,26 @@ pub fn Io.job_end(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.P
     io.job_free(j)
 }
 
-priv fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: str, headers: Vec<Header>, protocol: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn job_redirect(mut io: Io, j: u32, status: u16, step: RedirectStep, reason: str, headers: Vec<Header>, protocol: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
+    let .Follow(location) = step else {
+        io.job_fail(j, .TooManyRedirects, "the server redirected, which the request forbids")
+        return
+    }
+    if protocol != "cache" {
+        io.jobs[ji].keep = []
+        io.cache_begin(ji,status,reason,headers)
+        io.cache_end(ji, false)
+    }
+    // A redirect may narrow the next hop's policy but cannot recover
+    // details already stripped from the outgoing Referer.
+    if io.jobs[ji].page is .Some(page) {
+        let prev = request_referer(io.jobs[ji].req,page,io.jobs[ji].url)
+        io.jobs[ji].req.referer_source = move prev
+    }
+    let policy = response_referrer_policy(headers)
+    if !policy.is_empty() { io.jobs[ji].req.referer_policy = move policy }
+    io.jobs[ji].conn = NONE
     io.jobs[ji].hops += 1
     if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
     let .Some(to) = (try io.jobs[ji].url.resolve(location)).ok() else { io.job_fail(j, .BadUrl, "the server redirected to a malformed URL"); return }

@@ -39,6 +39,8 @@ const HANDLER = `onload="this.onload=null;this.rel='stylesheet'"`, LATE = [
 const KINDS = Buffer.from(`<!doctype html><meta charset=windows-1250><script src=/u.js?1 charset=utf-8></script><script src=/u.js?2></script><script src=/u.js?3 charset=nonsense></script>
 <script>new MutationObserver((l) => l.forEach((m) => m.addedNodes.forEach((n) => { if (n.id === 'off') n.type = 'text/later'; }))).observe(document, { childList: true, subtree: true })</script>
 <script id=off>r.push('ran')</script><script>r.push('end')</script>`, 'latin1');
+let emptyLocationRequests = 0;
+const redirectRequests = [];
 // Pages that start a download by themselves, or when their link is clicked.
 const THANKS = { script: `<script>location.href='/file'</script>`, refresh: `<meta http-equiv=refresh content='0;url=/file'>`, type: `<script>location='/zip'</script>`,
   empty: `<script>location='/empty'</script>`, form: `<form method=post action=/file></form><script>document.forms[0].submit()</script>`,
@@ -57,6 +59,18 @@ const server = http.createServer((req, res) => {
   else if (req.url === '/dir/page.html') send(200, 'text/html; charset=utf-8', PAGE);
   else if (req.url === '/dir/s/style.css') send(200, 'text/css', CSS);
   else if (req.url === '/js') send(200, 'text/html', JS);
+  else if (req.url === '/empty-location') {
+    emptyLocationRequests++;
+    send(302, 'text/plain', 'body', { location: '', 'cache-control': 'max-age=3600', 'content-length': 4 });
+  }
+  else if (req.url === '/changing-location') {
+    redirectRequests.push({ etag: req.headers['if-none-match'], cache: req.headers['cache-control'] });
+    if (redirectRequests.length === 2) send(304, 'text/plain', '', { location: '' });
+    else send(302, 'text/plain', 'body', {
+      location: redirectRequests.length === 1 ? '/route' : '',
+      etag: '"v1"', 'cache-control': 'max-age=3600', 'content-length': 4,
+    });
+  }
   else if (req.url === '/text') send(200, 'text/markdown', 'word '.repeat(600), { 'content-security-policy': "default-src 'none'" });
   else if (req.url === '/kinds') send(200, 'text/html', KINDS);
   else if (req.url.startsWith('/u.js')) send(200, 'text/javascript', 'window.r=(window.r||[]).concat("\u0161".length)');
@@ -239,6 +253,36 @@ if (process.argv.includes('--js')) {
   }
   const v = await run('eval', `${base}/js`, '--script', 'document.title + document.querySelectorAll("li").length');
   check('js: eval', v.out.toString().trim() === '"After3"', v.out + v.err);
+  const cached = await run('text', base, '--json', '--html', `<p>loading</p><script>
+    async function read() {
+      const r = await fetch('/empty-location');
+      let timer;
+      const timeout = new Promise(resolve => { timer = setTimeout(() => resolve('stalled'), 1500); });
+      try { return await Promise.race([r.text(), timeout]); }
+      finally { clearTimeout(timer); }
+    }
+    (async () => {
+      document.querySelector('p').textContent = JSON.stringify([await read(), await read()]);
+    })();
+  </script>`);
+  const cachedResult = cached.code === 0 && JSON.parse(cached.out);
+  check('js: a cached 302 with empty Location finishes both fetch bodies',
+    cachedResult && cachedResult.content.trim() === '["body","body"]' && emptyLocationRequests === 1 &&
+    !cachedResult.notes.some(note => /requests? pending/.test(note)), `${emptyLocationRequests} requests, ${cached.out}${cached.err}`);
+  const changed = await run('text', base, '--html', `<p>loading</p><script>
+    async function read(cache) { return (await fetch('/changing-location', { cache })).text(); }
+    (async () => {
+      document.querySelector('p').textContent = [
+        await read('default'), await read('no-cache'), await read('default')
+      ].join('|');
+    })();
+  </script>`);
+  check('js: a 304 clearing Location triggers one unconditional retry and caches the new body',
+    changed.code === 0 && changed.out.toString().trim() === '<p>direct</p>|body|body' &&
+    redirectRequests.length === 3 && redirectRequests[0].etag === undefined &&
+    redirectRequests[1].etag === '"v1"' && redirectRequests[2].etag === undefined &&
+    redirectRequests[2].cache === 'max-age=0',
+    `${JSON.stringify(redirectRequests)} ${changed.out}${changed.err}`);
   const display = await run('eval', '--html',
     '<select><button><selectedcontent></selectedcontent></button><option>A<option>B</select>', '--script', `
     const s = document.querySelector('select');

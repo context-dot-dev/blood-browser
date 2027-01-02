@@ -55,9 +55,376 @@ test "clean EOF terminates only a complete bodyless HTTP head" {
     assert head_at_eof(mut unfinished,"GET").is_none()
 }
 
-test "redirect cache requires Location and ranges negotiate identity encoding" {
-    let headers:Vec<Header> = [Header {name:"location",value:"/next"}]
-    assert cache_redirect(302,headers) && !cache_redirect(302,[]) && !cache_redirect(200,headers)
+test "redirect status and Location select the next Fetch step" {
+    let headers: Vec<Header> = [Header { name: "location", value: " \t/next\t " }]
+    for status in [301u16, 302, 303, 307, 308] {
+        assert redirect_step(status, headers, .Follow) is .Some(.Follow(to)) && to == "/next"
+        assert redirect_step(status, [], .Follow).is_none()
+        assert redirect_step(status, [], .Error) is .Some(.Reject)
+        assert redirect_step(status, headers, .Manual).is_none()
+    }
+    for status in [200u16, 300, 304, 305, 306] {
+        assert redirect_step(status, headers, .Follow).is_none()
+        assert redirect_step(status, headers, .Error).is_none()
+    }
+}
+
+priv fn redirect_test_io(events: std.sync.Channel<Event>, dir: str = "") -> Io
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let sink = events.sink()
+    defer sink.release()
+    let boot: std.sync.Channel<Boot> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    io_open(Config { cache_dir: net.own(dir) }, sink, boot)?
+}
+
+test "network, memory and disk complete redirects and ordinary 302 bodies in every Fetch mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redirect-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("http")?
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let io = redirect_test_io(events, dir)?
+        defer io.close()
+
+        let cases: Vec<(Option<str>,str)> = [
+            (.None, ""), (.Some(""), ""), (.Some(" \t "), ""),
+            (.Some("../next"), "https://a.test/next"),
+            (.Some("https://b.test/next"), "https://b.test/next"),
+            (.Some("data:text/plain,unsafe"), "blocked"), (.Some("http://["), "invalid")
+        ]
+        for i in 0..cases.len() {
+            let url = "https://a.test/path/$i"
+            let target = cases[i].1
+            let headers: Vec<Header> = [Header { name: "cache-control", value: "max-age=3600" },
+                Header { name: "content-length", value: "4" }, Header { name: "etag", value: "\"v1\"" }]
+            if cases[i].0 is .Some(value) { headers.push(Header { name: "location", value: value.clone() }) }
+            // The first follow populates the cache. Clear memory before each disk lookup.
+            for source in ["network", "memory", "disk"] {
+                if source == "memory" { io.cache.dir = "" }
+                for mode in [Redirect.Follow, Redirect.Error, Redirect.Manual] {
+                    if source == "disk" { io.cache = Cache.new(io.config.cache_bytes, dir) }
+                    let follow = mode == .Follow && !target.is_empty()
+                    let req = Request { url: url.clone(), dest: .Fetch, redirect: mode, inspect: follow, stream: true }
+                    let j = io.job_place(Job { req: move req, url: std.url.parse(url)?, method: "GET", phase: .Waiting })
+                    let hit = source != "network" && io.cache_try(j)
+                    // A followed redirect was stored without its body. Manual needs the network.
+                    assert hit == (source != "network" && !(mode == .Manual && !target.is_empty()))
+                    if !hit && io.job_head(j, 302, "Found", headers, "http/1.1") {
+                        io.job_body(j, b"body")
+                        io.job_end(j)
+                    }
+                    assert io.jobs[j.to_u64()].phase == .Free
+                    let protocol = if hit { "cache" } else { "http/1.1" }
+                    if mode == .Error {
+                        assert events.try_recv() is .Ok(.Failed { kind: .TooManyRedirects, .. })
+                    } else if follow && target == "invalid" {
+                        assert events.try_recv() is .Ok(.Failed { kind: .BadUrl, .. })
+                    } else if follow && target == "blocked" {
+                        assert events.try_recv() is .Ok(.Failed { kind: .Blocked, .. })
+                    } else if follow {
+                        assert events.try_recv() is .Ok(.Head { head, .. }) && head.protocol == protocol &&
+                            head.hop.len() == 1 && head.hop[0].url == target
+                    } else {
+                        assert events.try_recv() is .Ok(.Head { head, .. }) && head.protocol == protocol && head.status == 302 && head.hop.is_empty()
+                        assert events.try_recv() is .Ok(.Data { bytes, .. }) && bytes == std.bytes.of_str("body")
+                        assert events.try_recv() is .Ok(.Done { bytes, .. }) && bytes.is_empty()
+                    }
+                    assert events.try_recv().is_err()
+                }
+            }
+            // A validator may replace Location. Re-evaluate the merged fields
+            // and serve the stored bytes even when the new value is blank.
+            if cases[i].0.is_some() { continue }
+            for mode in [Redirect.Follow, Redirect.Manual, Redirect.Error] {
+                let req = Request { url: url.clone(), dest: .Fetch, cache: .NoCache, redirect: mode }
+                let j = io.job_place(Job { req: move req, url: std.url.parse(url)?, method: "GET", phase: .Waiting })
+                assert !io.cache_try(j) && !io.jobs[j.to_u64()].keep.is_empty()
+                assert !io.job_head(j, 304, "Not Modified", [Header { name: "location", value: " \t" }], "http/1.1")
+                assert io.jobs[j.to_u64()].phase == .Free
+                if mode == .Error {
+                    assert events.try_recv() is .Ok(.Failed { kind: .TooManyRedirects, .. })
+                } else {
+                    assert events.try_recv() is .Ok(.Head { head, .. }) && head.status == 302
+                    assert events.try_recv() is .Ok(.Done { bytes, .. }) && bytes == std.bytes.of_str("body")
+                }
+                assert events.try_recv().is_err()
+            }
+        }
+    }
+}
+
+test "manual cache misses preserve followed redirects and other variants" {
+    provide { std.sys.Host } {
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let io = redirect_test_io(events)?
+        defer io.close()
+        let url = std.url.parse("https://a.test/start")?
+        let req = Request { url: url.text.clone(), dest: .Fetch, inspect: true, redirect: .Manual,
+            headers: [Header { name: "x-variant", value: "one" }] }
+        let j = io.job_place(Job { req: req.clone(), url: url.clone(), method: "GET", phase: .Waiting })
+        for value in ["one", "two"] {
+            let meta = Metadata { url: url.text.clone(), status: 302, reason: "Found", until: io.unix + 3600,
+                partition: cache_partition(io, j.to_u64()), disk: false, body_complete: false,
+                vary: [Header { name: "x-variant", value: value.clone() }],
+                headers: [Header { name: "location", value: "/$value" }] }
+            restore_entry(mut io.cache, CacheKeep { meta: move meta })
+        }
+        assert !io.cache_try(j) && events.try_recv().is_err()
+        io.job_free(j)
+
+        req.cache = .OnlyIfCached
+        let manual = io.job_place(Job { req: req.clone(), url: url.clone(), method: "GET", phase: .Waiting })
+        assert io.cache_try(manual)
+        assert events.try_recv() is .Ok(.Failed { kind: .NotFound, .. })
+        req.redirect = .Follow
+        for value in ["one", "two"] {
+            req.headers[0].value = value.clone()
+            let hit = io.job_place(Job { req: req.clone(), url: url.clone(), method: "GET", phase: .Waiting })
+            assert io.cache_try(hit)
+            assert events.try_recv() is .Ok(.Head { head, .. }) && head.protocol == "cache" &&
+                head.hop.len() == 1 && head.hop[0].url == "https://a.test/$value"
+        }
+        assert events.try_recv().is_err()
+    }
+}
+
+test "configured validators never borrow a cached redirect for internal validation" {
+    provide { std.sys.Host } {
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let io = redirect_test_io(events)?
+        defer io.close()
+        let url = std.url.parse("https://a.test/start")?
+        let configured: Vec<Header> = [
+            Header { name: "If-None-Match", value: "\"client\"" },
+            Header { name: "IF-MODIFIED-SINCE", value: "Thu, 01 Jan 1970 00:01:40 GMT" }
+        ]
+        for field in configured {
+            io.config.headers = [field.clone()]
+            for mode in [CacheMode.NoCache, CacheMode.Default, CacheMode.OnlyIfCached] {
+                let req = Request { url: url.text.clone(), cache: mode, dest: .Fetch, inspect: true }
+                let j = io.job_place(Job { req: move req, url: url.clone(), method: "GET", phase: .Waiting })
+                let i = j.to_u64()
+                let until = if mode == .NoCache { io.unix - 1 } else { io.unix + 3600 }
+                let meta = Metadata { url: url.text.clone(), status: 302, reason: "Found", until,
+                    partition: cache_partition(io, i), vary: [], disk: false,
+                    headers: [Header { name: "location", value: "/next" }, Header { name: "etag", value: "\"cache\"" },
+                        Header { name: "last-modified", value: "Tue, 01 Jan 1980 00:00:00 GMT" }] }
+                restore_entry(mut io.cache, CacheKeep { meta: move meta })
+                if mode == .OnlyIfCached {
+                    assert io.cache_try(j)
+                    assert events.try_recv() is .Ok(.Failed { kind: .NotFound, .. })
+                } else {
+                    assert !io.cache_try(j) && io.jobs[i].keep.is_empty()
+                    assert !has_header(io.jobs[i].extra, "if-none-match") && !has_header(io.jobs[i].extra, "if-modified-since")
+                    for h2 in [false, true] {
+                        let sent = io.job_headers(i, h2)
+                        assert header_all(sent, net.lower(field.name)) == field.value
+                    }
+                    io.job_free(j)
+                }
+                assert io.cache.count == 1 && events.try_recv().is_err()
+            }
+        }
+    }
+}
+
+test "a 304 clearing Location preserves the fresh sibling in memory and on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redirect-sibling")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("http")?
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let io = redirect_test_io(events, dir)?
+        defer io.close()
+        let url = std.url.parse("https://a.test/start")?
+        let req = Request { url: url.text.clone(), dest: .Fetch, inspect: true,
+            headers: [Header { name: "x-variant", value: "one" }] }
+        // The disk cache has one file per URL. Its last write belongs to "two".
+        for value in ["one", "two"] {
+            req.headers[0].value = value.clone()
+            let j = io.job_place(Job { req: req.clone(), url: url.clone(), method: "GET", phase: .Sent })
+            io.jobs[j.to_u64()].sent = req.headers.clone()
+            let headers: Vec<Header> = [Header { name: "vary", value: "x-variant" },
+                Header { name: "location", value: "/$value" }, Header { name: "etag", value: "\"v1\"" },
+                Header { name: "cache-control", value: "max-age=3600" }]
+            assert !io.job_head(j, 302, "Found", headers, "http/1.1")
+            assert events.try_recv() is .Ok(.Head { head, .. }) && head.hop.len() == 1
+        }
+        req.headers[0].value = "one"
+        req.cache = .NoCache
+        let j = io.job_place(Job { req: req.clone(), url: url.clone(), method: "GET", phase: .Sent })
+        assert !io.cache_try(j) && !io.jobs[j.to_u64()].keep.is_empty()
+        assert !io.job_head(j, 304, "Not Modified", [Header { name: "location", value: "" }], "http/1.1")
+        assert io.jobs[j.to_u64()].phase == .Waiting && events.try_recv().is_err()
+        assert io.cache.count == 1
+
+        req.headers[0].value = "two"
+        req.cache = .OnlyIfCached
+        io.cache.dir = ""
+        for disk in [false, true] {
+            if disk { io.cache = Cache.new(io.config.cache_bytes, dir) }
+            let hit = io.job_place(Job { req: req.clone(), url: url.clone(), method: "GET", phase: .Waiting })
+            assert io.cache_try(hit)
+            assert events.try_recv() is .Ok(.Head { head, .. }) && head.protocol == "cache" &&
+                head.hop.len() == 1 && head.hop[0].url == "https://a.test/two"
+        }
+    }
+}
+
+test "a 304 clearing a followed Location retries without validators from memory and disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("redirect-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let io = redirect_test_io(events)?
+        defer io.close()
+        let url = std.url.parse("https://a.test/start")?
+        let headers: Vec<Header> = [
+            Header { name: "location", value: "/next" }, Header { name: "content-length", value: "4" },
+            Header { name: "etag", value: "\"v1\"" }, Header { name: "cache-control", value: "max-age=3600" },
+            Header { name: "last-modified", value: "Thu, 01 Jan 1970 00:01:40 GMT" }
+        ]
+        for dir in ["", tmp.join("http")?] {
+            io.cache = Cache.new(io.config.cache_bytes, dir)
+            let req = Request { url: url.text.clone(), dest: .Fetch, inspect: true }
+            let first = io.job_place(Job { req: req.clone(), url: url.clone(), method: "GET", phase: .Sent })
+            assert !io.job_head(first, 302, "Found", headers, "http/1.1")
+            assert events.try_recv() is .Ok(.Head { head, .. }) && head.hop.len() == 1
+            if !dir.is_empty() { io.cache = Cache.new(io.config.cache_bytes, dir) }
+
+            req.cache = .NoCache
+            let j = io.job_place(Job { req: req.clone(), url: url.clone(), method: "GET", phase: .Sent })
+            let i = j.to_u64()
+            assert !io.cache_try(j) && has_header(io.jobs[i].extra, "if-none-match")
+            assert has_header(io.jobs[i].extra, "if-modified-since")
+            assert io.jobs[i].keep.len() == 1 && !io.jobs[i].keep[0].meta.body_complete
+            // A debugger update after lookup must neither replace the cache's
+            // validators nor add them back on the unconditional retry.
+            if !dir.is_empty() {
+                io.config.headers = [Header { name: "If-None-Match", value: "\"late\"" },
+                    Header { name: "If-Modified-Since", value: "Tue, 01 Jan 1980 00:00:00 GMT" }]
+                let conditional = io.job_headers(i, true)
+                assert header_all(conditional, "if-none-match") == "\"v1\""
+                assert header_all(conditional, "if-modified-since") == "Thu, 01 Jan 1970 00:01:40 GMT"
+            }
+            assert !io.job_head(j, 304, "Not Modified", [Header { name: "location", value: "" }], "http/1.1")
+            assert events.try_recv().is_err() && io.jobs[i].phase == .Waiting
+            assert io.jobs[i].keep.is_empty() && io.jobs[i].validation_protocol.is_empty()
+            assert io.cache.count == 0
+            if !dir.is_empty() { assert cache_load(dir, url.text, io.config.cache_bytes).is_none() }
+
+            // Take the unconditional retry off its queue and answer it.
+            let group = io.jobs[i].group.to_u64()
+            assert io.groups[group].waiting.pop()? == j && io.groups[group].waiting.is_empty()
+            io.jobs[i].phase = .Sent
+            let sent = io.job_headers(i, false)
+            assert header_all(sent, "cache-control") == "max-age=0"
+            assert !has_header(sent, "if-none-match") && !has_header(sent, "if-modified-since")
+            io.config.headers = []
+            io.jobs[i].sent = move sent
+            let fresh = headers.clone()
+            fresh[0].value = ""
+            assert io.job_head(j, 302, "Found", fresh, "http/1.1")
+            io.job_body(j, b"body")
+            io.job_end(j)
+            assert events.try_recv() is .Ok(.Head { head, .. }) && head.wire is .Some(w) && !w.revalidated
+            assert events.try_recv() is .Ok(.EncodedSize { .. })
+            assert events.try_recv() is .Ok(.Done { bytes, .. }) && bytes == std.bytes.of_str("body")
+
+            if !dir.is_empty() { io.cache = Cache.new(io.config.cache_bytes, dir) }
+            req.cache = .Default
+            let hit = io.job_place(Job { req: move req, url: url.clone(), method: "GET", phase: .Waiting })
+            assert io.cache_try(hit)
+            assert events.try_recv() is .Ok(.Head { head, .. }) && head.protocol == "cache"
+            assert events.try_recv() is .Ok(.Done { bytes, .. }) && bytes == std.bytes.of_str("body")
+            assert events.try_recv().is_err()
+        }
+    }
+}
+
+test "CORS refusal precedes redirect error and hop limits apply to network and cache" {
+    provide { std.sys.Host } {
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let io = redirect_test_io(events)?
+        defer io.close()
+        let url = std.url.parse("https://a.test/start")?
+        let headers: Vec<Header> = [Header { name: "location", value: "/next" }]
+        for cached in [false, true] {
+            for cors in [true, false] {
+                let req = Request { url: url.text.clone(), dest: .Fetch, mode: .Cors, redirect: if cors { .Error } else { .Follow } }
+                let j = io.job_place(Job { req: move req, url: url.clone(), method: "GET", phase: .Sent,
+                    cors, page: if cors { .Some(std.url.parse("https://b.test/")?) } else { .Some(url.clone()) },
+                    hops: if cors { 0 } else { io.config.max_redirects } })
+                if cached {
+                    let meta = Metadata { url: url.text.clone(), status: 302, reason: "Found", headers: headers.clone(),
+                        partition: cache_partition(io, j.to_u64()), vary: [], until: io.unix + 3600, disk: false }
+                    restore_entry(mut io.cache, CacheKeep { meta: move meta })
+                    assert io.cache_try(j)
+                } else { assert !io.job_head(j, 302, "Found", headers, "http/1.1") }
+                if cors { assert events.try_recv() is .Ok(.Failed { kind: .Cors, .. }) }
+                else { assert events.try_recv() is .Ok(.Failed { kind: .TooManyRedirects, .. }) }
+                assert io.jobs[j.to_u64()].phase == .Free && events.try_recv().is_err()
+            }
+        }
+    }
+}
+
+test "an incomplete cached 302 without a target is an unconditional miss" {
+    provide { std.sys.Host } {
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let io = redirect_test_io(events)?
+        defer io.close()
+        let url = std.url.parse("https://a.test/start")?
+        for mode in [CacheMode.Default, CacheMode.NoCache, CacheMode.OnlyIfCached] {
+            let req = Request { url: url.text.clone(), cache: mode }
+            let j = io.job_place(Job { req: move req, url: url.clone(), method: "GET", phase: .Waiting })
+            let meta = Metadata { url: url.text.clone(), status: 302, reason: "Found", until: io.unix + 3600,
+                partition: cache_partition(io, j.to_u64()), vary: [], disk: false, body_complete: false,
+                headers: [Header { name: "location", value: "" }, Header { name: "etag", value: "\"v1\"" }] }
+            restore_entry(mut io.cache, CacheKeep { meta: move meta })
+            if mode == .OnlyIfCached {
+                assert io.cache_try(j)
+                assert events.try_recv() is .Ok(.Failed { kind: .NotFound, .. })
+            } else {
+                assert !io.cache_try(j) && io.jobs[j.to_u64()].keep.is_empty()
+                assert !has_header(io.jobs[j.to_u64()].extra, "if-none-match")
+                io.job_free(j)
+            }
+            assert io.cache.count == 0 && events.try_recv().is_err()
+        }
+    }
+}
+
+test "conflicting cached Location fields are rejected in every mode" {
+    provide { std.sys.Host } {
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        defer events.release()
+        let io = redirect_test_io(events)?
+        defer io.close()
+        let url = std.url.parse("https://a.test/start")?
+        for mode in [Redirect.Follow, Redirect.Manual, Redirect.Error] {
+            let req = Request { url: url.text.clone(), redirect: mode }
+            let j = io.job_place(Job { req: move req, url: url.clone(), method: "GET", phase: .Waiting })
+            let meta = Metadata { url: url.text.clone(), status: 302, reason: "Found", until: io.unix + 3600,
+                partition: cache_partition(io, j.to_u64()), vary: [], disk: false,
+                headers: [Header { name: "location", value: "" }, Header { name: "location", value: "/next" }] }
+            restore_entry(mut io.cache, CacheKeep { meta: move meta })
+            assert io.cache_try(j)
+            assert events.try_recv() is .Ok(.Failed { kind: .Protocol, .. })
+            assert io.cache.count == 0 && io.jobs[j.to_u64()].phase == .Free
+        }
+    }
+}
+
+test "ranges negotiate identity encoding" {
     let url = std.url.parse("https://a.test/p")?
     let req = Request {url:url.text.clone(),headers:[Header {name:"Range",value:"bytes=0-4"}]}
     let cfg = Config {}
