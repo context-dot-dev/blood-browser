@@ -117,7 +117,8 @@ CLI: `--wait-until settled`; HTTP JSON: `"wait_until":"settled"`.
     they had come to rest. Letters or cards that come in one after the other
     do so in order, and are waited for. New places, more children than a node ever
     had, and application data still do. Finite CSS animations and transitions
-    are brought to their end for the picture anyway (`--animations finish`).
+    are brought to their end for the picture anyway (`--animations finish`), and so
+    are pictures that don't play endlessly.
   - Writing an unchanged value or editing a detached tree isn't a change.
   - **Answers are waited for by what they can change.** Not at all: beacons and
     fetches with `keepalive` (sent so that the page needn't be there for the

@@ -1,0 +1,155 @@
+/// The frames of animated PNG and WebP files. Each becomes a small file of its own, for the decoder of still ones.
+namespace paint
+
+/// A chunk of a PNG that is there to its end: what's in it. `at` is where its length stands.
+priv fn png_chunk(b: [u8], at: u64) -> Option<(u64, u64)> {
+    if at + 12 > b.len() { return .None }
+    let size = tiff_int(b, at, 4, false)
+    if size > b.len() - at - 12 { .None } else { .Some((at + 8, at + 8 + size)) }
+}
+
+priv fn png_film(b: [u8]) -> Film {
+    let out = Film {}
+    if b.len() < 57 || b.len() > 0xFFFF_FFFF || !b[0..8].eq(b"\x89PNG\r\n\x1a\n") { return out }
+    // How many frames it says it has. None are shown beyond that.
+    let most: u64 = 0
+    let data = false
+    let clear = false
+    let start: Option<u64> = .None
+    let at: u64 = 33
+    while png_chunk(b, at) is .Some((from, end)) {
+        let tag = b[at + 4..at + 8]
+        if tag.eq(b"acTL") && end - from == 8 && sound(b, at, end) {
+            most = tiff_int(b, from, 4, false)
+            out.plays = tiff_int(b, from + 4, 4, false).to_u32()
+            if out.plays > 0x7FFF_FFFF { return out }
+        } else if tag.eq(b"tRNS") {
+            clear = true
+        } else if tag.eq(b"IDAT") || tag.eq(b"fdAT") {
+            if most == 0 { return out }
+            if out.head == 0 {
+                out.head = at
+                // Without an alpha channel, only a chunk of its own can make a PNG transparent.
+                out.opaque = b[25] & 4 == 0 && !clear
+            }
+            data = true
+        } else if tag.eq(b"fcTL") || tag.eq(b"IEND") {
+            if start is .Some(s) && data {
+                let per = tiff_int(b, s + 30, 2, false)
+                out.delays.push(film_delay(tiff_int(b, s + 28, 2, false) * 1000 / (if per == 0 { 100 } else { per })))
+                out.starts.push(s.to_u32())
+            }
+            if end - from != 26 || out.starts.len() == most || !sound(b, at, end) { break }
+            let f = png_frame(b, at)
+            if !fits(f, tiff_int(b, 16, 4, false), tiff_int(b, 20, 4, false)) { break }
+            start = .Some(at)
+            data = false
+        }
+        at = end + 4
+    }
+    out
+}
+
+priv fn sound(b: [u8], at: u64, end: u64) -> bool { std.hash.crc32(b[at + 4..end]).to_u64() == tiff_int(b, end, 4, false) }
+
+priv fn film_delay(ms: u64) -> u32 { if ms <= 10 { 100 } else { ms.to_u32() } }
+
+priv fn fits(f: Frame, w: u64, h: u64) -> bool {
+    f.w > 0 && f.h > 0 && f.x.to_u64() + f.w.to_u64() <= w && f.y.to_u64() + f.h.to_u64() <= h
+}
+
+priv fn png_frame(b: [u8], at: u64) -> Frame {
+    Frame {
+        x: tiff_int(b, at + 20, 4, false).to_u32(), y: tiff_int(b, at + 24, 4, false).to_u32()
+        w: tiff_int(b, at + 12, 4, false).to_u32(), h: tiff_int(b, at + 16, 4, false).to_u32()
+        disposal: if b[at + 32] == 1 { 2 } else if b[at + 32] == 2 { 3 } else { 1 }, over: b[at + 33] == 1, rounds: true, at, from: at
+    }
+}
+
+/// The palette and the transparent colors, where they are as long as they may be.
+priv fn png_tables(head: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for tag in [b"PLTE", b"tRNS"] {
+        let (from, end) = metadata_chunk(head, true, tag)
+        if from != 0 && end - from <= 768 { out.push_bytes(head[from - 8..end + 4]) }
+    }
+    out
+}
+
+priv fn png_file(b: [u8], tables: [u8], f: Frame) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b[0..8])
+    let size = std.bytes.Bytes.new()
+    size.push_u32_be(f.w)
+    size.push_u32_be(f.h)
+    size.push_bytes(b[24..29])
+    recovery_chunk(mut out, "IHDR", size)
+    out.push_bytes(tables)
+    let at = f.at + 38
+    while png_chunk(b, at) is .Some((from, end)) {
+        let tag = b[at + 4..at + 8]
+        if tag.eq(b"IDAT") { out.push_bytes(b[at..end + 4]) }
+        if tag.eq(b"fdAT") && end - from > 4 { recovery_chunk(mut out, "IDAT", b[from + 4..end]) }
+        if tag.eq(b"fcTL") || tag.eq(b"IEND") { break }
+        at = end + 4
+    }
+    recovery_chunk(mut out, "IEND", b"")
+    out
+}
+
+priv fn webp_film(b: [u8]) -> Film {
+    let out = Film {}
+    if b.len() < 30 || b.len() > 0xFFFF_FFFF || !b[8..16].eq(b"WEBPVP8X") || b[20] & 2 == 0 { return out }
+    let at: u64 = 30
+    // What comes after the end that the file names is none of it.
+    let n = std.num.min(b.len(), tiff_int(b, 4, 4, true) + 8)
+    for _ in 0u64..65_536 {
+        if at + 8 > n { break }
+        let size = tiff_int(b, at + 4, 4, true)
+        if size > n - at - 8 { break }
+        if b[at..at + 4].eq(b"ANIM") && size >= 6 { out.plays = tiff_int(b, at + 12, 2, true).to_u32() }
+        if b[at..at + 4].eq(b"ANMF") {
+            if size < 24 || !fits(webp_frame(b, at), tiff_int(b, 24, 3, true) + 1, tiff_int(b, 27, 3, true) + 1) { break }
+            if out.head == 0 { out.head = at }
+            out.delays.push(film_delay(tiff_int(b, at + 20, 3, true)))
+            out.starts.push(at.to_u32())
+        }
+        at += 8 + size + size % 2
+    }
+    out
+}
+
+priv fn webp_frame(b: [u8], at: u64) -> Frame {
+    Frame {
+        x: tiff_int(b, at + 8, 3, true).to_u32() * 2, y: tiff_int(b, at + 11, 3, true).to_u32() * 2
+        w: tiff_int(b, at + 14, 3, true).to_u32() + 1, h: tiff_int(b, at + 17, 3, true).to_u32() + 1
+        disposal: if b[at + 23] & 1 == 0 { 1 } else { 2 }, over: b[at + 23] & 2 == 0, opaque: b[at + 24..at + 28].eq(b"VP8 "), at, from: at
+    }
+}
+
+priv fn webp_file(b: [u8], f: Frame) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    let end = f.at + 8 + tiff_int(b, f.at + 4, 4, true)
+    let at = f.at + 24
+    while at + 8 <= end {
+        let next = at + 8 + tiff_int(b, at + 4, 4, true)
+        if next > end { break }
+        let tag = b[at..at + 4]
+        if tag.eq(b"ALPH") {
+            // Says that it's transparent, and the size once more.
+            body.push_bytes(b"VP8X\x0a\x00\x00\x00\x10\x00\x00\x00")
+            body.push_bytes(b[f.at + 14..f.at + 20])
+        }
+        if tag.eq(b"ALPH") || tag.eq(b"VP8 ") || tag.eq(b"VP8L") {
+            body.push_bytes(b[at..next])
+            if (next - at) % 2 == 1 { body.push_bytes(b"\x00") }
+        }
+        at = next + (next - at) % 2
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(body.len().to_u32() + 4)
+    out.push_str("WEBP")
+    out.push_bytes(body)
+    out
+}
