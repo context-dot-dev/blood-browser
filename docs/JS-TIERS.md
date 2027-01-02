@@ -130,9 +130,15 @@ At ordinary heat the interpreter starts without observing each entry,
 backedge or call site. A low-fuel poll samples the script activation,
 excluding generators and async functions. The window is at least half
 the requested heat in samples, capped at 128 + heat/32. Start detailed
-observation when a function has a quarter of those samples and more
-than one per 64 words of its body and per 16 KiB of potential metadata,
-or when one function has independently accumulated 16 windows' worth.
+observation on a concentrated burst: one function has a quarter of
+those samples and more than one per 64 words of its body and per
+16 KiB of potential metadata. A burst in a small leaf does not imply
+its whole chain will pay. Compare the body (capped at 128 words)
+against eight words of setup per active frame, discounted while the
+potential PC and function tables together take less than a quarter
+of a chunk. Independently of concentration, 16 windows of samples
+on a function suffice, scaled up by the undiscounted setup/body ratio
+if greater than one. This can delay a deep hot path but never bans it.
 Hand off at a fast-loop instruction boundary, never mid-operation.
 An already filled site won't necessarily miss again: prepare lookup
 storage and top-level keys at publication, not just on a cold miss.
