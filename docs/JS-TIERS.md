@@ -454,6 +454,23 @@ charges the inline tick and credit and jumps past the packet; failure
 takes only the packet tick. Likewise a fused inline boolean charges on
 its taken edge, never at the pad. Neither path decrements twice.
 
+After the same descriptor guard, a module can project the result in
+the caller instead of landing. Object conversion of an existing object
+is identity. A string concatenation can fold primitive strings with the
+generated addition routine; on failure the private rope bump is undone
+before any conversions or callbacks. For an own-key vector, a miss
+takes the typed landing (quick byte 254). On an ordinary non-lazy
+argument with an immutable shape and no elements the native result
+depends only on shape and operation. Copy its contents into a weak,
+private list; a hit still allocates a fresh array and fresh elements.
+Never loan the caller the original array or that private list.
+
+The normal `call` forwarding path can predict a target captured outside
+the initial activation scope; all target guards still apply. An `apply`
+of a genuine empty array can use the existing target/receiver registers
+as a zero-argument call window. Nonempty lists and length or index
+hooks stay on the general path.
+
 RET is the transfer to permanent code. Only after the poison frame, if
 present, and owner gate have unwound and the slice borrow has ended can
 the native run. The landing in tier_pad.blood skips call decoding and
@@ -637,6 +654,12 @@ compiled, or has more shapes than an inline cache holds, no longer leaves
 each time: the first exit adds the entry (`learn`, called by the single-step
 dispatch) and all sites use it from then on.
 
+The fourth word of each lookup entry independently caches a shape/key
+pair and one own-presence bit. A key probe and the corresponding data
+read can no longer evict each other. Immutable key vectors can seed
+positive tests. Shape changes and dictionary renewals obey the ordinary
+lookup rules. Weak vector and enumeration entries are cleared before sweep.
+
 A compiled for-in loop learns the normal ordered key array for an ordinary
 receiver and ordinary prototype chain. The shape and dense list identify
 the own keys; prototype objects, dictionary receivers and receivers with
@@ -645,7 +668,13 @@ in the lookup table, discarded before sweep. Every walk gets its own position
 and receiver. Generated advances check shape, dense list and epoch, not the
 lookup table. On a change, the interpreter can consume the same general
 enumerator at its current position; it never restarts the walk. Proxies and
-exotic objects still use the ordinary enumeration logic.
+exotic objects still use the ordinary enumeration logic. When the first
+advance is adjacent to setup apart from the completion-register load,
+an empty or singleton hit can consume it immediately, leaving the
+exhausted shape-zero cursor. Other entries still run the original code.
+
+Run `node tests/jsjit/enumeration.mjs BIN --require-native` for differential,
+seeded mutation and warm-exit checks.
 
 ### What still leaves
 
