@@ -69,12 +69,13 @@ priv fn new_session(mut f: Front, sid: str, kind: SessKind, peer: u64, target: u
 }
 
 /// Attach `parent` to a target and tell it. Gives the new session.
-priv fn attach(mut f: Front, parent: u32, t: u32, kind: SessKind, wait: bool) -> u32 needs { std.sys.Host, std.sys.ProcSys, Sys } {
+priv fn attach(mut f: Front, parent: u32, t: u32, kind: SessKind, auto_attached: bool) -> u32 needs { std.sys.Host, std.sys.ProcSys, Sys } {
     let sid = hex_id()
     let peer = f.sessions[parent].peer
     let was = attached(f, t, kind)
     let s = new_session(mut f, sid, kind, peer, t, parent)
-    let holding = wait && f.targets[t].fresh
+    let holding = auto_attached && f.sessions[parent].wait && f.targets[t].fresh
+    f.sessions[s].auto_attached = auto_attached
     f.sessions[s].holding = holding
     if !was { changed(mut f, t, kind) }
     let info = target_info(f, t, kind)
@@ -85,6 +86,7 @@ priv fn attach(mut f: Front, parent: u32, t: u32, kind: SessKind, wait: bool) ->
 /// End a session and those that hang from it. `say_so` tells its parent.
 priv fn end_session(mut f: Front, s: u32, say_so: bool) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     if !f.sessions[s].live { return }
+    // As in Chrome, only the surviving parent receives a detach event.
     f.sessions[s].live = false
     for c in 1..f.sessions.len() {
         if f.sessions[c].live && f.sessions[c].parent == s { end_session(mut f, c.to_u32(), say_so) }
@@ -101,7 +103,7 @@ priv fn end_session(mut f: Front, s: u32, say_so: bool) needs { std.sys.Host, st
             tell(mut f, parent, "Target.detachedFromTarget", "{\"sessionId\":\"$sid\",\"targetId\":\"$id\"}")
         }
     }
-    if f.sessions[s].holding {
+    if f.sessions[s].holding || kind is .Tab && f.sessions[s].auto && f.sessions[s].wait {
         f.sessions[s].holding = false
         if f.sessions[s].worker != NONE_IX { run_worker(mut f, f.sessions[s].worker) } else { maybe_run(mut f, t) }
     }
@@ -113,7 +115,8 @@ priv fn end_session(mut f: Front, s: u32, say_so: bool) needs { std.sys.Host, st
 /// Let a new target run once nobody holds it.
 priv fn maybe_run(mut f: Front, t: u32) needs { std.sys.Poll, Sys } {
     if !f.targets[t].live || !f.targets[t].fresh { return }
-    for s in f.sessions { if s.live && s.holding && s.target == t { return } }
+    // Workers share their page's target index but have independent startup holds.
+    for s in f.sessions { if s.live && s.holding && s.worker == NONE_IX && s.target == t { return } }
     // A tab that was let go before anyone attached to its page: the page may still be held.
     for s in f.sessions { if s.live && s.auto && s.wait && s.kind is .Tab && s.target == t && !attached(f, t, .Page) { return } }
     f.targets[t].fresh = false
@@ -129,28 +132,37 @@ priv fn changed(mut f: Front, t: u32, kind: SessKind) needs { std.sys.Poll, Sys 
     }
 }
 
-/// Attach a session that asked for auto-attach to what it doesn't have yet.
+/// A new filter applies to future attachments. Only disabling ends existing ones.
 priv fn auto_attach(mut f: Front, s: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if !f.sessions[s].auto {
+        for c in 1..f.sessions.len() {
+            if f.sessions[c].live && f.sessions[c].parent == s && f.sessions[c].auto_attached {
+                end_session(mut f, c.to_u32(), true)
+            }
+        }
+        // A tab can also be waiting for a page session that is no longer attached.
+        if f.sessions[s].kind is .Tab { maybe_run(mut f, f.sessions[s].target) }
+        return
+    }
     for t in 0..f.targets.len() { if f.targets[t].live { auto_attach_one(mut f, s, t.to_u32()) } }
     attach_workers(mut f, s)
 }
 
-priv fn has_child(f: Front, s: u32, t: u32, kind: SessKind) -> bool {
-    for c in f.sessions { if c.live && c.parent == s && c.target == t && c.kind == kind { return true } }
+priv fn has_auto_child(f: Front, s: u32, t: u32, kind: SessKind) -> bool {
+    for c in f.sessions { if c.live && c.auto_attached && c.parent == s && c.target == t && c.kind == kind { return true } }
     false
 }
 
 priv fn auto_attach_one(mut f: Front, s: u32, t: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     if !f.sessions[s].live || !f.sessions[s].auto || !sees(f, f.sessions[s].peer, f.targets[t].ctx) { return }
-    let wait = f.sessions[s].wait
     let tab = advertises(f.targets[t],f.sessions[s].filter,.Tab)
     let page = advertises(f.targets[t],f.sessions[s].filter,.Page)
     match f.sessions[s].kind {
         .Browser => {
-            if tab && !has_child(f, s, t, .Tab) { let _ = attach(mut f, s, t, .Tab, wait) }
-            if page && !has_child(f, s, t, .Page) { let _ = attach(mut f, s, t, .Page, wait) }
+            if tab && !has_auto_child(f, s, t, .Tab) { let _ = attach(mut f, s, t, .Tab, true) }
+            if page && !has_auto_child(f, s, t, .Page) { let _ = attach(mut f, s, t, .Page, true) }
         }
-        .Tab => if f.sessions[s].target == t && page && !has_child(f, s, t, .Page) { let _ = attach(mut f, s, t, .Page, wait) }
+        .Tab => if f.sessions[s].target == t && page && !has_auto_child(f, s, t, .Page) { let _ = attach(mut f, s, t, .Page, true) }
         // Frames live in the page's own process. Those with targets come as workers do.
         .Page | .Worker | .SharedWorker | .ServiceWorker | .Iframe => {}
     }
@@ -163,12 +175,12 @@ priv fn worker_info(f: Front, w: u32) -> str {
 }
 
 /// A session of a worker under session `parent`.
-priv fn attach_worker(mut f: Front, parent: u32, w: u32, wait: bool) -> u32 needs { std.sys.Host, std.sys.ProcSys, Sys } {
+priv fn attach_worker(mut f: Front, parent: u32, w: u32, auto_attached: bool) -> u32 needs { std.sys.Host, std.sys.ProcSys, Sys } {
     let sid = hex_id()
     let s = f.sessions.len().to_u32()
-    let holding = wait && f.workers[w].fresh
+    let holding = auto_attached && f.sessions[parent].wait && f.workers[w].fresh
     let t = f.workers[w].target
-    f.sessions.push(Sess { sid: sid.clone(), kind: f.workers[w].kind, peer: f.sessions[parent].peer, target: t, parent, worker: w, holding })
+    f.sessions.push(Sess { sid: sid.clone(), kind: f.workers[w].kind, peer: f.sessions[parent].peer, target: t, parent, worker: w, auto_attached, holding })
     f.by_sid.insert(sid.clone(), s)
     to_page(mut f, t.to_u64(), FRAME_CTL, s, "{\"op\":\"attach\",\"win\":${f.targets[t].win},\"sid\":\"$sid\",\"worker\":\"${f.workers[w].id}\"}")
     tell(mut f, parent, "Target.attachedToTarget", "{\"sessionId\":\"$sid\",\"targetInfo\":${worker_info(f, w)},\"waitingForDebugger\":$holding}")
@@ -192,8 +204,8 @@ priv fn takes_worker(f: Front, s: Sess, w: WorkerRec) -> bool {
 priv fn attach_workers(mut f: Front, s: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     for w in 0..f.workers.len() {
         if !f.workers[w].live || !takes_worker(f, f.sessions[s], f.workers[w]) { continue }
-        if f.sessions.any({ x => x.live && x.parent == s && x.worker == w }) { continue }
-        let _ = attach_worker(mut f, s, w.to_u32(), f.sessions[s].wait)
+        if f.sessions.any({ x => x.live && x.auto_attached && x.parent == s && x.worker == w }) { continue }
+        let _ = attach_worker(mut f, s, w.to_u32(), true)
     }
 }
 
@@ -298,6 +310,8 @@ priv struct Sess {
     parent: u32 = 0
     /// Index in `Front.workers`, for sessions of one.
     worker: u32 = NONE_IX
+    /// Created by the parent's auto-attach, independently of our own settings below.
+    auto_attached: bool = false
     auto: bool = false
     wait: bool = false
     /// What to attach to by itself, and what to tell of.

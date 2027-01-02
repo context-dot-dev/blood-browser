@@ -1,0 +1,94 @@
+namespace app
+
+priv fn session_test_front() -> Front needs { std.sys.Poll } fails { std.sys.IoError } {
+    let f = Front {
+        cfg: CdpConfig { page: CdpPageConfig {} }, poller: std.sys.Poll.open()?, port: 0
+        browser_id: "browser", by_sid: Map.new(), env: [], scratch: std.bytes.Bytes.new()
+    }
+    f.sessions.push(Sess { live: false, sid: "", kind: .Browser, peer: std.u64.MAX })
+    f.targets.push(Target { id: "page", tab: "tab", ctx: "ctx", rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+    f
+}
+
+test "each auto-attach parent releases only its own page hold" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let f = session_test_front()?
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        let first = new_session(mut f, "", .Browser, 0, 0, 0)
+        let second = new_session(mut f, "", .Browser, 1, 0, 0)
+        let manual = attach(mut f, first, 0, .Page, false)
+        let on = std.json.Value.parse(r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#)?
+        let off = std.json.Value.parse(r#"{"autoAttach":false,"waitForDebuggerOnStart":false,"flatten":true}"#)?
+        let _ = front_command(mut f, first, "Target.setAutoAttach", on)?
+        let _ = front_command(mut f, second, "Target.setAutoAttach", on)?
+        assert has_auto_child(f, first, 0, .Page) && has_auto_child(f, second, 0, .Page)
+        let _ = front_command(mut f, first, "Target.setAutoAttach", off)?
+        assert !has_auto_child(f, first, 0, .Page) && f.sessions[manual].live
+        assert f.targets[0].fresh && has_auto_child(f, second, 0, .Page)
+        let _ = front_command(mut f, second, "Target.setAutoAttach", off)?
+        assert !f.targets[0].fresh && f.sessions[manual].live
+    }
+}
+
+test "an explicit session's worker hold does not block startup of its page" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let f = session_test_front()?
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        let browser = new_session(mut f, "", .Browser, 0, 0, 0)
+        let on = std.json.Value.parse(r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#)?
+        let off = std.json.Value.parse(r#"{"autoAttach":false,"waitForDebuggerOnStart":false,"flatten":true}"#)?
+        let _ = front_command(mut f, browser, "Target.setAutoAttach", on)?
+        let page = attach(mut f, browser, 0, .Page, false)
+        let _ = front_command(mut f, page, "Target.setAutoAttach", on)?
+        worker_came(mut f, 0, std.json.Value.parse(r#"{"id":"worker","paused":true}"#)?)
+        assert f.targets[0].fresh && f.workers[0].fresh
+        let _ = front_command(mut f, browser, "Target.setAutoAttach", off)?
+        assert !f.targets[0].fresh && f.workers[0].fresh && f.sessions[page].live
+        let _ = front_command(mut f, page, "Target.setAutoAttach", off)?
+        assert !f.workers[0].fresh
+    }
+}
+
+test "disabling tab auto-attach ends its page and releases nested worker holds" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let f = session_test_front()?
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        let tab = new_session(mut f, "", .Tab, 0, 0, 0)
+        let on = std.json.Value.parse(r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#)?
+        let _ = front_command(mut f, tab, "Target.setAutoAttach", on)?
+        let page = f.sessions.len().to_u32() - 1
+        assert f.sessions[page].holding
+        let _ = front_command(mut f, page, "Target.setAutoAttach", on)?
+        worker_came(mut f, 0, std.json.Value.parse(r#"{"id":"outer","paused":true}"#)?)
+        let outer = f.sessions.len().to_u32() - 1
+        let _ = front_command(mut f, outer, "Target.setAutoAttach", on)?
+        worker_came(mut f, 0, std.json.Value.parse(r#"{"id":"inner","owner":"outer","paused":true}"#)?)
+        assert f.workers[0].fresh && f.workers[1].fresh
+        let off = std.json.Value.parse(r#"{"autoAttach":false,"waitForDebuggerOnStart":false,"flatten":true}"#)?
+        let _ = front_command(mut f, tab, "Target.setAutoAttach", off)?
+        assert f.sessions[tab].live && !f.sessions[page].live
+        assert !f.targets[0].fresh && !f.workers[0].fresh && !f.workers[1].fresh
+        assert f.by_sid.len() == 0
+    }
+}
+
+test "a tab waiting for a detached page stops waiting on disable" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        for disable_parent in [false, true] {
+            let f = session_test_front()?
+            defer { std.sys.Poll.close(mut f.poller) ?? () }
+            let browser = new_session(mut f, "", .Browser, 0, 0, 0)
+            let tabs = std.json.Value.parse(r#"{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"tab"}]}"#)?
+            let _ = front_command(mut f, browser, "Target.setAutoAttach", tabs)?
+            let tab = f.sessions.len().to_u32() - 1
+            let on = std.json.Value.parse(r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#)?
+            let _ = front_command(mut f, tab, "Target.setAutoAttach", on)?
+            let page = f.sessions.len().to_u32() - 1
+            end_session(mut f, page, true)
+            assert f.targets[0].fresh
+            let off = std.json.Value.parse(r#"{"autoAttach":false,"waitForDebuggerOnStart":false,"flatten":true}"#)?
+            let _ = front_command(mut f, if disable_parent { browser } else { tab }, "Target.setAutoAttach", off)?
+            assert !f.targets[0].fresh
+        }
+    }
+}
