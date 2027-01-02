@@ -1,0 +1,132 @@
+namespace app
+
+priv fn vision_json(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+
+priv fn set_vision(mut c: Cdp, mut p: web.Page, kind: str) needs { jsjit.RunGenerated } fails { CdpError } {
+    let _ = emulation_command(mut c, mut p, 1, "Emulation.setEmulatedVisionDeficiency", vision_json("{\"type\":\"$kind\"}"))?
+}
+
+priv fn vision_shot(mut c: Cdp, mut p: web.Page, params: str) -> image.Image needs { std.tasks.Tasks } fails { CdpError } {
+    let reply = vision_json(capture(mut c, mut p, vision_json(params))?)
+    let bytes = std.enc.base64_decode_vec(j_str(reply, "data"), .Standard) ?? []
+    image.decode(bytes, image.Caps.default()) ?? fail cdp_fail("not a picture")
+}
+
+priv fn shows(m: image.Image, x: u32, y: u32, want: [i32; 3], off: i32) -> bool {
+    let at = (y.to_u64() * m.w.to_u64() + x.to_u64()) * 4
+    for i in 0u64..3 { if (m.pixels[at + i].to_i32() - want[i]).abs() > off { return false } }
+    true
+}
+
+priv const VISION_PAGE: str = "<!doctype html><body style='margin:0;background:blue'><div style='width:50px;height:50px;background:red'></div><div style='height:6000px'></div>"
+
+test "screenshots show each vision deficiency until none is set" {
+    provide { jsjit.RunGenerated.Off, std.tasks.PoolTasks } {
+        let c = runtime_test_cdp()
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false, width: 64.0, height: 40.0 })
+        defer p.close()
+        let _ = p.set_content(VISION_PAGE, "about:blank")
+        // The colours of Edge 159.
+        let red: Vec<(str, [i32; 3])> = [("achromatopsia", [127, 127, 127]), ("protanopia", [109, 95, 0]), ("deuteranopia", [163, 144, 0]),
+            ("tritanopia", [255, 0, 16]), ("reducedContrast", [255, 187, 187]), ("blurredVision", [255, 0, 0]), ("none", [255, 0, 0])]
+        for (kind, want) in red {
+            set_vision(mut c, mut p, kind)?
+            let m = vision_shot(mut c, mut p, "{}")?
+            assert m.w == 64 && m.h == 40 && shows(m, 20, 20, want, 1)
+        }
+        set_vision(mut c, mut p, "protanopia")?
+        assert shows(vision_shot(mut c, mut p, r#"{"format":"jpeg","quality":100}"#)?, 20, 20, [109, 95, 0], 6)
+        assert shows(vision_shot(mut c, mut p, r#"{"format":"webp"}"#)?, 20, 20, [109, 95, 0], 1)
+        // A refused type leaves the one there is.
+        for bad in [r#"{"type":"myopia"}"#, r#"{}"#] {
+            let code: i64 = 0
+            let _ = emulation_command(mut c, mut p, 1, "Emulation.setEmulatedVisionDeficiency", vision_json(bad)) catch { e => { code = e.code; .None } }
+            assert code == -32602
+        }
+        assert shows(vision_shot(mut c, mut p, "{}")?, 20, 20, [109, 95, 0], 1)
+        // It survives another document and other sessions, and ends with its own.
+        let _ = p.set_content("<body style='background:red'>", "about:blank")
+        front_says(mut c, mut p, 2, vision_json(r#"{"op":"detach"}"#))
+        assert shows(vision_shot(mut c, mut p, "{}")?, 20, 20, [109, 95, 0], 1)
+        front_says(mut c, mut p, 1, vision_json(r#"{"op":"detach"}"#))
+        assert shows(vision_shot(mut c, mut p, "{}")?, 20, 20, [255, 0, 0], 1)
+    }
+}
+
+test "blurred vision reads past a clip, leaves the page's edges alone and follows the scale" {
+    provide { jsjit.RunGenerated.Off, std.tasks.PoolTasks } {
+        let c = runtime_test_cdp()
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false, width: 120.0, height: 80.0 })
+        defer p.close()
+        let _ = p.set_content(VISION_PAGE, "about:blank")
+        set_vision(mut c, mut p, "blurredVision")?
+        let m = vision_shot(mut c, mut p, "{}")?
+        assert shows(m, 49, 25, [203, 0, 170], 8) && shows(m, 50, 25, [170, 0, 203], 8)
+        for (x, y) in [(119u32, 0u32), (119u32, 79u32), (0u32, 79u32), (80u32, 40u32)] { assert shows(m, x, y, [0, 0, 255], 0) }
+        for i in 0u64..m.pixels.len() / 4 { assert m.pixels[i * 4 + 3] == 255 }
+        let part = vision_shot(mut c, mut p, r#"{"clip":{"x":45,"y":10,"width":10,"height":20,"scale":1}}"#)?
+        assert part.w == 10 && part.h == 20
+        for x in 0u64..40 { assert part.pixels[x] == m.pixels[(10 * 120 + 45) * 4 + x] }
+        let twice = vision_shot(mut c, mut p, r#"{"clip":{"x":45,"y":10,"width":10,"height":20,"scale":2}}"#)?
+        assert twice.w == 20 && twice.h == 40 && shows(twice, 9, 20, [195, 0, 179], 8) && shows(twice, 7, 20, [222, 0, 141], 8)
+        p.host.o.scale = 2.0
+        let dense = vision_shot(mut c, mut p, "{}")?
+        assert dense.w == 240 && shows(dense, 99, 50, [195, 0, 179], 8) && shows(dense, 97, 50, [222, 0, 141], 8)
+    }
+}
+
+test "a picture in strips has the simulation, without seams in a blur" {
+    provide { jsjit.RunGenerated.Off, std.tasks.PoolTasks } {
+        let c = runtime_test_cdp()
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false, width: 64.0, height: 64.0 })
+        defer p.close()
+        let _ = p.set_content(VISION_PAGE, "about:blank")
+        for kind in ["protanopia", "blurredVision"] {
+            set_vision(mut c, mut p, kind)?
+            let whole = vision_shot(mut c, mut p, "{}")?
+            // The red ends at row 50, where a strip does.
+            let clip = base.Rect { x: 0.0, y: 0.0, w: 64.0, h: 64.0 }
+            let .Some(tall) = shot_in_strips(mut p, clip, false, c.vision, 25) else { assert false; return }
+            let m = image.decode(tall.png, image.Caps.default())?
+            assert m.w == 64 && m.h == 64 && m.pixels == whole.pixels
+        }
+    }
+}
+
+test "a simulation keeps a transparent background" {
+    provide { jsjit.RunGenerated.Off, std.tasks.PoolTasks } {
+        let c = runtime_test_cdp()
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false, width: 120.0, height: 80.0 })
+        defer p.close()
+        let _ = p.set_content("<!doctype html><body style='margin:0'><div style='width:50px;height:50px;background:rgba(255,0,0,.5)'></div>", "about:blank")
+        let _ = emulation_command(mut c, mut p, 1, "Emulation.setDefaultBackgroundColorOverride", vision_json(r#"{"color":{"r":0,"g":0,"b":0,"a":0}}"#))?
+        let red: Vec<(str, [i32; 3])> = [("achromatopsia", [127, 127, 127]), ("reducedContrast", [255, 187, 187]), ("blurredVision", [255, 0, 0])]
+        for (kind, want) in red {
+            set_vision(mut c, mut p, kind)?
+            let m = vision_shot(mut c, mut p, "{}")?
+            let at: u64 = (20 * 120 + 20) * 4
+            assert shows(m, 20, 20, want, 2) && m.pixels[at + 3] >= 127 && m.pixels[at + 3] <= 128
+            let clear: u64 = (70 * 120 + 100) * 4
+            assert m.pixels[clear + 3] == 0
+        }
+    }
+}
+
+test "screencast frames show the simulation" {
+    provide { jsjit.RunGenerated.Off, std.tasks.PoolTasks } {
+        let c = runtime_test_cdp()
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false, width: 120.0, height: 80.0 })
+        defer p.close()
+        let _ = p.set_content("<body style='background:red'>", "about:blank")
+        let _ = cast_command(mut c, 1, "Page.startScreencast", vision_json(r#"{"format":"png"}"#))?
+        set_vision(mut c, mut p, "achromatopsia")?
+        cast_one(mut c, mut p, 0, 0)
+        let grey = c.casts[0].hash
+        set_vision(mut c, mut p, "none")?
+        cast_one(mut c, mut p, 0, 0)
+        assert c.casts[0].hash != grey
+        let _ = p.set_content("<body style='background:rgb(127,127,127)'>", "about:blank")
+        cast_one(mut c, mut p, 0, 0)
+        assert c.casts[0].hash == grey
+    }
+}
