@@ -133,6 +133,8 @@ priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
     option(mut s, "actions", "", "Ordered actions as a JSON array, or @FILE (@- for stdin)")
     option(mut s, "outputs", "", "render: comma-separated screenshot,markdown,html,text,data (data is what --script gives)")
     option(mut s, "cookie-jar", "", "Read and update a JSON cookie jar (sequential with -j 1, one URL otherwise)")
+    option(mut s, "storage-state-in", "", "Start with the cookies and local storage in a Playwright storageState file")
+    option(mut s, "storage-state-out", "", "Save both to such a file, which holds live sign-ins (several URLs need a concurrency of 1)")
     option(mut s, "clock-ms", "", "The date pages see, in Unix milliseconds, for repeatable runs")
     option(mut s, "seed", "", "Text that fixes Math.random, for repeatable runs")
     option(mut s, "timezone", "", "Time zone for Date and Intl: UTC or numeric offsets always work; named IANA zones need host zoneinfo")
@@ -211,6 +213,8 @@ priv struct Batch {
     output: str
     synced: bool
     jar: str = ""
+    /// `jar` is a storage state, not a cookie jar.
+    state: bool = false
     /// `--fail`: an HTTP error page is a failure.
     fail_http: bool = false
     json: bool
@@ -400,7 +404,7 @@ priv fn write_through(path: str, data: [u8], synced: bool) needs { std.sys.Fs } 
 
 /// A bare URL needs neither the option grammar nor a copy of the arguments.
 /// Use the ordinary validations and job defaults, including for errors.
-priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs, std.sys.Stdio } fails { ApiError, cli.Usage, std.sys.IoError } {
+priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Host } fails { ApiError, cli.Usage, std.sys.IoError } {
     if args.len() == 2 && !args[1].starts_with("-") {
         let job = Job { what, url: tidy_url(args[1])?, native_depth: NATIVE_DEPTH }
         check_job(job)?
@@ -409,26 +413,36 @@ priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs, std
     }
     let m = cli.matches(page_spec(), args.slice(1, args.len()))?
     let b = batch(what, m)?
-    let jar = value(m, "cookie-jar", "")
-    if has(m, "cookie-jar") {
-        if b.urls.len() > 1 && b.width != 1 { fail bad("multiple URLs with --cookie-jar require -j 1") }
-        if jar == "" || jar == "-" { fail bad("use a separate cookie jar path") }
+    let state = has(m, "storage-state-in") || has(m, "storage-state-out")
+    if state && has(m, "cookie-jar") { fail bad("--cookie-jar can't be used with --storage-state-in or --storage-state-out") }
+    let kept = if state { "storage-state-out" } else { "cookie-jar" }
+    let jar = value(m, kept, "")
+    if has(m, kept) {
+        let clash = "use a separate ${if state { "storage state" } else { "cookie jar" }} path"
+        if b.urls.len() > 1 && b.width != 1 { fail bad("multiple URLs with --$kept require -j 1") }
+        if jar == "" || jar == "-" { fail bad(clash) }
         if b.output != "-" {
             let target = std.sys.Fs.resolve(jar)?
             for i in 1..=b.urls.len() {
                 let output = std.sys.Fs.resolve(b.output.replace("{n}", "$i"))?
                 if target == output || (std.os.target() is .Windows && lower_ascii(target) == lower_ascii(output)) {
-                    fail bad("use a separate cookie jar path")
+                    fail bad(clash)
                 }
             }
         }
         b.job.session_jar = .Some([])
-        if std.sys.Fs.exists(jar)? {
+        if !state && std.sys.Fs.exists(jar)? {
             let bytes = std.sys.Fs.read(jar)?
             let start: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
             b.job.session_jar = .Some(std.json.decode_bytes<Vec<net.Cookie>>(bytes[start..]) ?? fail bad("invalid cookie jar"))
         }
     }
+    if state {
+        b.job.local_storage = .Some([])
+        if has(m, "storage-state-in") { state_give(mut b.job, value(m, "storage-state-in", ""))? }
+        if jar != "" { state_write(jar, .None)? }
+    }
+    b.state = state
     b.jar = move jar
     move b
 }
@@ -598,15 +612,20 @@ priv fn run_batch(mut b: Batch, entered: u64, denied: bool) -> u8 needs { jsjit.
 }
 
 /// A jar batch has one slot. Publish only successful pages before dispatching the next.
-priv fn save_page_jar(mut b: Batch, out: Output) needs { std.sys.Fs } fails { ApiError, std.sys.IoError } {
+priv fn save_page_jar(mut b: Batch, out: Output) needs { std.sys.Host } fails { ApiError, std.sys.IoError } {
     if b.jar.is_empty() || !out.ok() || refused_page(b, out) { return }
-    let .Some(cookies) = out.session_jar else { fail bad("could not save cookie jar") }
-    let f = std.sys.AtomicFile.create(b.jar, 384)?
-    f.write_all(std.json.encode<Vec<net.Cookie>>(cookies)) catch {
-        err => { f.abort(); fail err }
+    let .Some(cookies) = out.session_jar else { fail bad("could not save ${if b.state { "storage state" } else { "cookie jar" }}") }
+    if b.state { state_take(b.jar, cookies, out.local_storage.clone() ?? [])? } else {
+        let f = std.sys.AtomicFile.create(b.jar, 384)?
+        f.write_all(std.json.encode<Vec<net.Cookie>>(cookies)) catch {
+            err => { f.abort(); fail err }
+        }
+        f.commit()?
     }
-    f.commit()?
-    if b.urls.len() > 1 { b.job.session_jar = .Some(cookies.clone()) }
+    if b.urls.len() > 1 {
+        b.job.session_jar = .Some(cookies.clone())
+        b.job.local_storage = out.local_storage.clone()
+    }
 }
 
 priv fn finish_page(mut b: Batch, n: u64, move out: Output, setup_us: u64) -> u8 needs { std.sys.Host, std.os.Libc } fails { ApiError, std.sys.IoError } {

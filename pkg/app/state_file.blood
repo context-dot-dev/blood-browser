@@ -1,5 +1,5 @@
-/// `run --storage-state-in FILE` and `--storage-state-out FILE`: cookies and local storage in the JSON form of
-/// Playwright's `storageState`. Messages name a cookie or an origin by its position, never by what it holds.
+/// `--storage-state-in FILE` and `--storage-state-out FILE` of `run` and the page commands: cookies and local storage in
+/// the JSON form of Playwright's `storageState`. Messages name a cookie or an origin by its position, never by what it holds.
 namespace app
 
 priv const STATE_MAX:u64 = 16777216
@@ -110,11 +110,57 @@ priv fn state_text(context:Context,masks:Vec<str>,now:i64) -> (str,u64) {
 /// Replace the file in one step with one that only its owner can read, whatever mode the old one had. Without text,
 /// only find out whether that will work: a sign-in can't always be repeated.
 priv fn state_write(file:str,text:Option<str>) needs { std.sys.Fs } fails { ApiError } {
+    if text is .Some(data) && data.len() > STATE_MAX { fail bad("--storage-state-out: over 16 MiB, nothing was written") }
     if (try std.sys.Fs.lstat(file)) is .Ok(st) && !(st.kind is .File) { fail bad("--storage-state-out: expected a regular file or a new name, not a symlink, directory or pipe") }
     let out = std.sys.AtomicFile.create(file,384) ?? fail bad("--storage-state-out: cannot write in that directory")
     let .Some(data) = text else { std.sys.AtomicFile.abort(move out); return }
     if (try out.write_all(data)).is_err() { std.sys.AtomicFile.abort(move out); fail bad("--storage-state-out: could not be written") }
     std.sys.AtomicFile.commit(move out) catch { _ => fail bad("--storage-state-out: could not be written") }
+}
+
+/// A page command has no front process with a context. Its job takes the state to the page, its output brings it back.
+priv fn state_give(mut job:Job,file:str) needs { std.sys.Host } fails { ApiError } {
+    let context = Context { id:"",storage:Map.new() }
+    state_read(mut context,file)?
+    job.session_jar = .Some(cookies_of(std.json.Value.parse(context.cookies) ?? .Null))
+    let stores:Vec<OriginItems> = []
+    context.storage.for_each { origin,items =>
+        let pairs:Vec<Pair> = []
+        items.for_each { name,value => pairs.push(Pair { name:name.clone(),value:value.clone() }) }
+        stores.push(OriginItems { origin:origin.clone(),items:pairs })
+    }
+    job.local_storage = .Some(stores)
+}
+
+priv fn state_take(file:str,cookies:Vec<net.Cookie>,stores:Vec<OriginItems>) needs { std.sys.Host } fails { ApiError } {
+    let context = Context { id:"",storage:Map.new() }
+    context.cookies = cookies_json(cookies)
+    for one in stores {
+        let items:Map<str,str> = Map.new()
+        for p in one.items { items.insert(p.name.clone(),p.value.clone()) }
+        context.storage.insert(one.origin.clone(),items)
+    }
+    // Page commands are granted no secrets, so nothing is left out.
+    let (text,_) = state_text(context,[],std.sys.Clock.wall().ns/1000000000)
+    state_write(file,.Some(text))?
+}
+
+priv fn state_seed(mut page:web.Page,stores:Vec<OriginItems>) {
+    for one in stores {
+        let items:Vec<(str,str)> = []
+        for p in one.items { items.push((p.name.clone(),p.value.clone())) }
+        page.host.set_local_storage(one.origin,items)
+    }
+}
+
+priv fn state_stores(page:web.Page) -> Vec<OriginItems> {
+    let out:Vec<OriginItems> = []
+    for origin in page.host.local_origins() {
+        let items:Vec<Pair> = []
+        for (name,value) in page.host.local_storage(origin) { items.push(Pair { name:name.clone(),value:value.clone() }) }
+        out.push(OriginItems { origin:origin.clone(),items })
+    }
+    out
 }
 
 /// A page tells the front about cookies and storage when it settles. Have every tab do that before the state is read.
@@ -142,7 +188,6 @@ priv fn state_save(mut f:Front,a:Agent,signals:std.sys.SignalWatcher,file:str) n
     let masks = a.hidden.clone()
     masks.append_cloned(a.browser.masks)
     let (text,left) = state_text(f.contexts[at],masks,std.sys.Clock.wall().ns/1000000000)
-    if text.len() > STATE_MAX { fail bad("--storage-state-out: over 16 MiB, nothing was written") }
     state_write(file,.Some(text))?
     if left > 0 {
         let message = "--storage-state-out: left out $left entries that hold a granted secret"

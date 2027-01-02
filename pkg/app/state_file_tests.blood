@@ -49,3 +49,74 @@ test "a storage state that is only partly right is refused without quoting it" {
         assert context.cookies == "[]" && context.storage.is_empty()
     }
 }
+
+priv fn eval_batch(more:Vec<str>,script:str) -> Batch needs { std.sys.Host } fails { ApiError,cli.Usage,std.sys.IoError } {
+    let args:Vec<str> = ["eval","https://shop.test/","--html","<p>x","--script",script.clone()]
+    for a in more { args.push(a.clone()) }
+    let b = parse_batch(.Evaluate,args)?
+    // Tests are unoptimized.
+    b.job.native_depth = 92
+    b
+}
+
+test "a page command starts with a storage state and saves what the page made of it" {
+    provide { jsjit.RunGenerated.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("state.json")?
+        std.sys.Fs.write(file,std.bytes.of_str(r#"{"cookies":[
+            {"name":"sid","value":"private-marker","domain":"shop.test","path":"/","expires":-1,"httpOnly":true,"secure":true,"sameSite":"Lax"},
+            {"name":"theme","value":"dark","domain":"shop.test","path":"/","expires":-1,"httpOnly":false,"secure":false,"sameSite":"Lax"}
+        ],"origins":[{"origin":"https://shop.test","localStorage":[{"name":"n","value":"1"}]},{"origin":"https://pay.test","localStorage":[{"name":"k","value":"kept"}]}]}"#))?
+        let b = eval_batch(["--storage-state-in",file.clone(),"--storage-state-out",file.clone()],"localStorage.n = Number(localStorage.n) + 1; [document.cookie, localStorage.n].join()")?
+        // Workers get the job and give the output as frames.
+        let out = Output.decode(render(Job.decode(b.job.encode())?).encode())?
+        assert out.ok() && std.text.from_utf8(out.body)? == "\"theme=dark,2\""
+        assert !output_json(out,"1").to_str()?.contains("kept")
+        let before = std.sys.Fs.read_text(file)?
+        save_page_jar(mut b,Output.failed(.Timeout,"late"))?
+        assert std.sys.Fs.read_text(file)? == before
+        save_page_jar(mut b,out)?
+        assert std.sys.Fs.read_text(file)? == r#"{"cookies":[{"name":"sid","value":"private-marker","domain":"shop.test","path":"/","expires":-1,"httpOnly":true,"secure":true,"sameSite":"Lax"},{"name":"theme","value":"dark","domain":"shop.test","path":"/","expires":-1,"httpOnly":false,"secure":false,"sameSite":"Lax"}],"origins":[{"origin":"https://shop.test","localStorage":[{"name":"n","value":"2"}]},{"origin":"https://pay.test","localStorage":[{"name":"k","value":"kept"}]}]}"#
+        // Without the flag to start from, the page starts signed out.
+        let fresh = eval_batch(["--storage-state-out",file.clone()],"[document.cookie, localStorage.length].join()")?
+        let empty = render(fresh.job)
+        assert empty.ok() && std.text.from_utf8(empty.body)? == "\",0\""
+        save_page_jar(mut fresh,empty)?
+        assert std.sys.Fs.read_text(file)? == "{\"cookies\":[],\"origins\":[]}"
+        assert render(Job { what:.Html,html:.Some("hi") }).local_storage.is_none()
+    }
+    }
+}
+
+priv fn state_refusal(more:Vec<str>) -> str needs { std.sys.Host } {
+    try { let _ = eval_batch(more,"1")?; "" } catch {
+        ApiError { message,.. } => message.clone()
+        _ => "another error"
+    }
+}
+
+test "page commands refuse storage state files they can't use" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("state.json")?
+        let absent = tmp.join("absent")?
+        std.sys.Fs.write(file,std.bytes.of_str("{}"))?
+        assert state_refusal(["--storage-state-in",absent.clone()]).contains("expected a regular file")
+        assert state_refusal(["--storage-state-out","$absent/state.json"]).contains("cannot write")
+        assert state_refusal(["--storage-state-in",file.clone(),"--cookie-jar",absent.clone()]).contains("can't be used with")
+        assert state_refusal(["--storage-state-out",file.clone(),"--cookie-jar",absent.clone()]).contains("can't be used with")
+        for path in ["-",""] { assert state_refusal(["--storage-state-out=$path"]) == "use a separate storage state path" }
+        assert state_refusal(["--storage-state-out",file.clone(),"-o",file.clone()]) == "use a separate storage state path"
+        assert state_refusal(["--storage-state-out",file.clone(),"b.test"]) == "multiple URLs with --storage-state-out require -j 1"
+        assert state_refusal(["--storage-state-out",file.clone(),"-j1","b.test"]) == ""
+        // Pages that only read the state can run side by side.
+        assert state_refusal(["--storage-state-in",file.clone(),"b.test"]) == ""
+        assert std.sys.Fs.read_text(file)? == "{}" && std.sys.Fs.list(tmp.path())?.len() == 1
+        std.sys.Fs.write(file,std.bytes.of_str(r#"{"cookies":[{"name":"sid","value":"private"}]}"#))?
+        let said = state_refusal(["--storage-state-in",file.clone()])
+        assert said.contains("cookies[0]") && !said.contains("private")
+    }
+}

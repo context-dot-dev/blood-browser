@@ -135,6 +135,9 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(('127.0.0.1',0),Fix
         assert saved['origins']==[{'origin':base,'localStorage':[{'name':'theme','value':'dark'},{'name':'remember','value':'typed'}]}],saved
         assert json.loads(run(look).stdout)==['Signed out',None]
         assert json.loads(run(look,'--storage-state-in',str(state)).stdout)==['Welcome','dark']
+        # The page commands read the same file.
+        page=subprocess.run([bin,'eval',base+'/account','--storage-state-in',str(state),'--script','[document.querySelector("h1").textContent,localStorage.getItem("theme")]'],capture_output=True,text=True,timeout=12)
+        assert json.loads(page.stdout)==['Welcome','dark'],page
         # In and out may be one file. A script that fails leaves it as it was.
         change='await page.goto("__url__/account"); await page.evaluate(()=>localStorage.setItem("theme","light"));'
         both=('--storage-state-in',str(state),'--storage-state-out',str(state))

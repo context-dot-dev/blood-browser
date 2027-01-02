@@ -458,6 +458,19 @@ def isolation():
                 cli("text", "-j1", "--cookie-jar", jar, local+"/set", local+"/read",
                     "-o", Path(work)/"alias-{n}", expect=2)
                 assert cli_seen == before
+                # A storage state also keeps local storage, from page to page and from command to command.
+                state = Path(work)/"state.json"
+                count = 'localStorage.n=Number(localStorage.n||0)+1;[document.body.innerText.trim(),localStorage.n].join()'
+                cli("eval", "--storage-state-out", state, local+"/set", "--script", count)
+                assert state.stat().st_mode & 0o777 == 0o600
+                cli("eval", "-j1", "--storage-state-in", state, "--storage-state-out", state, local+"/read", local+"/read",
+                    "--script", count, "-o", Path(work)/"count-{n}")
+                assert [json.loads((Path(work)/f"count-{n}").read_text()) for n in (1, 2)] == ["marker=yes,2", "marker=yes,3"]
+                before = state.read_bytes()
+                rows = cli("eval", "--storage-state-in", state, local+"/read", local+"/read", "--script", count)
+                assert rows.count(b"marker=yes,4") == 2, rows
+                cli("eval", "--storage-state-in", state, "--storage-state-out", state, local+"/read", "--script", "localStorage.n=9;throw 1", expect=6)
+                assert state.read_bytes() == before
             html = f'<link rel="stylesheet" href="{url}/style"><p class="private">visible</p><p>end</p>'
             with serve("--token", secret, auth=secret) as s:
                 assert b"visible" in s.call("/v1/markdown", {"html":html, "url": "https://example.test/"})

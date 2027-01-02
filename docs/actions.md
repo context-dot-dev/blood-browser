@@ -196,6 +196,8 @@ For the CLI use `--cookie-jar PATH` to share one cookie jar across sequential UR
 blood-browser text -j 1 --cookie-jar demo.jar https://example.test/a https://example.test/b
 ```
 
+`--storage-state-in PATH` and `--storage-state-out PATH` keep local storage as well, in the JSON form of Playwright's `storageState` that `blood-browser run` uses. The same rules apply, except that the input file must exist.
+
 ## Pages that never settle
 
 `--settle-ms N` (service JSON: `"settle_ms": N`) defaults to **5000 ms**.
