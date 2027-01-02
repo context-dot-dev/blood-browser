@@ -72,10 +72,11 @@ priv const TF_SETTLED:u64 = 0x1_0000_0000
 priv const TF_EXTEND:u64 = 0x2_0000_0000
 
 priv const ROW_CONTROL:u64 = 0
-/// Word zero counts publication traffic independently of the stats
-/// drain. The suffix holds one bit per PC through the last call
+/// Words zero and one count published bytes and scratch traffic
+/// independently of the stats drain. The suffix holds one bit per PC through the last call
 /// compiled without a target. No operand rows or per-function Vec.
 priv const ROW_ARENA:u64 = 5
+priv const ARENA_HEADER:u64 = 2
 priv const ROW_TRIAL_NS:u64 = 2
 /// Shared routines by realm: what they hold, then their addresses.
 priv const ROW_COMMON:u64 = 3
@@ -118,7 +119,7 @@ pub fn init_tier(mut rt:Runtime) {
     rt.tier[ROW_CONTROL][TW_FUNCS_AT] = TW_FUNCTIONS+1
     rt.tier[ROW_CONTROL][TW_TARGETS_AT] = TW_FUNCTIONS+2
     for _ in 0..4 { rt.tier.push([]) }
-    rt.tier.push([0])
+    rt.tier.push(Vec.filled<u64>(ARENA_HEADER,0))
 }
 
 // Native and return stubs read this directory too. Each page contains
@@ -191,12 +192,12 @@ priv fn tier_room(mut rt:Runtime,n:u32) {
 
 @inline(always)
 priv fn blind_call(bits:[u64],pc:u32) -> bool {
-    let i = 1+(pc.to_u64()>>6)
+    let i = ARENA_HEADER+(pc.to_u64()>>6)
     i < bits.len() && bits[i] & (1u64<<(pc&63)) != 0
 }
 
 priv fn mark_blind(mut bits:Vec<u64>,pc:u32) {
-    let i = 1+(pc.to_u64()>>6)
+    let i = ARENA_HEADER+(pc.to_u64()>>6)
     while bits.len() <= i { bits.push(0) }
     bits[i] |= 1u64<<(pc&63)
 }
@@ -208,7 +209,7 @@ priv fn unpublish(mut rt:Runtime,n:u32) needs { jsjit.RunGenerated } {
         let ix = target_index(rt.tier[ROW_CONTROL],pc)
         rt.tier[ROW_CONTROL][ix] = 0
         if blind_call(rt.tier[ROW_ARENA],pc) {
-            rt.tier[ROW_ARENA][1+(pc.to_u64()>>6)] &= ~(1u64<<(pc&63))
+            rt.tier[ROW_ARENA][ARENA_HEADER+(pc.to_u64()>>6)] &= ~(1u64<<(pc&63))
         }
     }
     let at = rt.tier[ROW_CONTROL][rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()]
@@ -357,6 +358,7 @@ priv fn publish_function(mut rt:Runtime, f:Func, trace:bool, n:u32) -> (Baseline
         }
         forget_addresses(mut rt)
         rt.tier[ROW_ARENA][0] = 0
+        rt.tier[ROW_ARENA][1] = 0
         let next = jsjit.RunGenerated.generation()
         rt.tier[ROW_CONTROL][TW_GENERATION] = next
         if retried || next == 0 || next == age { break }
@@ -410,7 +412,7 @@ priv fn forget_addresses(mut rt:Runtime) needs { jsjit.RunGenerated } {
     // No target survives. A pending side exit already copied its Step;
     // a forced collection before that copy resumes through the interpreter.
     rt.tier[ROW_CONTROL][TW_TARGET] = 0
-    rt.tier[ROW_ARENA].truncate(1)
+    rt.tier[ROW_ARENA].truncate(ARENA_HEADER)
     rt.tier[ROW_BUILT].clear()
     forget_common(mut rt)
 }
@@ -443,6 +445,19 @@ pub fn flush_tier(mut rt:Runtime) {
         rt.host.jit_stats[PROFILE_ORIGIN + 4] += rt.tier[ROW_CONTROL][TW_RETURNS]
         rt.tier[ROW_CONTROL][TW_RETURNS] = 0
     }
+}
+
+priv fn count_publication(mut rt:Runtime,bytes:u64) {
+    // Sweeping cannot reclaim sealed text. It uses the process limit,
+    // not the script heap. Include it in the next RSS check even when
+    // publishing into reserved pages doesn't move the allocator clock.
+    let before = rt.tier[ROW_ARENA][0]
+    if before == 0 || (before+bytes)/jsjit.ARENA_CHUNK != before/jsjit.ARENA_CHUNK {
+        rt.unweighed = 0
+    }
+    rt.tier[ROW_CONTROL][TW_COMPILED] += 1
+    rt.tier[ROW_CONTROL][TW_BYTES] += bytes
+    rt.tier[ROW_ARENA][0] += bytes
 }
 
 /// Compile function `n` for its own realm, which is the current one, with
@@ -504,12 +519,8 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
     if trace { rt.tier[ROW_TRIAL_NS][n] = elapsed+16 }
     tier_room(mut rt,n)
     rt.funcs[n].heat = HEAT_DONE
-    // Published text consumes resident memory but no JS heap cells.
-    // Charge growth once, not as live cells on every collection.
-    rt.charge(plan.asm64.bytes.len())
-    rt.tier[ROW_CONTROL][TW_COMPILED] += 1
-    rt.tier[ROW_CONTROL][TW_BYTES] += plan.asm64.bytes.len()
-    rt.tier[ROW_ARENA][0] += plan.asm64.bytes.len()+plan.asm64.scratch_bytes()
+    count_publication(mut rt,plan.asm64.bytes.len())
+    rt.tier[ROW_ARENA][1] += plan.asm64.scratch_bytes()
     rt.tier[ROW_CONTROL][TW_OPS] += plan.instructions.to_u64()
     for i in f.start..f.end {
         let off = plan.asm64.labels[i-f.start]
@@ -580,6 +591,7 @@ priv fn renew_tier(mut rt:Runtime,now:u64,policy:u64) needs { jsjit.RunGenerated
     rt.tier[ROW_CONTROL][TW_FAILURES] = 0
     rt.tier[ROW_CONTROL][TW_POLICY] = policy
     rt.tier[ROW_ARENA][0] = 0
+    rt.tier[ROW_ARENA][1] = 0
     rt.tier[ROW_CONTROL][TW_GENERATION] = now
 }
 
@@ -725,10 +737,10 @@ priv fn tier_check(mut rt:Runtime,fi:u64,pc:u32,heat:bool) -> bool needs { jsjit
     }
     // Amortize trimming over a chunk of traffic, including table
     // growth and assembler scratch. The plan is dead at this point;
-    // only the executable bytes are charged to the JS heap budget.
-    let before = rt.tier[ROW_ARENA][0]+rt.tier[ROW_CONTROL].len()*8
+    // only executable bytes count towards admission and RSS polling.
+    let before = rt.tier[ROW_ARENA][0]+rt.tier[ROW_ARENA][1]+rt.tier[ROW_CONTROL].len()*8
     tier_up(mut rt,n)
-    let after = rt.tier[ROW_ARENA][0]+rt.tier[ROW_CONTROL].len()*8
+    let after = rt.tier[ROW_ARENA][0]+rt.tier[ROW_ARENA][1]+rt.tier[ROW_CONTROL].len()*8
     if after/jsjit.ARENA_CHUNK > before/jsjit.ARENA_CHUNK { let _ = std.mem.trim_heap() }
     tier_target(rt,pc) != 0
 }
@@ -1086,7 +1098,7 @@ priv fn retire_tier(mut rt:Runtime,n:u32,counter:u64,early:bool) needs { jsjit.R
 /// path, not by interrupting this transfer or consuming a trial.
 @cold
 priv fn now_known(mut rt:Runtime,n:u32,pc:u32,q:u8,raw:u64,argc:u32,bare:bool) needs { jsjit.RunGenerated } {
-    rt.tier[ROW_ARENA][1+(pc.to_u64()>>6)] &= ~(1u64<<(pc&63))
+    rt.tier[ROW_ARENA][ARENA_HEADER+(pc.to_u64()>>6)] &= ~(1u64<<(pc&63))
     let leaf = converts_primitive(q,argc.to_u64()) || in_place(rt,q,if bare { NIL } else { 0 },argc.to_u64())
     let slot = find_call(rt,pc)
     if slot != NIL {
