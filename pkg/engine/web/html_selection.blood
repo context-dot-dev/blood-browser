@@ -16,6 +16,71 @@ priv fn selection(rt: js.Runtime, n: base.NodeId) -> (u32, u32, str) {
     (std.num.min(len, f.start), std.num.min(len, f.end), f.direction.clone())
 }
 
+/// Put the cursor at `at`, with nothing selected.
+priv fn place_cursor(mut h: Host, i: u32, at: u32) {
+    h.html_api.data[i].start = at
+    h.html_api.data[i].end = at
+    h.html_api.data[i].direction = "none"
+}
+
+/// Only a CR on the left or LF on the right can pair across an edit.
+priv fn textarea_neighbor(d: dom.Document, n: base.NodeId, left: bool) -> bool {
+    let c = if left { d.at(n).prev } else { d.at(n).next }
+    while c.is_some() {
+        let node = d.at(c)
+        if node.kind is .Text | .CData {
+            if node.text != "" { return if left { node.text.ends_with("\r") } else { node.text.starts_with("\n") } }
+        }
+        c = if left { node.prev } else { node.next }
+    }
+    false
+}
+
+/// Compare just this child's contribution to the LF-normalized value.
+priv fn textarea_same_text(d: dom.Document, n: base.NodeId, text: str) -> bool {
+    let old: view str = d.at(n).text
+    if old == text { return true }
+    if text == "" && old != "\n" && old != "\r" { return false }
+    if !old.contains("\r") && !text.contains("\r") && !old.starts_with("\n") && !text.starts_with("\n") { return false }
+    let left = if textarea_neighbor(d, n, true) { "\r" } else { "" }
+    let right = if textarea_neighbor(d, n, false) { "\n" } else { "" }
+    html_lf("$left$old$right") == html_lf("$left$text$right")
+}
+
+priv fn textarea_edit_changes(d: dom.Document, parent: base.NodeId, n: base.NodeId, text: str) -> bool {
+    parent.is_some() && d.is_element(parent, base.atom.TEXTAREA) && (d.at(n).kind is .Text | .CData) && !textarea_same_text(d, n, text)
+}
+
+/// Inserting a node changes the value exactly when removing it again would.
+priv fn textarea_inserted(mut h: Host, parent: base.NodeId, n: base.NodeId) {
+    if textarea_edit_changes(h.doc, parent, n, "") { textarea_text_changed(mut h, parent, true) }
+}
+
+/// At most one inserted character can disappear into a CRLF at a boundary.
+priv fn textarea_batch_inserted(mut h: Host, parent: base.NodeId, list: [base.NodeId]) {
+    if !h.doc.is_element(parent, base.atom.TEXTAREA) { return }
+    let first = base.NO_NODE
+    for n in list {
+        if (h.doc.at(n).kind is .Text | .CData) && h.doc.at(n).text != "" {
+            if first.is_some() { textarea_text_changed(mut h, parent, true); return }
+            first = n
+        }
+    }
+    if first.is_some() { textarea_inserted(mut h, parent, first) }
+}
+
+/// A clean textarea follows its child text. Insertion cannot shorten it.
+priv fn textarea_text_changed(mut h: Host, parent: base.NodeId, inserted: bool = false) {
+    let .Some(i) = h.html_api.fields.lookup(html_key(h, parent)) else { return }
+    if h.html_api.data[i].dirty { return }
+    if !inserted && h.html_api.data[i].end != 0 {
+        let len = html_units(textarea_value(h, parent))
+        h.html_api.data[i].start = std.num.min(len, h.html_api.data[i].start)
+        h.html_api.data[i].end = std.num.min(len, h.html_api.data[i].end)
+    }
+    h.html_api.data[i].direction = "none"
+}
+
 priv fn select_range(mut rt: js.Runtime, n: base.NodeId, start: u32, end: u32, dir: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     if !text_control(rt.host.doc, n) { let why = "The input element's type ('${input_type(rt.host.doc, n)}') does not support selection."; fail dom_error(mut rt, "InvalidStateError", why) }
     let i = field_ix(mut rt.host, n)

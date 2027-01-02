@@ -141,6 +141,7 @@ priv fn insert_one(mut rt: js.Runtime, parent: base.NodeId, n: base.NodeId, befo
     let connected = rt.host.doc.is_connected(parent)
     if rt.host.doc.nodes[n.ix].owner != owner { adopt_tree(mut rt, n, owner) }
     rt.host.doc.insert_new(parent, n, before)
+    textarea_inserted(mut rt.host, parent, n)
     let preferred = inserted_choice(rt.host.doc, n, base.NO_NODE)
     if rt.host.doc.shadows > 0 { slots_inserted(mut rt, parent, n) }
     if rt.host.dom.custom.active() { custom_inserted(mut rt, n, connected) }
@@ -175,6 +176,7 @@ priv fn insert_all(mut rt: js.Runtime, parent: base.NodeId, list: [base.NodeId],
         rt.host.doc.insert_new(parent, n, before)
         preferred = inserted_choice(rt.host.doc, n, preferred)
     }
+    textarea_batch_inserted(mut rt.host, parent, list)
     if rt.host.doc.shadows > 0 { for n in list { slots_inserted(mut rt, parent, n) } }
     if rt.host.dom.custom.active() { for n in list { custom_inserted(mut rt, n, connected) } }
     if !rt.host.dom.form_customs.is_empty() { check_forms(mut rt) }
@@ -252,7 +254,7 @@ priv fn clear_detached_modals(mut h: Host) {
     }
 }
 
-priv fn take_out(mut rt: js.Runtime, n: base.NodeId, record: bool, known: u32 = NO_SLOT) needs { jsjit.RunGenerated } {
+priv fn take_out(mut rt: js.Runtime, n: base.NodeId, record: bool, known: u32 = NO_SLOT, removing_all: bool = false) needs { jsjit.RunGenerated } {
     if registry_of(rt.host, n) == NO_SLOT && template_content(rt.host, rt.host.doc.root_of(n)) { left_template(mut rt.host, n) }
     let parent = rt.host.doc.at(n).parent
     if parent.is_none() { return }
@@ -263,7 +265,9 @@ priv fn take_out(mut rt: js.Runtime, n: base.NodeId, record: bool, known: u32 = 
     let custom = rt.host.dom.custom.active()
     let connected = custom && rt.host.doc.is_connected(n)
     let slot = if rt.host.doc.shadows > 0 { slot_of(rt.host, n) } else { base.NO_NODE }
+    let clamp = !removing_all && textarea_edit_changes(rt.host.doc, parent, n, "")
     rt.host.doc.remove(n)
+    if clamp { textarea_text_changed(mut rt.host, parent) }
     clear_detached_modals(mut rt.host)
     if rt.host.doc.shadows > 0 { slots_removed(mut rt, parent, n, slot) }
     if connected { custom_removed(mut rt, n) }
@@ -316,17 +320,26 @@ priv fn finish_replace_all(mut rt: js.Runtime, parent: base.NodeId, node: base.N
 priv fn remove_children(mut rt: js.Runtime, parent: base.NodeId) -> Vec<base.NodeId> needs { jsjit.RunGenerated } {
     let s: view DomState = rt.host.dom
     let slow = s.live_ranges > 0 || s.live_iterators > 0 || rt.host.doc.shadows > 0 || s.custom.active() || s.watched.len() > 0
+    let out: Vec<base.NodeId> = []
     if !slow {
-        let list = rt.host.doc.take_children(parent)
+        out = rt.host.doc.take_children(parent)
         clear_detached_modals(mut rt.host)
         rt.host.after_removal()
-        return list
+    } else {
+        while rt.host.doc.at(parent).first.is_some() {
+            let c = rt.host.doc.at(parent).first
+            out.push(c)
+            take_out(mut rt, c, false, NO_SLOT, true)
+        }
     }
-    let out: Vec<base.NodeId> = []
-    while rt.host.doc.at(parent).first.is_some() {
-        let c = rt.host.doc.at(parent).first
-        out.push(c)
-        take_out(mut rt, c, false)
+    // Clamp once at the empty value, not by rebuilding every remaining suffix.
+    if rt.host.doc.is_element(parent, base.atom.TEXTAREA) {
+        for n in out {
+            if (rt.host.doc.at(n).kind is .Text | .CData) && rt.host.doc.at(n).text != "" {
+                textarea_text_changed(mut rt.host, parent)
+                break
+            }
+        }
     }
     out
 }
@@ -386,11 +399,14 @@ pub fn move_node(mut rt: js.Runtime, parent: base.NodeId, node: base.NodeId, chi
     if rt.host.dom.live_ranges > 0 { ranges_removing(mut rt, node) }
     if rt.host.dom.live_iterators > 0 { iterators_removing(mut rt, node) }
     let slot = if rt.host.doc.shadows > 0 { slot_of(rt.host, node) } else { base.NO_NODE }
+    let clamp = textarea_edit_changes(rt.host.doc, from, node, "")
     rt.host.doc.remove(node)
+    if clamp { textarea_text_changed(mut rt.host, from) }
     if rt.host.doc.shadows > 0 { slots_removed(mut rt, from, node, slot) }
     if rt.host.dom.live_ranges > 0 && before.is_some() { ranges_inserted(mut rt, parent, before, 1) }
     let left = if before.is_some() { rt.host.doc.at(before).prev } else { rt.host.doc.at(parent).last }
     rt.host.doc.insert(parent, node, before)
+    textarea_inserted(mut rt.host, parent, node)
     if rt.host.doc.shadows > 0 { slots_inserted(mut rt, parent, node) }
     if rt.host.dom.custom.active() && rt.host.doc.is_connected(node) { custom_moved(mut rt, node) }
     if !rt.host.dom.form_customs.is_empty() { check_forms(mut rt) }
@@ -462,7 +478,7 @@ priv fn attrs_watched(rt: js.Runtime) -> bool { (rt.host.observe || rt.host.dom.
 
 /// Set or change an attribute and tell everyone who wants to know.
 pub fn put_attr(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Namespace, prefix: base.Atom, value: str) {
-    if name == base.atom.TYPE && ns.ns is .None { input_before_type_write(mut rt, n) }
+    if ns.ns is .None { input_before_write(mut rt, n, name) }
     if name == base.atom.OPEN && ns.ns is .None && !rt.host.doc.has_attr(n, name) { queue_details(mut rt, n, false) }
     if !attrs_watched(rt) && rt.host.doc.shadows == 0 {
         rt.host.doc.set_attr_in(n, name, ns, prefix, value)
@@ -477,7 +493,7 @@ pub fn put_attr(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Nam
 
 /// Like `put_attr`, taking ownership of `value` without an extra copy on the fast path.
 pub fn put_attr_owned(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Namespace, prefix: base.Atom, move value: str) {
-    if name == base.atom.TYPE && ns.ns is .None { input_before_type_write(mut rt, n) }
+    if ns.ns is .None { input_before_write(mut rt, n, name) }
     if name == base.atom.OPEN && ns.ns is .None && !rt.host.doc.has_attr(n, name) { queue_details(mut rt, n, false) }
     if !attrs_watched(rt) && rt.host.doc.shadows == 0 {
         rt.host.doc.set_attr_in_owned(n, name, ns, prefix, move value)
@@ -493,7 +509,7 @@ pub fn put_attr_owned(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: d
 
 pub fn drop_attr(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Namespace) {
     let .Some(i) = find_attr_ns(rt.host.doc, n, ns, name) else { return }
-    if name == base.atom.TYPE && ns.ns is .None { input_before_type_write(mut rt, n) }
+    if ns.ns is .None { input_before_write(mut rt, n, name) }
     if name == base.atom.OPEN && ns.ns is .None { queue_details(mut rt, n, true) }
     let old: Option<str> = .Some(rt.host.doc.nodes[n.ix].attrs[i].value.clone())
     if rt.host.dom.watched.len() > 0 { record_attr(mut rt, n, name, ns, old) }
@@ -588,7 +604,9 @@ priv fn append_text(mut rt: js.Runtime, n: base.NodeId, data: str) needs { jsjit
 priv fn write_text(mut rt: js.Runtime, n: base.NodeId, text: str) needs { jsjit.RunGenerated } {
     if rt.host.dom.watched.len() > 0 { record_text(mut rt, n) }
     if rt.host.observe { observe_write(mut rt.host, n, "text", base.NO_NODE, "", text) }
-    rt.host.doc.set_text(n, text)
     let parent = rt.host.doc.at(n).parent
+    let changed = textarea_edit_changes(rt.host.doc, parent, n, text)
+    rt.host.doc.set_text(n, text)
+    if changed { textarea_text_changed(mut rt.host, parent) }
     if parent.is_some() { children_changed(mut rt, parent) }
 }
