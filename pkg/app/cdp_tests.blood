@@ -1106,3 +1106,102 @@ test "a page begins in the default time zone, and clearing an override goes back
     }
     }
 }
+
+test "history starts a child load even before the outgoing frame commits" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<iframe id=f src='/first'></iframe>", "https://example.test/")
+        let id = net.ReqId { raw: p.host.io.next_id }
+        p.host.on_event(.Head { id, head: net.Head { url: "https://example.test/first", status: 200,
+            status_text: "OK", protocol: "h2", redirected: false, headers: [net.Header { name: "content-type", value: "text/html" }] } })
+        p.host.on_event(.Done { id, bytes: [] })
+        p.wait(.Load, 2000)?
+        let c = runtime_test_cdp()
+        sync_frames(mut c, mut p)
+        let child = c.frames[1].id.clone()
+        let _ = p.evaluate("f.src='/pending'; 1")?
+        sync_frames(mut c, mut p)
+        assert !c.frames[1].seen.commit
+        let targets = history_to(mut c, mut p, 0)?
+        assert targets.len() == 1 && targets[0].context == child && targets[0].loader == c.frames[1].pending_loader
+        assert c.nav.is_none() && c.frames[1].pending_request != 0
+        assert c.frames[1].pending_loader != c.frames[1].loader
+
+        // A failed request leaves the cursor and the document ready to retry.
+        let pending = net.ReqId { raw: c.frames[1].pending_request }
+        let loader = c.frames[1].pending_loader.clone()
+        finish_frame_request(mut c, mut p, pending, .None)
+        assert c.frames[1].failed_loader == loader && p.host.page_history(0).1 == 1
+        p.host.enter(c.frames[1].doc)
+        assert p.host.view.arrival is .Auto
+        p.host.enter(p.top)
+        let retry = history_to(mut c, mut p, 0)?
+        assert retry.len() == 1 && retry[0].context == child && retry[0].loader == c.frames[1].pending_loader
+        assert c.frames[1].pending_request != 0 && c.frames[1].pending_loader != loader
+        // Forward selects the displayed document and cancels the older Back.
+        let _ = history_to(mut c, mut p, 1)?
+        assert c.frames[1].pending_request == 0 && c.frames[1].traversal.is_none()
+        assert p.host.page_history(0).1 == 1
+    }
+}
+
+test "a script superseding a child Back owns rollback to the displayed entry" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<iframe id=f src='/a'></iframe>", "https://example.test/")
+        for name in ["a", "b", "c"] {
+            if name != "a" { let _ = p.evaluate("f.src='/$name'; 1")? }
+            let id = net.ReqId { raw: p.host.io.next_id }
+            p.host.on_event(.Head { id, head: net.Head { url: "https://example.test/$name", status: 200,
+                status_text: "OK", protocol: "h2", redirected: false, headers: [net.Header { name: "content-type", value: "text/html" }] } })
+            p.host.on_event(.Done { id, bytes: [] })
+            p.wait(.Load, 2000)?
+        }
+        let c = runtime_test_cdp()
+        c.started = true
+        sync_frames(mut c, mut p)
+        assert p.host.page_history(0).1 == 2
+        let _ = history_to(mut c, mut p, 1)?
+        let old = c.frames[1].pending_request
+        assert old != 0
+        p.host.travel(0, -1)
+        p.make_journeys()
+        sync_traversals(mut c, mut p)
+        page_wishes(mut c, mut p)
+        let raw = c.frames[1].pending_request
+        assert raw != 0 && raw != old && p.host.page_history(0).1 == 0
+        assert c.frames[1].traversal.is_some()
+        finish_frame_request(mut c, mut p, net.ReqId { raw }, .None)
+        assert p.host.page_history(0).1 == 2 && c.frames[1].traversal.is_none()
+    }
+}
+
+test "a Classic traversal checks every replacement while one child is pending" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { visuals: false })
+        defer p.close()
+        let c = runtime_test_cdp()
+        let loaded = Steps { commit: true, dom: true, load: true }
+        c.frames.push(FrameRec { doc: 0, id: "a", parent: 0, loader: "old", seen: loaded, pending_request: 1, pending_loader: "left" })
+        c.frames.push(FrameRec { doc: 0, id: "b", parent: 0, loader: "right", seen: loaded })
+        let w = ControlWait { traversal: true, s: 1, id: 1, deadline: 0, strategy: "normal", result: "null",
+            targets: [NavigationTarget { context: "a", loader: "left" }, NavigationTarget { context: "b", loader: "right" }] }
+        assert !navigation_ready(c, mut p, mut w)?
+        c.frames[2].live = false
+        assert (try navigation_ready(c, mut p, mut w)).is_err()
+        c.frames[2].live = true
+        c.frames[2].loader = "superseded"
+        assert (try navigation_ready(c, mut p, mut w)).is_err()
+        c.frames[2].loader = "right"
+        c.frames[1].pending_request = 0
+        c.frames[1].loader = "left"
+        c.frames[1].seen.load = false
+        assert !navigation_ready(c, mut p, mut w)?
+        w.strategy = "eager"
+        assert navigation_ready(c, mut p, mut w)?
+        c.frames[1].failed_loader = "left"
+        assert (try navigation_ready(c, mut p, mut w)).is_err()
+    }
+}

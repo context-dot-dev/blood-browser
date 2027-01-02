@@ -205,3 +205,146 @@ test "history: replay keeps submission restrictions but starts a fresh redirect 
     assert replay.chain.hops == 0
     }
 }
+
+test "history reports only the documents replaced by a joint traversal" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<iframe id=a srcdoc='one'></iframe><iframe id=b srcdoc='two'></iframe>")?
+        defer p.close()
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("a.removeAttribute('srcdoc'); b.removeAttribute('srcdoc'); history.pushState({}, '', '#top'); 1")?
+        let first = p.host.view.frames.get(p.host.doc.find(p.host.doc.root, base.atom.IFRAME).ix)?
+        let .Some(same) = p.prepare_journey(0, -1) else { assert false; return }
+        assert same.targets.len() == 1 && same.targets[0].doc == p.top && !same.targets[0].replace
+        p.apply_journey(same)
+        let .Some(plan) = p.prepare_journey(0, -2) else { assert false; return }
+        assert plan.targets.len() == 2 && plan.targets.any({ t => t.doc == first })
+        assert !plan.targets.any({ t => t.doc == p.top || !t.replace })
+        p.apply_journey(plan)
+        assert p.evaluate("[a.contentDocument.URL,b.contentDocument.URL]")? == "[\"about:srcdoc\",\"about:srcdoc\"]"
+    }
+}
+
+test "history discards a nested refresh before replacing its ancestor" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<iframe id=a srcdoc='original'></iframe>")?
+        defer p.close()
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("a.removeAttribute('srcdoc'); 1")?
+        p.wait(.Function("a.contentDocument.readyState === 'complete'"), 2000)?
+        let _ = p.evaluate("var leaf = a.contentDocument.createElement('iframe'); leaf.srcdoc='child'; a.contentDocument.body.append(leaf); 1")?
+        p.wait(.Function("leaf.contentDocument.readyState === 'complete'"), 2000)?
+        let _ = p.evaluate("leaf.removeAttribute('srcdoc'); 1")?
+        let .Some(plan) = p.prepare_journey(0, -2) else { assert false; return }
+        assert plan.targets.len() == 1 && plan.discarded.len() == 1
+        assert plan.targets[0].entry.url == "about:srcdoc" && p.host.page_history(0).1 == 2
+        let child = plan.discarded[0]
+        let parent = plan.targets[0].doc
+        p.host.view_at(parent) { v => v.declared = .Some((0.0, "https://events.test/parent", NavigationSource {})) }
+        p.host.view_at(child) { v => {
+            v.refresh = .Some((0.0, "https://events.test/old", NavigationSource {}))
+            v.declared = .Some((0.0, "https://events.test/deferred", NavigationSource {}))
+        } }
+        p.apply_journey(plan)
+        assert frame_view(p.host, parent).declared.is_none() && frame_view(p.host, child).declared.is_none()
+        assert p.take_refresh(child).is_none() && p.host.page_history(0).1 == 0
+    }
+}
+
+test "history rolls back just the failed sibling in either direction" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<iframe id=a srcdoc='one'></iframe><iframe id=b srcdoc='two'></iframe>")?
+        defer p.close()
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("a.removeAttribute('srcdoc'); b.removeAttribute('srcdoc'); 1")?
+        let .Some(plan) = p.prepare_journey(0, -2) else { assert false; return }
+        let a = plan.targets[0].doc
+        let b = plan.targets[1].doc
+        // Leave both replacements waiting for a response instead of
+        // installing the inline contents immediately.
+        for t in mut plan.targets { t.entry.text = .None }
+        p.apply_journey(plan)
+        p.host.cancel_journey(0, b, plan.revision)
+        let .Some(retry) = p.prepare_journey(0, -1) else { assert false; return }
+        assert retry.targets.len() == 1 && retry.targets[0].doc == b
+        let .Some(reverse) = p.prepare_journey(0, 1) else { assert false; return }
+        assert reverse.targets.len() == 1 && reverse.targets[0].doc == a
+        p.host.cancel_journey(0, a, plan.revision)
+        assert p.host.page_history(0).1 == 2
+
+        let .Some(back) = p.prepare_journey(0, -2) else { assert false; return }
+        // Commit the inline entries before testing a failed Forward.
+        // Reversing an uncommitted Back would just keep the displayed pages.
+        p.apply_journey(back)
+        let restored_a = frame_current(p.host, a)
+        let restored_b = frame_current(p.host, b)
+        let .Some(forward) = p.prepare_journey(0, 2) else { assert false; return }
+        p.apply_journey(forward)
+        p.host.cancel_journey(0, restored_a, back.revision)
+        assert p.host.page_history(0).1 == 2
+        p.host.cancel_journey(0, restored_b, forward.revision)
+        let .Some(again) = p.prepare_journey(0, 1) else { assert false; return }
+        assert again.targets.len() == 1 && again.targets[0].doc == restored_b
+    }
+}
+
+test "history rolls a superseding traversal back to the displayed frame entry" {
+    provide { jsjit.RunGenerated.Off } {
+        for delta in [-1i64, -2i64] {
+            let p = input_page("<iframe id=a srcdoc='A'></iframe>")?
+            defer p.close()
+            p.wait(.Load, 2000)?
+            let _ = p.evaluate("a.contentWindow.history.pushState({b:1}, ''); a.removeAttribute('srcdoc'); 1")?
+            p.wait(.Function("a.contentDocument.readyState === 'complete'"), 2000)?
+            assert p.host.page_history(0).1 == 2
+            let .Some(first) = p.prepare_journey(0, delta) else { assert false; return }
+            // Keep both requests pending, even when the target is inline.
+            first.targets[0].entry.text = .None
+            p.apply_journey(first)
+            let .Some(second) = p.prepare_journey(0, if delta == -1 { -1 } else { 1 }) else { assert false; return }
+            second.targets[0].entry.text = .None
+            p.apply_journey(second)
+            let doc = second.targets[0].doc
+            p.host.cancel_journey(0, doc, second.revision)
+            assert p.host.page_history(0).1 == 2 && p.prepare_journey(0, 1).is_none()
+        }
+    }
+}
+
+test "history ignores a prepared Forward after pushState truncates its destination" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<p>history")?
+        defer p.close()
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("history.pushState({}, '', '#b'); history.pushState({}, '', '#c'); 1")?
+        let .Some(back) = p.prepare_journey(0, -2) else { assert false; return }
+        p.apply_journey(back)
+        let .Some(forward) = p.prepare_journey(0, 2) else { assert false; return }
+        let _ = p.evaluate("history.pushState({}, '', '#kept'); 1")?
+        assert !p.host.journey_current(forward)
+        p.apply_journey(forward)
+        assert p.host.page_history(0).1 == 1 && p.host.doc.url.ends_with("#kept")
+    }
+}
+
+test "reversing a pending ancestor restores a skipped child's same-URL state" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = input_page("<iframe id=a srcdoc='original'></iframe>")?
+        defer p.close()
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("a.removeAttribute('srcdoc'); 1")?
+        p.wait(.Function("a.contentDocument.readyState === 'complete'"), 2000)?
+        let _ = p.evaluate("var leaf = a.contentDocument.createElement('iframe'); leaf.srcdoc='child'; a.contentDocument.body.append(leaf); 1")?
+        p.wait(.Function("leaf.contentDocument.readyState === 'complete'"), 2000)?
+        let _ = p.evaluate("leaf.contentWindow.history.pushState(42, ''); 1")?
+        let .Some(back) = p.prepare_journey(0, -2) else { assert false; return }
+        assert back.targets.len() == 1 && back.discarded.len() == 1
+        back.targets[0].entry.text = .None
+        p.apply_journey(back)
+        assert p.evaluate("leaf.contentWindow.history.state")? == "42"
+        let .Some(forward) = p.prepare_journey(0, 1) else { assert false; return }
+        assert forward.targets.len() == 2 && forward.discarded.is_empty()
+        assert forward.targets.any({ t => t.doc == back.discarded[0] && !t.replace })
+        p.apply_journey(forward)
+        assert p.evaluate("leaf.contentWindow.history.state === null")? == "true"
+    }
+}

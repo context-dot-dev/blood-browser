@@ -28,7 +28,8 @@ priv struct Control {
     frame: str = ""
     failed: str = ""
 }
-priv struct ControlWait { there: bool = false, s: u32, id: i64, deadline: u64, strategy: str, result: str, context: str, loader: str }
+priv struct NavigationTarget { context: str, loader: str, there: bool = false }
+priv struct ControlWait { traversal: bool = false, s: u32, id: i64, deadline: u64, strategy: str, result: str, targets: Vec<NavigationTarget> }
 
 priv fn nav_error(reason: str) -> DriverError {
     let code: str = if reason.contains("CERT") { "insecure certificate" } else if reason.contains("TIMED_OUT") { "timeout" } else { "unknown error" }
@@ -41,46 +42,63 @@ priv fn pending_document(c: Cdp, f: u32) -> str {
     c.frames[f].loader.clone()
 }
 
-priv fn control_check(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
+/// Test every replacement, including failures in siblings of a pending
+/// frame. A joint traversal has one deadline and one command reply.
+priv fn navigation_ready(c: Cdp, mut p: web.Page, mut w: ControlWait) -> bool fails { DriverError } {
+    let ready = true
+    for target in mut w.targets {
+        let f = c.frame_of(target.context) ?? fail nav_error("net::ERR_ABORTED: the frame was detached, navigation canceled")
+        let expected = target.loader
+        // A body failure after response headers installs an error document
+        // under the committed loader. Its load event is not a successful wait.
+        let body_failed = false
+        if f != 0 && w.traversal && expected != "" && expected == c.frames[f].loader {
+            p.host.view_at(c.frames[f].doc) { v => body_failed = v.error.is_some() }
+        }
+        if body_failed || expected != "" && expected == c.frames[f].failed_loader { fail nav_error("Frame navigation failed") }
+        if expected != "" && expected == c.frames[f].loader && c.frames[f].seen.commit { target.there = true }
+        let superseded = expected != "" && expected != pending_document(c, f)
+        // The page came and went elsewhere on its own: this navigation did what it was asked to.
+        if superseded && target.there && !w.traversal { continue }
+        if f != 0 && c.frames[f].refused != "" { fail nav_error("net::ERR_BLOCKED_BY_RESPONSE") }
+        if f == 0 && c.driver.failed != "" { fail nav_error(c.driver.failed) }
+        if superseded { fail nav_error("Navigation was superseded") }
+        // The previous document can still be complete while an iframe
+        // request is in flight. Its lifecycle cannot satisfy this wait.
+        let loaded = c.frames[f].seen.load || w.strategy == "eager" && c.frames[f].seen.dom
+        if c.frames[f].pending_request != 0 || f == 0 && c.nav.is_some() || !loaded { ready = false }
+    }
+    ready
+}
+
+priv fn check_navigations(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
     let n = c.driver.pending.len()
     while n > 0 {
         n -= 1
-        let place = c.frame_of(c.driver.pending[n].context)
-        let f = place ?? 0
-        let failed = f == 0 && c.driver.failed != ""
-        // The previous document can still be complete while an iframe
-        // request is in flight. Its lifecycle cannot satisfy this wait.
-        let expected = c.driver.pending[n].loader.clone()
-        if expected != "" && expected == c.frames[f].loader && c.frames[f].seen.commit { c.driver.pending[n].there = true }
-        let superseded = expected != "" && expected != pending_document(c,f)
-        // The page came and went elsewhere on its own: this navigation did what it was asked to.
-        if superseded && c.driver.pending[n].there {
-            let w = c.driver.pending.swap_remove(n) ?? continue
-            control_ok(mut c, w.s, w.id, w.result)
-            continue
-        }
-        if f != 0 && c.frames[f].refused != "" {
-            let w = c.driver.pending.swap_remove(n) ?? continue
-            control_fail(mut c, w.s, w.id, nav_error("net::ERR_BLOCKED_BY_RESPONSE"))
-            continue
-        }
-        let ready = c.frames[f].pending_request == 0 && (f != 0 || c.nav.is_none()) && (c.frames[f].seen.load || c.driver.pending[n].strategy == "eager" && c.frames[f].seen.dom)
-        if place.is_some() && !failed && !superseded && !ready && std.perf.now_ns() < c.driver.pending[n].deadline { continue }
         let w = c.driver.pending.swap_remove(n) ?? continue
-        if place.is_none() { control_fail(mut c, w.s, w.id, if w.context == "" { no_frame() } else { nav_error("net::ERR_ABORTED: the frame was detached, navigation canceled") }) }
-        else if failed { control_fail(mut c, w.s, w.id, nav_error(c.driver.failed)) }
-        else if superseded { control_fail(mut c,w.s,w.id,nav_error("Navigation was superseded")) }
-        else if ready { control_ok(mut c, w.s, w.id, w.result) }
-        else {
+        let ready = navigation_ready(c, mut p, mut w) catch { e => { control_fail(mut c, w.s, w.id, e); continue } }
+        if ready { control_ok(mut c, w.s, w.id, w.result); continue }
+        if std.perf.now_ns() < w.deadline { c.driver.pending.push(move w); continue }
+        for target in w.targets {
+            let f = c.frame_of(target.context) ?? continue
             if f == 0 && c.nav is .Some(nav) {
                 let req = nav.req
                 p.host.io.send(.Cancel(net.ReqId { raw: req }))
                 request_failed(mut c, req, "net::ERR_ABORTED", true)
                 nav_failed(mut c,mut p,"net::ERR_ABORTED")
             }
-            control_fail(mut c, w.s, w.id, wd_error("timeout", "Navigation timed out"))
+            if f != 0 && w.traversal && c.frames[f].pending_request != 0 {
+                cancel_frame_request(mut c, mut p, f)
+                c.frames[f].loading = false
+                c.emit_in(f, .Page, "Page.frameStoppedLoading", "{\"frameId\":\"${c.frames[f].id}\"}")
+            }
         }
+        control_fail(mut c, w.s, w.id, wd_error("timeout", "Navigation timed out"))
     }
+}
+
+priv fn control_check(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
+    check_navigations(mut c, mut p)
     script_check(mut c, mut p)
     action_check(mut c, mut p)
     let i = c.driver.finds.len()
@@ -191,7 +209,10 @@ priv fn control_call(mut c: Cdp, mut p: web.Page, s: u32, request: std.json.Valu
         return
     }
     c.driver.failed = ""
-    let result = try control_command(mut c, mut p, op, v, deadline)
+    let context = if op.starts_with("browsingContext.") { j_str(v,"context") } else { "" }
+    let targets: Vec<NavigationTarget> = []
+    let result = try control_command(mut c, mut p, op, v, deadline, mut targets)
+    let traversal = op is "POST back" | "POST forward"
     p.host.enter(p.top)
     settle(mut c, mut p)
     let implicit = j_at(request, "implicit").as_u64() ?? 0
@@ -209,22 +230,29 @@ priv fn control_call(mut c: Cdp, mut p: web.Page, s: u32, request: std.json.Valu
             if op is "browsingContext.navigate" | "browsingContext.reload" {
                 strategy = match j_str(v, "wait") { "complete" => "normal", "interactive" => "eager", _ => "none" }
             }
-            let context = if op.starts_with("browsingContext.") { j_str(v,"context") } else { "" }
-            let f = c.frame_of(context) ?? 0
-            let navigation = op is "browsingContext.navigate" | "browsingContext.reload" | "POST url" | "POST refresh" | "POST forward" | "POST back" || op.ends_with("/click")
-            if strategy != "none" && navigation && c.driver.failed != "" {
+            if traversal {
+                if strategy == "none" { control_ok(mut c, s, id, value); return }
+                if targets.is_empty() { targets.push(NavigationTarget { context: "", loader: "" }) }
+                c.driver.pending.push(ControlWait { traversal, s, id, deadline, strategy, result: value.clone(), targets })
+                check_navigations(mut c, mut p)
+                return
+            }
+            let navigation = op is "browsingContext.navigate" | "browsingContext.reload" | "POST url" | "POST refresh" || op.ends_with("/click")
+            if !navigation { control_ok(mut c, s, id, value); return }
+            let f = c.frame_of(context) ?? { control_fail(mut c, s, id, no_frame()); return }
+            if strategy != "none" && c.driver.failed != "" {
                 control_fail(mut c,s,id,nav_error(c.driver.failed))
-            } else if strategy != "none" && navigation && (c.nav.is_some() || c.frames[f].pending_request != 0 || !c.frames[f].seen.load) {
+            } else if strategy != "none" && (c.nav.is_some() || c.frames[f].pending_request != 0 || !c.frames[f].seen.load) {
                 let loader = if op == "browsingContext.navigate" || op == "browsingContext.reload" {
                     j_str(std.json.Value.parse(value) ?? .Null,"navigation")
                 } else { "" }
-                c.driver.pending.push(ControlWait { s, id, deadline, strategy, result: value.clone(), context, loader })
+                c.driver.pending.push(ControlWait { s, id, deadline, strategy, result: value.clone(), targets: [NavigationTarget { context, loader }] })
             } else { control_ok(mut c, s, id, value) }
         }
     }
 }
 
-priv fn control_command(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value, deadline: u64) -> str needs { jsjit.RunGenerated, std.tasks.Tasks } fails { DriverError } {
+priv fn control_command(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value, deadline: u64, mut targets: Vec<NavigationTarget>) -> str needs { jsjit.RunGenerated, std.tasks.Tasks } fails { DriverError } {
     match op {
         "DELETE actions" | "input.releaseActions" => { release_actions(mut c, mut p)?; return if op == "DELETE actions" { "null" } else { "{}" } }
         _ if op.starts_with("GET fedcm/") || op.starts_with("POST fedcm/") => return identity_command(mut c,mut p,op,v)?
@@ -253,7 +281,7 @@ priv fn control_command(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value,
             c.driver.frame = ""
             let (urls, now) = p.host.page_history(c.window)
             let at = now.to_i64() + (if op == "POST back" { -1 } else { 1 })
-            if at >= 0 && at.to_u64() < urls.len() { history_to(mut c, mut p, at.to_u64()) catch { e => fail invalid_arg(e.message) } }
+            if at >= 0 && at.to_u64() < urls.len() { targets = history_to(mut c, mut p, at.to_u64()) catch { e => fail nav_error(e.message) } }
             return "null"
         }
         "GET screenshot" => return control_image(mut c, mut p, false, .Null)?
