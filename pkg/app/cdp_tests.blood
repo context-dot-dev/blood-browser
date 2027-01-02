@@ -730,6 +730,55 @@ test "Network.setCookie returns success:false for SameSite=None without Secure" 
     }
 }
 
+test "Network.deleteCookies derives domain from url without applying request path or scheme filters" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+
+        let _ = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"u_path\",\"value\":\"1\",\"url\":\"https://example.com/sub/page\",\"path\":\"/sub\"}")?)?;
+        let _ = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"u_path_ctrl\",\"value\":\"1\",\"url\":\"https://example.com/sub/page\",\"path\":\"/sub\"}")?)?;
+        let _ = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"u_path_mismatch\",\"value\":\"1\",\"url\":\"https://example.com/sub/page\",\"path\":\"/sub\"}")?)?;
+        let _ = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"u_sec\",\"value\":\"1\",\"url\":\"https://example.com/\",\"secure\":true}")?)?;
+        let _ = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"u_parent\",\"value\":\"1\",\"domain\":\".example.com\",\"path\":\"/\"}")?)?;
+
+        // Origin url without explicit path deletes sub-path cookie
+        let _ = storage_command(mut f, 0, "Network.deleteCookies", std.json.Value.parse("{\"name\":\"u_path\",\"url\":\"https://example.com/\"}")?)?;
+        // Matching url path also deletes sub-path cookie
+        let _ = storage_command(mut f, 0, "Network.deleteCookies", std.json.Value.parse("{\"name\":\"u_path_ctrl\",\"url\":\"https://example.com/sub/page\"}")?)?;
+        // Explicit mismatched path keeps the cookie
+        let _ = storage_command(mut f, 0, "Network.deleteCookies", std.json.Value.parse("{\"name\":\"u_path_mismatch\",\"url\":\"https://example.com/\",\"path\":\"/other\"}")?)?;
+        // http url deletes Secure cookie on the same host
+        let _ = storage_command(mut f, 0, "Network.deleteCookies", std.json.Value.parse("{\"name\":\"u_sec\",\"url\":\"http://EXAMPLE.COM/\"}")?)?;
+        // Subdomain url does not delete parent domain cookie
+        let _ = storage_command(mut f, 0, "Network.deleteCookies", std.json.Value.parse("{\"name\":\"u_parent\",\"url\":\"https://sub.example.com/\"}")?)?;
+        // Non-http(s) url without domain is rejected
+        assert (try storage_command(mut f, 0, "Network.deleteCookies", std.json.Value.parse("{\"name\":\"u_parent\",\"url\":\"about:blank\"}")?)).is_err();
+
+        let kept = jar_of(f, 0);
+        let names: Vec<str> = [];
+        for ck in kept { names.push(ck.name.clone()); }
+        assert names.len() == 2 && names[0] == "u_path_mismatch" && names[1] == "u_parent";
+
+        // Explicit domain still deletes (with leading dot and case-insensitive match)
+        let _ = storage_command(mut f, 0, "Network.deleteCookies", std.json.Value.parse("{\"name\":\"u_parent\",\"domain\":\".EXAMPLE.COM\"}")?)?;
+        let after_domain = jar_of(f, 0);
+        assert after_domain.len() == 1 && after_domain[0].name == "u_path_mismatch";
+    }
+}
+
 priv fn runtime_test_cdp() -> Cdp {
     let c = Cdp {
         id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()

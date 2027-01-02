@@ -211,3 +211,26 @@ t('a new cookie without SameSite goes along with a form that another site posts'
     await new Promise(resolve => site.close(resolve));
   }
 });
+
+t('Network.deleteCookies with url deletes sub-path and Secure cookies on the host', async ({ page, context, base, eq, ok }) => {
+  await page.goto(base);
+  const cdp = await context.newCDPSession(page);
+  const error = (method, params) => cdp.send(method, params).then(() => 'none', e => e.message);
+  await cdp.send('Network.clearBrowserCookies');
+  await cdp.send('Network.setCookie', { name: 'u_path', value: '1', url: 'https://example.com/sub/page', path: '/sub' });
+  await cdp.send('Network.setCookie', { name: 'u_path_ctrl', value: '1', url: 'https://example.com/sub/page', path: '/sub' });
+  await cdp.send('Network.setCookie', { name: 'u_path_mismatch', value: '1', url: 'https://example.com/sub/page', path: '/sub' });
+  await cdp.send('Network.setCookie', { name: 'u_sec', value: '1', url: 'https://example.com/', secure: true });
+  await cdp.send('Network.setCookie', { name: 'u_parent', value: '1', domain: '.example.com', path: '/' });
+
+  await cdp.send('Network.deleteCookies', { name: 'u_path', url: 'https://example.com/' });
+  await cdp.send('Network.deleteCookies', { name: 'u_path_ctrl', url: 'https://example.com/sub/page' });
+  await cdp.send('Network.deleteCookies', { name: 'u_path_mismatch', url: 'https://example.com/', path: '/other' });
+  await cdp.send('Network.deleteCookies', { name: 'u_sec', url: 'http://example.com/' });
+  await cdp.send('Network.deleteCookies', { name: 'u_parent', url: 'https://sub.example.com/' });
+  ok((await error('Network.deleteCookies', { name: 'u_parent', url: 'about:blank' })).includes('http or https'));
+
+  const kept = (await cdp.send('Network.getAllCookies')).cookies.map(c => `${c.name}@${c.domain}${c.path}`).sort();
+  eq(kept, ['u_parent@.example.com/', 'u_path_mismatch@example.com/sub']);
+  await cdp.send('Network.clearBrowserCookies');
+});
