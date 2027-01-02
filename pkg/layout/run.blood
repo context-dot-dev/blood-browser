@@ -424,11 +424,13 @@ priv fn padded_extent(mut c:Ctx,b:u32) -> base.Point {
     let pad = c.t.boxes[b].padding
     let end_x:f32 = 0.0
     let end_y:f32 = 0.0
+    // Spaces that hang at the end of a line are nothing to scroll to.
+    let content_end = if !c.tx(b).rtl && c.tx(b).mode is .HorizontalTb { c.left_edge(b) + c.t.boxes[b].w - c.bp_x(b) } else { std.f32.INFINITY }
     let low_x = c.t.boxes[b].w - bd.r
     let low_y = c.t.boxes[b].h - bd.b
     for i in c.t.boxes[b].lines_from..c.t.boxes[b].lines_to {
         let line = c.t.lines[i]
-        end_x = fmax(end_x,line.x + line.w)
+        end_x = fmax(end_x,fmin(line.x + line.w,fmax(line.x + line.w - line.hang,content_end)))
         end_y = fmax(end_y,line.y + line.h)
         low_x = fmin(low_x,line.x)
         low_y = fmin(low_y,line.y)
@@ -450,6 +452,46 @@ priv fn padded_extent(mut c:Ctx,b:u32) -> base.Point {
     base.Point { x:fmax(0.0,bd.l + pad.l - low_x),y:fmax(0.0,bd.t + pad.t - low_y) }
 }
 
+/// Union fragment ends in the owning block's border-box coordinates.
+/// Only fragments containing hanging spaces lose their trailing advance.
+priv fn hanging_ends(c: Ctx, b: u32, mut hung: Map<u32,f32>) {
+    let x = c.t.boxes[b]
+    let edge = c.left_edge(b) + x.w - c.bp_x(b)
+    let hangs = false
+    for j in x.lines_from..x.lines_to {
+        let line = c.t.lines[j]
+        if line.hang <= 0.0 { continue }
+        for i in line.from..line.to {
+            let f = c.t.frags[i]
+            if (f.hang > 0.0 || c.t.boxes[f.box].kind is .Break) && c.t.boxes[f.box].origin == b {
+                hung.insert(f.box,edge)
+                hangs = true
+            }
+        }
+    }
+    if !hangs { return }
+    for j in x.lines_from..x.lines_to {
+        let line = c.t.lines[j]
+        for i in line.from..line.to {
+            let f = c.t.frags[i]
+            if !(c.t.boxes[f.box].kind is .Break) && c.t.boxes[f.box].origin == b && hung.lookup(f.box) is .Some(end) {
+                hung.insert(f.box,fmax(end,f.x + f.w - f.hang))
+            }
+        }
+    }
+}
+
+/// Whether inline content `b` stays where the lines of `block` put it, with nothing of its own sticking out.
+priv fn in_lines(c: Ctx, b: u32, block: u32) -> bool {
+    if c.t.boxes[b].kind is .Inline && c.t.boxes[b].scroll_w + c.t.boxes[b].border.l > c.t.boxes[b].w + EPS { return false }
+    let at = b
+    while at != block && at != NONE {
+        if c.w[at].rx != 0.0 { return false }
+        at = c.t.boxes[at].parent
+    }
+    true
+}
+
 /// How far the contents of every box reach. In a continued solve only boxes that were laid out, moved or restyled
 /// since the last one are measured again, and those around them. Every result is a maximum over what is inside,
 /// so that the others are taken as they were.
@@ -460,6 +502,8 @@ priv fn overflow(mut c: Ctx, styles: css.Styles) {
     if c.resuming { changed_since(c,mut need,mut moved) }
     c.before = Vec.filled(n.to_u64(),base.Point { x:0.0,y:0.0 })
     let count: Vec<u32> = Vec.filled(n.to_u64(),0)
+    // Where inline content with hanging spaces ends without them. Only blocks measured again ask for it.
+    let hung: Map<u32,f32> = Map.new()
     for b in 0..n {
         if !need[b] {
             // The web layer measures how far the text of a field scrolls.
@@ -469,6 +513,9 @@ priv fn overflow(mut c: Ctx, styles: css.Styles) {
         let p = c.t.boxes[b].origin
         if p != NONE { count[p] += 1 }
         own_extent(mut c,b)
+        if c.t.boxes[b].lines_to > c.t.boxes[b].lines_from && !c.tx(b).rtl && c.tx(b).mode is .HorizontalTb {
+            hanging_ends(c,b,mut hung)
+        }
     }
     let root = c.t.boxes[0].first
     if root != NONE { c.t.boxes[0].scrolls_left = c.t.boxes[root].scrolls_left }
@@ -477,7 +524,7 @@ priv fn overflow(mut c: Ctx, styles: css.Styles) {
             let p = c.t.boxes[b].origin
             if !need[b] && p != NONE && need[p] {
                 if !(c.t.boxes[b].kind is .Replaced) { c.before[b] = c.notes[b].before }
-                reach_out(mut c,styles,b)
+                reach_out(mut c,styles,hung,b)
             }
         }
     }
@@ -489,7 +536,7 @@ priv fn overflow(mut c: Ctx, styles: css.Styles) {
             let p = c.t.boxes[b].origin
             if p == NONE { break }
             settle_overflow(mut c,b,c.before[b].x,c.before[b].y)
-            reach_out(mut c,styles,b)
+            reach_out(mut c,styles,hung,b)
             count[p] -= 1
             if count[p] != 0 { break }
             b = p
@@ -551,7 +598,7 @@ priv fn own_extent(mut c:Ctx,b:u32) {
 }
 
 /// Add the extent of `b`, which is final, to that of the box it is placed in.
-priv fn reach_out(mut c:Ctx,styles:css.Styles,b:u32) {
+priv fn reach_out(mut c:Ctx,styles:css.Styles,hung:Map<u32,f32>,b:u32) {
     let p = c.t.boxes[b].origin
     let x = c.t.boxes[b]
     let w = x.w
@@ -603,6 +650,7 @@ priv fn reach_out(mut c:Ctx,styles:css.Styles,b:u32) {
                 low_y = fmin(low_y,x.y - c.w[b].ry)
             }
         }
+        if x.kind is .Text | .Inline | .Break && hung.lookup(b) is .Some(end) && right > end && in_lines(c,b,p) { right = end }
         if back & 1 == 0 { c.t.boxes[p].scroll_w = fmax(c.t.boxes[p].scroll_w,right - bd.l) }
         if back & 2 == 0 { c.t.boxes[p].scroll_h = fmax(c.t.boxes[p].scroll_h,bottom - bd.t) }
         c.before[p].x = fmax(c.before[p].x,bd.l - low_x)
