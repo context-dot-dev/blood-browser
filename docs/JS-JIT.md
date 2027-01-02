@@ -212,12 +212,17 @@ inaccessible chunk but neither advances the cursor nor grants entry.
 Use the reservation's `jump` or `call` with targets from the same generation,
 resolve local labels, then `link` for the proposed address. Discard the
 bytes if any step fails. Pass the same reservation to `publish`: it checks
-the generation, offset, address and exact length before copying. A reset
+the generation, original cursor, offset, address and exact length before copying. A reset
 or intervening publication invalidates the reservation. Dropping it needs
 no cleanup. Unlinked functions can still use `publish(bytes)`.
 
 On supported Linux x86-64 hosts the arena packs 16-byte-aligned functions in
 up to 32 private 1 MiB chunks. A function can span pages but not chunks.
+If a body can start on the next fresh page without increasing its last
+page, skip the sealed tail when the gap costs at most a quarter of the
+body. This avoids unsealing live code, at a bounded cost in arena space.
+The offset proposed by reserve need not equal the original cursor;
+even a smaller publication entirely inside the gap invalidates it.
 Pages start inaccessible. During the copy all affected pages are writable
 and **not executable**; before publication they become readable and executable
 and **not writable**. This includes a page shared with an earlier function.

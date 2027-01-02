@@ -5,7 +5,10 @@ all. The compiler emits them by package, so they lie spread over the whole file,
 around each page that is touched, every page process ends up with nearly all of it.
 
 `clang` is Clang with one more flag at the last step: it links the functions listed in `functions.txt` first,
-in that order. Nothing else about the program changes. `install.sh` and `bench/pgo/build.sh` use it; by hand:
+in that order. After the list, the wrapper groups previously unlisted JavaScript
+tier paths, interpreter variants and emitter routines into separate runs. This keeps
+an optional tier absent during collection from scattering its helpers throughout
+the image. Explicit first-use placements take priority. `install.sh` and `bench/pgo/build.sh` use it; by hand:
 
     BLOOD_DIRECT_LD=0 BLOOD_CC=$PWD/tools/order/clang blood build pkg/app --release -o OUT
 
