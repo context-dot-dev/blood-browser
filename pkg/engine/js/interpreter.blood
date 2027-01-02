@@ -588,7 +588,7 @@ priv const COUNT_FETCHES: bool = false
 /// address arithmetic. JS integer calculations below widen before use.
 @inline(never)
 @overflow(wrap)
-priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated, EntryMeter } fails { Throw } {
     let cold = jsjit.RunGenerated.enabled()
     let fi = rt.frames.len() - 1
     let frame = rt.frames[fi]
@@ -603,6 +603,7 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
             // The usual cases of the frequent instructions: see hot.blood. It hands back what it can't finish.
             pc = hot_run(mut rt, pc, entry)?
             if pc >= HOT_CODE { return if pc == HOT_DONE { std.mem.replace(mut rt.ret, UNDEFINED) } else { EMPTY } }
+            if EntryMeter.sampled() && rt.fuel == 1 && sample_heat(mut rt,pc) { return EMPTY }
             fi = rt.frames.len() - 1
             frame = rt.frames[fi]
             base = frame.base
@@ -2054,4 +2055,40 @@ priv fn quick_call(mut rt: Runtime, q: u8, window: u32, argc: u32) -> Value need
     else if q == Q_REPLACE || q == Q_RX_STRING { quick_replace(mut rt, window, argc)? }
     else if q == Q_JSON_PARSE || q == Q_JSON_STRINGIFY { quick_json(mut rt, q, window, argc)? }
     else { quick_native(mut rt, q, window, argc) }
+}
+
+/// Select the polling variant statically, independently of the
+/// permission that hot_run and its helpers use.
+pub service EntryMeter {
+    fn sampled() -> bool
+    fn threshold() -> u32
+}
+pub layer EntryMeter.Ordinary: EntryMeter {
+    fn sampled() -> bool { false }
+    fn threshold() -> u32 { 0 }
+}
+
+pub fn warm_interpreter(mut rt:Runtime,entry:u64) -> Result<Value,Value> needs { jsjit.RunGenerated, EntryMeter } {
+    match try interpret_all(mut rt,entry) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(e.v)
+    }
+}
+
+/// Attribute a poll's work to the observed activation. A sample is
+/// just a heat hint; hand off the actual live PC, never a guess.
+@cold
+priv fn sample_heat(mut rt:Runtime,pc:u32) -> bool needs { EntryMeter } {
+    let fi = rt.frames.len()-1
+    let n = rt.frames[fi].func
+    let left = rt.funcs[n].heat
+    if left >= HEAT_NEVER { return false }
+    if left == 0 {
+        if rt.funcs[n].generator || rt.funcs[n].async_fn { rt.funcs[n].heat = HEAT_NEVER; return false }
+        left = EntryMeter.threshold()
+    }
+    if left > FUEL_QUANTUM { rt.funcs[n].heat = left-FUEL_QUANTUM; return false }
+    rt.funcs[n].heat = 1
+    rt.frames[fi].pc = pc
+    true
 }
