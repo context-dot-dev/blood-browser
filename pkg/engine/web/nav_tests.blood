@@ -131,3 +131,131 @@ test "entries for long tasks, first input and the largest text" {
     assert p.evaluate("[seen['first-input'].length, seen['first-input'][0].entryType, seen['first-input'][0].processingStart>0].join()")? == "\"1,first-input,true\""
     }
 }
+
+test "locks: an iframe waits behind a same-origin window and sees the same queue" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        (async () => {
+            const parentLocks = navigator.locks, childLocks = frames[0].navigator.locks;
+            const log = [];
+            let child;
+            await parentLocks.request('queue', async () => {
+                child = childLocks.request('queue', () => log.push('child'));
+                const snapshot = await childLocks.query();
+                log.push(snapshot.held.length, snapshot.pending.length,
+                    snapshot.held[0]?.clientId !== snapshot.pending[0]?.clientId);
+                await childLocks.request('queue', {ifAvailable:true}, lock => log.push(lock === null));
+                log.push('release');
+            });
+            await child;
+            return log.join();
+        })()
+        """)? == "\"1,1,true,true,release,child\""
+    }
+}
+
+test "locks: removing the frame that holds a lock releases the next request" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        (async () => {
+            const log = [];
+            await new Promise(start => frames[0].navigator.locks.request('held', () => {
+                start();
+                return new Promise(() => {});
+            }));
+            const next = navigator.locks.request('held', () => log.push('granted'));
+            log.push((await navigator.locks.query()).pending.length);
+            document.querySelector('iframe').remove();
+            await next;
+            return log.join();
+        })()
+        """)? == "\"1,granted\""
+    }
+}
+
+test "locks: stealing across frames rejects the owner without running an aborted waiter" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        (async () => {
+            const other = frames[0].navigator.locks, c = new AbortController();
+            let acquired, release;
+            const ready = new Promise(resolve => acquired = resolve);
+            const owner = other.request('a', () => { acquired(); return new Promise(resolve => release = resolve) })
+                .catch(error => error.name);
+            await ready;
+            const waiting = navigator.locks.request('a', {signal:c.signal}, () => 'unexpected')
+                .catch(error => error.name);
+            c.abort();
+            const stolen = await navigator.locks.request('a', {steal:true}, lock => lock.name);
+            release('not stolen');
+            return (await Promise.all([owner, waiting, stolen])).join();
+        })()
+        """)? == "\"AbortError,AbortError,a\""
+    }
+}
+
+test "locks: a different origin in the same page has an independent queue" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("new Promise(ready => navigator.locks.request('name', () => { ready(); return new Promise(() => {}) }))")?
+    let frame = p.find("iframe")?
+    let .Some(child) = p.host.view.frames.lookup(frame.ix) else { assert false; return }
+    p.host.enter(child)
+    p.host.doc.url = "https://other.test/"
+    assert p.evaluate("navigator.locks.query().then(q => q.held.length)")? == "0"
+    assert p.evaluate("navigator.locks.request('name', {ifAvailable:true}, lock => lock.name)")? == "\"name\""
+    p.host.enter(0)
+    assert p.evaluate("navigator.locks.query().then(q => q.held.length)")? == "1"
+    }
+}
+
+test "locks: a worker cannot reserve a lock after close" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<p>owner")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var started=false, worker=new Worker(URL.createObjectURL(new Blob([
+            "postMessage('starting');close();navigator.locks.request('x',()=>{}).catch(()=>{})"
+        ],{type:'text/javascript'})));
+        worker.onmessage=()=>started=true; 1
+        """)?
+    p.wait(.Function("started"), 1000)?
+    assert p.evaluate("navigator.locks.request('x',{ifAvailable:true},lock=>!!lock)")? == "true"
+    }
+}
+
+test "locks: a removed frame cannot reserve a lock while unloading" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<script>var heard=false</script><iframe id=f srcdoc=\"<script>onunload=()=>{parent.heard=true;navigator.locks.request('x',()=>new Promise(()=>{})).catch(()=>{})}</script>\"></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("f.remove(); 1")?
+    assert p.evaluate("heard")? == "true"
+    assert p.evaluate("navigator.locks.request('x',{ifAvailable:true},lock=>!!lock)")? == "true"
+    }
+}
+
+test "locks: stopping a guest releases its held and waiting requests" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    let frame = p.find("iframe")?
+    let .Some(child) = p.host.view.frames.lookup(frame.ix) else { assert false; return }
+    p.host.enter(child)
+    p.host.doc.url = "https://other.test/"
+    assert guest(p.host)
+    let _ = p.evaluate("new Promise(ready => navigator.locks.request('x', () => { ready(); return new Promise(() => {}) }))")?
+    let _ = p.evaluate("navigator.locks.request('x',()=>{}); 1")?
+    assert p.host.platform.locks.entries.len() == 2
+    stop_guest(mut p.host)
+    assert p.host.platform.locks.entries.is_empty()
+    p.host.enter(0)
+    }
+}

@@ -1,5 +1,3 @@
-/// Web Locks: https://w3c.github.io/web-locks/. One queue per document: a page's own tabs, frames and
-/// workers have heaps of their own here and don't wait for each other.
 namespace web
 
 pub struct Lock { priv name: str = "", priv mode: LockMode = .Exclusive }
@@ -7,16 +5,24 @@ pub struct Lock { priv name: str = "", priv mode: LockMode = .Exclusive }
 /// A request, waiting or granted, in the order they came.
 priv struct LockEntry {
     priv id: u32
+    priv doc: u32
+    priv origin: str
+    priv client: str
     priv name: str
     priv mode: LockMode
     priv held: bool = false
-    /// Its callback has been called: from then on a signal changes nothing.
     priv started: bool = false
-    priv promise: js.Root
-    priv callback: js.Root
-    priv signal: js.Root
 }
-pub struct LockQueue { priv next: u32 = 0, priv client: str = "", priv entries: Vec<LockEntry> = [] }
+
+priv struct LockQueue { next: u32 = 0, entries: Vec<LockEntry> = [] }
+
+priv const LOCK_TASK: u32 = 0x7ffffffd
+
+priv fn lock_origin(rt: js.Runtime) -> str {
+    let origin = WindowOrWorkerGlobalScope_origin(rt)
+    if origin is "" | "null" { return "opaque:${frame_principal(rt.host, rt.host.at)}" }
+    origin
+}
 
 pub fn NavigatorLocks_locks(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_LOCK_MANAGER) }
 pub fn Lock_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.lock.at[this.ix].name.clone() }
@@ -36,76 +42,146 @@ pub fn LockManager_request_2(mut rt: js.Runtime, name: str, options: LockOptions
         else { "" }
     if wrong != "" { fail win_error(mut rt, "NotSupportedError", "Failed to execute 'request' on 'LockManager': $wrong") }
     if has_signal { AbortSignal_throw_if_aborted(rt, options.signal)? }
-    if rt.host.view.retired { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'request' on 'LockManager': The document is not active.") }
+    // close() can return to worker script, and unload temporarily clears retired.
+    // Neither owner can service a new lock after its queue has been released.
+    let worker = rt.host.platform.realm.worker_ix
+    if rt.host.view.sandbox_scripts || rt.host.view.retired || rt.host.view.departed || (worker < rt.host.platform.workers.len() && rt.host.platform.workers[worker].stopped) {
+        fail win_error(mut rt, "InvalidStateError", "Failed to execute 'request' on 'LockManager': The document is not active.")
+    }
     if rt.host.view.opaque_origin { fail win_error(mut rt, "SecurityError", "Failed to execute 'request' on 'LockManager': Access to the Locks API is denied in this context.") }
     let promise = rt.new_promise()
-    if options.if_available && !lock_free(rt.host.platform.realm.locks, name, options.mode, rt.host.platform.realm.locks.entries.len()) {
+    let origin = lock_origin(rt)
+    if options.if_available && !lock_free(rt.host.platform.locks, origin, name, options.mode, rt.host.platform.locks.entries.len()) {
         win_job(mut rt, 23, [promise, callback], 0)
         return promise
     }
-    let signal = if has_signal { wrap_abort_signal(mut rt, options.signal) } else { js.UNDEFINED }
-    let entry = LockEntry { id: rt.host.platform.realm.locks.next, name: base.own(name), mode: options.mode, promise: rt.root(promise), callback: rt.root(callback), signal: rt.root(signal) }
-    rt.host.platform.realm.locks.next = rt.host.platform.realm.locks.next.wrapping_add(1)
-    if options.steal {
-        steal_lock(mut rt, name)
-        // Before everyone who waits.
-        entry.held = true
-        let id = entry.id
-        rt.host.platform.realm.locks.entries.insert(0, move entry) catch { _ => () }
-        win_job(mut rt, 20, [js.Value.uint(id.to_u64())], 0)
-        return promise
+    // Names this document only as long as it lives.
+    if rt.host.platform.realm.lock_client.is_empty() {
+        let bytes = random_bytes(mut rt, 16) ?? []
+        // Without a random source (no page around it) the time will do: nothing else sees this name.
+        let t = now()
+        while bytes.len() < 16 { bytes.push(t.to_u8()); t = t.rotate_right(8) }
+        rt.host.platform.realm.lock_client = std.enc.hex_str(bytes)
     }
-    rt.host.platform.realm.locks.entries.push(move entry)
-    grant_locks(mut rt, name)
+    let signal = if has_signal { wrap_abort_signal(mut rt, options.signal) } else { js.UNDEFINED }
+    let id = rt.host.platform.locks.next
+    rt.host.platform.locks.next = id.wrapping_add(1)
+    let p = rt.root(promise)
+    let cb = rt.root(callback)
+    let sig = rt.root(signal)
+    rt.host.platform.realm.lock_ids.push(id)
+    rt.host.platform.realm.lock_promises.push(p)
+    rt.host.platform.realm.lock_callbacks.push(cb)
+    rt.host.platform.realm.lock_signals.push(sig)
+    let entry = LockEntry { id, doc: rt.host.at, origin: origin.clone(), name: base.own(name), mode: options.mode, client: rt.host.platform.realm.lock_client.clone() }
+    if options.steal {
+        steal_lock(mut rt, origin, name)
+        rt.host.platform.locks.entries.insert(0, move entry) catch { _ => () }
+    } else { rt.host.platform.locks.entries.push(move entry) }
+    grant_locks(mut rt, origin, name)
     promise
 }
 
-/// Whether nothing among the first `n` requests stands in the way.
-priv fn lock_free(q: LockQueue, name: str, mode: LockMode, n: u64) -> bool {
+priv fn lock_free(q: LockQueue, origin: str, name: str, mode: LockMode, n: u64) -> bool {
     for i in 0..n {
         let e: view LockEntry = q.entries[i]
-        if e.name == name && !(e.held && e.mode is .Shared && mode is .Shared) { return false }
+        if e.origin == origin && e.name == name && !(e.held && e.mode is .Shared && mode is .Shared) { return false }
     }
     true
 }
-priv fn grant_locks(mut rt: js.Runtime, name: str) {
-    for i in 0..rt.host.platform.realm.locks.entries.len() {
-        let e: view LockEntry = rt.host.platform.realm.locks.entries[i]
-        if e.held || e.name != name { continue }
-        if !lock_free(rt.host.platform.realm.locks, name, e.mode, i) { return }
-        let id = e.id
-        rt.host.platform.realm.locks.entries[i].held = true
-        win_job(mut rt, 20, [js.Value.uint(id.to_u64())], 0)
+
+priv fn reserve_locks(mut q: LockQueue, origin: str, name: str) -> Vec<(u32, u32)> {
+    let ready: Vec<(u32, u32)> = []
+    for i in 0..q.entries.len() {
+        let e: view LockEntry = q.entries[i]
+        if e.held || e.origin != origin || e.name != name { continue }
+        if !lock_free(q, origin, name, e.mode, i) { break }
+        ready.push((e.doc, e.id))
+        q.entries[i].held = true
+    }
+    ready
+}
+
+priv fn grant_locks(mut rt: js.Runtime, origin: str, name: str) {
+    let ready = reserve_locks(mut rt.host.platform.locks, origin, name)
+    for (doc, id) in ready {
+        if doc == rt.host.at { win_job(mut rt, 20, [js.Value.uint(id.to_u64())], 0) }
+        else { notify_lock_client(mut rt.host, doc, id) }
     }
 }
-priv fn lock_at(rt: js.Runtime, id: u32) -> Option<u64> { rt.host.platform.realm.locks.entries.find_index { e => e.id == id } }
 
-/// Take request `i` out. Gives its promise.
-priv fn drop_lock(mut rt: js.Runtime, i: u64) -> js.Value {
-    let e = rt.host.platform.realm.locks.entries.remove(i) catch { _ => return js.UNDEFINED }
-    let p = rt.rooted(e.promise)
-    rt.unroot(e.promise)
-    rt.unroot(e.callback)
-    rt.unroot(e.signal)
-    grant_locks(mut rt, e.name)
+priv fn notify_lock_client(mut h: Host, doc: u32, id: u32) {
+    let back = h.at
+    h.enter(doc)
+    h.platform.realm.lock_notifications.push(id)
+    h.schedule(.Platform, LOCK_TASK, 0, false)
+    h.enter(back)
+}
+
+priv fn lock_notification(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
+    let id = rt.host.platform.realm.lock_notifications.remove(0) catch { _ => return }
+    if lock_at(rt, id).is_none() { reject_stolen(mut rt, id) }
+    else { win_job(mut rt, 20, [js.Value.uint(id.to_u64())], 0) }
+}
+
+priv fn release_document_locks(mut h: Host, doc: u32) {
+    let released: Vec<(str, str)> = []
+    for e in h.platform.locks.entries {
+        if e.doc == doc { released.push((e.origin.clone(), e.name.clone())) }
+    }
+    if released.is_empty() { return }
+    h.platform.locks.entries.retain { e => e.doc != doc }
+    for (origin, name) in released {
+        let ready = reserve_locks(mut h.platform.locks, origin, name)
+        for (owner, id) in ready { notify_lock_client(mut h, owner, id) }
+    }
+}
+
+priv fn lock_at(rt: js.Runtime, id: u32) -> Option<u64> {
+    let doc = rt.host.at
+    rt.host.platform.locks.entries.find_index { e => e.doc == doc && e.id == id }
+}
+
+priv fn lock_callback_at(rt: js.Runtime, id: u32) -> Option<u64> {
+    rt.host.platform.realm.lock_ids.find_index { e => e == id }
+}
+
+priv fn take_lock_callback(mut rt: js.Runtime, i: u64) -> js.Value {
+    let _ = rt.host.platform.realm.lock_ids.remove(i) catch { _ => return js.UNDEFINED }
+    let promise = rt.host.platform.realm.lock_promises.remove(i) catch { _ => return js.UNDEFINED }
+    let callback = rt.host.platform.realm.lock_callbacks.remove(i) catch { _ => return js.UNDEFINED }
+    let signal = rt.host.platform.realm.lock_signals.remove(i) catch { _ => return js.UNDEFINED }
+    let p = rt.rooted(promise)
+    rt.unroot(promise)
+    rt.unroot(callback)
+    rt.unroot(signal)
     p
 }
-priv fn steal_lock(mut rt: js.Runtime, name: str) needs { jsjit.RunGenerated } {
-    let broken: Vec<js.Root> = []
-    let i = rt.host.platform.realm.locks.entries.len()
+
+priv fn drop_lock(mut rt: js.Runtime, i: u64) -> js.Value {
+    let e = rt.host.platform.locks.entries.remove(i) catch { _ => return js.UNDEFINED }
+    let .Some(j) = lock_callback_at(rt, e.id) else { return js.UNDEFINED }
+    let p = take_lock_callback(mut rt, j)
+    grant_locks(mut rt, e.origin, e.name)
+    p
+}
+
+priv fn reject_stolen(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated } {
+    let .Some(i) = lock_callback_at(rt, id) else { return }
+    let p = take_lock_callback(mut rt, i)
+    let error = win_error(mut rt, "AbortError", "Lock broken by another request with the 'steal' option.")
+    rt.reject(p, error.v)
+}
+
+priv fn steal_lock(mut rt: js.Runtime, origin: str, name: str) needs { jsjit.RunGenerated } {
+    let i = rt.host.platform.locks.entries.len()
     while i != 0 {
         i -= 1
-        if !rt.host.platform.realm.locks.entries[i].held || rt.host.platform.realm.locks.entries[i].name != name { continue }
-        let e = rt.host.platform.realm.locks.entries.remove(i) catch { _ => return }
-        rt.unroot(e.callback)
-        rt.unroot(e.signal)
-        broken.push(e.promise)
-    }
-    for r in broken {
-        let p = rt.rooted(r)
-        rt.unroot(r)
-        let e = win_error(mut rt, "AbortError", "Lock broken by another request with the 'steal' option.")
-        rt.reject(p, e.v)
+        let e: view LockEntry = rt.host.platform.locks.entries[i]
+        if !e.held || e.origin != origin || e.name != name { continue }
+        let old = rt.host.platform.locks.entries.remove(i) catch { _ => return }
+        if old.doc == rt.host.at { reject_stolen(mut rt, old.id) }
+        else { notify_lock_client(mut rt.host, old.doc, old.id) }
     }
 }
 
@@ -122,10 +198,11 @@ priv fn lock_turn(mut rt: js.Runtime, id: u32, f: js.Value, result: js.Value) ne
     let .Some(i) = lock_at(rt, number.as_num().to_u32()) else { return }
     if id == 21 { let p = drop_lock(mut rt, i); rt.resolve(p, result); return }
     if id == 22 { let p = drop_lock(mut rt, i); rt.reject(p, result); return }
-    rt.host.platform.realm.locks.entries[i].started = true
-    let h = add_lock(mut rt, Lock { name: rt.host.platform.realm.locks.entries[i].name.clone(), mode: rt.host.platform.realm.locks.entries[i].mode })
+    let .Some(j) = lock_callback_at(rt, number.as_num().to_u32()) else { return }
+    rt.host.platform.locks.entries[i].started = true
+    let h = add_lock(mut rt, Lock { name: rt.host.platform.locks.entries[i].name.clone(), mode: rt.host.platform.locks.entries[i].mode })
     let lock = wrap_lock(mut rt, h)
-    let callback = rt.rooted(rt.host.platform.realm.locks.entries[i].callback)
+    let callback = rt.rooted(rt.host.platform.realm.lock_callbacks[j])
     let settled = try rt.call(callback, js.UNDEFINED, [lock])
     let promise = match settled {
         .Ok(v) => rt.promise_of(v) catch { js.Throw { v: e } => { let p = rt.new_promise(); rt.reject(p, e); p } }
@@ -138,13 +215,15 @@ priv fn lock_turn(mut rt: js.Runtime, id: u32, f: js.Value, result: js.Value) ne
 
 /// A request that still waits ends with its signal. One that was granted goes on.
 priv fn locks_aborted(mut rt: js.Runtime, signal: js.Value) needs { jsjit.RunGenerated } {
-    let i = rt.host.platform.realm.locks.entries.len()
+    let i = rt.host.platform.realm.lock_callbacks.len()
     while i != 0 {
         i -= 1
-        if i >= rt.host.platform.realm.locks.entries.len() { continue }
-        if rt.host.platform.realm.locks.entries[i].started || rt.rooted(rt.host.platform.realm.locks.entries[i].signal) != signal { continue }
+        if i >= rt.host.platform.realm.lock_callbacks.len() { continue }
+        if rt.rooted(rt.host.platform.realm.lock_signals[i]) != signal { continue }
         let reason = AbortSignal_reason(rt, Handle { ix: unwrap(rt, signal).ix })
-        let p = drop_lock(mut rt, i)
+        let .Some(j) = lock_at(rt, rt.host.platform.realm.lock_ids[i]) else { continue }
+        if rt.host.platform.locks.entries[j].started { continue }
+        let p = drop_lock(mut rt, j)
         rt.reject(p, reason)
     }
 }
@@ -155,17 +234,11 @@ pub fn LockManager_query(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenera
     let out = rt.new_object()
     let held = rt.new_array([])
     let pending = rt.new_array([])
-    // Names this document only as long as it lives.
-    if rt.host.platform.realm.locks.client.is_empty() {
-        let bytes = random_bytes(mut rt, 16) ?? []
-        // Without a random source (no page around it) the time will do: nothing else sees this name.
-        let t = now()
-        while bytes.len() < 16 { bytes.push(t.to_u8()); t = t.rotate_right(8) }
-        rt.host.platform.realm.locks.client = std.enc.hex_str(bytes)
-    }
-    let client = rt.host.platform.realm.locks.client.clone()
-    for i in 0..rt.host.platform.realm.locks.entries.len() {
-        let e: view LockEntry = rt.host.platform.realm.locks.entries[i]
+    let origin = lock_origin(rt)
+    for i in 0..rt.host.platform.locks.entries.len() {
+        let e: view LockEntry = rt.host.platform.locks.entries[i]
+        if e.origin != origin { continue }
+        let client = e.client.clone()
         let on = e.held
         let mode = base.own(e.mode.text())
         let name = e.name.clone()
