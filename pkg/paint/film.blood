@@ -1,0 +1,253 @@
+/// Animated GIFs: when each frame shows, and its pixels. Frames are decoded as they are needed, one after another.
+namespace paint
+
+/// The frame that was painted last, as the file has it: a later one is drawn on it.
+priv struct KeptFrame { frame: u32, bm: raster.Bitmap }
+
+/// What is kept of GIFs between two pictures of a page is no more than this. Without it one starts over.
+priv const FILM_BYTES: u64 = 67_108_864
+/// To show a frame, no more pixels of those before it are gone through than this: 4473 frames of 800x600.
+priv const FILM_WORK: u64 = 2_147_483_648
+
+priv fn gif_table(flags: u8) -> u64 { if flags & 0x80 == 0 { 0 } else { 3u64 << ((flags & 7).to_u64() + 1) } }
+
+/// Past the sub-blocks that start at `at`, or `None` if the file ends before they do.
+priv fn gif_skip(b: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i < b.len() {
+        let size = b[i].to_u64()
+        i += size + 1
+        if size == 0 { return .Some(i) }
+    }
+    .None
+}
+
+/// What the blocks of a GIF say of its frames. Empty for any other file.
+pub struct Film {
+    /// How many ms each frame shows.
+    pub delays: Vec<u32> = []
+    /// Where each one is in the file, from its graphic control extension on if it has one.
+    pub starts: Vec<u32> = []
+    /// How often all of them play, 0 for endlessly.
+    pub plays: u32 = 1
+}
+
+/// Decodes nothing, and stops at a frame that isn't whole.
+pub fn film(e: Encoded) -> Film { gif_film(e.bytes) }
+
+priv fn gif_film(b: [u8]) -> Film {
+    let out = Film {}
+    let delay: u32 = 0
+    let start: Option<u64> = .None
+    if b.len() < 14 || b.len() > 0xFFFF_FFFF || !b[0..4].eq(b"GIF8") { return out }
+    let at = 13 + gif_table(b[10])
+    for _ in 0u64..65_536 {
+        if at + 11 > b.len() { break }
+        if b[at] == 0x21 {
+            let .Some(end) = gif_skip(b, at + 2) else { break }
+            if b[at + 1] == 0xF9 && end == at + 8 {
+                delay = (b[at + 4].to_u32() | (b[at + 5].to_u32() << 8)) * 10
+                start = .Some(at)
+            } else if b[at + 1] == 0xFF && end >= at + 19 && b[at + 2] == 11 && b[at + 14] >= 3 && b[at + 15] == 1 &&
+                (b[at + 3..at + 14].eq(b"NETSCAPE2.0") || b[at + 3..at + 14].eq(b"ANIMEXTS1.0")) {
+                // The count says how often it repeats after the first time.
+                let again = b[at + 16].to_u32() | (b[at + 17].to_u32() << 8)
+                out.plays = if again == 0 { 0 } else { again + 1 }
+            }
+            at = end
+        } else if b[at] == 0x2C {
+            let .Some(end) = gif_skip(b, at + 11 + gif_table(b[at + 9])) else { break }
+            // Like other browsers: no delay worth the name means 100 ms.
+            out.delays.push(if delay <= 10 { 100 } else { delay })
+            out.starts.push((start ?? at).to_u32())
+            delay = 0
+            start = .None
+            at = end
+        } else { break }
+    }
+    out
+}
+
+pub fn Film.moves(f: Film) -> bool { f.delays.len() > 1 }
+pub fn Film.last(f: Film) -> u32 { if f.moves() { f.delays.len().to_u32() - 1 } else { 0 } }
+
+/// The frame that shows `ms` after the first one began to.
+pub fn Film.at(f: Film, ms: u32) -> u32 {
+    if !f.moves() { return 0 }
+    let whole: u64 = 0
+    for d in f.delays { whole += d.to_u64() }
+    let left = ms.to_u64()
+    if f.plays != 0 && left >= whole * f.plays.to_u64() { return f.last() }
+    left %= whole
+    for i in 0..f.delays.len() {
+        let d = f.delays[i].to_u64()
+        if left < d { return i.to_u32() }
+        left -= d
+    }
+    f.last()
+}
+
+/// One frame of a GIF: where it goes, what becomes of it afterwards, and a file of its own.
+@derive(Copy)
+priv struct GifFrame { x: u32, y: u32, w: u32, h: u32, disposal: u8 = 0, at: u64, from: u64 }
+
+priv fn gif_frame(b: [u8], start: u32) -> GifFrame {
+    let from = start.to_u64()
+    let control = b[from] == 0x21
+    // Comments and the like may stand between the two.
+    let at = from
+    while b[at] != 0x2C { at = gif_skip(b, at + 2) ?? return GifFrame { x: 0, y: 0, w: 0, h: 0, at, from } }
+    // Old encoders wrote 4 where they meant 3.
+    let how = if control { (b[from + 3] >> 2) & 7 } else { 0 }
+    GifFrame {
+        x: gif_u16(b, at + 1), y: gif_u16(b, at + 3), w: gif_u16(b, at + 5), h: gif_u16(b, at + 7)
+        disposal: if how == 4 { 3 } else { how }, at, from
+    }
+}
+
+priv fn gif_u16(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+
+/// Straight pixels of the frame alone, transparent where it has none. Colors that its table doesn't have are black.
+priv fn gif_pixels(b: [u8], f: GifFrame) -> Option<image.Image> {
+    let own = gif_table(b[f.at + 9])
+    let data = f.at + 10 + own
+    let end = gif_skip(b, data + 1)?
+    let table = if own > 0 { b[f.at + 10..data] } else { b[13..13 + gif_table(b[10])] }
+    let file: Vec<u8> = Vec.with_capacity(800 + end - data)
+    file.push_bytes(b[0..6])
+    file.push_bytes(b[f.at + 5..f.at + 9])
+    file.push_bytes([0u8, 0, 0])
+    if f.from != f.at { file.push_bytes(b[f.from..f.from + 8]) }
+    file.push_bytes([0x2Cu8, 0, 0, 0, 0])
+    file.push_bytes(b[f.at + 5..f.at + 9])
+    file.push_byte(b[f.at + 9] & 0x40 | 0x87)
+    file.push_bytes(table)
+    for _ in table.len()..768 { file.push_byte(0) }
+    file.push_bytes(b[data..end])
+    file.push_byte(0x3B)
+    (try image.decode(file, IMAGE_CAPS)).ok()
+}
+
+/// Draw a frame over what was there, or with `None` clear its place. What reaches outside isn't seen.
+priv fn gif_draw(mut to: raster.Bitmap, f: GifFrame, from: Option<image.Image>) {
+    if f.x >= to.w || f.y >= to.h { return }
+    let w = std.num.min(f.w, to.w - f.x).to_u64()
+    for y in 0..std.num.min(f.h, to.h - f.y).to_u64() {
+        let d = ((f.y.to_u64() + y) * to.w.to_u64() + f.x.to_u64()) * 4
+        let .Some(im) = from else {
+            for i in d..d + w * 4 { to.px[i] = 0 }
+            continue
+        }
+        // What isn't transparent is copied a run at a time.
+        let s = y * f.w.to_u64() * 4
+        let x: u64 = 0
+        while x < w {
+            while x < w && im.pixels[s + x * 4 + 3] == 0 { x += 1 }
+            let start = x
+            while x < w && im.pixels[s + x * 4 + 3] != 0 { x += 1 }
+            if x > start { let _ = std.slice.copy_from(mut to.px[d + start * 4..d + x * 4], im.pixels[s + start * 4..s + x * 4]) }
+        }
+    }
+}
+
+/// Whether nothing of the frames before `f` is seen once it's there, or, if it isn't the one to show, once it's gone.
+priv fn gif_hides(bm: raster.Bitmap, b: [u8], f: GifFrame, shown: bool) -> bool {
+    let opaque = f.from == f.at || b[f.from + 3] & 1 == 0
+    f.x == 0 && f.y == 0 && f.w >= bm.w && f.h >= bm.h && (if shown { opaque } else { f.disposal == 2 || opaque && f.disposal != 3 })
+}
+
+/// Draw frames `first` to `to` on what was there before them. Only those that are still seen in `to` are decoded.
+/// Nothing is drawn of one with a fault in it, but it leaves as it says.
+priv fn gif_show(mut bm: raster.Bitmap, b: [u8], film: Film, first: u32, to: u32) {
+    let key = to
+    let top: Option<image.Image> = .None
+    let work: u64 = 0
+    while key > first {
+        let f = gif_frame(b, film.starts[key])
+        if gif_hides(bm, b, f, key == to) {
+            if key < to && f.disposal == 2 { break }
+            top = gif_pixels(b, f)
+            if top.is_some() { break }
+        }
+        work += f.w.to_u64() * f.h.to_u64()
+        if work > FILM_WORK { break }
+        key -= 1
+    }
+    for i in key..to + 1 {
+        let f = gif_frame(b, film.starts[i])
+        if i < to && f.disposal == 3 { continue }
+        if i < to && f.disposal == 2 { gif_draw(mut bm, f, .None); continue }
+        let im = if i == key && top.is_some() { top.take() } else { gif_pixels(b, f) }
+        if im.is_some() { gif_draw(mut bm, f, im) }
+    }
+}
+
+/// The first frame of a GIF that `image.decode` doesn't show as browsers do: with room around it, which stays
+/// transparent, without all colors, or with anything but a block after it. `None` in it if it can't be decoded.
+priv fn gif_first(b: [u8]) -> Option<Option<image.Image>> {
+    let film = gif_film(b)
+    if film.starts.is_empty() { return .None }
+    let f = gif_frame(b, film.starts[0])
+    let (w, h) = (gif_u16(b, 6), gif_u16(b, 8))
+    let own = gif_table(b[f.at + 9])
+    let colors = if own > 0 { own } else { gif_table(b[10]) }
+    let full = colors >= 3u64 << std.num.min(b[f.at + 10 + own], 8).to_u64()
+    let end = gif_skip(b, f.at + 11 + own) ?? b.len()
+    let followed = end < b.len() && (b[end] == 0x3B || b[end] == 0x21 || b[end] == 0x2C)
+    if f.x == 0 && f.y == 0 && f.w >= w && f.h >= h && full && followed { return .None }
+    let im = gif_pixels(b, f)
+    if im.is_none() { return .Some(.None) }
+    let bm = raster.Bitmap { w, h, px: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+    gif_draw(mut bm, f, im)
+    .Some(.Some(image.Image { w, h, pixels: move bm.px }))
+}
+
+/// Put another picture in the place of `ix`. Nothing of the one before it is shown again.
+pub fn Images.replace(mut im: Images, mut c: Cache, ix: u32, move p: Picture) {
+    im.items[ix] = move p
+    let _ = im.began.remove(ix)
+    let _ = im.films.remove(ix)
+    let _ = im.frames.remove(ix)
+    let _ = c.decoded.remove(ix)
+    let _ = c.films.remove(ix)
+}
+
+/// Show frame `to` of picture `ix` from now on. It's drawn when it's painted.
+pub fn Images.turn(mut im: Images, mut c: Cache, ix: u32, to: u32) {
+    let from = im.frames.lookup(ix) ?? 0
+    if from == to { return }
+    if to == 0 { let _ = im.frames.remove(ix) } else { im.frames.insert(ix, to) }
+    let _ = c.decoded.remove(ix)
+    // An earlier frame can't be drawn on a later one.
+    if to < from { let _ = c.films.remove(ix) }
+}
+
+/// What frame `to` is drawn on, and the first frame that is missing there.
+priv fn film_ground(mut c: Cache, ix: u32, e: Encoded, b: [u8], film: Film, to: u32) -> (raster.Bitmap, u32) {
+    let kept = c.films.remove(ix)
+    if move kept is .Some(k) && k.frame < to {
+        let was = gif_frame(b, film.starts[k.frame])
+        if was.disposal == 2 { gif_draw(mut k.bm, was, .None) }
+        // With 3, what was there before it is gone.
+        if was.disposal != 3 { return (move k.bm, k.frame + 1) }
+    }
+    (raster.Bitmap { w: e.w, h: e.h, px: Vec.zeroed_u8(e.w.to_u64() * e.h.to_u64() * 4) }, 0)
+}
+
+/// Frame `frame` of picture `ix`, at about the size it's needed.
+priv fn film_bitmap(mut c: Cache, ix: u32, e: Encoded, film: Film, frame: u32, need_w: f32, need_h: f32) -> Option<raster.Bitmap> {
+    if !(c.films.get_view(ix) is .Some(k) && k.frame == frame) {
+        let b = e.bytes.view_of()
+        if frame.to_u64() >= film.starts.len() { return .None }
+        let (bm, first) = film_ground(mut c, ix, e, b, film, frame)
+        gif_show(mut bm, b, film, first, frame)
+        let sum = bm.px.len()
+        for k in c.films.keys() { if c.films.get_view(k) is .Some(o) { sum += o.bm.px.len() } }
+        if sum > FILM_BYTES { c.films = Map.new() }
+        c.films.insert(ix, KeptFrame { frame, bm: move bm })
+    }
+    let .Some(k) = c.films.get_view(ix) else { return .None }
+    let px = k.bm.px.clone()
+    if px.len() > FILM_BYTES { let _ = c.films.remove(ix) }
+    fit_pixels(e, e.w, e.h, move px, need_w, need_h)
+}

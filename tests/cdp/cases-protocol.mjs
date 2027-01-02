@@ -76,6 +76,25 @@ t('a screencast shows what is drawn on a canvas', async ({ cdp, ok }) => {
   await p.send('Runtime.evaluate', { expression: `g.fillRect(0, 0, 400, 300); 1` });
   ok(await next(n => n < 20000), 'and painted over: ' + pictures);
 });
+t('a screencast shows each frame of a GIF', async ({ cdp, ok }) => {
+  const p = await cdp.page(), pictures = [];
+  await p.send('Page.enable');
+  // Red and green in turn, 400 ms each.
+  await p.send('Runtime.evaluate', { expression: `document.body.innerHTML = '<img width=100 height=100 src="data:image/gif;base64,R0lGODlhBAAEAJEAAP8AAACAAAAA/////yH/C05FVFNDQVBFMi4wAwEAAAAh+QQEKAAAACwAAAAABAAEAAACCgQIECBAgAABAgUAIfkEBCgAAAAsAAAAAAQABAAAAgpMmDBhwoQJEyYFADs=">'; 1` });
+  await p.send('Page.startScreencast', { format: 'png' });
+  // Nothing is sent to a client that doesn't answer, and it goes on when it does.
+  const waiting = () => cdp.events.filter(e => e.method === 'Page.screencastFrame').length;
+  for (const end = Date.now() + 3000; Date.now() < end && waiting() < 2;) await sleep(20);
+  await sleep(600);
+  ok(waiting() === 2, `${waiting()} pictures wait`);
+  for (const end = Date.now() + 4000; Date.now() < end && pictures.length < 6;) {
+    for (const e of cdp.events.splice(0)) if (e.method === 'Page.screencastFrame') { pictures.push(e.params.data); await p.send('Page.screencastFrameAck', { sessionId: e.params.sessionId }); }
+    await sleep(20);
+  }
+  await p.send('Page.stopScreencast');
+  const [a, b, c, d] = pictures.slice(-4);
+  ok(pictures.length >= 6 && a === c && b === d && a !== b, 'two pictures in turn: ' + pictures.map(x => x.length));
+});
 t('file chooser observation and interception are independent per session', async ({ cdp, eq }) => {
   const page = await cdp.page();
   const attach = async () => (await cdp.send('Target.attachToTarget',
