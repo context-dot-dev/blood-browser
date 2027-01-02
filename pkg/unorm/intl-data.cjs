@@ -262,8 +262,8 @@ table("relative",l=>widths.flatMap(style=>{
   ])
 }))
 const display={
-  language:"en de fr es it pt nl sv da nb fi pl cs tr ru uk el he ar fa hi bn th vi id ja ko zh zh-Hans zh-Hant en-US en-GB pt-BR pt-PT zh-CN zh-TW ro hu ca sr fil und ms sw ta ml te mr gu ur pa am bg hr et sl sk lt lv is ga cy eu gl az af zu km my ne mn ka hy uz kk",
-  region:"US GB CA DE FR ES IT PT NL SE DK NO FI PL CZ TR RU UA GR IL EG SA IR IN BD TH VN ID JP KR CN TW HK BR AU MX CH AT BE NZ ZA RO HU UN EU 001 PH MY PK NG KE KW AE CL CO AR PE IS RS",
+  language:"en de fr es it pt nl sv da nb fi pl cs tr ru uk el he ar fa hi bn th vi id ja ko zh zh-Hans zh-Hant en-US en-GB pt-BR pt-PT en-AU en-CA fr-CA fr-CH de-AT de-CH es-ES es-MX es-419 nl-BE sr-Latn zh-CN zh-TW ro hu ca sr fil und ms sw ta ml te mr gu ur pa am bg hr et sl sk lt lv is ga cy eu gl az af zu km my ne mn ka hy uz kk",
+  region:"US GB CA DE FR ES IT PT NL SE DK NO FI PL CZ TR RU UA GR IL EG SA IR IN BD TH VN ID JP KR CN TW HK BR AU MX CH AT BE NZ ZA RO HU UN EU 001 419 PH MY PK NG KE KW AE CL CO AR PE IS RS",
   script:"Latn Cyrl Arab Grek Hans Hant Jpan Hebr Deva Kore Thai",
   calendar:Intl.supportedValuesOf("calendar").join(" "),
   dateTimeField:"era year quarter month weekOfYear weekday day dayPeriod hour minute second timeZoneName",

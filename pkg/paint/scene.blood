@@ -117,16 +117,20 @@ priv fn has_mask(s: css.ComputedStyle) -> bool {
     false
 }
 
+/// Paint containment clips both axes, whatever `overflow` says. `content-visibility: auto` comes with it.
 @inline
-priv fn clips_overflow(s: css.ComputedStyle) -> bool { !(s.overflow_x is .Visible) || !(s.overflow_y is .Visible) }
+priv fn clips_x(s: css.ComputedStyle) -> bool { !(s.overflow_x is .Visible) || s.contain & 4 != 0 }
+@inline
+priv fn clips_y(s: css.ComputedStyle) -> bool { !(s.overflow_y is .Visible) || s.contain & 4 != 0 }
 
 /// `overflow` applies to block containers, flex, grid and replaced boxes, not to inline ones or
 /// table parts.
 priv fn clips(v: View, b: u32) -> bool {
-    if b == v.scene.viewport_overflow || b == 0 { return false }
+    if b == 0 || b == v.scene.viewport_overflow && style(v, b).contain & 4 == 0 { return false }
     if v.tree.boxes[b].node.is_none() && v.tree.boxes[b].pseudo is .None { return false }
-    if v.tree.boxes[b].kind is .Inline | .Text | .Table | .TableRow | .TableGroup | .TableColumn { return false }
-    clips_overflow(style(v, b))
+    if v.tree.boxes[b].kind is .Table { return style(v, b).contain & 4 != 0 }
+    if v.tree.boxes[b].kind is .Inline | .Text | .TableRow | .TableGroup | .TableColumn { return false }
+    clips_x(style(v, b)) || clips_y(style(v, b))
 }
 
 priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Scene {
@@ -158,7 +162,7 @@ priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Scene {
     stack_items(tree, doc, st, mut sc)
     index_inline_items(tree, mut sc)
     plan_depth(mut sc,tree,st)
-    measure_ink(tree, st, mut sc)
+    measure_ink(tree, doc, st, mut sc)
     sc
 }
 
@@ -204,7 +208,7 @@ priv fn find_canvas(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
     }
     let hs: view css.ComputedStyle = used_style(sc,st,tree.boxes[hb].style)
     let dark = st.texts[hs.text].dark
-    let clips = clips_overflow(hs)
+    let clips = !(hs.overflow_x is .Visible) || !(hs.overflow_y is .Visible)
     sc.canvas_bg = if has_background(hs) || bb == NONE { hb } else { bb }
     sc.dark_canvas = dark
     sc.viewport_overflow = if clips || bb == NONE { hb } else { bb }
@@ -334,7 +338,7 @@ priv fn text_ink(ts: css.TextStyle, r: base.Rect) -> base.Rect {
     out
 }
 
-priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
+priv fn measure_ink(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc: Scene) {
     let i = sc.order.len()
     while i > 0 {
         i -= 1
@@ -363,8 +367,18 @@ priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
         }
         let s: view css.ComputedStyle = used_style(sc,st,tree.boxes[b].style)
         let boxed = !(tree.boxes[b].kind is .Inline | .Text)
-        if boxed && b != 0 && b != sc.viewport_overflow && clips_overflow(s) { inner = clip_axes(s, inner, r) }
+        let part = tree.boxes[b].kind is .TableRow | .TableGroup | .TableColumn || (tree.boxes[b].kind is .Table && s.contain & 4 == 0)
+        // Match clips(): an anonymous wrapper borrows its parent's style, not its clip.
+        let anonymous = tree.boxes[b].node.is_none() && tree.boxes[b].pseudo is .None
+        if boxed && !anonymous && !part && b != 0 && (b != sc.viewport_overflow || s.contain & 4 != 0) { inner = clip_axes(s, inner, r) }
         if tree.boxes[b].kind is .Marker | .Replaced { inner = inner.union(grow(r, st.texts[s.text].size)) }
+        let node = tree.boxes[b].node
+        if tree.boxes[b].kind is .Replaced && (s.overflow_x is .Visible || s.overflow_y is .Visible) &&
+            node.is_some() && node.ix < doc.nodes.len() && doc.nodes[node.ix].ns is .Svg && doc.nodes[node.ix].name == base.atom.SVG {
+            let e = tree.boxes[b]
+            let area = rect(r.x+e.border.l+e.padding.l,r.y+e.border.t+e.padding.t,r.w-e.border.l-e.border.r-e.padding.l-e.padding.r,r.h-e.border.t-e.border.b-e.padding.t-e.padding.b)
+            inner = inner.union(svg_ink(doc,st,node,area,tree.page))
+        }
         let own = if boxed { own_ink(s, r) } else { EMPTY }
         sc.ink[b] = sc.ink[b].union(own).union(inner)
     }
@@ -380,8 +394,9 @@ priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
             reach = reach.union(text_ink(st.texts[used_style(sc,st,tree.boxes[fr.box].style).text], q))
         }
         let spatial = sc.spatial.lookup(k.to_u32())
-        let separate = spatial is .Some(group) && group.preserve
-        if !separate { for c in sc.items[k].kids { reach = reach.union(sc.items[c].reach) } }
+        let kids = sc.items[k].kids
+        let count = if spatial is .Some(group) && group.preserve { group.flat } else { kids.len() }
+        for i in 0..count { reach = reach.union(sc.items[kids[i]].reach) }
         if sc.items[k].changes_canvas {
             let s: view css.ComputedStyle = used_style(sc,st,tree.boxes[b].style)
             let r = base.Rect { x: sc.at[b].x, y: sc.at[b].y, w: tree.boxes[b].w, h: tree.boxes[b].h }
@@ -400,18 +415,18 @@ priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
                 } else { reach = map_rect(box_transform(st,s,r),reach) }
             }
         }
-        if separate { for c in sc.items[k].kids { reach = reach.union(sc.items[c].reach) } }
+        for i in count..kids.len() { reach = reach.union(sc.items[kids[i]].reach) }
         sc.items[k].reach = reach
     }
 }
 
-/// `overflow-x` and `overflow-y` clip one axis each when the other is `visible` or `clip`.
+/// `overflow-x` and `overflow-y` clip one axis each when the other is `visible` or `clip`. Returns `r` when nothing clips.
 priv fn clip_axes(s: css.ComputedStyle, r: base.Rect, to: base.Rect) -> base.Rect {
     if r.is_empty() { return r }
-    let l = if s.overflow_x is .Visible { r.x } else { max2(r.x, to.x) }
-    let rt = if s.overflow_x is .Visible { r.right() } else { min2(r.right(), to.right()) }
-    let t = if s.overflow_y is .Visible { r.y } else { max2(r.y, to.y) }
-    let b = if s.overflow_y is .Visible { r.bottom() } else { min2(r.bottom(), to.bottom()) }
+    let l = if !clips_x(s) { r.x } else { max2(r.x, to.x) }
+    let rt = if !clips_x(s) { r.right() } else { min2(r.right(), to.right()) }
+    let t = if !clips_y(s) { r.y } else { max2(r.y, to.y) }
+    let b = if !clips_y(s) { r.bottom() } else { min2(r.bottom(), to.bottom()) }
     ltrb(l, t, rt, b)
 }
 

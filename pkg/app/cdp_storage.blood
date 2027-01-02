@@ -18,11 +18,16 @@ priv fn storage_change_frame(origin: str, key: Option<str>, old: Option<str>, va
 priv fn storage_change_value(v: std.json.Value) -> Option<str> { if v.is_null() { .None } else { .Some(v.as_str() ?? "") } }
 
 /// Give every page the merged jar in context order, including the sender.
-priv fn share_cookies(mut f: Front, ctx: u64) needs { std.sys.Poll, Sys } {
-    let msg = "{\"op\":\"cookies\",\"list\":${f.contexts[ctx].cookies}}"
+priv fn share_cookies(mut f: Front, ctx: u64, sender: Option<u64> = .None) needs { std.sys.Poll, std.sys.Clock, Sys } {
+    let unix = std.sys.Clock.wall().ns / 1_000_000_000
+    let msg = "{\"op\":\"cookies\",\"unix\":$unix,\"list\":${f.contexts[ctx].cookies}}"
     let id = f.contexts[ctx].id.clone()
     for i in 0..f.targets.len() {
-        if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == id { to_page(mut f, i, FRAME_CTL, 0, msg) }
+        if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == id {
+            if sender == .Some(i) {
+                to_page(mut f, i, FRAME_CTL, 0, "{\"op\":\"cookies\",\"ack\":true,\"unix\":$unix,\"list\":${f.contexts[ctx].cookies}}")
+            } else { to_page(mut f, i, FRAME_CTL, 0, msg) }
+        }
     }
 }
 
@@ -35,7 +40,7 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
     match method {
         "Storage.getCookies" | "Network.getAllCookies" => {
             let c = context_of(f, s, params)?
-            "{\"cookies\":${f.contexts[c].cookies}}"
+            "{\"cookies\":${cookies_json(jar_of(f, c))}}"
         }
         "Network.getCookies" => {
             let c = context_of(f, s, params)?
@@ -55,6 +60,7 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
             let unix = std.sys.Clock.wall().ns / 1_000_000_000
             let single = method == "Network.setCookie"
             let list = if single { params.clone() } else { j_at(params, "cookies") }
+            let stored = false
             for i in 0..(if single { 1 } else { list.len() }) {
                 let one = if single { list.clone() } else if list.at_view(i) is .Some(x) { x.to_owned() } else { continue }
                 // Without an address of its own, a cookie belongs to the page that sets it.
@@ -69,13 +75,14 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
                 if !net.cookie_well_formed(ck) { fail cdp_params(if single { "Sanitizing cookie failed" } else { "Invalid cookie fields" }) }
                 // Check prefixes before narrowing the scope: a Domain attribute still disqualifies __Host-.
                 if !ck.host_only && net.cookie_host_only(ck.domain) { ck.host_only = true }
-                // Refused as from a page, without a word.
+                // SameSite=None requires Secure; a rejected cookie is not stored.
                 if ck.same_site == "None" && !ck.secure { continue }
                 put_cookie(mut all, move ck, unix)
+                stored = true
             }
-            f.contexts[c].cookies = cookies_json(all)
+            f.contexts[c].cookies = kept_cookies(all)
             share_cookies(mut f, c)
-            if single { "{\"success\":true}" } else { "{}" }
+            if single { if stored { "{\"success\":true}" } else { "{\"success\":false}" } } else { "{}" }
         }
         "Storage.clearCookies" | "Network.clearBrowserCookies" => {
             let c = context_of(f, s, params)?
@@ -95,7 +102,7 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
             let site = cookie_partition_param(params)?
             let ancestor = j_bool(j_at(params,"partitionKey"),"hasCrossSiteAncestor",false)
             all.retain { x => x.partition != site || x.cross_site_ancestor != ancestor || x.name != name || (path != "" && x.path != path) || !(if domain != "" { x.domain == domain } else { cookie_applies(x,url,site,ancestor) }) }
-            f.contexts[c].cookies = cookies_json(all)
+            f.contexts[c].cookies = kept_cookies(all)
             share_cookies(mut f, c)
             "{}"
         }
@@ -144,11 +151,40 @@ priv fn share_database(mut f: Front, ctx: u64, from: u64, v: std.json.Value) nee
     }
 }
 
+/// Each published frame gets one silent echo in FIFO order. Only the latest
+/// echo for a key can reconcile its optimistic value. A clear overlaps every
+/// key in its origin. Keep sequence numbers, not another copy of the values.
+priv fn record_storage_echo(mut e: web.Tools, origin: str, key: Option<str>) {
+    e.storage_echo_sent += 1
+    e.storage_echo_latest.insert(origin.clone(),e.storage_echo_sent)
+    if key is .Some(k) { e.storage_echo_keys.insert((origin.clone(),k.clone()),e.storage_echo_sent) }
+    else { e.storage_echo_clears.insert(origin.clone(),e.storage_echo_sent) }
+}
+
+priv fn current_storage_echo(mut e: web.Tools, origin: str, key: Option<str>) -> bool {
+    e.storage_echo_received += 1
+    let last = e.storage_echo_latest.lookup(origin) == .Some(e.storage_echo_received)
+    if last { let _ = e.storage_echo_latest.remove(origin) }
+    if key is .Some(k) {
+        let pair = (origin.clone(),k.clone())
+        if e.storage_echo_keys.lookup(pair) != .Some(e.storage_echo_received) { return false }
+        let _ = e.storage_echo_keys.remove(pair)
+        return e.storage_echo_clears.lookup(origin).is_none()
+    }
+    if e.storage_echo_clears.lookup(origin) != .Some(e.storage_echo_received) { return false }
+    let _ = e.storage_echo_clears.remove(origin)
+    last
+}
+
 /// Publish before replying to evaluate: a restore target may be closed
 /// as soon as the caller gets its promise result.
 priv fn publish_storage(mut c: Cdp, mut p: web.Page) {
     for note in p.host.take_storage_mutations() {
-        if note.remove_first { c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,.None,note.url)) }
+        if note.remove_first {
+            record_storage_echo(mut p.host.tools,note.origin,note.key.clone())
+            c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,.None,note.url))
+        }
+        record_storage_echo(mut p.host.tools,note.origin,note.key.clone())
         c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,note.value.clone(),note.url))
     }
     // After the storage: a page often writes there and then tells the others to look.

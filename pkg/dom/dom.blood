@@ -55,6 +55,8 @@ pub struct Node {
     pub classes: Vec<base.Atom> = []
     /// Text of a text, comment or CDATA node. A doctype keeps "public\0system" here.
     pub text: str = ""
+    /// Last CSSOM declaration, independent of the attribute text if CSP rejected a replacement.
+    pub cssom_style: str = ""
     /// `<template>` content.
     pub content: base.NodeId = base.NO_NODE
     /// The shadow root this element hosts, and for a shadow root, its host.
@@ -178,12 +180,14 @@ pub struct Document {
     pub parser_forms: Map<u32, base.NodeId> = Map.new()
     /// Explicit registry identities. Only the web bindings hold JS values;
     /// serialization needs just the identity on either side of a boundary.
-    pub registries: Map<u32, u32> = Map.new()
+    pub registries: base.IdIndex = base.IdIndex {}
     /// Which customized built-in element a node is, by index, when no `is` attribute came with it or one did.
     pub is_names: Map<u32, base.Atom> = Map.new()
     /// Source of the last selectedcontent clone, to avoid replacing children
     /// on unrelated mutations. The byte limit bounds script-driven expansion.
     pub has_selected_content: bool = false
+    /// Once an HTML `<title>` was made, in the tree or not. Without one nobody has to walk a page in search of it.
+    priv has_title: bool = false
     pub selected_sources: Map<u32, base.NodeId> = Map.new()
     pub clone_bytes: u64 = 16777216
     /// Atoms that a `name` or `id` attribute has had. A name that isn't here belongs to no element, which spares the
@@ -228,6 +232,7 @@ priv fn add(mut d: Document, move n: Node) -> base.NodeId {
     let id = base.NodeId { ix: d.nodes.len().to_u32() }
     let part = n.kind is .Element && n.ns is .Html && (n.name == base.atom.INPUT || n.name == base.atom.BUTTON || n.name == base.atom.SELECT ||
         n.name == base.atom.TEXTAREA || n.name == base.atom.FORM || n.name == base.atom.FIELDSET)
+    if n.kind is .Element && n.ns is .Html && n.name == base.atom.TITLE { d.has_title = true }
     d.nodes.push(move n)
     if part { d.add_form_part(id) }
     id
@@ -244,6 +249,12 @@ pub fn Document.form_parts(d: Document) -> Vec<base.NodeId> {
     let out: Vec<base.NodeId> = []
     for ix in d.form_first..d.form_end { if d.nodes[ix].form & FORM_PART != 0 { out.push(base.NodeId { ix }) } }
     out
+}
+
+/// The first of them whose number is `from` or more, for who doesn't need them all.
+pub fn Document.next_form_part(d: Document, from: u32) -> base.NodeId {
+    for ix in std.num.max(from, d.form_first)..std.num.max(from, d.form_end) { if d.nodes[ix].form & FORM_PART != 0 { return base.NodeId { ix } } }
+    base.NO_NODE
 }
 
 pub fn Document.form_state(d: Document, n: base.NodeId) -> u8 { d.nodes[n.ix].form & ~FORM_PART }
@@ -468,7 +479,7 @@ pub fn Document.set_attr_in_owned(mut d: Document, n: base.NodeId, name: base.At
     for i in 0..attrs_len {
         if d.nodes[n.ix].attrs[i].name == name && d.nodes[n.ix].attrs[i].ns == ns && d.nodes[n.ix].attrs[i].uri == space.uri { at = .Some(i); break }
     }
-    if ns is .None { index_attr(mut d, n, name, value) }
+    if ns is .None && (name != base.atom.SELECTED || at.is_none()) { index_attr(mut d, n, name, value) }
     if at is .Some(i) {
         let was = std.mem.replace(mut d.nodes[n.ix].attrs[i].value, move value)
         if d.log_mutations { old = .Some(move was) }
@@ -499,7 +510,7 @@ pub fn Document.set_attr_plain_owned(mut d: Document, n: base.NodeId, name: base
     }
     if name == base.atom.FORM && ns is .None && !d.parser_forms.is_empty() { let _ = d.parser_forms.remove(n.ix) }
     let plain = ns is .None
-    if plain { index_attr(mut d, n, name, value) }
+    if plain && (name != base.atom.SELECTED || at.is_none()) { index_attr(mut d, n, name, value) }
     if at is .Some(i) {
         let was = std.mem.replace(mut d.nodes[n.ix].attrs[i].value, move value)
         if d.log_mutations { old = .Some(move was) }
@@ -547,7 +558,8 @@ pub fn Document.input_checked(d: Document, n: base.NodeId) -> bool {
 
 priv fn index_attr(mut d: Document, n: base.NodeId, name: base.Atom, value: str, present: bool = true) {
     // Direct DOM clients have no web attribute hook. An empty selected
-    // attribute is present, and only clean options follow its presence.
+    // attribute is present. Only addition and removal change selectedness;
+    // replacing its text still records the attribute mutation above.
     if name == base.atom.SELECTED && d.is_element(n, base.atom.OPTION) {
         let flags = d.at(n).flags
         if flags & F_CHECKED_DIRTY == 0 && (flags & F_CHECKED != 0) != present {
@@ -596,6 +608,9 @@ pub fn Document.next_skipping(d: Document, n: base.NodeId, top: base.NodeId) -> 
 pub fn Document.is_element(d: Document, n: base.NodeId, name: base.Atom) -> bool {
     d.nodes[n.ix].kind is .Element && d.nodes[n.ix].name == name && d.nodes[n.ix].ns is .Html
 }
+
+/// The `<title>` that gives the tree under `top` its title. Clients ask for it after every task.
+pub fn Document.title_of(d: Document, top: base.NodeId) -> base.NodeId { if d.has_title { d.find(top, base.atom.TITLE) } else { base.NO_NODE } }
 
 /// The first element called `name` under `top`, in document order.
 pub fn Document.find(d: Document, top: base.NodeId, name: base.Atom) -> base.NodeId {

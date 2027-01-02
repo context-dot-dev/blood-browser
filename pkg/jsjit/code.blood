@@ -1,0 +1,79 @@
+namespace jsjit
+
+/// The trusted publisher's memory operations. A page never holds this service.
+/// Addresses and lengths here are internal to the publisher, not JS values.
+pub shareable service Code {
+    /// MAP_FAILED is all ones; zero is a mapping we must release.
+    fn map(size: u64) -> u64
+    fn writable(at: u64, size: u64) -> bool
+    fn copy(at: u64, bytes: [u8])
+    fn executable(at: u64, size: u64) -> bool
+    fn release(at: u64, size: u64) -> bool
+}
+
+pub const ARENA_CHUNK: u64 = 1048576
+pub const ARENA_CHUNKS: u64 = 32
+priv const PAGE: u64 = 4096
+
+/// The process owns the chunks. Entry, publication and reset are exclusive.
+priv struct Arena {
+    chunks: Vec<u64> = []
+    used: u64 = ARENA_CHUNK
+    generation: u64 = 1
+}
+
+/// A position for the copy, not permission to enter it.
+fn Arena.place(mut a: Arena, size: u64) -> u64 needs { Code } {
+    if size == 0 || size > ARENA_CHUNK { return 0 }
+    if a.generation == 0 || a.used > ARENA_CHUNK { return 0 }
+    if a.chunks.is_empty() || size > ARENA_CHUNK - a.used {
+        if a.chunks.len() >= ARENA_CHUNKS { return 0 }
+        let p = Code.map(ARENA_CHUNK)
+        if p == std.u64.MAX { return 0 }
+        a.chunks.push(p)
+        if p == 0 || p % PAGE != 0 || p > std.u64.MAX - ARENA_CHUNK {
+            let _ = Arena.reset(mut a)
+            return 0
+        }
+        a.used = 0
+    }
+    a.chunks[a.chunks.len()-1] + a.used
+}
+
+fn Arena.publish(mut a: Arena, bytes: [u8]) -> u64 needs { Code } {
+    let n = bytes.len()
+    let dest = Arena.place(mut a, n)
+    if dest == 0 { return 0 }
+    let base = a.chunks[a.chunks.len()-1]
+    let at = a.used
+    let page = at / PAGE * PAGE
+    let end = (at + n + PAGE - 1) / PAGE * PAGE
+    // Every affected page loses execute permission, including a partial
+    // page shared with an older function. A failed transition may be partial.
+    if !Code.writable(base + page, end - page) {
+        let _ = Arena.reset(mut a)
+        return 0
+    }
+    Code.copy(dest, bytes)
+    if !Code.executable(base + page, end - page) {
+        let _ = Arena.reset(mut a)
+        return 0
+    }
+    a.used = (at + n + 15) / 16 * 16
+    dest
+}
+
+/// Retire entries before releasing any storage. Zero is a terminal
+/// generation: even after counter exhaustion an old entry cannot revive.
+fn Arena.reset(mut a: Arena) -> bool needs { Code } {
+    if a.generation != 0 { a.generation = a.generation.wrapping_add(1) }
+    let left: Vec<u64> = []
+    for p in a.chunks {
+        if !Code.release(p, ARENA_CHUNK) { left.push(p) }
+    }
+    a.chunks = move left
+    // Quarantine failed releases: no reuse or new allocations until a
+    // successful reset. The next reset retries just those mappings.
+    a.used = if a.chunks.is_empty() { ARENA_CHUNK } else { std.u64.MAX }
+    a.chunks.is_empty() && a.generation != 0
+}

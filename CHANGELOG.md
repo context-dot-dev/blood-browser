@@ -4,8 +4,29 @@ All notable changes to Blood Browser are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- When a derived constructor's return is invalid, `Error.stack` keeps the
+  constructor frame and points to the `return` statement or, if execution
+  falls through, the closing brace, even across `finally`.
+- A popup keeps its `Window` for its first same-origin page, so properties, listeners and timers the opener set right after `window.open` are no longer lost.
+
 ### Changed
 
+- Added an opt-in JavaScript compiler on Linux x86-64 (`BLOOD_JS_JIT=baseline`).
+  The existing numeric worker remains automatic when the variable is unset.
+- Made ordinary JavaScript run with about a quarter fewer instructions on a React
+  application: the interpreter executes frequent instructions in a loop of their own.
+- Made scripts called by built-ins and browser functions start with less work:
+  callbacks of `forEach`, `sort` and `replace`, event listeners and accessors.
+- Made `slice`, `concat` and spreading of short arrays cheaper, and reading `id`
+  and `className` of elements.
+- Made garbage collection cheaper on pages with many weak maps or DOM wrappers.
+- Functions of another window or realm make objects of their own realm also when
+  that realm's first call comes from outside.
+- Made the first layout of a page run once, by loading the fonts its text uses
+  before solving it, and made a continued layout pass over blocks that did not
+  change. A small change to a large page costs up to eight times less.
 - Linux release programs are now linked with ThinLTO, which lets small functions be inlined across
   packages: a React application under Playwright takes 14% fewer CPU cycles and public pages 7% fewer.
 - Sped up regular expressions: most patterns need no matcher any more, `test`
@@ -32,6 +53,8 @@ All notable changes to Blood Browser are documented in this file.
   hidden samples are not shaded, so more of a scene fits the unchanged draw limits.
 - Made WebGL draws of small triangles faster on machines with four or more cores: they no longer
   move to a worker thread that has nothing to split.
+- Made indexed WebGL draws faster: a vertex shared by several triangles is usually
+  shaded once instead of once per triangle.
 
 ### Added
 
@@ -48,6 +71,15 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Fixed
 
+- A file sent to an iframe, by its `src`, a form or a blob URL, is now a download that
+  DevTools clients hear of, instead of being dropped.
+- A `::before` that appears or goes in front of a first letter no longer leaves
+  the old letter behind, and every upright word of vertical text gets its line
+  height, not only the first.
+- `Performance.getMetrics` counts every style pass in `RecalcStyleCount` and
+  `RecalcStyleDuration`.
+- A page whose scripts run out of memory says so on stderr and in `notes`, also when the
+  limit ends an async function. Before, plain CLI output exited 0 with no message.
 - PowerShell tab completion lists the commands again. It reads the sections of the new
   command-line help.
 - `Page.addScriptToEvaluateOnNewDocument` with `runImmediately` and a `worldName`
@@ -61,6 +93,8 @@ All notable changes to Blood Browser are documented in this file.
   `gap-x-3` became a cross. Such labels are written out, and text for screen readers tells
   what an unknown icon means.
 - Clicks go through the parts of an element that `clip-path` cuts away.
+- A page that starts a download, or whose link to one is clicked, stays open and
+  can be read, instead of failing the job with "a download, not a page".
 
 The repository's earlier history does not provide a maintained changelog. See
 [GitHub releases](https://github.com/context-dot-dev/blood-browser/releases)

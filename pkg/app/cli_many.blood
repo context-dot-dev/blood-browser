@@ -29,11 +29,16 @@ priv fn signal_exit(sig: std.sys.Signal) -> u8 {
 }
 
 /// A sliding window bounds both process count and out-of-order results behind a slow URL.
-priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+priv fn many(mut b: Batch, setup_us: u64) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError, std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let width = std.num.min(b.width, b.urls.len())
-    let p = Pool.new(PoolConfig { size: width })
+    // A script can use its entire budget. Give its partial snapshot one
+    // short handoff window without changing the deadline sent to the page.
+    let passive = b.job.scripts && b.job.actions.is_empty() && b.job.wait_selector.is_empty()
+        && b.job.wait_function.is_empty() && b.job.delay_ms == 0 && b.job.advance_ms == 0
+        && b.job.until is .Settled && !(b.job.what is .Evaluate | .Render)
+    let p = Pool.new(PoolConfig { size: width, snapshot_grace: if passive { 50_000_000 } else { 0 } })
     defer { p.stop(mut poller) }
     let next: u64 = 0
     let done: u64 = 0
@@ -43,7 +48,7 @@ priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys,
         match move wait_page(b, mut p, mut poller, mut next, done, mut events)? {
             .Ok(f) => {
                 done += 1
-                code = std.num.max(code, emit_batch(b, done, as_output(f.end))?)
+                code = std.num.max(code, finish_page(mut b, done, as_output(f.end), setup_us)?)
             }
             .Err(status) => return status
         }
@@ -75,8 +80,8 @@ priv fn wait_page(b: Batch, mut p: Pool, mut poller: std.sys.Poller, mut next: u
             let job = b.job.clone()
             job.url = b.urls[next].clone()
             next += 1
-            if job.console { p.workers[slot].grace = CONSOLE_GRACE }
-            p.give(mut poller, slot, next, job.encode(), std.perf.now_ns() + job.timeout_ms * 1_000_000)
+            let grace:u64 = if job.console { CONSOLE_GRACE } else { 0 }
+            p.give(mut poller, slot, next, job.encode(), std.perf.now_ns() + job.timeout_ms * 1_000_000, grace)
         }
         match move batch_step(mut p, done) {
             .Print(f) => return .Ok(move f)

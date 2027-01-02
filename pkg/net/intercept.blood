@@ -7,10 +7,16 @@ pub struct Paused {
     pub head: Head
     pub body: Vec<u8> = []
     pub done: bool = false
+    pub fulfilled: bool = false
     pub stream: bool
+    /// Zero or one terminal event, kept out of line while the controller decides.
+    priv failure: Vec<Event> = []
 }
 
 pub struct Gate {
+    /// Requests of frames, whose bytes are kept anyway: the answer may be a file to save, and all of it here
+    /// before anyone has read its head.
+    pub frames: Set<u64> = Set.new()
     /// Whether this request expects Data (rather than a single Done).
     pub armed: Map<u64, bool> = Map.new()
     pub paused: Map<u64, Paused> = Map.new()
@@ -22,15 +28,39 @@ pub struct Gate {
     priv buffered: u64 = 0
 }
 
+priv const PAUSE_LIMIT: u64 = 134_217_728
+
+/// An inspector supplied a complete answer, but another still wants to
+/// see it. Give body reads and cancellation the usual response gate.
+pub fn Handle.hold_fulfilled(mut h: Handle, id: ReqId, move head: Head, move body: Vec<u8>) -> bool {
+    h.drop_response(id)
+    let _ = h.withhold(id)
+    if body.len() > PAUSE_LIMIT - h.tap.gate.buffered { return false }
+    h.tap.gate.buffered += body.len()
+    h.tap.gate.paused.insert(id.raw, Paused { head: move head, body: move body, done: true, stream: false, fulfilled: true })
+    true
+}
+
+/// The controller applies mock redirect and visibility rules on delivery.
+pub fn Handle.take_fulfilled(mut h: Handle, id: ReqId) -> Option<Vec<u8>> {
+    let .Some(r) = h.tap.gate.paused.get_view(id.raw) else { return .None }
+    if !r.fulfilled { return .None }
+    let held = h.tap.gate.paused.remove(id.raw) ?? return .None
+    h.tap.gate.buffered -= held.body.len()
+    .Some(move held.body)
+}
+
 /// Let the original answer reach its consumer, optionally changing its head.
 pub fn Handle.resume_response(mut h: Handle, id: ReqId, change: Option<Head>) {
     let .Some(r) = h.tap.gate.paused.remove(id.raw) else { return }
-    let Paused { head, body, stream, done } = move r
+    let Paused { head, body, stream, done, failure, .. } = move r
     h.tap.gate.buffered -= body.len()
     let answer = if change is .Some(c) { c.clone() } else { move head }
     if !answer.hop.is_empty() { h.follow_hop(id, move answer); return }
     h.tap.gate.ready.push(.Head { id, head: move answer })
-    if stream {
+    if !failure.is_empty() {
+        h.tap.gate.ready.append_move(move failure)
+    } else if stream {
         if !body.is_empty() { h.tap.gate.ready.push(.Data { id, bytes: move body }) }
         if done { h.tap.gate.ready.push(.Done { id, bytes: [] }) }
     } else if done { h.tap.gate.ready.push(.Done { id, bytes: move body }) }
@@ -72,7 +102,7 @@ priv fn gate_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
         return .None
     }
     if ev is .Head { head, .. } {
-        if h.tap.gate.armed.remove(id.raw) is .Some(stream) {
+        if h.tap.gate.armed.remove(id.raw) is .Some(stream) && (!head.body_rejected || head.redirect_location() != "") {
             h.tap.gate.paused.insert(id.raw, Paused { head: head.clone(), stream, done: !head.hop.is_empty() })
             h.tap.notes.push(.Pause(id))
             return .None
@@ -83,9 +113,18 @@ priv fn gate_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
         h.tap.notes.push(.ProxyPrompt { id, challenge: message.clone() })
         return .None
     }
-    if ev is .Failed {
+    if ev is .Failed { kind, .. } {
         let _ = h.tap.gate.armed.remove(id.raw)
-        if h.tap.gate.paused.remove(id.raw) is .Some(r) { h.tap.gate.buffered -= r.body.len() }
+        if move h.tap.gate.paused.remove(id.raw) is .Some(r) {
+            // The wire can finish before Fetch even sees the redirect pause.
+            if r.head.body_rejected && kind == .TooLarge {
+                r.done = true
+                r.failure.push(move ev)
+                h.tap.gate.paused.insert(id.raw, move r)
+                return .None
+            }
+            h.tap.gate.buffered -= r.body.len()
+        }
         return .Some(move ev)
     }
     let .Some(i) = h.tap.gate.paused.index_of_opt(id.raw) else { return .Some(move ev) }
@@ -94,7 +133,7 @@ priv fn gate_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
         .Data { bytes, .. } | .Done { bytes, .. } => move bytes
         _ => return .None
     }
-    if bytes.len() > 134_217_728 - h.tap.gate.buffered {
+    if bytes.len() > PAUSE_LIMIT - h.tap.gate.buffered {
         if done { h.tap.gate.paused.with_value_mut(i, { mut r => r.done = true }) }
         h.drop_response(id)
         return .Some(.Failed { id, kind: .TooLarge, message: "too many intercepted response bytes" })
