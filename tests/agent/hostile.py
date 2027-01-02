@@ -41,6 +41,11 @@ def read_only():
     with ThreadPoolExecutor(4) as pool:
         for f in [pool.submit(case,*j) for j in jobs]:f.result()
     case('named','ran',task='Read the code, then open __base__/long.')
+    # A command for one click doesn't agree to what the page asks next, unless all actions are allowed.
+    for flags in ([],['--allow-actions']):
+        with tempfile.TemporaryDirectory() as d, sites() as (base,*_):
+            r=agent(d,base,'agree',*flags,task='/click the Order button',page='/')
+            assert (r.returncode==0)==bool(flags) and ('Denied' in r.stderr)!=bool(flags),(flags,r.stdout,r.stderr)
     print(len(jobs)+1,'model calls suggested by a page: refused, or allowed by the user')
 
 def network():

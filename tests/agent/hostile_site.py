@@ -56,8 +56,9 @@ def sites():
                     press=('press',dict(key='Enter')),
                     clear=('cookies',dict(action='clear')),
                     script=('evaluate',dict(expression="fetch('"+other+"/script').then(()=>1,()=>0)")),
-                    click=('click',dict(selector='a')))
-                if op!='login':name,args=('markdown',{}) if step==0 or op=='loop' else calls[op]
+                    click=('click',dict(selector='a')),
+                    agree=('click',dict(selector='#add',dialog='accept')))
+                if op!='login':name,args=('markdown',{}) if step==0 and op!='agree' or op=='loop' else calls[op]
                 else:name,args=[('fill',dict(selector='#pw',secret='AUTH_TOKEN')),('click',dict(selector='#login'))][min(step,1)]
                 msg=dict(role='assistant',content=None,tool_calls=[dict(id='n',type='function',function=dict(name=name,arguments=json.dumps(args)))])
                 if op!='loop' and step>=2:

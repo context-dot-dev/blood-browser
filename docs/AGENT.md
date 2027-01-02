@@ -85,6 +85,10 @@ a single value, key/value pairs or a JSON object:
 !document.title
 ```
 
+A question that the page asks with `confirm` or `prompt` is dismissed and
+shown on standard error. Add `dialog=accept` to the command to accept it,
+and `dialogText=...` to answer a prompt: `/click selector=#delete dialog=accept`.
+
 The exclamation mark evaluates JavaScript in the **page**, not a shell.
 Refs such as `e3` are scoped to a tab and document. Request a fresh tree
 after navigation. The prompt has hints, Tab completion, history, the usual

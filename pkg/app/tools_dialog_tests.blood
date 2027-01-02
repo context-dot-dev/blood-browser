@@ -1,0 +1,76 @@
+namespace app
+
+test "a result names the dialogs of its call, quoted, masked and cut" {
+    assert dialog_report(web.ToolAnswer { on:true },"click",[]) == ""
+    let long = ""
+    for _i in 0..400 { long.push("x") }
+    let a = web.ToolAnswer { on:true,count:9,refused:1,opened:[
+        web.Dialog { kind:"confirm",message:"Delete?\nalert \"ok\": closed" }
+        web.Dialog { kind:"prompt",message:"Name",fallback:"two words",accepted:true }
+        web.Dialog { kind:"alert",message:long.clone() }
+    ] }
+    let text = dialog_report(a,"click",["two words"])
+    assert text.starts_with("\nDialogs during this call")
+    assert text.contains("\nconfirm \"Delete?\\nalert \\\"ok\\\": closed\": dismissed\n")
+    assert text.contains("\nprompt \"Name\" with default \"[redacted]\": accepted\n")
+    assert text.contains("\nalert \"xxx") && text.contains("\": closed\n") && !text.contains(long)
+    assert text.contains("\n6 more not shown.") && text.contains("call click again with dialog=accept")
+    // Only tools that take the argument are offered it.
+    assert !dialog_report(a,"goto",[]).contains("dialog=accept")
+    let done = web.ToolAnswer { on:true,count:1,opened:[web.Dialog { kind:"confirm",message:"Sure?",accepted:true }] }
+    assert dialog_report(done,"click",[]).ends_with("\nconfirm \"Sure?\": accepted")
+}
+
+test "a secret at the cut of a dialog's text leaves nothing behind" {
+    let text = ""
+    for _i in 0..295 { text.push("x") }
+    text.push("hunter2 and more")
+    assert !dialog_quote(text,["hunter2"]).contains("hunt")
+}
+
+test "the dialog arguments are checked" {
+    let click = tool_named("click") ?? fail bad("click missing")
+    let go = tool_named("goto") ?? fail bad("goto missing")
+    assert tool_validate(click,std.json.Value.parse("{\"selector\":\"#a\",\"dialog\":\"accept\",\"dialogText\":\"Bo\"}")?) == ""
+    assert tool_validate(click,std.json.Value.parse("{\"selector\":\"#a\",\"dialog\":\"dismiss\"}")?) == ""
+    assert tool_validate(click,std.json.Value.parse("{\"selector\":\"#a\",\"dialog\":\"yes\"}")?) != ""
+    assert tool_validate(click,std.json.Value.parse("{\"selector\":\"#a\",\"dialog\":true}")?) != ""
+    assert tool_validate(click,std.json.Value.parse("{\"selector\":\"#a\",\"dialogText\":\"Bo\"}")?) != ""
+    assert tool_validate(go,std.json.Value.parse("{\"url\":\"https://a.test/\",\"dialog\":\"accept\"}")?) != ""
+}
+
+test "a reply carries the dialogs of its call beside the next offset" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id:"target",config:CdpPageConfig {},objects:Map.new(),functions:Map.new()
+        net:NetLog {reqs:Map.new()},streams:Map.new(),cover:Coverage {used:Set.new()}
+        trace:Trace {events:std.bytes.Bytes.new(),before:Map.new()},tx:std.bytes.Bytes.new(),rng:0
+    }
+    c.frames.push(FrameRec {doc:0,id:"target",loader:"first",url:"https://example.test/"})
+    let p = web.Page.open(net.Handle.offline()?,web.PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("","https://example.test/")
+    c.worlds.push(World {id:1,frame:0,name:"",main:true})
+    for t in [("dismiss","false","dismissed"),("accept","true","accepted")] {
+        let message = std.json.Value.parse("{\"seq\":1,\"name\":\"evaluate\",\"args\":{\"expression\":\"confirm('Sure?')+' and more'\",\"limit\":6,\"dialog\":\"${t.0}\"}}")?
+        tool_enter(mut c,mut p,message)
+        provide { std.tasks.PoolTasks } { tool_turn(mut c,mut p) }
+        let replies:u64 = 0
+        loop {
+            let frame = take_frame(mut c.tx) ?? break
+            if frame.kind != FRAME_CTL { continue }
+            let value = std.json.decode_value_bytes(frame.body,32)?
+            if j_str(value,"op") != "tool" { continue }
+            replies += 1
+            assert !j_bool(value,"failed",true) && j_str(value,"text").contains(t.1)
+            assert (j_at(value,"nextOffset").as_u64() ?? 0) == 6
+            assert j_str(value,"dialogs").contains("\nconfirm \"Sure?\": ${t.2}")
+        }
+        // The answer ends with its call.
+        assert replies == 1 && p.host.tools.answer.is_empty()
+    }
+    let masked = tool_output(ToolBrowser { context:"test",masks:["secret"] },ToolResult { text:"a",next_offset:6,dialogs:"\nalert \"secret\": closed" })
+    assert masked.next_offset == 6 && masked.dialogs == "\nalert \"[redacted]\": closed"
+    }
+}

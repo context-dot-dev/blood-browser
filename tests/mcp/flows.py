@@ -18,6 +18,9 @@ HTML="""<!doctype html><meta charset=utf-8><title>Fixture</title>
 <input type=checkbox id=agree>
 <input type=date id=day><input type=range id=size-cm>
 <button id=add onclick="document.querySelector('#basket').textContent='Cart: '+document.querySelector('#size').value">Add</button><div id=basket></div>
+<button id=drop onclick="this.textContent=confirm('Delete it?')?'Gone':'Kept'">Drop</button>
+<button id=rename onclick="this.textContent=prompt('New name','Tea')">Rename</button>
+<button id=tell onclick="alert(document.querySelector('#pw').value)">Tell</button>
 <input type=file id=file>
 <a id=download href="/file" download="receipt.txt">Receipt</a>
 <div id=widget></div>
@@ -105,6 +108,19 @@ async def run(base,directory,mode):
         await call('wait',text='42',timeoutMs=1500)
         await call('click',role='button',name='Frame')
         await call('wait',text='99',timeoutMs=1500)
+        asked=await call('click',selector='#drop')
+        assert 'confirm "Delete it?": dismissed' in asked and 'dialog=accept' in asked
+        assert 'Kept' in await call('find',selector='#drop')
+        asked=await call('click',selector='#drop',dialog='accept')
+        assert 'confirm "Delete it?": accepted' in asked and 'dialog=accept' not in asked
+        assert 'Gone' in await call('find',selector='#drop')
+        # The answer was for that call only.
+        assert ': dismissed' in await call('click',selector='#drop')
+        assert ': accepted' in await call('click',selector='#rename',dialog='accept')
+        assert '"Tea"' in await call('find',selector='#rename')
+        await call('click',selector='#rename',dialog='accept',dialogText='Mint')
+        assert '"Mint"' in await call('find',selector='#rename')
+        await call('click',selector='#drop',dialogText='Mint',fail=True)
         await call('upload',selector='#file',filename='hello.txt',data=base64.b64encode(b'hello').decode())
         assert 'hello.txt' in await call('evaluate',expression="document.getElementById('file').files[0].name")
         await call('click',selector='#download')
@@ -133,6 +149,7 @@ async def run(base,directory,mode):
         await call('fill',role='textbox',name='User',value='test')
         await call('fill',selector='#pw',secret='NOT_GRANTED',fail=True)
         await call('fill',selector='#pw',secret='SHOP_PASSWORD')
+        assert 'alert "[redacted]": closed' in await call('click',selector='#tell')
         await call('click',role='button',name='Sign in')
         await call('wait',text='Welcome',timeoutMs=2000)
         assert 'Welcome' in await call('markdown')

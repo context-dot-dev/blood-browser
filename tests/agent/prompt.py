@@ -29,6 +29,10 @@ with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(('127.0.0.1',0),Fix
         assert 'page.extract' in source and 'schema' in source
         r=go(lines='/load shop.js\n/help fill\n/quit\n')
         assert '"Mint"' in r.stdout and 'secret' in r.stdout,r
+        r=go('--url',base,'--task','!confirm("Sure?")')
+        assert r.stdout=='false\n' and 'confirm "Sure?": dismissed' in r.stderr,r
+        r=go('--url',base,'--task','/evaluate {"expression":"confirm(1)","dialog":"accept"}')
+        assert r.stdout=='true\n' and 'confirm "1": accepted' in r.stderr,r
         r=go('--url',base,lines='/elements\n')
         ref=re.search(r'(e\d+) button "Change"',r.stdout)[1]
         before=Fixture.loads

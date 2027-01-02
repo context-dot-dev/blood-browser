@@ -69,6 +69,16 @@ Repeating `evaluate` re-executes the expression, including its side effects.
 ending in the query assignment with `--search-url`. Queries go to that
 provider. The tests use a local search endpoint, not a live provider.
 
+When a page opens an `alert`, `confirm` or `prompt` during a call, the
+result names it with its text and says how it was answered. Questions are
+dismissed by default, so a "Delete" button that asks first does nothing.
+If the user wants it, repeat the call with `"dialog":"accept"`, and
+`"dialogText":"..."` to answer a `prompt` with something other than its
+default. `click`, `fill`, `select`, `check`, `press`, `upload` and
+`evaluate` take these arguments. The answer holds for every dialog of that
+one call. A result shows the first five, 300 bytes of text each. A dialog
+that opens after the call has returned is dismissed and not reported.
+
 ## Trust boundaries and limits
 
 - Start with a minimum allowlist. Tool annotations are hints, not permission

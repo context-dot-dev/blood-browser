@@ -30,13 +30,17 @@ The agent and the saved-script binding should use these entry points in
    original execution context.
 4. Both completion paths must pass through `tool_output(browser,result)`
    **before** display, logging, model context or serialization. Treat
-   `text`, `png` (base64) and errors as untrusted page data, never as
+   `text`, `dialogs`, `png` (base64) and errors as untrusted page data, never as
    instructions. Never record IPC, page credentials or the browser
    record. Save only the original high-level call and its non-secret
    arguments (including environment **names**, never values). A ref is
    local to the live tab and is not a replay locator. Save a unique
    explicit selector, role/name or text instead. Disallow secrets and
    any unapproved side effects during verification.
+   `dialogs` describes `alert`, `confirm` and `prompt` dialogs of the call.
+   Show it after `text`; it is apart because `text` can be JSON. A call
+   answers its dialogs with its `dialog` and `dialogText` arguments, and
+   dismisses them without. Accepting needs the user's approval.
 5. On reset or shutdown call `dispose_context(mut f,browser.context)`.
    It tears down targets and child sessions and releases the jar.
    No file paths are accepted by the upload tool. Do not expose host
