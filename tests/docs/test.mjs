@@ -69,7 +69,7 @@ const checks = {
   'guides/extraction': [json({title:'Menu',items:[
     {id:6,name:'Tea',url:'https://cafe.test/tea',price:4},
     {id:7,name:'Coffee',url:'https://cafe.test/coffee',price:null}
-  ]}),json({amount:19.5}),
+  ]}),json({amount:19.5}),json({label:'15%',change:-15}),
     json({heading:'Menu',note:'',subtitle:null}),
     out=>assert.equal(JSON.parse(out).title,'River Cafe'),
     (_,cwd)=>assert.equal(file(cwd,'prices.csv'),'Item,USD\r\nTea,4\r\n')],
