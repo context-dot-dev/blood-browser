@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -8,10 +11,39 @@ struct result { uint64_t value, ok; };
 struct tuning { uint64_t heat, exit_cost, saves, window, trials; _Bool poison; uint64_t cooldown; };
 
 #if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__) && !defined(BB_NO_JIT)
+#include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+// A reentrant native can be waiting below both the interpreter and the
+// compiler driver. Their frame sizes depend on inlining and on the exit.
+// Keep room for the error path and the deepest non-JS work at the bottom
+// (parsing, layout and serialization use up to 1.2 MiB in the depth test).
+// Cache bounds, not a pointer into a caller's frame. Linux x86-64 grows
+// downwards; pthread_getattr_np also accounts for the main thread's rlimit.
+enum { STACK_RESERVE = 2 * 1024 * 1024 };
+static _Thread_local uintptr_t stack_floor, stack_top;
+
+static int stack_bounds(void) {
+    pthread_attr_t attr;
+    void *base;
+    size_t size;
+    if (pthread_getattr_np(pthread_self(), &attr)) return 0;
+    int error = pthread_attr_getstack(&attr, &base, &size);
+    pthread_attr_destroy(&attr);
+    if (error || size <= STACK_RESERVE || (uintptr_t)base > UINTPTR_MAX - size) return 0;
+    stack_floor = (uintptr_t)base + STACK_RESERVE;
+    stack_top = (uintptr_t)base + size;
+    return 1;
+}
+
+int32_t bb_process_stack_room(void) {
+    if (!stack_top && !stack_bounds()) return 0;
+    uintptr_t here = (uintptr_t)&here;
+    return here >= stack_floor && here < stack_top;
+}
 
 // The root claims one OS thread once, before starting any workers. Never
 // transfer ownership (not even on thread exit or a reused thread ID).
@@ -145,6 +177,7 @@ int32_t bb_code_release(uint64_t at, uint64_t size) {
 #else
 void bb_process_begin(const uint64_t *words, size_t n) {}
 uint64_t bb_process_generation(void) { return 0; }
+int32_t bb_process_stack_room(void) { return 0; }
 uint64_t bb_process_setting(uint32_t i) { return 0; }
 struct tuning bb_process_tuning(void) { return (struct tuning){0}; }
 int32_t bb_code_install(const struct entry *code) { return 0; }
