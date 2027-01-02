@@ -15,7 +15,7 @@ distinguish pages, exits, refusals, local folds and fused predicates.
 `js compile batches` is the first round trip of each new kernel, summed
 in microseconds, not just compilation. No extra output on ordinary runs.
 
-* Supported: Linux x86-64, 4 KiB pages, executable publication allowed.
+* Supported: Linux and Windows x86-64, 4 KiB pages, executable publication allowed.
   Single and multi-URL CLI jobs and both HTTP service pools use one
   assignment per job. Playwright, CDP and WebDriver use page assignments.
   A warm service may retain a network task but **not** native code between
@@ -29,8 +29,8 @@ in microseconds, not just compilation. No extra output on ordinary runs.
   for work; there is no process-wide JIT thread. Only hot eligible requests
   cause compilation. Script-disabled render jobs and environment-isolated
   tool workers stay on the interpreter.
-* Other platforms, narrow pools, builds with `BB_NO_JIT` and ordinary
-  mapping/protection failures fall back. The browser does not relax OS
+* Other platforms, narrow pools and ordinary mapping/protection failures
+  fall back. The browser does not relax OS
   policy or add page permissions. As with other syscalls, a policy that
   **kills** the process instead of returning an error cannot be recovered
   from: disable the tier before launch in that environment. Native code
@@ -87,12 +87,17 @@ or general improvements to built-ins.
   capabilities. No native address enters JS state, no call into JS from
   generated code, no heap pointer or property cache in native code.
   Inputs, including captured values, are read again for every batch.
-* The Linux backend in `pkg/jsjit/kernel.c` validates the whole arithmetic
+* The x86-64 backend, `pkg/jsjit/kernel.blood` and its `kernel_*.blood`
+  siblings, validates the whole arithmetic
   program (at most 20 operations, or 56 for integer flows), emits only fixed instruction forms and
   resolves bounded internal jumps. No JS bytes are executed. Code is written
   once into a private non-executable mapping and published read/execute only,
   never RWX. A failed allocation/protection change leaves the interpreter
-  available. At most 64 pages (256 KiB) per assignment; no eviction of live
+  available. Kernels are the same on both systems and follow the SysV calling
+  convention. On Windows a short entry in front of each one takes the Win64
+  arguments and keeps the registers that such a caller expects to survive;
+  with it the longest kernels take a second page. At most 64 kernels (256 KiB
+  on Linux) per assignment; no eviction of live
   code. Identical instruction words and mode in one live runtime and realm
   can reuse a compiled page. Captures, array data and property slots are
   never cached in those pages. Replacing the document or switching history
@@ -156,7 +161,8 @@ or general improvements to built-ins.
 
 * Nested integer pipelines (mode 6) lower an outer counted loop calling
   a guarded inner flow (`pipeline.fused`, `pipeline.chain`, `array.xor`,
-  `array.filter`) into one x86-64 kernel. When CPUID + XGETBV report
+  `array.filter`) into one x86-64 kernel. When CPUID + XGETBV
+  (on Windows, the system) report
   AVX2 support and 64-bit interval range analysis proves all inner
   operations overflow-free over `[-2^20, 2^20]`, the kernel executes an
   8-wide AVX2 loop with automatic runtime fallback to scalar x86-64 for
@@ -171,7 +177,7 @@ cost, and little benefit to cold or highly dynamic code.
 
 `pkg/jsjit/x64.blood` encodes instructions into a byte buffer and resolves
 labels. It does not allocate executable memory or run the bytes. Nothing in
-the browser uses it yet; the tier above still uses `kernel.c`.
+the browser uses it yet; the tier above has its own emitter in `kernel_emit.blood`.
 
 On Linux x86-64, `python3 bench/js/encodings.py` assembles the reference
 forms with clang and checks both `pkg/jsjit/x64.tsv` and the generated
@@ -246,6 +252,7 @@ allocating or performing an atomic read-modify-write on entry.
 ## Check a release build
 
 ```sh
+blood test pkg/jsjit
 tests/jsjit/check.sh
 node tests/jsjit/execution.mjs "$BROWSER" --require-native
 node tests/jsjit/affine.mjs "$BROWSER" --require-native
@@ -259,7 +266,7 @@ node tests/jsjit/pages.mjs "$BROWSER" --require-native
 taskset -c 0-3 node bench/js/jit.mjs "$BEFORE" "$BROWSER" "$FULL_CHROME" 8
 ```
 
-The existing CLI, assignment and kernel checks also run in Linux integration CI. Use
+The CLI and assignment checks also run in Linux integration CI, and the package tests with the unit tests. Use
 `--expect-fallback` instead of `--require-native` on unsupported Linux
 hosts, and omit the native checkpoint test there. The benchmark requires
 a supported host and runs with the setting absent for the automatic arm. The benchmark checks the result

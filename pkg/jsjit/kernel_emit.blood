@@ -1,0 +1,416 @@
+namespace jsjit
+
+/// A small, closed instruction set for integer loops. The only ABI exposed
+/// to generated code is a private fixed-size packet, never the JS heap.
+/// No calls, indirect branches, address literals or variable displacements.
+/// Only the counter latch goes backwards. A flow filter can skip ahead
+/// to the latch; all other branches target the same side exit.
+///
+/// An operation word is operator | left << 8 | right << 16 | flag << 24, the
+/// flag only for SELECT. Its destination is implicit: FIRST plus its position.
+/// Operands are 0 the accumulator, 1 the index, 2 the element, 3..10 inputs,
+/// FIRST.. earlier results and 128.. the literals 0..127.
+const KERNEL_PAGE: u64 = 4096
+const FIRST: u64 = 11
+const MAX_OPS: u64 = 20
+const MAX_FLOW: u64 = 56
+const MAX_NESTED_OPS: u64 = 80
+priv const EXITS: u64 = 128
+
+/// Modes 0..2 are plain loops: count up, count down, map. A flow is a longer
+/// expression with at most one filter, never arbitrary jump offsets. FOLD
+/// reduces into r8d, TRANSFORM writes to the private input copy. Both use
+/// the same lane and packet ABI as ordinary loops. NESTED is an outer loop
+/// around a FOLD.
+const COUNT_DOWN: u32 = 1
+const MAP: u32 = 2
+const FOLD: u32 = 4
+const TRANSFORM: u32 = 5
+const NESTED: u32 = 6
+
+const SELECT: u32 = 20
+const LITERAL: u32 = 21
+const KEEP: u32 = 22
+
+/// The upper half of a lane that holds an int32.
+const INT_TAG: u32 = 0xfff9_0000
+/// Packet word 31 counts the kept elements of a filtered FOLD.
+const KEPT: u32 = 31
+
+const NONZERO: u8 = 0x85
+const ZERO: u8 = 0x84
+const OVERFLOWED: u8 = 0x80
+
+/// By comparison operator less 12: == != === !== < <= > >=.
+const COMPARE: [u8; 8] = [0x4, 0x5, 0x4, 0x5, 0xc, 0xe, 0xf, 0xd]
+/// Callee-saved registers ebp, ebx, r12d..r15d, in the order NESTED uses them.
+const POOL: [u8; 6] = [5, 3, 12, 13, 14, 15]
+
+@inline(always) fn code_of(w: u32) -> u32 { w & 255 }
+@inline(always) fn left_of(w: u32) -> u64 { ((w >> 8) & 255).to_u64() }
+@inline(always) fn right_of(w: u32) -> u64 { ((w >> 16) & 255).to_u64() }
+@inline(always) fn flag_of(w: u32) -> u64 { (w >> 24).to_u64() }
+@inline(always) fn is_temp(s: u64) -> bool { s >= FIRST && s < 128 }
+@inline(always) fn is_compare(op: u32) -> bool { op >= 12 && op <= 19 }
+
+/// Finished position-independent code for the SysV entry (rdi packet, rsi
+/// lanes, edx count) -> eax.
+struct Kernel {
+    bytes: Vec<u8>
+    /// Whether it runs AVX2 instructions.
+    vector: bool = false
+    /// The registers xmm6..xmm15 that it changes, by number.
+    clobbers: u32 = 0
+}
+
+/// Machine code under construction. It may outgrow the page; `finish` refuses it then.
+struct Emit {
+    out: std.bytes.Bytes
+    exits: [u32; 128] = [0; 128]
+    count: u64 = 0
+    full: bool = false
+    // Where NESTED keeps an inner flow's values: the first `pool` scratch
+    // slots and some lanes in callee-saved registers, and either the kept
+    // count or one lane in ecx, which no index needs.
+    pool: u64 = 0
+    kept_in_ecx: bool = false
+    ecx_lane: u64 = 0
+    lanes: [u8; 11] = [0; 11]
+    elem_in_eax: bool = false
+}
+
+fn Emit.new() -> Emit { Emit { out: std.bytes.Bytes.with_capacity(KERNEL_PAGE) } }
+
+@inline(always) fn Emit.at(a: Emit) -> u64 { a.out.len() }
+@inline(always) fn Emit.byte(mut a: Emit, x: u8) { a.out.push_byte(x) }
+@inline(always) fn Emit.raw(mut a: Emit, x: [u8]) { a.out.push_bytes(x) }
+@inline(always) fn Emit.word(mut a: Emit, x: u32) { a.out.push_u32_le(x) }
+
+/// A forward branch: leave room for its displacement, then `land` it.
+@inline fn Emit.hole(mut a: Emit) -> u64 {
+    let at = a.at()
+    a.word(0)
+    at
+}
+
+@inline fn Emit.branch(mut a: Emit, condition: u8) -> u64 {
+    a.raw([0x0f, condition])
+    a.hole()
+}
+
+@overflow(wrap)
+fn Emit.land(mut a: Emit, hole: u64) {
+    let here = a.at()
+    a.out.put_u32_le(hole, (here - hole - 4).to_u32())
+}
+
+@overflow(wrap)
+fn Emit.back(mut a: Emit, condition: u8, target: u64) {
+    a.raw([0x0f, condition])
+    let here = a.at()
+    a.word((target - here - 4).to_u32())
+}
+
+fn Emit.exit_if(mut a: Emit, condition: u8) {
+    let hole = a.branch(condition)
+    if a.count < EXITS {
+        a.exits[a.count] = hole.to_u32()
+        a.count += 1
+    } else { a.full = true }
+}
+
+/// Send every side exit here: what follows returns 0 without a commit.
+fn Emit.land_exits(mut a: Emit) {
+    for i in 0..a.count { a.land(a.exits[i].to_u64()) }
+}
+
+@inline fn Emit.mov(mut a: Emit, dst: u8, src: u8) {
+    let rex = 0x40 | ((src >> 3) << 2) | (dst >> 3)
+    if rex != 0x40 { a.byte(rex) }
+    a.raw([0x89, 0xc0 | ((src & 7) << 3) | (dst & 7)])
+}
+
+/// The register that holds an operand for the whole element, if any.
+fn Emit.reg(a: Emit, src: u64) -> Option<u8> {
+    if src >= 128 { return .None }
+    if src == 0 { return .Some(8) }
+    if src == 1 { return .Some(1) }
+    if src == 2 { return .Some(10) }
+    if src == a.ecx_lane { return .Some(1) }
+    if src < FIRST { return if a.lanes[src] != 0 { .Some(a.lanes[src]) } else { .None } }
+    if src < FIRST + a.pool { .Some(POOL[src - FIRST]) } else { .None }
+}
+
+/// mov eax or r9d, imm32.
+@inline fn Emit.load_literal(mut a: Emit, v: u32, right: bool) {
+    if right { a.raw([0x41, 0xb9]) } else { a.byte(0xb8) }
+    a.word(v)
+}
+
+/// A source is the accumulator, induction variable, current array element,
+/// a parameter, an earlier result, or a small literal. Load into eax or r9d.
+fn Emit.load(mut a: Emit, src: u64, right: bool) {
+    let side: u8 = if right { 8 } else { 0 }
+    if src >= 128 { a.load_literal((src - 128).to_u32(), right) }
+    else if src < 3 {
+        // r8d, ecx, r10d respectively.
+        if right || src != 1 { a.byte(0x40 | (side >> 1) | (if src == 1 { 0 } else { 1 })) }
+        a.raw([0x8b, 0xc0 | side | src.to_u8()])
+    } else if a.reg(src) is .Some(r) { a.mov(side | (side >> 3), r) }
+    else {
+        if right { a.byte(0x44) }
+        a.raw([0x8b, 0x87 | side])
+        a.word(src.to_u32() * 8)
+    }
+}
+
+/// setcc al; movzx eax, al
+@inline fn Emit.set(mut a: Emit, op: u32) {
+    a.raw([0x0f, 0x90 | COMPARE[(op - 12).to_u64()], 0xc0, 0x0f, 0xb6, 0xc0])
+}
+
+/// test eax, eax; jz exit
+@inline fn Emit.exit_on_zero(mut a: Emit) {
+    a.raw([0x85, 0xc0])
+    a.exit_if(ZERO)
+}
+
+/// What JS lets an operation's result lose.
+@derive(Copy)
+struct Loss {
+    /// No overflow check: it cannot overflow or ToInt32 discards the excess.
+    wraps: bool = false
+    /// No check for -0: JS discards the sign (bitwise consumer) or the
+    /// operand signs prove +0.
+    zero: bool = false
+}
+
+/// eax = eax op imm, 0..127. JS Number, not C integer arithmetic. Overflow
+/// and a possibly signed zero product exit *before* any result can be
+/// committed by the caller. False for an operation without this form.
+fn Emit.with_small(mut a: Emit, op: u32, imm: u8, loss: Loss, times33: bool) -> bool {
+    if op == 10 && imm == 0 { return true } // x | 0 is a no-op on already-int32 eax!
+    match op {
+        0 | 1 | 9 | 10 | 11 => {
+            let ext: u8 = match op { 0 => 0xc0, 1 => 0xe8, 9 => 0xe0, 10 => 0xc8, _ => 0xf0 }
+            a.raw([0x83, ext, imm])
+            if !loss.wraps && op <= 1 { a.exit_if(OVERFLOWED) }
+        }
+        2 | 3 => {
+            if loss.wraps && op == 2 && (imm == 3 || imm == 5 || imm == 9) {
+                // 1-cycle lea eax, [rax + rax*{2,4,8}] instead of 3-cycle imul (positive imm cannot make -0).
+                a.lea_times(imm)
+                return true
+            }
+            if loss.wraps && op == 2 && (imm == 17 || times33 && imm == 33) {
+                // 2-cycle (eax << 4|5) + eax instead of 3-cycle imul (positive imm cannot make -0).
+                a.raw([0x41, 0x89, 0xc1]) // mov r9d, eax
+                a.raw([0xc1, 0xe0, if imm == 17 { 4 } else { 5 }]) // shl eax, 4|5
+                a.raw([0x41, 0x03, 0xc1]) // add eax, r9d
+                return true
+            }
+            a.raw([0x6b, 0xc0, imm]) // imul eax, eax, imm8
+            if !loss.wraps { a.exit_if(OVERFLOWED) }
+            if op == 2 && !loss.zero { a.exit_on_zero() }
+        }
+        12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => {
+            a.raw([0x83, 0xf8, imm]) // cmp eax, imm8
+            a.set(op)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// eax = eax * by, for 3, 5 or 9: lea eax, [rax + rax*{2,4,8}]
+@inline fn Emit.lea_times(mut a: Emit, by: u8) {
+    a.raw([0x8d, 0x04, if by == 3 { 0x40 } else if by == 5 { 0x80 } else { 0xc0 }])
+}
+
+/// eax = eax op reg. False for an unknown operation.
+fn Emit.with_reg(mut a: Emit, op: u32, reg: u8, loss: Loss) -> bool {
+    let rm = 0xc0 | (reg & 7)
+    if reg >= 8 { a.byte(0x41) }
+    match op {
+        0 => a.raw([0x03, rm]) // add
+        1 => a.raw([0x2b, rm]) // sub
+        2 | 3 => a.raw([0x0f, 0xaf, rm]) // imul
+        9 => a.raw([0x23, rm]) // and
+        10 => a.raw([0x0b, rm]) // or
+        11 => a.raw([0x33, rm]) // xor
+        _ => {
+            if !is_compare(op) { return false }
+            a.raw([0x3b, rm])
+            a.set(op)
+            return true
+        }
+    }
+    if !loss.wraps && op <= 3 { a.exit_if(OVERFLOWED) }
+    if op == 2 && !loss.zero { a.exit_on_zero() }
+    true
+}
+
+/// shl or sar eax by a literal: 32-bit shifts take their count modulo 32.
+fn Emit.shift(mut a: Emit, op: u32, rhs: u64) -> bool {
+    if rhs < 128 { return false }
+    a.raw([0xc1, if op == 6 { 0xe0 } else { 0xf8 }, (rhs & 31).to_u8()])
+    true
+}
+
+fn Emit.binary(mut a: Emit, op: u32, rhs: u64, loss: Loss) -> bool {
+    if op == 6 || op == 7 { return a.shift(op, rhs) }
+    if rhs >= 128 { return a.with_small(op, (rhs - 128).to_u8(), loss, false) }
+    let r = a.reg(rhs) ?? 9
+    if r == 9 { a.load(rhs, true) }
+    a.with_reg(op, r, loss)
+}
+
+/// eax = eax op imm32, for a 24-bit nonnegative literal.
+fn Emit.with_literal(mut a: Emit, op: u32, imm: u32, loss: Loss) -> bool {
+    match op {
+        0 | 1 | 9 | 10 | 11 => {
+            a.byte(match op { 0 => 0x05, 1 => 0x2d, 9 => 0x25, 10 => 0x0d, _ => 0x35 })
+            a.word(imm)
+            if !loss.wraps && op <= 1 { a.exit_if(OVERFLOWED) }
+        }
+        2 | 3 => {
+            a.raw([0x69, 0xc0]) // imul eax, eax, imm32
+            a.word(imm)
+            if !loss.wraps { a.exit_if(OVERFLOWED) }
+            if op == 2 && !loss.zero { a.exit_on_zero() }
+        }
+        _ => {
+            if !is_compare(op) { return false }
+            a.byte(0x3d) // cmp eax, imm32
+            a.word(imm)
+            a.set(op)
+        }
+    }
+    true
+}
+
+/// Truncating arithmetic is safe only when a value has a single
+/// consumer chain ending in ToInt32. In particular int32 * int32 in
+/// general is NOT exact in binary64, even immediately before a bit op.
+fn truncates(ops: [u32], start: u64) -> bool {
+    let i = start
+    if code_of(ops[i]) == 2 && ops[i] & 0x808000 == 0 { return false }
+    for _ in 0u64..2 {
+        let id = FIRST + i
+        // Independent instructions may separate the definition from
+        // its only consumer. SSA temporaries have no other observers.
+        let found = 0u64
+        for j in i + 1..ops.len() {
+            if left_of(ops[j]) != id && right_of(ops[j]) != id { continue }
+            if found != 0 { return false }
+            found = j
+        }
+        if found == 0 { return false }
+        i = found
+        let next = code_of(ops[i])
+        if next == 6 || next == 7 || next >= 9 && next <= 11 { return true }
+        // Allow one further add/subtract. Even two copies of a
+        // small-literal product fit within 40 significant bits.
+        if next > 1 { return false }
+    }
+    false
+}
+
+/// Checked arithmetic of a plain or outer loop, whose only proof of range is its consumer.
+fn checked_loss(ops: [u32], i: u64) -> Loss {
+    let w = ops[i]
+    let wraps = code_of(w) <= 2 && truncates(ops, i)
+    Loss { wraps, zero: wraps || left_of(w) > 128 || right_of(w) > 128 }
+}
+
+/// Validate a plain loop. The answer has a bit for each operand it reads.
+priv fn loop_operands(ops: [u32], mode: u32) -> Option<u32> {
+    let used = 0u32
+    for i in 0..ops.len() {
+        let w = ops[i]
+        let op = code_of(w)
+        if w >> 24 != 0 { return .None }
+        // Exact integer scale in a factored sum. This is not a JS
+        // multiply: zero has no sign, but overflow still bails out.
+        if op == 3 && (i + 1 == ops.len() || ops[i + 1] & 65535 != (FIRST + i).to_u32() << 8) { return .None }
+        if op >= 12 && (mode != MAP || i + 1 != ops.len()) { return .None }
+        for src in [left_of(w), right_of(w)] {
+            if src >= 128 { continue }
+            if src >= FIRST + i { return .None }
+            used |= 1 << src.to_u32()
+        }
+    }
+    .Some(used)
+}
+
+/// The native form of a program, or nothing if any part of it is not understood.
+/// `vectors` permits AVX2 in a NESTED kernel.
+fn compile(ops: [u32], mode: u32, vectors: bool) -> Option<Kernel> {
+    if mode == NESTED { return compile_nested(ops, vectors) }
+    let flow = mode == FOLD || mode == TRANSFORM
+    if ops.is_empty() || ops.len() > (if flow { MAX_FLOW } else { MAX_OPS }) { return .None }
+    if flow { return compile_flow(ops, mode) }
+    if mode <= MAP { compile_loop(ops, mode) } else { .None }
+}
+
+priv fn compile_flow(ops: [u32], mode: u32) -> Option<Kernel> {
+    let plan = Flow {}
+    if !plan.fit(ops, FLOW_SLOTS, mode == FOLD) { return .None }
+    let a = Emit.new()
+    let body = a.open_loop(true)
+    if !a.flow(plan, ops, mode) { return .None }
+    close_loop(move a, body, false)
+}
+
+priv fn compile_loop(ops: [u32], mode: u32) -> Option<Kernel> {
+    let used = loop_operands(ops, mode)?
+    let a = Emit.new()
+    let body = a.open_loop(used & (1 << 2) != 0)
+    for i in 0..ops.len() {
+        let x = left_of(ops[i])
+        if i == 0 || x != FIRST + i - 1 { a.load(x, false) }
+        if !a.binary(code_of(ops[i]), right_of(ops[i]), checked_loss(ops, i)) { return .None }
+        if used & (1 << (FIRST + i).to_u32()) != 0 { a.spill((FIRST + i).to_u32()) }
+    }
+    a.raw([0x41, 0x89, 0xc0]) // mov r8d,eax
+    if mode == MAP { a.raw([0x89, 0x06]) } // output low dword
+    close_loop(move a, body, mode == COUNT_DOWN)
+}
+
+/// SysV AMD64: rdi packet, rsi lane base, edx trip count. Only caller-saved
+/// registers. edx is a private countdown, not a JS register. The answer is
+/// where each iteration starts.
+priv fn Emit.open_loop(mut a: Emit, element: bool) -> u64 {
+    a.raw([0xf3, 0x0f, 0x1e, 0xfa]) // endbr64
+    a.raw([0x44, 0x8b, 0x07]) // mov r8d,[rdi]
+    a.raw([0x8b, 0x4f, 8]) // mov ecx,[rdi+8]
+    let body = a.at()
+    if element {
+        a.raw([0x81, 0x7e, 4])
+        a.word(INT_TAG)
+        a.exit_if(NONZERO) // not a tagged int (including holes)
+        a.raw([0x44, 0x8b, 0x16]) // mov r10d,[rsi]
+    }
+    body
+}
+
+priv fn close_loop(move a: Emit, body: u64, down: bool) -> Option<Kernel> {
+    a.raw([0x48, 0x83, 0xc6, 8]) // add rsi,8
+    a.raw([0xff, if down { 0xc9 } else { 0xc1 }]) // dec/inc ecx
+    a.raw([0xff, 0xca]) // dec edx
+    a.back(NONZERO, body)
+    a.raw([0x44, 0x89, 0x07]) // mov [rdi],r8d
+    a.byte(0xb8)
+    a.word(1)
+    a.byte(0xc3)
+    if a.full || a.at() >= KERNEL_PAGE - 4 { return .None }
+    a.land_exits()
+    a.raw([0x31, 0xc0, 0xc3]) // xor eax,eax; ret
+    .Some(Kernel { bytes: std.bytes.Bytes.into_vec(move a.out) })
+}
+
+/// mov [rdi + slot*8], eax
+@inline fn Emit.spill(mut a: Emit, slot: u32) {
+    a.raw([0x89, 0x87])
+    a.word(slot * 8)
+}

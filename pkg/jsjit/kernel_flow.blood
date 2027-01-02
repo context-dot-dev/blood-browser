@@ -1,0 +1,656 @@
+namespace jsjit
+
+/// The end of a flow's scratch slots in the packet header. Word 31 is the kept count.
+const FLOW_SLOTS: u64 = 31
+/// FIRST + MAX_FLOW: one number for each operand below 128 that can occur.
+priv const VALUES: u64 = 67
+priv const INT_MIN: i64 = -2147483648
+priv const INT_MAX: i64 = 2147483647
+
+/// What the emitters know about a flow. Values are numbered as operands are.
+/// The masks have a bit for each operation.
+struct Flow {
+    uses: [u8; 67] = [0; 67]
+    /// Position of the last reader.
+    last: [u8; 67] = [0; 67]
+    /// The scratch slot, or 0 when only eax holds the value.
+    slot: [u8; 67] = [0; 67]
+    lo: [i64; 67] = [0; 67]
+    hi: [i64; 67] = [0; 67]
+    /// Comparisons and literals folded into their readers, and dropped operations. None emits code of its own.
+    compares: u64 = 0
+    literals: u64 = 0
+    dead: u64 = 0
+    /// Arithmetic that cannot overflow.
+    exact: u64 = 0
+    /// A commutative operation (or safe subtraction) whose right operand is in eax.
+    right_live: u64 = 0
+    /// A KEEP whose comparison reads eax.
+    keep_live: u64 = 0
+    /// A SELECT whose other arm is in eax, and where its comparison reads eax too.
+    no_live: u64 = 0
+    test_live: u64 = 0
+    /// A SELECT whose ranges decide it.
+    always: u64 = 0
+    never: u64 = 0
+    /// The last three operations are (acc * tail + eax) | 0. 0 is none.
+    tail: u8 = 0
+}
+
+@inline(always) @overflow(wrap) priv fn bit(i: u64) -> u64 { 1 << i }
+@inline(always) fn has(mask: u64, i: u64) -> bool { mask & bit(i) != 0 }
+
+/// The number of operand bytes: a SELECT has a flag, a KEEP only its flag.
+@inline fn arity(op: u32) -> u32 { if op == SELECT { 3 } else if op == KEEP { 1 } else { 2 } }
+@inline(always) fn operand(w: u32, n: u32) -> u64 { ((w >> (8 * n)) & 255).to_u64() }
+
+@inline fn Flow.folded(f: Flow, i: u64) -> bool { has(f.compares | f.literals | f.dead, i) }
+@inline fn Flow.literal(f: Flow, s: u64) -> bool { is_temp(s) && has(f.literals, s - FIRST) }
+/// Whether `s` is an earlier result and its comparison is folded.
+@inline fn Flow.compared(f: Flow, s: u64) -> bool { is_temp(s) && has(f.compares, s - FIRST) }
+@inline fn Flow.nonneg(f: Flow, s: u64) -> bool { s < VALUES && f.lo[s] >= 0 }
+
+/// The value that is in eax when operation `i` starts, or 0.
+priv fn Flow.before(f: Flow, i: u64) -> u64 {
+    let at = i
+    while at > 0 {
+        at -= 1
+        if !f.folded(at) { return FIRST + at }
+    }
+    0
+}
+
+@inline fn Flow.range(f: Flow, s: u64) -> (i64, i64) {
+    if s >= 128 { let v = (s - 128).to_i64(); (v, v) } else { (f.lo[s], f.hi[s]) }
+}
+
+/// JS addition and multiplication by a small constant can narrow only
+/// into an actual int32 consumer. Two full products of int32s are not
+/// necessarily representable in binary64, even if later truncated.
+fn Flow.wraps(f: Flow, ops: [u32], start: u64) -> bool {
+    let i = start
+    if code_of(ops[i]) == 2 && ops[i] & 0x808000 == 0 { return false }
+    for _ in 0u64..2 {
+        if f.uses[FIRST + i] != 1 { return false }
+        i = f.last[FIRST + i].to_u64()
+        let op = code_of(ops[i])
+        if op == 6 || op == 7 || op >= 9 && op <= 11 { return true }
+        if op > 1 { return false }
+    }
+    false
+}
+
+/// A comparison folded into operation `i` reads its operand there.
+priv fn Flow.read_at(mut f: Flow, s: u64, i: u64) {
+    if !is_temp(s) || has(f.literals, s - FIRST) { return }
+    f.uses[s] += 1
+    if f.last[s].to_u64() < i { f.last[s] = i.to_u8() }
+}
+
+/// The smallest symmetric power of two that holds both operands of an or, xor or and.
+@overflow(wrap)
+priv fn bits_for(a: (i64, i64), b: (i64, i64)) -> Option<i64> {
+    let m = std.num.max(std.num.max(-a.0, a.1), std.num.max(-b.0, b.1))
+    if m >= 1 << 29 { return .None }
+    let size = 1i64
+    while size <= m { size = size * 2 }
+    .Some(size)
+}
+
+/// Exact 64-bit interval of one result, from those of its operands. It
+/// proves overflow-freedom (`exact`) and nonnegativity. With `strict`, fail
+/// where checked arithmetic might overflow or a product might be -0. A value
+/// that always overflows has an interval outside int32, where products may wrap:
+/// nothing after it runs.
+@overflow(wrap)
+fn Flow.bound(mut f: Flow, ops: [u32], i: u64, strict: bool) -> bool {
+    let w = ops[i]
+    let op = code_of(w)
+    let id = FIRST + i
+    if op == LITERAL {
+        f.lo[id] = (w >> 8).to_i64()
+        f.hi[id] = f.lo[id]
+        return true
+    }
+    let x = left_of(w)
+    let y = right_of(w)
+    let (lx, hx) = f.range(x)
+    let (ly, hy) = f.range(y)
+    let lo = INT_MIN
+    let hi = INT_MAX
+    match op {
+        0 | 1 | 2 => {
+            let (a, b) = if op == 0 { (lx + ly, hx + hy) } else if op == 1 { (lx - hy, hx - ly) } else {
+                let p = lx * ly
+                let q = lx * hy
+                let r = hx * ly
+                let s = hx * hy
+                (std.num.min(std.num.min(p, q), std.num.min(r, s)), std.num.max(std.num.max(p, q), std.num.max(r, s)))
+            }
+            let shifted = if op == 1 && y >= FIRST && y < id { ops[y - FIRST] } else { 0 }
+            if code_of(shifted) == 7 && left_of(shifted) == x && right_of(shifted) > 128 {
+                // x - (x >> n) lies between 0 and x.
+                let n = ((right_of(shifted) - 128) & 31).to_i64()
+                f.exact |= bit(i)
+                lo = lx - (lx >> n)
+                hi = hx - (hx >> n)
+            } else if a >= INT_MIN && b <= INT_MAX {
+                if strict && op == 2 && lx <= 0 && ly <= 0 && (lx < 0 || ly < 0) && !f.wraps(ops, i) { return false }
+                f.exact |= bit(i)
+                lo = a
+                hi = b
+            } else if !f.wraps(ops, i) {
+                if strict { return false }
+                lo = std.num.max(a, INT_MIN)
+                hi = std.num.min(b, INT_MAX)
+            }
+        }
+        4 => {
+            lo = 0
+            hi = (y - 128).to_i64() - 1
+        }
+        5 => {
+            let d = (y - 128).to_i64()
+            lo = std.num.max(lx, 0) / d
+            hi = std.num.max(hx, 0) / d
+        }
+        6 => {
+            let n = ((y - 128) & 31).to_i64()
+            if n < 31 {
+                let a = lx * (1 << n)
+                let b = hx * (1 << n)
+                if a >= INT_MIN && b <= INT_MAX { lo = a; hi = b }
+            }
+        }
+        7 => {
+            let n = ((y - 128) & 31).to_i64()
+            lo = lx >> n
+            hi = hx >> n
+        }
+        9 => {
+            if lx >= 0 || ly >= 0 {
+                lo = 0
+                hi = if ly < 0 { hx } else if lx < 0 { hy } else { std.num.min(hx, hy) }
+            } else if bits_for((lx, hx), (ly, hy)) is .Some(b) {
+                lo = -b
+                hi = b - 1
+            }
+        }
+        10 | 11 => {
+            if op == 10 && y == 128 { lo = lx; hi = hx }
+            else if bits_for((lx, hx), (ly, hy)) is .Some(b) {
+                lo = if lx >= 0 && ly >= 0 { 0 } else { -b }
+                hi = b - 1
+            }
+        }
+        20 => {
+            if has(f.always | f.never, i) {
+                lo = if has(f.always, i) { lx } else { ly }
+                hi = if has(f.always, i) { hx } else { hy }
+            } else {
+                lo = std.num.min(lx, ly)
+                hi = std.num.max(hx, hy)
+                let flag = flag_of(w)
+                let cmp = if flag >= FIRST && flag < id { ops[flag - FIRST] } else { 0 }
+                if lx == hx && left_of(cmp) == y && right_of(cmp) == x {
+                    match code_of(cmp) {
+                        // min(y, C): y > C ? C : y (or >=)
+                        18 | 19 => { lo = std.num.min(ly, lx); hi = std.num.min(hy, hx) }
+                        // max(y, C): y < C ? C : y (or <=)
+                        16 | 17 => { lo = std.num.max(ly, lx); hi = std.num.max(hy, hx) }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => { lo = 0; hi = 1 }
+        _ => {}
+    }
+    f.lo[id] = lo
+    f.hi[id] = hi
+    true
+}
+
+/// Whether a comparison always holds (true), never holds (false) or depends on the lane.
+priv fn Flow.decide(f: Flow, cmp: u32) -> Option<bool> {
+    let (lx, hx) = f.range(left_of(cmp))
+    let (ly, hy) = f.range(right_of(cmp))
+    let (yes, no) = match code_of(cmp) {
+        18 => (lx > hy, hx <= ly)
+        19 => (lx >= hy, hx < ly)
+        16 => (hx < ly, lx >= hy)
+        17 => (hx <= ly, lx > hy)
+        _ => {
+            let same = lx == hx && ly == hy && lx == ly
+            let apart = hx < ly || hy < lx
+            if code_of(cmp) == 12 || code_of(cmp) == 14 { (same, apart) } else { (apart, same) }
+        }
+    }
+    if yes { .Some(true) } else if no { .Some(false) } else { .None }
+}
+
+/// Validate and plan a flow with scratch slots FIRST..limit. `tail` allows
+/// the last three operations to fold straight into r8d.
+fn Flow.fit(mut f: Flow, ops: [u32], limit: u64, tail: bool) -> bool {
+    let count = ops.len()
+    let filters = false
+    for i in 0..count {
+        let w = ops[i]
+        let op = code_of(w)
+        if op == LITERAL { continue } // 24-bit nonnegative integer
+        if op > KEEP || op == 3 || op == 8 || op != SELECT && w >> 24 != 0 { return false }
+        if op == KEEP {
+            if filters || i + 1 == count || w >> 16 != 0 { return false }
+            filters = true
+        }
+        if (op == 4 || op == 5) && right_of(w) <= 128 { return false }
+        if (op == 6 || op == 7) && right_of(w) < 128 { return false }
+        for n in 1..=arity(op) {
+            let src = operand(w, n)
+            if !is_temp(src) { continue }
+            if src >= FIRST + i || code_of(ops[src - FIRST]) == KEEP { return false }
+            f.uses[src] += 1
+            f.last[src] = i.to_u8()
+        }
+    }
+    // Fold LITERAL (24-bit imm) directly into its consumers (zero register/spill slot needed).
+    for i in 0..count {
+        if code_of(ops[i]) != LITERAL || i + 1 == count { continue }
+        f.literals |= bit(i)
+        f.uses[FIRST + i] = 0
+    }
+    f.fold_compares(ops)
+    f.find_live_arms(ops)
+    for s in 0..FIRST { f.lo[s] = INT_MIN; f.hi[s] = INT_MAX }
+    for i in 0..count { let _ = f.bound(ops, i, false) }
+    f.decide_selects(ops)
+    f.find_live_rights(ops)
+    if tail { f.fold_tail(ops) }
+    f.place(ops, limit)
+}
+
+/// Fuse single-use comparison ops directly into SELECT (cmp + cmov) or KEEP (cmp + jcc).
+priv fn Flow.fold_compares(mut f: Flow, ops: [u32]) {
+    for i in 0..ops.len() {
+        let op = code_of(ops[i])
+        if op != SELECT && op != KEEP { continue }
+        let flag = if op == SELECT { flag_of(ops[i]) } else { left_of(ops[i]) }
+        if flag < FIRST || flag >= FIRST + i || f.uses[flag] != 1 { continue }
+        let at = flag - FIRST
+        let cmp = ops[at]
+        if !is_compare(code_of(cmp)) { continue }
+        f.compares |= bit(at)
+        f.uses[flag] = 0
+        let x = left_of(cmp)
+        if op == KEEP && at == i - 1 && x >= FIRST && x == flag - 1 && f.uses[x] == 1 && !f.folded(at - 1) {
+            // x is already live in eax right before KEEP!
+            f.keep_live |= bit(i)
+        } else { f.read_at(x, i) }
+        f.read_at(right_of(cmp), i)
+    }
+}
+
+/// Detect SELECT whose `no` (y) is already live in eax from the immediately preceding
+/// emitted op. Avoids spilling `no` and keeps `no` (and optionally the
+/// comparison's left operand) directly in eax!
+priv fn Flow.find_live_arms(mut f: Flow, ops: [u32]) {
+    for i in 0..ops.len() {
+        let w = ops[i]
+        if code_of(w) != SELECT || !f.compared(flag_of(w)) { continue }
+        let y = right_of(w)
+        if y < FIRST || y >= FIRST + i || left_of(w) == y { continue }
+        if f.before(i) != y || f.last[y].to_u64() != i { continue }
+        let cmp = ops[flag_of(w) - FIRST]
+        if right_of(cmp) == y { continue }
+        let reads = left_of(cmp) == y
+        if f.uses[y] == (if reads { 2 } else { 1 }) {
+            f.no_live |= bit(i)
+            if reads { f.test_live |= bit(i) }
+        }
+    }
+}
+
+/// Statically decide SELECT comparisons proven always-true or always-false by [lo, hi] range analysis!
+priv fn Flow.decide_selects(mut f: Flow, ops: [u32]) {
+    for i in 0..ops.len() {
+        let w = ops[i]
+        if code_of(w) != SELECT || !f.compared(flag_of(w)) { continue }
+        let .Some(yes) = f.decide(ops[flag_of(w) - FIRST]) else { continue }
+        if yes { f.always |= bit(i) } else { f.never |= bit(i) }
+        f.no_live &= ~bit(i)
+        f.test_live &= ~bit(i)
+        let (live, dead) = if yes { (left_of(w), right_of(w)) } else { (right_of(w), left_of(w)) }
+        if dead >= FIRST && dead < FIRST + i && f.uses[dead] == 1 && f.last[dead].to_u64() == i {
+            // Drop the other arm unless it can exit.
+            let at = dead - FIRST
+            let op = code_of(ops[at])
+            if op == LITERAL || has(f.exact, at) || op <= 2 && f.wraps(ops, at) || op == 6 || op == 7 || op >= 9 && op <= 19 {
+                f.dead |= bit(at)
+                f.uses[dead] = 0
+            }
+        }
+        let (lo, hi) = f.range(live)
+        f.lo[FIRST + i] = lo
+        f.hi[FIRST + i] = hi
+    }
+}
+
+/// Detect commutative binary ops (add/mul/and/or/xor) whose rhs `y` is already live in eax
+/// from the immediately preceding emitted op (e.g. `tax`: x + ((x*3) >> 5)) — saves spill + reload!
+priv fn Flow.find_live_rights(mut f: Flow, ops: [u32]) {
+    for i in 1..ops.len() {
+        if has(f.compares | f.literals, i) { continue }
+        let op = code_of(ops[i])
+        if op > 2 && (op < 9 || op > 11) { continue }
+        let y = right_of(ops[i])
+        if left_of(ops[i]) == y || y < FIRST || y >= FIRST + i { continue }
+        if op == 1 && (!has(f.exact, i) || f.lo[y] <= INT_MIN) { continue }
+        if f.before(i) == y && f.uses[y] == 1 && f.last[y].to_u64() == i { f.right_live |= bit(i) }
+    }
+}
+
+/// Detect terminal FOLD pattern: (acc * imm8 + X) | 0 where X is the immediately preceding value in eax!
+/// Emits `imul r8d, r8d, c; add r8d, eax` directly (zero spill of X!).
+priv fn Flow.fold_tail(mut f: Flow, ops: [u32]) {
+    let count = ops.len()
+    if count < 4 { return }
+    let at = count - 3
+    let scaled = FIRST + at
+    let w = ops[at]
+    let add = ops[at + 1]
+    if code_of(w) != 2 || left_of(w) != 0 || right_of(w) <= 128 || code_of(add) != 0 || left_of(add) != scaled ||
+        ops[at + 2] != 10 | ((scaled + 1).to_u32() << 8) | (128 << 16) || f.uses[scaled] != 1 || f.uses[scaled + 1] != 1 { return }
+    let x = right_of(add)
+    if x >= FIRST && f.before(at) == x && f.uses[x] == 1 && f.last[x].to_u64() == at + 1 {
+        f.tail = (right_of(w) - 128).to_u8()
+        f.uses[x] = 0 // stays in eax directly into the fold!
+        f.uses[scaled] = 0
+        f.uses[scaled + 1] = 0
+    }
+}
+
+/// Linear scan over scratch words only. A single use as next lhs (or fused SELECT no / commutative rhs)
+/// stays in eax. Every other live value has a fixed checked slot.
+priv fn Flow.place(mut f: Flow, ops: [u32], limit: u64) -> bool {
+    let until: [u8; 31] = [0; 31]
+    let count = ops.len()
+    for i in 0..count {
+        let id = FIRST + i
+        if f.uses[id] == 0 || has(f.dead, i) { continue }
+        let next = i + 1
+        while next < count && f.folded(next) { next += 1 }
+        let once = f.uses[id] == 1
+        let last = f.last[id].to_u64()
+        if next < count {
+            let w = ops[next]
+            if has(f.no_live | f.right_live, next) && right_of(w) == id { continue }
+            if once && last == next {
+                if (code_of(w) != SELECT || has(f.always, next)) && left_of(w) == id { continue }
+                if has(f.never, next) && right_of(w) == id { continue }
+            }
+        }
+        if once && i + 2 < count && has(f.keep_live, i + 2) && last == i + 1 { continue }
+        let r = FIRST
+        while r < limit && until[r].to_u64() > i { r += 1 }
+        if r == limit { return false }
+        f.slot[id] = r.to_u8()
+        until[r] = f.last[id]
+    }
+    true
+}
+
+/// Where an operand is: its scratch slot if it is a result, else its own number.
+@inline fn Flow.home(f: Flow, s: u64) -> u64 { if is_temp(s) { f.slot[s].to_u64() } else { s } }
+
+priv fn Emit.operand(mut a: Emit, f: Flow, ops: [u32], s: u64, right: bool) {
+    if f.literal(s) { a.load_literal(ops[s - FIRST] >> 8, right) } else { a.load(f.home(s), right) }
+}
+
+/// The register of an operand, or r9d with its value.
+priv fn Emit.operand_reg(mut a: Emit, f: Flow, ops: [u32], s: u64) -> u8 {
+    if !f.literal(s) && a.reg(f.home(s)) is .Some(r) { return r }
+    a.operand(f, ops, s, true)
+    9
+}
+
+/// cmp of a folded comparison's operands. `live` says that the left one is in eax.
+priv fn Emit.compare(mut a: Emit, f: Flow, ops: [u32], w: u32, live: bool) {
+    let x = left_of(w)
+    let r = 0u8
+    if !live {
+        let known = if f.literal(x) { Option<u8>.None } else { a.reg(f.home(x)) }
+        r = known ?? 11
+        if known.is_none() {
+            let s = f.home(x)
+            if f.literal(x) || s >= 128 {
+                a.raw([0x41, 0xbb]) // mov r11d, imm32
+                a.word(if f.literal(x) { ops[x - FIRST] >> 8 } else { (s - 128).to_u32() })
+            } else {
+                a.raw([0x44, 0x8b, 0x9f]) // mov r11d, [rdi+s*8]
+                a.word(s.to_u32() * 8)
+            }
+        }
+    }
+    let y = right_of(w)
+    if f.literal(y) {
+        if r == 0 { a.byte(0x3d) }
+        else {
+            if r >= 8 { a.byte(0x41) }
+            a.raw([0x81, 0xf8 | (r & 7)])
+        }
+        a.word(ops[y - FIRST] >> 8)
+        return
+    }
+    let s = f.home(y)
+    if s >= 128 {
+        if r >= 8 { a.byte(0x41) }
+        a.raw([0x83, 0xf8 | (r & 7), (s - 128).to_u8()])
+    } else if a.reg(s) is .Some(other) {
+        let rex = 0x40 | ((r >> 3) << 2) | (other >> 3)
+        if rex != 0x40 { a.byte(rex) }
+        a.raw([0x3b, 0xc0 | ((r & 7) << 3) | (other & 7)])
+    } else {
+        if r >= 8 { a.byte(0x44) }
+        a.raw([0x3b, 0x87 | ((r & 7) << 3)])
+        a.word(s.to_u32() * 8)
+    }
+}
+
+/// cmov of the other arm into eax. The low condition bit inverts.
+@inline priv fn Emit.choose(mut a: Emit, condition: u8, r: u8) {
+    if r >= 8 { a.byte(0x41) }
+    a.raw([0x0f, 0x40 | condition, 0xc0 | (r & 7)])
+}
+
+/// The exact 31-bit unsigned reciprocal of a divisor d that is no power of
+/// two: x / d == x * m >> 32 + n.
+fn reciprocal(d: u32) -> (u32, u8) {
+    let n = 0u64
+    while 2 << n < d.to_u64() { n += 1 }
+    let m = ((1 << (32 + n)) + d.to_u64() - 1) / d.to_u64()
+    (m.to_u32(), n.to_u8())
+}
+
+@inline fn log2(d: u32) -> u8 {
+    let n = 0u32
+    while 1 << n < d { n += 1 }
+    n.to_u8()
+}
+
+/// Nonnegative eax % d or eax / d for a literal divisor 1..127 (zero div instructions).
+priv fn Emit.divide(mut a: Emit, d: u32, remainder: bool) {
+    if d == 1 {
+        if remainder { a.raw([0x31, 0xc0]) } // xor eax,eax
+        return
+    }
+    if d & (d - 1) == 0 {
+        if remainder { a.raw([0x83, 0xe0, (d - 1).to_u8()]) } // and eax, d-1
+        else { a.raw([0xc1, 0xe8, log2(d)]) } // shr eax, sh
+        return
+    }
+    let (m, n) = reciprocal(d)
+    if remainder { a.raw([0x41, 0x89, 0xc3]) } // mov r11d,eax
+    a.load_literal(m, true) // mov r9d,m (zero-extends r9)
+    a.raw([0x49, 0x0f, 0xaf, 0xc1]) // imul rax,r9
+    a.raw([0x48, 0xc1, 0xe8, 32 + n]) // shr rax,32+n
+    if remainder {
+        if d == 3 || d == 5 || d == 9 { a.lea_times(d.to_u8()) }
+        else { a.raw([0x6b, 0xc0, d.to_u8()]) } // imul eax,eax,d
+        a.raw([0x41, 0x29, 0xc3]) // sub r11d,eax
+        a.raw([0x44, 0x89, 0xd8]) // mov eax,r11d
+    }
+}
+
+/// What an operation of a flow may lose, by its consumers and its ranges.
+priv fn Flow.loss(f: Flow, ops: [u32], i: u64) -> Loss {
+    let w = ops[i]
+    if code_of(w) > 2 { return Loss {} }
+    let wraps = f.wraps(ops, i)
+    let x = left_of(w)
+    let y = right_of(w)
+    Loss {
+        wraps: wraps || has(f.exact, i)
+        // A small literal times a LITERAL 0 keeps its check: it always exits.
+        zero: wraps || x > 128 && !f.literal(y) || y > 128 || x == y ||
+            f.literal(x) && ops[x - FIRST] >> 8 > 0 || f.literal(y) && ops[y - FIRST] >> 8 > 0 ||
+            f.nonneg(x) && f.nonneg(y)
+    }
+}
+
+/// eax = eax op s
+priv fn Emit.arithmetic(mut a: Emit, f: Flow, ops: [u32], op: u32, s: u64, loss: Loss) -> bool {
+    if f.literal(s) { a.with_literal(op, ops[s - FIRST] >> 8, loss) } else { a.binary(op, f.home(s), loss) }
+}
+
+/// Emit a planned flow over the current element, with its fold or its store.
+fn Emit.flow(mut a: Emit, f: Flow, ops: [u32], mode: u32) -> bool {
+    let skip = 0u64
+    // The value in eax, or 0.
+    let live = 0u64
+    let end = if mode == FOLD && f.tail != 0 { ops.len() - 3 } else { ops.len() }
+    for i in 0..end {
+        if f.folded(i) { continue }
+        let w = ops[i]
+        let op = code_of(w)
+        let x = left_of(w)
+        let y = right_of(w)
+        if op == LITERAL { a.load_literal(w >> 8, false) }
+        else if op == KEEP {
+            if f.compared(x) {
+                let cmp = ops[x - FIRST]
+                a.compare(f, ops, cmp, has(f.keep_live, i))
+                skip = a.branch(0x80 | (COMPARE[(code_of(cmp) - 12).to_u64()] ^ 1))
+            } else {
+                if a.lacks(live, x) { a.operand(f, ops, x, false) }
+                a.raw([0x85, 0xc0])
+                skip = a.branch(ZERO)
+            }
+            continue
+        } else if has(f.always | f.never, i) {
+            let arm = if has(f.always, i) { x } else { y }
+            if arm != live || live == 0 { a.operand(f, ops, arm, false) }
+        } else if has(f.no_live, i) {
+            // `no` (y) is already live in eax! Keep it in eax, put `yes` (x) in a register,
+            // emit fused cmp, and cmov<cond> eax, yes (zero spills!).
+            let cmp = ops[flag_of(w) - FIRST]
+            let yes = a.operand_reg(f, ops, x)
+            a.compare(f, ops, cmp, has(f.test_live, i))
+            a.choose(COMPARE[(code_of(cmp) - 12).to_u64()], yes)
+        } else if has(f.right_live, i) {
+            // Commutative op (or safe sub: neg eax; add eax, x) whose rhs `y` is already live in eax!
+            if op == 1 { a.raw([0xf7, 0xd8]) } // neg eax (safe: y > INT_MIN and no overflow)
+            let loss = f.loss(ops, i)
+            if !a.arithmetic(f, ops, if op == 1 { 0 } else { op }, x, loss) { return false }
+        } else if !a.step(f, ops, i, live) { return false }
+        live = FIRST + i
+        let slot = f.slot[live].to_u64()
+        if slot != 0 {
+            if slot < FIRST + a.pool { a.mov(POOL[slot - FIRST], 0) } else { a.spill(slot.to_u32()) }
+        }
+    }
+    if mode == TRANSFORM {
+        a.raw([0x89, 0x06]) // mov [rsi],eax
+        a.raw([0x41, 0xff, 0xc0]) // inc r8d (kept)
+        if skip != 0 {
+            a.raw([0xeb, 7])
+            a.land(skip)
+            // Rejected private lanes have a cleared tag, never an address.
+            a.raw([0xc7, 0x46, 4])
+            a.word(0)
+        }
+        return true
+    }
+    if f.tail != 0 {
+        // Direct `r8d = r8d * c + eax` (zero spill of last stage!).
+        a.raw([0x45, 0x6b, 0xc0, f.tail]) // imul r8d, r8d, imm8
+        a.raw([0x41, 0x01, 0xc0]) // add r8d, eax
+    } else { a.raw([0x41, 0x89, 0xc0]) } // mov r8d, eax
+    // Keep the accepted count for charging later callback stages
+    // and backedges. Header word 31 is reserved, never a spill.
+    if skip != 0 {
+        if a.kept_in_ecx { a.raw([0xff, 0xc1]) } // inc ecx
+        else {
+            a.raw([0xff, 0x87])
+            a.word(KEPT * 8)
+        }
+        a.land(skip)
+    }
+    true
+}
+
+/// Whether an operand is somewhere other than eax. Before the first result
+/// eax may hold the element.
+@inline priv fn Emit.lacks(a: Emit, live: u64, s: u64) -> bool {
+    if live == 0 { !(a.elem_in_eax && s == 2) } else { s != live }
+}
+
+/// An operation that takes its left operand in eax.
+priv fn Emit.step(mut a: Emit, f: Flow, ops: [u32], i: u64, live: u64) -> bool {
+    let w = ops[i]
+    let op = code_of(w)
+    let x = left_of(w)
+    let y = right_of(w)
+    let load = a.lacks(live, x)
+    let loss = f.loss(ops, i)
+    // 1-instruction lea eax, [x + imm8] when adding small imm to a GPR with no overflow.
+    if op == 0 && load && y >= 128 && loss.wraps && !f.literal(x) && a.reg(f.home(x)) is .Some(r) {
+        if r >= 8 { a.byte(0x41) }
+        // rsp or r12 needs SIB 0x24
+        if r & 7 == 4 { a.raw([0x8d, 0x44, 0x24, (y - 128).to_u8()]) } else { a.raw([0x8d, 0x40 | (r & 7), (y - 128).to_u8()]) }
+        return true
+    }
+    if load { a.operand(f, ops, x, false) }
+    if op == SELECT {
+        // Both expressions are pure, side-effect-free integers.
+        // A failed guard even in the cold arm exits the batch.
+        let flag = flag_of(w)
+        if f.compared(flag) {
+            let cmp = ops[flag - FIRST]
+            let no = a.operand_reg(f, ops, y)
+            a.compare(f, ops, cmp, false)
+            a.choose(COMPARE[(code_of(cmp) - 12).to_u64()] ^ 1, no)
+        } else {
+            a.operand(f, ops, flag, true)
+            a.raw([0x45, 0x85, 0xc9]) // test r9d,r9d
+            a.operand(f, ops, y, true) // mov preserves flags
+            a.raw([0x41, 0x0f, 0x44, 0xc1]) // cmovz eax,r9d
+        }
+        return true
+    }
+    if op == 4 || op == 5 {
+        if op == 5 && !f.narrowed(ops, i) { return false }
+        if x < 128 && !f.nonneg(x) {
+            a.raw([0x85, 0xc0]) // test eax,eax; js exit
+            a.exit_if(0x88)
+        }
+        a.divide((y - 128).to_u32(), op == 4)
+        return true
+    }
+    a.arithmetic(f, ops, op, y, loss)
+}
+
+/// A quotient must go straight into ToInt32.
+fn Flow.narrowed(f: Flow, ops: [u32], i: u64) -> bool {
+    let id = FIRST + i
+    f.uses[id] == 1 && ops[f.last[id].to_u64()] == 10 | (id.to_u32() << 8) | (128 << 16)
+}

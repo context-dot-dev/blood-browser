@@ -1,0 +1,324 @@
+namespace jsjit
+
+priv const TAG: u64 = 0xfff9_0000_0000_0000
+priv const LANE0: u64 = LANES.to_u64()
+
+@inline fn word3(op: u32, x: u32, y: u32) -> u32 { op | (x << 8) | (y << 16) }
+fn lane(v: i32) -> u64 { TAG | v.to_u32().to_u64() }
+fn packet() -> Vec<u64> { Vec.filled(WORDS.to_u64(), 0) }
+
+/// A kernel that must exist.
+priv fn built(ops: [u32], mode: u32) -> std.ffi.Ptr<u8> needs { Native } {
+    let p = Native.build(ops, mode)
+    assert p is .Some
+    p ?? std.ffi.Ptr.null()
+}
+
+/// Whether this host can run kernels at all. One that cannot builds none.
+priv fn runs_kernels() -> bool needs { Native } {
+    let ok = Native.permitted() == 1
+    assert ok || Native.build([word3(0, 0, 1)], 0) is .None
+    ok
+}
+
+priv fn refused(ops: [u32], mode: u32) -> bool needs { Native } {
+    Native.build(ops, mode) is .None && compile(ops, mode, true) is .None
+}
+
+/// Native.run's checks of its arguments are the last line before the jump.
+test "a kernel runs on a whole packet and 1..256 lanes of it, or not at all" {
+    provide { Native } {
+        if !runs_kernels() { return }
+        let p = built([word3(0, 0, 1)], 0)
+        let d = packet()
+        for n in 1u32..=256 {
+            d[0] = 0
+            d[1] = 1
+            assert Native.run(p, mut d, n, 0) == 1 && d[0] == (n * (n + 1) / 2).to_u64()
+        }
+        d[0] = 7
+        assert Native.run(p, mut d[..WORDS.to_u64() - 1], 1, 0) == 0
+        let none: Vec<u64> = []
+        assert Native.run(p, mut none, 1, 0) == 0
+        assert Native.run(p, mut d, 0, 0) == 0
+        assert Native.run(p, mut d, 257, 0) == 0
+        assert Native.run(p, mut d, 256, std.u32.MAX) == 0
+        assert Native.run(p, mut d, 256, BATCH - 255) == 0
+        assert d[0] == 7
+        Native.release(p)
+    }
+}
+
+test "programs outside the closed instruction set are refused" {
+    provide { Native } {
+        let many = [word3(0, 0, 1) for _ in 0u64..81]
+        assert refused([], 0) && refused([], FOLD) && refused([], NESTED)
+        assert refused(many[..21], 0) && refused(many[..57], FOLD) && refused(many, NESTED)
+        assert refused(many[..1], 3) && refused(many[..1], 7)
+        // No operand may name a later or missing result.
+        for bad in 11u32..128 { assert refused([word3(0, 0, bad)], 0) }
+        assert refused([word3(5, 0, 1)], 0)
+        // A factored scale is an internal integer, never a JS result.
+        assert refused([word3(3, 0, 9)], 0)
+        // An unnarrowed quotient, divisors 0 and not literal, a later flag,
+        // two filters, and a filter's result as an operand.
+        assert refused([word3(5, 2, 130)], FOLD)
+        assert refused([word3(4, 2, 128)], FOLD)
+        assert refused([word3(4, 2, 1)], FOLD)
+        assert refused([word3(20, 2, 1) | (11 << 24)], FOLD)
+        assert refused([word3(22, 2, 0), word3(22, 2, 0), word3(0, 2, 2)], TRANSFORM)
+        assert refused([word3(22, 2, 0), word3(0, 11, 2)], TRANSFORM)
+        // An outer loop: too many operations, a wrong length, the inner result before the call.
+        assert refused([8 | (1 << 8), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], NESTED)
+        assert refused([1 | (2 << 8), 0, word3(0, 0, 1), word3(0, 0, 2)], NESTED)
+        assert refused([1 | (1 << 8) | (1 << 24), 0, word3(0, 0, 2), word3(0, 0, 2)], NESTED)
+    }
+}
+
+/// Run once, on one lane. `.None` is a side exit, which must not have changed the accumulator.
+priv fn once(ops: [u32], mode: u32, mut d: Vec<u64>) -> Option<i32> needs { Native } {
+    let p = built(ops, mode)
+    let start = d[0]
+    let ok = Native.run(p, mut d, 1, 0) == 1
+    Native.release(p)
+    if !ok { assert d[0] == start }
+    if ok { .Some(d[if mode == MAP || mode == TRANSFORM { LANE0 } else { 0 }].to_u32().to_i32()) } else { .None }
+}
+
+test "a map checks every step, uses results twice and stops at a hole" {
+    provide { Native } {
+        if !runs_kernels() { return }
+        // y = x + 7; y * 3 - y
+        let ops = [word3(0, 2, 3), word3(2, 11, 131), word3(1, 12, 11)]
+        let d = packet()
+        d[3] = 7
+        for (x, want) in [(5i32, Option<i32>.Some(24)), (-7, .Some(0)), (std.i32.MAX, .None), (std.i32.MAX / 2, .None)] {
+            d[LANE0] = lane(x)
+            assert once(ops, MAP, mut d) == want
+        }
+        d[LANE0] = lane(5)
+        d[LANE0 + 1] = 0xfffa_0000_0000_0004
+        let p = built(ops, MAP)
+        assert Native.run(p, mut d, 2, 0) == 0 && d[LANE0] == lane(24)
+        Native.release(p)
+        // The last operation of a map may compare.
+        d[LANE0] = lane(-3)
+        assert once([word3(16, 2, 128)], MAP, mut d) == .Some(1)
+    }
+}
+
+test "-0 and inexact products leave the kernel unless ToInt32 takes them" {
+    provide { Native } {
+        if !runs_kernels() { return }
+        let max = std.i32.MAX
+        let d = packet()
+        d[0] = (-7i32).to_u32().to_u64()
+        assert once([word3(2, 0, 128)], 0, mut d).is_none()
+        // A small literal product followed by explicit int32 narrowing
+        // can wrap. The corresponding untruncated operation must exit.
+        let wrapped = [word3(2, 0, 145), word3(0, 11, 1), word3(10, 12, 128)]
+        d[0] = max.to_u64()
+        d[1] = 5
+        assert once(wrapped, 0, mut d) == .Some((max.to_i64() * 17 + 5).to_i32())
+        d[0] = max.to_u64()
+        assert once(wrapped[..2], 0, mut d).is_none()
+        // An unbounded product is not necessarily exact.
+        d[3] = max.to_u64()
+        assert once([word3(2, 0, 3), word3(0, 11, 1), word3(10, 12, 128)], 0, mut d).is_none()
+        // A single narrowing use remains valid across independent work.
+        let apart = [word3(2, 0, 149), word3(9, 1, 135), word3(0, 11, 12), word3(10, 13, 128), word3(0, 14, 11)]
+        d[0] = max.to_u64()
+        d[1] = 15
+        assert once(apart[..4], 0, mut d) == .Some((max.to_i64() * 21 + 7).to_i32())
+        d[0] = max.to_u64()
+        assert once(apart, 0, mut d).is_none() // another use observes the full product
+        // A factored scale has no -0, but still overflows.
+        let scaled = [word3(3, 0, 9), word3(0, 11, 10)]
+        d[9] = 7
+        d[10] = 2
+        d[0] = max.to_u64()
+        assert once(scaled, 0, mut d).is_none()
+        d[0] = 0
+        assert once(scaled, 0, mut d) == .Some(2)
+        // (elem & k) * -3 cannot overflow, yet is -0 for a zero factor.
+        d[3] = (-3i32).to_u32().to_u64()
+        for (mask, x, want) in [(128u32, 1i32, Option<i32>.None), (129, 1, .Some(-3)), (129, 2, .None)] {
+            d[0] = 0
+            d[LANE0] = lane(x)
+            assert once([word3(9, 2, mask), word3(2, 11, 3)], TRANSFORM, mut d) == want
+        }
+        d[LANE0] = lane(1)
+        assert once([word3(2, 128, 3)], TRANSFORM, mut d).is_none()
+        assert once([word3(2, 128, 3), word3(10, 11, 128)], TRANSFORM, mut d) == .Some(0)
+    }
+}
+
+priv fn divided(x: u64) -> u64 { (if x > 7 { x + 1 } else { 2048 }) / 3 }
+
+test "a flow filters, selects and divides, with spills across the select" {
+    provide { Native } {
+        if !runs_kernels() { return }
+        // Keep x % 5 != 0, select x>7 ? x+1 : 2048, divide by 3 and narrow.
+        let ops = [word3(4, 2, 133), word3(15, 11, 128), word3(22, 12, 0), word3(18, 2, 135), word3(0, 2, 129),
+            21 | (2048 << 8), word3(20, 15, 16) | (14 << 24), word3(5, 17, 131), word3(10, 18, 128),
+            word3(2, 0, 131), word3(0, 20, 19), word3(10, 21, 128)]
+        let p = built(ops[..9], TRANSFORM)
+        let d = packet()
+        for i in 0u64..513 { d[LANE0 + i] = TAG + i }
+        for (n, at) in [(256u32, 0u32), (256, 256), (1, 512)] { assert Native.run(p, mut d, n, at) == 1 }
+        assert d[0] == 410
+        for i in 0u64..513 {
+            if i % 5 == 0 { assert d[LANE0 + i] >> 32 == 0 } else { assert d[LANE0 + i] == TAG + divided(i) }
+        }
+        for bad in [lane(-1), lane(std.i32.MAX), 0] {
+            d[LANE0] = bad
+            assert Native.run(p, mut d, 1, 0) == 0
+        }
+        Native.release(p)
+        let fold = built(ops, FOLD)
+        let want = 0u32
+        d[0] = 0
+        for i in 0u64..256 {
+            d[LANE0 + i] = TAG + i
+            if i % 5 != 0 { want = want.wrapping_mul(3).wrapping_add(divided(i).to_u32()) }
+        }
+        assert Native.run(fold, mut d, 256, 0) == 1 && d[0] == want.to_u64() && d[31] == 204
+        Native.release(fold)
+    }
+}
+
+/// Inner: keep x % 5 != 0; t = min(x, 10) + argument; y = (t / 3 | 0) ^ x; acc = acc * 3 + y | 0.
+/// Outer: argument = turn & 7; out = out * 17 + inner | 0.
+const PIPELINE: [u32; 18] = [
+    0x010b_0c04, 3, 0x0087_0109, 0x0091_0002, 0x0002_0c00, 0x0080_0d0a,
+    0x0085_0204, 0x0080_0b0f, 0x0000_0c16, 0x008a_0212, 0x0e02_8a14, 0x0003_0f00, 0x0083_1005, 0x0080_110a, 0x0002_120b,
+    0x0083_0002, 0x0013_1400, 0x0080_150a,
+]
+
+test "a nested pipeline gives the same sums in AVX2, scalar fallback and tails" {
+    provide { Native } {
+        if !runs_kernels() { return }
+        let p = built(PIPELINE, NESTED)
+        let d = packet()
+        // From 2000000 on the elements are outside the range AVX2 handles.
+        for (first, step) in [(1i32, 3i32), (2000000, 13)] { for n in [1u64, 7, 8, 17, 25] {
+            for i in 0..n { d[LANE0 + i] = lane(first + i.to_i32() * step) }
+            d[0] = 0
+            d[1] = 0
+            d[2] = n
+            d[31] = 0
+            assert Native.run(p, mut d, 10, 0) == 1
+            let out = 0u32
+            let kept = 0u64
+            for turn in 0i32..10 {
+                let acc = 0u32
+                for i in 0..n {
+                    let x = first + i.to_i32() * step
+                    if x % 5 == 0 { continue }
+                    kept += 1
+                    let y = ((std.num.min(x, 10) + (turn & 7)) / 3) ^ x
+                    acc = acc.wrapping_mul(3).wrapping_add(y.to_u32())
+                }
+                out = out.wrapping_mul(17).wrapping_add(acc)
+            }
+            assert d[0] == out.to_u64() && d[1] == 10 && d[31] == kept
+        } }
+        // A negative dividend exits without committing the outer accumulator.
+        for i in 0u64..16 { d[LANE0 + i] = lane(if i == 9 { -7 } else { i.to_i32() + 1 }) }
+        d[0] = 123
+        d[1] = 0
+        d[2] = 16
+        assert Native.run(p, mut d, 4, 0) == 0 && d[0] == 123 && d[1] == 0
+        // So does a length outside the packet.
+        for n in [0u64, BATCH.to_u64() + 1] {
+            d[2] = n
+            assert Native.run(p, mut d, 4, 0) == 0 && d[0] == 123
+        }
+        Native.release(p)
+    }
+}
+
+test "lanes that a filter drops cannot make a remainder exit, in AVX2 or the tail" {
+    provide { Native } {
+        if !runs_kernels() { return }
+        // Keep x >= 0; acc = acc * 3 + x % 5 | 0.
+        let p = built([1 | (6 << 8) | (1 << 16), 0, word3(0, 0, 2),
+            word3(19, 2, 128), word3(22, 11, 0), word3(4, 2, 133), word3(2, 0, 131), word3(0, 14, 13), word3(10, 15, 128)], NESTED)
+        let d = packet()
+        let want = 0u32
+        for i in 0u64..19 {
+            let x = i.to_i32() * 7 % 11 - 3
+            d[LANE0 + i] = lane(x)
+            if x >= 0 { want = want.wrapping_mul(3).wrapping_add((x % 5).to_u32()) }
+        }
+        d[2] = 19
+        assert Native.run(p, mut d, 1, 0) == 1 && d[0] == want.to_u64()
+        Native.release(p)
+    }
+}
+
+@target(os: "windows")
+priv extern service WindowsQuery { fn query(at: u64, mut info: MemoryInfo, size: u64) -> u64 = "VirtualQuery" }
+
+/// MEMORY_BASIC_INFORMATION: word 4 is the state and, above it, the protection.
+@repr(C) @derive(Copy)
+priv struct MemoryInfo { words: [u64; 6] = [0; 6] }
+
+/// A page's permissions as /proc/self/maps writes them, "" if it is not mapped.
+priv service Inspect { fn at(page: u64) -> str }
+priv layer Inspect.Linux: Inspect needs { std.sys.Fs } { fn at(page: u64) -> str { protection(page) } }
+priv layer Inspect.Windows: Inspect needs { WindowsQuery } {
+    fn at(page: u64) -> str {
+        let info = MemoryInfo {}
+        let _ = WindowsQuery.query(page, mut info, 48)
+        if info.words[4].to_u32() != COMMIT & 0x1000 { return "" }
+        match (info.words[4] >> 32).to_u32() { 0x04 => "rw-p", 0x20 => "r-xp", _ => "?" }
+    }
+}
+
+/// The real pages on a system that lets nothing become executable. Keeps the address of the last one released.
+priv layer Code.NoExec(released: std.sync.Shared<std.sync.Atomic<u64>>): Code needs { Code, Inspect } {
+    fn map(size: u64) -> u64 { Code.map(size) }
+    fn writable(at: u64, size: u64) -> bool { Code.writable(at, size) }
+    fn copy(at: u64, bytes: [u8]) { Code.copy(at, bytes) }
+    fn executable(at: u64, size: u64) -> bool {
+        let now = Inspect.at(at)
+        assert now == "-w-p" || now == "rw-p"
+        false
+    }
+    fn release(at: u64, size: u64) -> bool {
+        released.with { a => a.store(at, .Relaxed) }
+        Code.release(at, size)
+    }
+}
+
+priv fn check_pages() needs { Code, Inspect } {
+    if !publishes() { return }
+    let .Some(at) = install([], [0xc3]) else { assert false; return }
+    assert Inspect.at(at) == "r-xp"
+    assert Code.release(at, KERNEL_PAGE) && Inspect.at(at) == ""
+    let released = std.sync.Shared.new_atomic(0u64)
+    provide { Code.NoExec(released) } {
+        assert install([0xcc], [0xc3]).is_none()
+        let first = released.with { a => a.swap(0, .Relaxed) }
+        assert first != 0 && Inspect.at(first) == ""
+        assert !publishes()
+        let probe = released.with { a => a.load(.Relaxed) }
+        assert probe != 0 && Inspect.at(probe) == ""
+    }
+    released.release_atomic()
+}
+
+test "code is never writable and executable at once, and a refused seal frees its pages" {
+    if std.os.target() is .Windows { provide { WindowsPages, WindowsQuery, Code.Windows, Inspect.Windows } { check_pages() } }
+    if !(std.os.target() is .Linux) { return }
+    provide { LinuxPages, std.sys.SystemFs, Code.Linux, Inspect.Linux } { check_pages() }
+}
+
+test "this package's CPUID leaf agrees with the system about AVX2" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { WindowsPages, KernelEntry } { provide { Code.Windows } {
+        let system = provide { Cpu.Windows } { Cpu.avx2() }
+        assert system == (provide { Cpu.Generated } { Cpu.avx2() })
+    } } }
+}

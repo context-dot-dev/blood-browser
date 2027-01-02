@@ -111,7 +111,7 @@ batch is ready, or keep the default.
 `blood-browser --help` lists the command-line options.
 
 Hot JavaScript can use a [native execution tier](docs/JS-JIT.md)
-automatically on supported Linux x86-64 hosts. No flags or extra downloads
+automatically on supported Linux and Windows x86-64 hosts. No flags or extra downloads
 are needed. Other environments use the interpreter. Set `BLOOD_JS_JIT=0`
 to opt out or use `--timings` to see which paths actually ran.
 
@@ -249,8 +249,8 @@ Blood compiler, Clang, LLD and MinGW-w64, then tests it on Windows Server 2025.
 See [build and test instructions](docs/WINDOWS.md#build-and-test).
 
 The [Windows release](docs/WINDOWS.md) runs the full CLI, including the worker pool,
-servers, CDP, WebDriver, MCP, agent and saved scripts. Each page runs in its own
-detached process under a Job Object so children end with the server.
+servers, CDP, WebDriver, MCP, agent and saved scripts. Each page has its own
+process, which ends with the program that started it.
 
 ### Linux and macOS
 

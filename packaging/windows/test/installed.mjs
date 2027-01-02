@@ -91,4 +91,52 @@ try {
   server.kill();
   await closed;
 }
+// MCP over pipes, which Windows can't poll. Each case ends with the program gone.
+const lines = child => {
+  let text = '';
+  child.stdout.setEncoding('utf8').on('data', data => { text += data; });
+  return async id => {
+    for (const until = Date.now() + 15000; Date.now() < until; await delay(2)) {
+      const found = text.split('\n').slice(0, -1).map(line => JSON.parse(line)).find(reply => reply.id === id);
+      if (found) return found;
+    }
+    assert.fail(`no answer to ${id}: ${text.slice(0, 500)}`);
+  };
+};
+const gone = async (child, why) => {
+  const ended = child.exitCode !== null || await Promise.race([once(child, 'exit').then(() => true), delay(10000, false)]);
+  if (!ended) child.kill();
+  assert.ok(ended, why);
+};
+const call = (id, name, args) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) + '\n';
+const hello = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
+  params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } } }) + '\n' +
+  JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n';
+{
+  const mcp = spawn(installed, ['mcp'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const reply = lines(mcp);
+  // A request can come in pieces.
+  mcp.stdin.write(hello.slice(0, 40));
+  await delay(50);
+  mcp.stdin.write(hello.slice(40));
+  assert.ok((await reply(1)).result.serverInfo);
+  mcp.stdin.write(call(2, 'evaluate', { expression: '6 * 7' }));
+  const { result } = await reply(2);
+  assert.ok(!result.isError && /42/.test(result.content[0].text), JSON.stringify(result));
+  // A call that is still running when the input ends gets its answer.
+  mcp.stdin.end(call(3, 'evaluate', { expression: "'done'" }));
+  assert.match((await reply(3)).result.content[0].text, /done/);
+  await gone(mcp, 'MCP outlived its input');
+  assert.equal(mcp.exitCode, 0);
+}
+{
+  // Nobody reads the answers, and the input stays open: closing the output must still end it.
+  const mcp = spawn(installed, ['mcp'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  mcp.stdin.on('error', () => {});
+  mcp.stdin.write(hello + call(2, 'evaluate', { expression: "'x'.repeat(200000)" }));
+  await delay(500);
+  mcp.stdout.destroy();
+  mcp.stdin.write(call(3, 'evaluate', { expression: '1' }));
+  await gone(mcp, 'MCP outlived its output');
+}
 console.log('Windows npm launcher verified at ' + version);
