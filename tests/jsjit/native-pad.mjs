@@ -5,6 +5,21 @@ import {resolve} from 'node:path';
 const {chromium} = createRequire(new URL('../cdp/package.json', import.meta.url))('playwright-core');
 const required = process.argv.includes('--require-native');
 
+function foldText() {
+  let coerced=0, sum=0;
+  const obj={toString(){coerced++;return 'x';}};
+  const bad={toString(){coerced++;throw 7;}};
+  for(let i=0;i<800;i++){
+    const arg=i%3?'b':obj;
+    sum+=('a'.concat('0','1',arg,'\u2603')).length;
+    try { sum+=''.concat('prefix',i%5?'more':bad).length; }
+    catch (e) { if(e!==7)throw e;sum++; }
+    if (Object(obj)!==obj || Object(i).valueOf()!==i)throw Error('boxing');
+    if (Object(null)===Object(null))throw Error('fresh object');
+  }
+  return [sum,coerced];
+}
+
 // Each iteration commits a write before a call. A guard may retry an
 // instruction, but never replay the write or the native after a callback.
 function exercise() {
@@ -57,6 +72,7 @@ for (const [mode, knobs] of [['0',''], ['baseline',''], ['baseline','heat=1 exit
     const stats = () => cdp.send('Blood.getJitStats');
     const before = await stats();
     assert.deepEqual(await page.evaluate(exercise), exercise());
+    assert.deepEqual(await page.evaluate(foldText),foldText());
     const after = await stats();
     if (mode === 'profile' && (required || after.baselineEntries)) {
       const pads = after.baselineNativePads - before.baselineNativePads;
