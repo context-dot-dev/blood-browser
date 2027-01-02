@@ -22,6 +22,12 @@ priv fn initial_value(id: u16) -> Val {
 priv fn starting_value(p: u16) -> Val {
     if p == prop.FONT_FAMILY { Val.Commas([Val.Str(base.own(STANDARD_FAMILY))]) } else { initial_value(p) }
 }
+priv fn cached_starting_value(mut st: Styles, p: u16) -> Val {
+    if st.initial_cache.get_view(p) is .Some(v) { return v.to_owned() }
+    let v = starting_value(p)
+    write_field(mut st.initial_cache, p, v.clone())
+    v
+}
 priv fn line_px(t: TextStyle) -> f32 {
     match t.line_height { .Normal => t.size * 1.2, .Number(v) => v * t.size, .Px(v) => v }
 }
@@ -50,6 +56,7 @@ priv fn fixed_default(t: TextStyle) -> bool {
 /// first generic family for the ch estimate. A named face followed by a
 /// monospace fallback does not change the default font-size table.
 priv fn mono_units(t: TextStyle) -> bool {
+    if t.families.len() == 1 && t.families[0] == STANDARD_FAMILY { return false }
     for name in t.families {
         if name == "monospace" || name == "ui-monospace" { return true }
         if name == "sans-serif" || name == "serif" || name == "system-ui" ||
@@ -263,7 +270,7 @@ priv fn apply_box_value(mut st: Styles, mut b: ComputedStyle, p: u16, v: Val, cc
         prop.MAX_HEIGHT => b.max_height = dimension(mut st, v)
         prop.ASPECT_RATIO => {
             b.aspect_auto = k == kw.AUTO
-            let ratio = if b.aspect_auto { pick(v, 1).to_owned() } else { v.clone() }
+            let ratio: view Val = if b.aspect_auto { pick(v, 1) } else { v }
             let den = scalar(pick(ratio, 2))
             if den > 0.0 { b.aspect_ratio = scalar(pick(ratio, 0)) / den }
         }
@@ -281,10 +288,28 @@ priv fn apply_box_value(mut st: Styles, mut b: ComputedStyle, p: u16, v: Val, cc
         prop.Z_INDEX => if v is .Num(level) { b.z_index = .Some(signed_order(level)) }
         prop.VERTICAL_ALIGN => b.vertical_align = if k == 0 { .Len(length(mut st, v)) } else { as_verticalalign(k) }
         prop.TEXT_DECORATION_LINE => {
-            let lines = val_text(v)
-            if lines.contains("underline") { b.decoration.lines |= 1 }
-            if lines.contains("overline") { b.decoration.lines |= 2 }
-            if lines.contains("line-through") { b.decoration.lines |= 4 }
+            match v {
+                .Kw(kw.NONE) => {}
+                .Kw(kw.UNDERLINE) => b.decoration.lines |= 1
+                .Kw(kw.OVERLINE) => b.decoration.lines |= 2
+                .Kw(kw.LINE_THROUGH) => b.decoration.lines |= 4
+                .Seq(xs) => {
+                    for x in xs {
+                        match x {
+                            .Kw(kw.UNDERLINE) => b.decoration.lines |= 1
+                            .Kw(kw.OVERLINE) => b.decoration.lines |= 2
+                            .Kw(kw.LINE_THROUGH) => b.decoration.lines |= 4
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {
+                    let lines = val_text(v)
+                    if lines.contains("underline") { b.decoration.lines |= 1 }
+                    if lines.contains("overline") { b.decoration.lines |= 2 }
+                    if lines.contains("line-through") { b.decoration.lines |= 4 }
+                }
+            }
         }
         prop.TEXT_DECORATION_COLOR => b.decoration.color = resolve_color(v, cc).c
         prop.TEXT_DECORATION_STYLE => b.decoration.style = as_linestyle(k)
@@ -410,19 +435,20 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
     let media = engine.media
     let parent = data.parent
     let tx: u32 = if root { 0 } else { st.pool[parent].text }
-    let keys = ordered_keys(data.props)
+    let nkeys = data.props.keys.len()
     let fresh = false
-    for p in keys {
-        if PROP_FLAGS[p] & 1 != 0 { fresh = true }
-        if p >= prop.JUSTIFY_CONTENT && p <= prop.JUSTIFY_SELF &&
-            read_field(data.props, p) is .Some(value) && flow_position(value) is .Some(position) {
-            write_field(mut data.props, p, move position)
+    let inh_slots: Vec<(u16, u64)> = []
+    for i in 0..nkeys {
+        let p = data.props.keys[i]
+        if PROP_FLAGS[p] & 1 != 0 { fresh = true; inh_slots.push((p, i)) }
+        if p >= prop.JUSTIFY_CONTENT && p <= prop.JUSTIFY_SELF && flow_position(data.props.values[i]) is .Some(position) {
+            data.props.values[i] = move position
         }
-        if read_field(data.props, p) is .Some(Val.Global(k)) {
+        if data.props.values[i] is .Global(k) {
             let inherit = k == kw.INHERIT || (k != kw.INITIAL && PROP_FLAGS[p] & 1 != 0)
             if inherit && own_business(p) { data.asks_parent = true; if !root { st.asked.insert(parent) } }
-            let v = if inherit { inherited(st, parent, p) ?? starting_value(p) } else { starting_value(p) }
-            write_field(mut data.props, p, move v)
+            let v = if inherit { inherited(st, parent, p) ?? cached_starting_value(mut st, p) } else { cached_starting_value(mut st, p) }
+            data.props.values[i] = move v
         }
     }
     let context = media
@@ -448,10 +474,45 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
         }
         if root { t.color = if t.dark { base.WHITE } else { base.BLACK } }
         let dark = t.dark
-        for p in keys {
-            if PROP_FLAGS[p] & 1 == 0 { continue }
+        // Visit inherited properties in dependency order (ascending property ID).
+        for ii in 1..inh_slots.len() {
+            let cur = inh_slots[ii]
+            let jj = ii
+            while jj > 0 && cur.0 < inh_slots[jj - 1].0 {
+                inh_slots[jj] = inh_slots[jj - 1]
+                jj -= 1
+            }
+            if jj != ii { inh_slots[jj] = cur }
+        }
+        for pair in inh_slots {
+            let p = pair.0
+            let slot = pair.1
+            let raw: view Val = data.props.values[slot]
+            if raw is .Color(_) {
+                apply_text(mut st, mut t, p, raw, dark)
+                continue
+            }
+            if raw is .Dim { v: px, u: .Px } && px >= 0.0 {
+                apply_text(mut st, mut t, p, raw, dark)
+                if p == prop.FONT_SIZE {
+                    data.alternate_size = t.size
+                    units.em = t.size.to_f64()
+                    if root { units.rem = units.em }
+                    if units.em != px { data.props.values[slot] = Val.Dim { v: units.em, u: .Px } }
+                }
+                continue
+            }
+            if raw is .Num(x) && x >= 0.0 && !(p is prop.FONT_SIZE | prop.ORPHANS | prop.WIDOWS) {
+                apply_text(mut st, mut t, p, raw, dark)
+                if p == prop.FONT_WEIGHT && t.weight.to_f64() != x { data.props.values[slot] = Val.Num(t.weight.to_f64()) }
+                continue
+            }
+            if raw is .Kw(k) && !((k > 0 && k <= N_COLORS) || k == kw.TRANSPARENT) && !(p is prop.FONT_SIZE | prop.FONT_WEIGHT | prop.COLOR) {
+                apply_text(mut st, mut t, p, raw, dark)
+                if p == prop.WRITING_MODE { units.vertical = !(t.writing_mode is .HorizontalTb) }
+                continue
+            }
             units.percent = if p is prop.FONT_SIZE | prop.LINE_HEIGHT { units.em } else { -1.0 }
-            let .Some(raw) = read_field(data.props, p) else { continue }
             let basis = units
             if p == prop.FONT_SIZE && uses_font_length(raw) {
                 st.size_parents.insert(tx)
@@ -500,7 +561,7 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
             if p == prop.FONT_SIZE { v = Val.Dim { v: units.em, u: .Px } }
             if p == prop.FONT_WEIGHT { v = Val.Num(t.weight.to_f64()) }
             if p == prop.COLOR && !(v is .Wide(_)) { v = Val.Color(t.color) }
-            write_field(mut data.props, p, move v)
+            data.props.values[slot] = move v
         }
         if t.relative_spacing is .Some(l) { t.letter_spacing = st.resolve(l, t.size) }
         tx = keep_text(mut st,move t)
@@ -518,9 +579,13 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
     } else if !root { b.decoration.offset = st.pool[parent].decoration.offset }
     let grid = false
     let id = next_slot(st)
-    for p in keys {
+    let font_start = st.font_lengths.len()
+    let has_wk_bdb = has_field(data.props, prop.WEBKIT_BOX_DECORATION_BREAK)
+    for i in 0..nkeys {
+        let p = data.props.keys[i]
         if PROP_FLAGS[p] & 1 != 0 { continue }
-        let .Some(raw) = read_field(data.props, p) else { continue }
+        if p == prop.BOX_DECORATION_BREAK && has_wk_bdb { continue }
+        let raw: view Val = data.props.values[i]
         if raw is .Kw(_) | .Num(_) | .Color(_) | .Dim { u: .Px, .. } | .Dim { u: .Pct, .. } {
             if p >= prop.GRID_TEMPLATE_COLUMNS && p <= prop.GRID_COLUMN_END { grid = true }
             if !(p is prop.CONTENT | prop.COUNTER_INCREMENT | prop.COUNTER_RESET | prop.COUNTER_SET) {
@@ -545,6 +610,13 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
         let v = computed_range(p, normalized(raw, basis))
         if box_length(p) && uses_font_length(raw) {
             st.font_lengths.push(FontLength { id, prop_id:p, raw:raw.to_owned(), units:basis })
+            // Layout addresses deferred lengths by index. Keep this style's
+            // entries in property order without sorting all declarations.
+            let j = st.font_lengths.len() - 1
+            while j > font_start && st.font_lengths[j - 1].prop_id > p {
+                st.font_lengths.swap(j - 1, j)
+                j -= 1
+            }
         }
         // currentColor inside a paint expression must survive inheritance.
         // Resolve its pixels in apply_box, not in the inherited value.
@@ -557,7 +629,7 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
             prop.COUNTER_SET => b.counter_set = counter_pairs(mut atoms, v, 0)
             _ => apply_box(mut st, mut b, p, v, cc)
         }
-        write_field(mut data.props, p, move v)
+        data.props.values[i] = move v
     }
     if grid { apply_grid(mut st, mut atoms, mut b, data.props) }
     if has_field(data.props, prop.BACKGROUND_IMAGE) || has_field(data.props, prop.BACKGROUND_CLIP) { b.bg_layers = build_layers(mut st, data.props, false, cc) }
