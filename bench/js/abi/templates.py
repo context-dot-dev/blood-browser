@@ -14,12 +14,18 @@ with tempfile.TemporaryDirectory() as work:
         subprocess.run(['clang', '--target=x86_64-unknown-linux-gnu', '-c', *extra, root / source, '-o', obj], check=True)
         lines = subprocess.check_output(['objdump','-Mintel','--insn-width=16','-d',obj], text=True)
         result.append(f'pub fn X64.{name}_stub(mut m:X64) {{\n')
+        body = []
         for line in lines.splitlines():
             if '\t' not in line:
                 continue
             address, data, op = line.split('\t')
             blob = ','.join('0x'+v for v in data.split())
-            result.append(f'    m.emit([{blob}]) // {address.strip()} {op}\n')
+            body.append((blob, address.strip(), op))
+        result.append('    m.emit([\n')
+        for i, (blob, address, op) in enumerate(body):
+            comma = ',' if i+1 < len(body) else ''
+            result.append(f'        {blob}{comma} // {address} {op}\n')
+        result.append('    ])\n')
         result.append('}\n\n')
 text = ''.join(result).rstrip() + '\n'
 if '--write' in sys.argv:
