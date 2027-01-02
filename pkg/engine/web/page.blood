@@ -110,6 +110,18 @@ pub fn Page.pump_ready(mut p: Page, until: u64) -> u64 needs { jsjit.RunGenerate
     p.host.tools.wake
 }
 
+/// The controller may have switched from its direct socket to a
+/// reader thread (e.g. at a dialog). Look at the head only: don't
+/// reorder network traffic, or dispatch a callback while polling.
+pub fn Page.poll_relay(mut p:Page) {
+    if p.host.backlog.is_empty() {
+        if move p.host.io.next(0) is .Some(ev) { p.host.backlog.push(move ev) }
+    }
+    if p.host.backlog.is_empty() || event_id(p.host.backlog[0]) != net.WIRE.raw { return }
+    let ev = p.host.backlog.remove(0) catch { NotFound {} => return }
+    p.host.on_event(move ev)
+}
+
 priv fn pump_one(mut p: Page, until: u64) -> bool needs { jsjit.RunGenerated } {
     if script_tasks(mut p) { return true }
     if p.host.o.replay_io && !p.host.scheduler.network_burst { collect_ready(mut p.host) }
@@ -119,12 +131,17 @@ priv fn pump_one(mut p: Page, until: u64) -> bool needs { jsjit.RunGenerated } {
     // the ones they schedule themselves. Then give the queued I/O a turn.
     if p.host.view.scripts.dom_ready && p.host.view.phase is .Interactive && !p.host.backlog.is_empty() &&
         (p.host.o.replay_io || !p.host.scheduler.network_burst) {
-        let at = now()
-        for _ in 0..64 {
-            if now() >= until || next_task(mut p,at) != 0 { break }
-            if pending_navigation(mut p) || p.host.unsettled { return true }
+        // Preserve the original cutoff and count across controller
+        // turns. A callback rearming itself still cannot starve the I/O.
+        if p.host.scheduler.snapshot == 0 { p.host.scheduler.snapshot = now() }
+        while p.host.scheduler.taken < 64 {
+            if now() >= until || next_task(mut p,p.host.scheduler.snapshot) != 0 { break }
+            p.host.scheduler.taken += 1
+            if pending_navigation(mut p) || p.host.unsettled || p.sync_hook { return true }
         }
     }
+    p.host.scheduler.snapshot = 0
+    p.host.scheduler.taken = 0
     if !p.host.backlog.is_empty() {
         let ev = p.host.backlog.remove(0) catch { NotFound {} => return true }
         if p.host.o.replay_io { p.host.scheduler.network_burst = true }

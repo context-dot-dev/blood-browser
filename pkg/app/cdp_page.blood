@@ -264,7 +264,7 @@ priv fn settle(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } { settl
 
 /// With `leave` off, what scripts asked for that ends the document waits: the answer to the command
 /// that ran them comes first.
-priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) needs { jsjit.RunGenerated } {
+priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool, drive: bool = true) needs { jsjit.RunGenerated } {
     p.host.enter(p.top)
     for _round in 0..64 {
         sync_frames(mut c, mut p)
@@ -289,7 +289,10 @@ priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) needs { jsjit.Run
             if c.config.model_context { sync_model(mut c,mut p) }
             page_wishes(mut c, mut p)
         }
-        let more = p.catch_up()
+        // In the outer controller, publish the effects of the task we
+        // just finished without running another page task to do it.
+        // Synchronous drivers without an outer pump still make progress.
+        let more = drive && p.catch_up()
         sync_coverage(mut c, mut p)
         sync_phases(mut c, mut p)
         if !more && (!p.host.tops.is_empty() || p.host.io.tap.notes.is_empty() && p.host.tools.events.is_empty()) { break }
@@ -333,10 +336,25 @@ priv service Replies {
 /// Whether the reader thread has the wire, and every answer goes through the writer.
 priv fn relayed(p: web.Page) -> bool { p.host.tools.out is .Some(s) && s.tx.used() }
 
+// Limit even a single socket read containing many commands. Keep a
+// cursor into the original batch: no copying large payloads, and frames
+// read during a synchronous dialog cannot overtake the batch's tail.
+priv const COMMAND_BURST:u64 = 4
+
+priv fn poll_commands(mut line:Line, rest:std.sync.Channel<Vec<u8>>, mut page:web.Page) needs { Replies } {
+    if !page.host.tools.wire.is_empty() { return }
+    if relayed(page) { page.poll_relay() }
+    else { Replies.poll(mut line, rest, mut page.host.tools.wire) }
+}
+
 /// Give the page one turn, waiting until `by` for something to do. This thread waits for the client's
 /// commands and the network at once, so neither costs a second thread's wake-up.
 priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web.Page, by: u64) needs { jsjit.RunGenerated, Replies } {
     while !relayed(page) {
+        // A draw, publication of events or an I/O wake can itself have
+        // taken time. Recheck before selecting the next runnable task.
+        Replies.poll(mut line, rest, mut page.host.tools.wire)
+        if !page.host.tools.wire.is_empty() { return }
         let wake = page.pump_ready(by)
         if relayed(page) { return }
         if wake == 0 { Replies.poll(mut line, rest, mut page.host.tools.wire); return }
@@ -345,7 +363,8 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
         Replies.wait(mut line, rest, page.host.io, std.num.min(wake, page.host.io.due()), mut page.host.tools.wire)
         if !page.host.tools.wire.is_empty() || std.perf.now_ns() >= by { return }
     }
-    let _ = page.pump(by)
+    page.poll_relay()
+    if page.host.tools.wire.is_empty() { let _ = page.pump(by) }
 }
 
 priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, move jit: Option<jsjit.Port>) -> (u64, bool) needs { jsjit.RunGenerated, std.tasks.Tasks, Replies } {
@@ -420,6 +439,9 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
     let drawn = std.perf.now_ns()
     let ticket: u64 = 0
     let damaged = false
+    let frames:Vec<Vec<u8>> = []
+    let cursor:u64 = 0
+    let served:u64 = 0
     while !quit && !tabs.is_empty() {
         let look = std.u64.MAX
         let k: u64 = 0
@@ -431,7 +453,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             // or navigated this same target hundreds of times.
             let going = tabs[k].nav.is_some()
             if going { page.prepare_navigation(window) }
-            settle(mut tabs[k], mut page)
+            settle_until(mut tabs[k], mut page, true, false)
             if going && tabs[k].nav.is_none() { drawn = std.perf.now_ns() }
             if !tabs[k].driver.held.is_empty() { held_calls(mut tabs[k], mut page) }
             if tabs[k].tools.seq != 0 { tool_turn(mut tabs[k],mut page) }
@@ -466,7 +488,15 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             })
         }
         if new_windows(mut tabs, mut page) { continue }
-        if page.host.tools.wire.is_empty() {
+        if cursor == frames.len() { poll_commands(mut line,rest,mut page) }
+        let buffered = cursor < frames.len() || !page.host.tools.wire.is_empty()
+        if !buffered || served >= COMMAND_BURST {
+            if buffered {
+                // A close/retirement barrier must not start more script.
+                let head = if cursor < frames.len() { frames[cursor].view_of() } else { page.host.tools.wire[0].view_of() }
+                if head.is_empty() || head[0] == FRAME_RETIRE { served = 0; continue }
+            }
+            served = 0
             // What came up for a window already looked at can't wait for the next event.
             let idle = page.host.tools.events.is_empty() && (page.host.tops.is_empty() || page.host.io.tap.notes.is_empty())
             page.host.enter(page.top)
@@ -481,12 +511,23 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
                     if changed { continue }
                 } else { look = std.num.min(look, drawn + 16_000_000) }
             }
-            take_turn(mut line, rest, mut page, if idle { look } else { std.perf.now_ns() + 1_000_000 })
+            if buffered {
+                // Give ready work one opportunity, never sleep with a command waiting.
+                let _ = page.pump_ready(std.perf.now_ns() + 1_000_000)
+            } else {
+                take_turn(mut line, rest, mut page, if idle { look } else { std.perf.now_ns() + 1_000_000 })
+            }
         }
         // A script that just ran may have opened one, and commands for it wait here.
-        if !page.host.tools.wire.is_empty() && new_windows(mut tabs, mut page) { continue }
-        let frames = std.mem.take(mut page.host.tools.wire)
-        for i in 0..frames.len() {
+        if (cursor < frames.len() || !page.host.tools.wire.is_empty()) && new_windows(mut tabs, mut page) { continue }
+        if cursor == frames.len() {
+            frames = std.mem.take(mut page.host.tools.wire)
+            cursor = 0
+        }
+        let end = std.num.min(frames.len(),cursor + COMMAND_BURST - served)
+        for i in cursor..end {
+            cursor += 1
+            served += 1
             if frames[i].is_empty() { quit = true; break }
             if frames[i][0] == FRAME_RETIRE {
                 if frames[i].len() == 13 && i + 1 == frames.len() { ticket = std.bytes.load_u64_le(frames[i], 5) }
@@ -502,7 +543,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
             use_tab(mut tabs[t], mut page)
             wire_frame(mut tabs[t], mut page, frames[i])
             // Clients send a row of settings at once. Answer them in one write.
-            if i + 1 < frames.len() && brief_command(frames[i + 1]) && tabs[t].tx.len() < 16384 { continue }
+            if i + 1 < end && brief_command(frames[i + 1]) && tabs[t].tx.len() < 16384 { continue }
             send_reply(mut tabs[t], page.host.tools)
         }
     }
@@ -688,7 +729,7 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { jsjit.RunGenera
     }
     p.host.enter(p.top)
     // Events the command caused come before its answer, as from Chrome.
-    settle_until(mut c, mut p, false)
+    settle_until(mut c, mut p, false, false)
     // Record the page task, including its synchronous effects, but only
     // the portion inside the recording for the command that started it.
     if c.trace.on {
