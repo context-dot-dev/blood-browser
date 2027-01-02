@@ -1,0 +1,76 @@
+namespace js
+
+// The native is registered only in these tests. Change the suspended
+// activation's environment while no generated borrow can be live.
+priv fn pad_test_native(mut rt:Runtime,id:u32,base:u32,argc:u32) -> bool {
+    provide { jsjit.RunGenerated.Off } {
+    let n = rt.stack[base].ix()
+    if n == 1 { rt.host.tools.recording_coverage = true }
+    if n == 2 { rt.funcs[rt.frames[0].func].heat = 1 }
+    if n == 3 { forget_tier(mut rt); rt.tier[ROW_CONTROL][TW_GENERATION] += 1 }
+    if n == 4 {
+        for _ in 0..1000 { let _ = rt.new_array([]) }
+        rt.collect()
+    }
+    if n == 5 { return rt.threw(Value.int(77)) }
+    if n == 6 { rt.reserve_stack(rt.stack.len().to_u32()+100) }
+    if n == 9 {
+        // The native fits in the caller's window but a callback needs
+        // new stack space. It must not bypass check_call_entry.
+        let result = try rt.apply_here(rt.stack[base+1],UNDEFINED,[],UNDEFINED)
+        if result is .Err(e) { return rt.threw(e.v) }
+    }
+    rt.ret = Value.int(42)
+    true
+    }
+}
+
+test "the native pad roots the window and declines stale continuations" {
+    provide { jsjit.RunGenerated.Off } {
+    for what in 0u32..10 {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let m = rt.add_mod(NativeMod.Custom(pad_test_native))
+        rt.install(rt.global(),m,[Def { name:"probe", id:0, len:1, safe:true }])
+        let f = rt.eval_script("(() => 123)", "pad.js")?
+        let arg = rt.push(f)
+        let _ = rt.push(UNDEFINED)
+        baseline_start(mut rt,arg)?
+        let base = rt.frames[0].base
+        let callee = rt.get(rt.global(),rt.key("probe"))?
+        let window = rt.push(callee)
+        let _ = rt.push(UNDEFINED)
+        let _ = rt.push(Value.int(what.to_i32()))
+        if what == 9 { let _ = rt.push(f); rt.max_stack = rt.top }
+        init_tier(mut rt)
+        rt.tier[ROW_CONTROL][TW_GENERATION] = 9
+        rt.funcs[rt.frames[0].func].heat = HEAT_DONE
+        rt.fuel = if what == 7 { 1 } else { 100 }
+        if what == 8 { rt.recursion_guard = true; rt.native_limit = rt.depth }
+        let count = rt.gc_count
+        let argc = if what == 9 { 2u32 } else { 1u32 }
+        let result = try native_pad(mut rt,0,(window-base) | (argc<<16),9,count)
+        if what == 5 || what >= 8 {
+            let .Err(e) = result else { assert false; return }
+            if what == 5 { assert e.v == Value.int(77) }
+        } else {
+            assert result is .Ok(ok) && ok == (what == 0 || what == 6 || what == 7)
+            assert rt.stack[base] == Value.int(42)
+            if what == 7 { assert rt.fuel > 1 }
+            if what == 4 { assert rt.gc_count > count }
+        }
+        assert rt.depth == 0 && rt.no_gc == 0
+    }
+    }
+}
+
+test "native pad selection uses descriptor and calling convention" {
+    let local = 3u64 << 40
+    assert pad_form(local,0,3)
+    assert pad_form(local | (NATIVE_SAFE.to_u64()<<36),Q_REPLACE,3)
+    assert !pad_form(local,0,2)
+    assert !pad_form(local,Q_SELFHOSTED,3)
+    assert !pad_form(local,Q_APPLY,3) && !pad_form(local,Q_CALL,3)
+    assert !pad_form(local | (NATIVE_NODE_METHOD.to_u64()<<36),0,3)
+    assert !pad_form(local | (NATIVE_NODE_GETTER.to_u64()<<36),0,3)
+}
