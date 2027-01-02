@@ -185,6 +185,14 @@ those references and test label resolution and linking.
 The [experimental compiler](JS-TIERS.md) uses it only on an explicit
 `BLOOD_JS_JIT=baseline` or `profile` request. The default numeric worker
 keeps its existing mappings and probes; it never uses this arena.
+With the variable unset, unsupported hosts run the interpreter. With either
+explicit compiler setting, an unsupported platform, a build without JIT or
+a denied executable-mapping probe stops script-capable page jobs and
+servers that pass the request to their pages with status 4 and
+`blood-browser: baseline execution unavailable` on stderr. Diagnostics,
+static jobs and tools whose pages force interpreter mode do not require
+the compiler. Status 4 on its own also covers page failures. See the
+[command rules](JS-TIERS.md).
 
 The first root call to `GeneratedABI.allow` claims one OS thread for the
 process lifetime. Only that thread may reserve, publish, reset or enter.

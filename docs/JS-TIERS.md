@@ -5,6 +5,17 @@ Linux x86-64 experiment, **opt-in**. Run the browser with
 remains automatic when the variable is unset. With the default setting
 the new compiler does not publish code or map its arena. Use Blood.getJitStats: baselineAttempts, baselineCalls and
 baselineCompileNs are cumulative; enabled refers to the old worker.
+An explicit `baseline` or `profile` request requires a supported build and
+permission to execute generated code. If unavailable, the browser prints
+`blood-browser: baseline execution unavailable` to stderr and exits 4
+for a script-enabled page job or a server forwarding the request to its
+pages (HTTP, CDP and WebDriver). A job with `--no-js` still needs the tier
+if it explicitly evaluates a script or waits on a JavaScript expression.
+Help, version, reference, doctor, static jobs and commands whose pages
+force interpreter mode (MCP, run, agent) remain available. Check the
+message: 4 also covers page failures, including HTTP errors under `--fail`.
+Individual functions may still be interpreted with the compiler available.
+
 Do not enable on untrusted pages without independent validation of the
 emitter, guards and lifetime protocol.
 
