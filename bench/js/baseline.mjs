@@ -64,7 +64,16 @@ scripts.reverse_props = `(() => {
   };
 })()`;
 const dir = mkdtempSync(join(tmpdir(), 'baseline-'));
+// Node times the same file. Its program is fixed text: a kernel reaches it as a path, never as code assembled here.
+const runner = join(dir, 'node-runner.cjs');
 try {
+  writeFileSync(runner, `const [, , file, count] = process.argv;
+const fn = (0, eval)(require('node:fs').readFileSync(file, 'utf8'));
+for (let i = 0; i < 20; i++) fn();
+let start = process.hrtime.bigint(), result;
+for (let i = 0; i < Number(count); i++) result = fn();
+console.log(result, Number(process.hrtime.bigint() - start) / Number(count));
+`);
   console.log('kernel result interp_ns compiled_ns compile_ns static bytes dynamic ret unsupported numeric memory poll jitless_ns node_ns');
   for (const [name, expression] of Object.entries(scripts)) {
     const file = join(dir, name + '.js');
@@ -72,12 +81,7 @@ try {
     writeFileSync(file, js);
     const line = execFileSync(bench, ['baseline', file, iterations], {encoding:'utf8'}).trim();
     const node = flags => {
-      const program = `const fn = eval(${JSON.stringify(js)});
-        for(let i=0;i<20;i++) fn();
-        let start = process.hrtime.bigint(), result;
-        for(let i=0;i<${Number(iterations)};i++) result = fn();
-        console.log(result, Number(process.hrtime.bigint()-start)/${Number(iterations)});`;
-      const [result, ns] = execFileSync(process.execPath, [...flags, '-e', program], {encoding:'utf8'}).trim().split(' ');
+      const [result, ns] = execFileSync(process.execPath, [...flags, runner, file, iterations], {encoding:'utf8'}).trim().split(' ');
       if (result !== line.split('\t')[0]) throw Error(name + ' checksum: ' + result + ' vs ' + line);
       return Math.round(Number(ns));
     };
