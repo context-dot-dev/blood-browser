@@ -1,0 +1,178 @@
+namespace app
+
+/// An authenticator belongs to its creating session. Never transfer its
+/// credentials to another client, even one attached to the same window.
+priv fn disable_webauthn(mut c: Cdp, mut p: web.Page, session: u32) needs { jsjit.RunGenerated } {
+    let at = c.sess.find_index({ s => s.ix == session && s.webauthn }) ?? return
+    c.sess[at].webauthn = false
+    p.host.tools.test_devices.retain { a => a.window != c.window || a.owner != session }
+    p.host.tools.auth_events.retain { e => e.window != c.window || e.owner != session }
+    if !c.sess.any({ s => s.webauthn }) { release_webauthn(mut p.host.tools,c.window) }
+    p.refresh_webauthn()
+}
+
+priv fn release_webauthn(mut tools: web.Tools, window: u32) {
+    tools.auth_windows.retain { w => w != window }
+    tools.test_devices.retain { a => a.owner == web.NO_SLOT || a.window != window }
+    tools.auth_events.retain { e => e.window != window }
+}
+
+priv fn webauthn_options(v: std.json.Value, window: u32, id: str, session: u32) -> web.TestAuthenticator fails { DriverError } {
+    let protocol = wd_string(v,"protocol")?
+    if !(protocol is "ctap2" | "u2f") { fail invalid_arg("Unknown authenticator protocol") }
+    let version = if v.get_view("ctap2Version").is_none() { "ctap2_0" } else { wd_string(v,"ctap2Version")? }
+    if !(version is "ctap2_0" | "ctap2_1" | "ctap2_2") { fail invalid_arg("Unknown CTAP version") }
+    let transport = wd_string(v,"transport")?
+    if !(transport is "usb" | "nfc" | "ble" | "cable" | "hybrid" | "internal" | "smart-card") { fail invalid_arg("Unknown authenticator transport") }
+    for option in ["hasLargeBlob","hasCredBlob","hasMinPinLength","hasPrf","hasHmacSecret","hasHmacSecretMc","hasCmtgKey"] {
+        if device_bool(v,option,false)? { fail invalid_arg("Unsupported virtual authenticator option: $option") }
+    }
+    let limit = "maximumCredentialCountPerRpAndUser"
+    if v.get_view(limit).is_some() && !wd_integer(j_at(v,limit),1.0,1.0) { fail invalid_arg("Only $limit = 1 is supported") }
+    let device = web.TestAuthenticator {
+        window, id: base.own(id), owner: session, transport
+        protocol: if protocol == "u2f" { "ctap1/u2f" } else { "ctap2" }
+        resident: device_bool(v,"hasResidentKey",false)?, verification: device_bool(v,"hasUserVerification",false)?
+        consent: device_bool(v,"automaticPresenceSimulation",true)?, verified: device_bool(v,"isUserVerified",false)?
+        eligible: device_bool(v,"defaultBackupEligibility",false)?, backup: device_bool(v,"defaultBackupState",false)?
+    }
+    if protocol == "u2f" {
+        if !(device.transport is "usb" | "nfc" | "ble") { fail invalid_arg("U2F only supports usb, nfc and ble") }
+        if device.resident || device.verification { fail invalid_arg("U2F cannot use resident keys or user verification") }
+    }
+    device
+}
+
+/// CDP binary fields use padded base64. The shared store uses base64url.
+priv fn auth_binary(s: str) -> str {
+    let text = s.replace("-","+").replace("_","/")
+    while text.len() % 4 != 0 { text.push("=") }
+    text
+}
+
+priv fn webauthn_json(r: web.TestRegistration) -> str {
+    let count = if r.counter is .Some(n) { "$n" } else { "-1" }
+    let extra = ""
+    if r.user != "" { extra.push(",\"userHandle\":${q(auth_binary(r.user))}") }
+    if r.blob != "" { extra.push(",\"largeBlob\":${q(auth_binary(r.blob))}") }
+    if r.name != "" { extra.push(",\"userName\":${q(r.name)}") }
+    if r.display_name != "" { extra.push(",\"userDisplayName\":${q(r.display_name)}") }
+    "{\"credentialId\":${q(auth_binary(r.id))},\"isResidentCredential\":${r.resident},\"rpId\":${q(r.rp)},\"privateKey\":${q(std.enc.base64_str(r.key,.Standard))},\"signCount\":$count,\"backupEligibility\":${r.eligible},\"backupState\":${r.backup}$extra}"
+}
+
+priv fn webauthn_event(mut c: Cdp, owner: u32, device: str, r: web.TestRegistration, added: bool) {
+    let method = if added { "WebAuthn.credentialAdded" } else { "WebAuthn.credentialAsserted" }
+    if !c.sess.any({ s => s.ix == owner && s.webauthn }) { return }
+    c.emit_to(owner,method,"{\"authenticatorId\":${q(device)},\"credential\":${webauthn_json(r)}}")
+}
+
+priv fn webauthn_events(mut c: Cdp, mut tools: web.Tools) {
+    if tools.auth_events.is_empty() { return }
+    for e in tools.auth_events {
+        if e.window != c.window { continue }
+        webauthn_event(mut c,e.owner,e.device,e.credential,e.added)
+    }
+    tools.auth_events.retain { e => e.window != c.window }
+}
+
+priv fn check_credential_extensions(v: std.json.Value) fails { DriverError } {
+    for field in ["cmtgKeys","activeCmtgKeyIndex","generateCmtgKeyOnNextOperation"] {
+        if v.get_view(field).is_some() { fail invalid_arg("Unsupported credential field: $field") }
+    }
+}
+
+priv fn webauthn_device(mut c: Cdp, mut d: web.TestAuthenticator, method: str, v: std.json.Value) -> str fails { DriverError } {
+    match method {
+        "WebAuthn.setUserVerified" => d.verified = j_at(v,"isUserVerified").as_bool() ?? fail invalid_arg("Expected isUserVerified")
+        "WebAuthn.setAutomaticPresenceSimulation" => d.consent = j_at(v,"enabled").as_bool() ?? fail invalid_arg("Expected enabled")
+        "WebAuthn.setResponseOverrideBits" => {
+            let up = device_bool(v,"isBadUP",false)?
+            let uv = device_bool(v,"isBadUV",false)?
+            let bogus = device_bool(v,"isBogusSignature",false)?
+            d.bad_up = up
+            d.bad_uv = uv
+            d.bogus_signature = bogus
+        }
+        "WebAuthn.addCredential" => {
+            if d.records.len() >= 128 { fail invalid_arg("Registration limit") }
+            let credential = j_at(v,"credential")
+            check_credential_extensions(credential)?
+            let r = import_registration(d,credential)?
+            if d.records.any({ item => item.id == r.id }) { fail invalid_arg("Credential already registered") }
+            if credential.get_view("largeBlob").is_some() { fail invalid_arg("Large blobs are not supported") }
+            if r.resident && d.records.any({ item => item.resident && item.rp == r.rp && item.user == r.user }) {
+                fail invalid_arg("Resident credential already registered for this RP and user")
+            }
+            if d.protocol == "ctap1/u2f" && r.algorithm != "P-256" { fail invalid_arg("U2F requires ES256") }
+            if credential.get_view("userName").is_some() { r.name = wd_string(credential,"userName")? }
+            if credential.get_view("userDisplayName").is_some() { r.display_name = wd_string(credential,"userDisplayName")? }
+            webauthn_event(mut c,d.owner,d.id,r,true)
+            d.records.push(move r)
+        }
+        "WebAuthn.getCredentials" => {
+            let items: Vec<str> = []
+            for r in d.records { items.push(webauthn_json(r)) }
+            return "{\"credentials\":[${std.text.join(items,",")}]}"
+        }
+        "WebAuthn.clearCredentials" => d.records = []
+        _ => {
+            let id = credential_id(wd_string(v,"credentialId")?,true)?
+            let i = d.records.find_index({ r => r.id == id }) ?? fail invalid_arg("No such credential")
+            if method == "WebAuthn.getCredential" { return "{\"credential\":${webauthn_json(d.records[i])}}" }
+            if method == "WebAuthn.removeCredential" { let _ = try d.records.remove(i) }
+            else {
+                check_credential_extensions(v)?
+                registration_properties(mut d.records[i],v,true)?
+            }
+        }
+    }
+    "{}"
+}
+
+priv fn webauthn_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> str needs { jsjit.RunGenerated } fails { CdpError } {
+    if c.home != 0 { fail unknown(method) }
+    let at = c.sess.find_index({ s => s.ix == session }) ?? fail cdp_fail("Unknown session")
+    match method {
+        "WebAuthn.enable" => {
+            // The headless embedder has no native authenticator UI.
+            let _ = device_bool(v,"enableUI",false) ?? fail cdp_params("Expected boolean enableUI")
+            c.sess[at].webauthn = true
+            if !p.host.tools.auth_windows.contains(c.window) {
+                p.host.tools.auth_windows.push(c.window)
+                p.refresh_webauthn()
+            }
+            return "{}"
+        }
+        "WebAuthn.disable" => { disable_webauthn(mut c,mut p,session); return "{}" }
+        "WebAuthn.addVirtualAuthenticator" | "WebAuthn.removeVirtualAuthenticator" | "WebAuthn.setUserVerified"
+        | "WebAuthn.setAutomaticPresenceSimulation" | "WebAuthn.setResponseOverrideBits" | "WebAuthn.setCredentialProperties"
+        | "WebAuthn.addCredential" | "WebAuthn.getCredential" | "WebAuthn.getCredentials" | "WebAuthn.removeCredential" | "WebAuthn.clearCredentials" => {}
+        _ => fail unknown(method)
+    }
+    if !c.sess[at].webauthn { fail cdp_fail("WebAuthn is not enabled") }
+    if method == "WebAuthn.addVirtualAuthenticator" {
+        if p.host.tools.test_devices.len() >= 16 { fail cdp_fail("Virtual device limit") }
+        let id = c.fresh_id()
+        let device = webauthn_options(j_at(v,"options"),c.window,id,session) catch { DriverError { message, .. } => fail cdp_params(message) }
+        if device.transport == "internal" && p.host.tools.test_devices.any({ a => a.window == c.window && a.owner != web.NO_SLOT && a.transport == "internal" }) {
+            fail cdp_params("An internal authenticator already exists")
+        }
+        p.host.tools.test_devices.push(move device)
+        p.refresh_webauthn()
+        return "{\"authenticatorId\":${q(id)}}"
+    }
+    let id = j_str(v,"authenticatorId")
+    let i = p.host.tools.test_devices.find_index({ a => a.window == c.window && a.owner == session && a.id == id }) ?? fail cdp_params("Unknown authenticator")
+    if method == "WebAuthn.removeVirtualAuthenticator" {
+        let _ = try p.host.tools.test_devices.remove(i)
+        p.refresh_webauthn()
+        return "{}"
+    }
+    let result = webauthn_device(mut c,mut p.host.tools.test_devices[i],method,v) catch { DriverError { message, .. } => fail cdp_params(message) }
+    // Verification, presence and matching registrations determine which devices can respond.
+    if method is "WebAuthn.setUserVerified" | "WebAuthn.setAutomaticPresenceSimulation"
+        | "WebAuthn.addCredential" | "WebAuthn.removeCredential" | "WebAuthn.clearCredentials" {
+        p.refresh_webauthn()
+    }
+    result
+}

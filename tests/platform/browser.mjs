@@ -34,13 +34,14 @@ try {
       if(match) return match;
       await new Promise(r=>setTimeout(r,10));
     }
-    throw Error('waiting for ' + label + ': ' + JSON.stringify(log.slice(-4)));
+    throw Error('waiting for ' + label + ': ' + JSON.stringify(log.slice(-4),
+      (key, value) => key === 'privateKey' ? '[redacted]' : value));
   }
   async function send(method, params={}, sessionId) {
     const id = ++seq;
     ws.send(JSON.stringify({id,method,params,sessionId}));
     const m = await until(x=>x.id===id, method);
-    if(m.error) throw Error(method + ': ' + m.error.message);
+    if(m.error) throw Object.assign(Error(method + ': ' + m.error.message), { code: m.error.code });
     return m.result;
   }
   const { targetId } = await send('Target.createTarget',{url:'about:blank'});
