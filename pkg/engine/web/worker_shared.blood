@@ -69,6 +69,17 @@ pub fn Page.receive_shared(mut p: Page, move note: SharedNote) needs { jsjit.Run
     if note.action == "gone" { retire_worker(mut p.host,ix); return }
     if p.host.platform.workers[ix].sharing == SHARED_PENDING {
         if note.action == "local" {
+            // The local worker retains just its primary error endpoint.
+            let ids = p.host.platform.workers[ix].inbox.clone()
+            for id in ids {
+                let .Some(mail) = p.host.platform.mail.get_view(id) else { continue }
+                if !(mail.kind is .Connect) { continue }
+                let sender = mail.sender
+                let root = mail.constructor
+                if sender != p.host.platform.workers[ix].owner || root.ix != p.host.platform.workers[ix].endpoint {
+                    p.unroot(sender,root)
+                }
+            }
             p.host.platform.workers[ix].sharing = SHARED_LOCAL
             return
         }
@@ -78,19 +89,21 @@ pub fn Page.receive_shared(mut p: Page, move note: SharedNote) needs { jsjit.Run
             let .Some(mail) = move p.host.platform.mail.remove(id) else { continue }
             p.host.platform.mail_bytes -= mail_size(mail)
             if note.action == "reject" {
-                if mail.kind is .Connect { post_worker(mut p.host,mail.sender,WorkerMail { kind:.Error, worker:ix, target:mail.before.to_u32() }) }
+                if mail.kind is .Connect { post_worker(mut p.host,mail.sender,WorkerMail { kind:.Rejected, worker:ix, constructor:mail.constructor }) }
             } else if mail.kind is .Connect {
+                p.unroot(mail.sender,mail.constructor)
                 let _ = relay_client(mut p.host,ix,mail.sender,mail.remote,"")
             } else if mail.kind is .Message {
                 // Only a remote election needs IPC encoding. Use the
                 // already serialized graph, never re-read user getters.
-                let .Some(heap) = p.open_heap(mail.sender) else { continue }
-                let body = pack_pending(mut p.runtimes[heap.ix],mut mail.graph)
-                p.close_heap(heap)
-                if !relay_client(mut p.host,ix,mail.sender,mail.target,move body) {
-                    // The constructor turn has returned; notify its sending port.
-                    post_worker(mut p.host,mail.sender,WorkerMail { kind:.Message, worker:ix, target:mail.target, packed:"messageerror" })
+                if p.open_heap(mail.sender) is .Some(heap) {
+                    let body = pack_pending(mut p.runtimes[heap.ix],mut mail.graph)
+                    p.close_heap(heap)
+                    if move body is .Some(data) && relay_client(mut p.host,ix,mail.sender,mail.target,move data) { continue }
                 }
+                // postMessage already returned: report conversion and
+                // queue failures to the sender, not the receiving worker.
+                post_worker(mut p.host,mail.sender,WorkerMail { kind:.MessageError, worker:ix, target:mail.target })
             }
         }
         if note.action == "reject" { retire_worker(mut p.host,ix) }
@@ -101,7 +114,7 @@ pub fn Page.receive_shared(mut p: Page, move note: SharedNote) needs { jsjit.Run
         let endpoint = p.host.platform.workers[ix].clients[note.port]
         let to = (endpoint >> 32).to_u32()
         let root = (endpoint & 0xffffffff).to_u32()
-        let kind: MailKind = if note.action == "failed" { .PortFailed } else { .Message }
+        let kind: MailKind = match note.action { "failed" => .PortFailed, "overflow" => .MessageError, _ => .Message }
         post_worker(mut p.host,to,WorkerMail { kind:move kind, worker:ix, target:root, packed:move note.body })
         return
     }
@@ -112,14 +125,17 @@ pub fn Page.receive_shared(mut p: Page, move note: SharedNote) needs { jsjit.Run
         post_worker(mut p.host,doc,WorkerMail { kind:.Disconnect, worker:ix, sender })
     } else if note.action == "connect" {
         post_worker(mut p.host,doc,WorkerMail { kind:.Connect, worker:ix, sender, remote:note.port })
-    } else if note.action is "send" | "overflow" {
+    } else if note.action == "overflow" {
+        post_worker(mut p.host,doc,WorkerMail { kind:.MessageError, worker:ix, sender, target:note.port })
+    } else if note.action == "send" {
         post_worker(mut p.host,doc,WorkerMail { kind:.Message, worker:ix, sender, target:note.port, packed:move note.body })
     }
 }
 
-priv fn pack_pending(mut rt: js.Runtime, mut graph: WireGraph) -> str needs { jsjit.RunGenerated } {
-    let data = wire_decode(mut rt,mut graph) ?? return "messageerror"
-    pack_broadcast(mut rt,data) ?? "messageerror"
+priv fn pack_pending(mut rt: js.Runtime, mut graph: WireGraph) -> Option<str> needs { jsjit.RunGenerated } {
+    let data = wire_decode(mut rt,mut graph) ?? return .None
+    let body = pack_broadcast(mut rt,data) ?? return .None
+    .Some(move body)
 }
 
 priv fn shared_pack(mut rt: js.Runtime, value: js.Value) -> str needs { jsjit.RunGenerated } fails { js.Throw } {

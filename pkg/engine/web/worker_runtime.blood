@@ -44,7 +44,7 @@ priv struct WorkerInfo {
     loaded: bool = false
     source: Option<str> = .None
 }
-priv enum MailKind { Disconnect, PortFailed, Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
+priv enum MailKind { Disconnect, PortFailed, MessageError, Rejected, Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
 priv struct WorkerMail {
     kind: MailKind
     worker: u32
@@ -55,6 +55,8 @@ priv struct WorkerMail {
     channel: str = ""
     origin: str = ""
     before: u64 = 0
+    /// Retained until election so a rejected connection can fire error.
+    constructor: js.Root = js.Root { ix:NO_SLOT }
     /// A broadcast from another tab, in place of `graph`.
     packed: str = ""
     /// Where an error was thrown. `origin` holds the address of the script then.
@@ -238,6 +240,7 @@ pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Valu
         rt.unroot(root)
         fail win_error(mut rt,"QuotaExceededError","SharedWorker queue full")
     }
+    let constructor = root
     let endpoint = root.ix
     if !(rt.host.platform.workers[ix].sharing == SHARED_PENDING) && (rt.host.platform.workers[ix].owner != rt.host.at || rt.host.platform.workers[ix].endpoint != root.ix) { rt.unroot(root) }
     let shared = h
@@ -250,7 +253,7 @@ pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Valu
     if rt.host.platform.workers[ix].sharing == SHARED_REMOTE {
         let _ = relay_client(mut rt.host,ix,sender,root.ix,"")
     } else {
-        post_worker(mut rt.host, doc, WorkerMail { kind: .Connect, worker: ix, sender, remote: root.ix, before:endpoint.to_u64() })
+        post_worker(mut rt.host, doc, WorkerMail { kind: .Connect, worker: ix, sender, remote: root.ix, constructor })
     }
     rt.host.slots.shared_worker.at[shared.ix].port = port
     obj
@@ -404,6 +407,14 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
         }
         return
     }
+    if mail.kind is .Rejected {
+        if rt.owns(mail.constructor) {
+            let obj = rt.rooted(mail.constructor)
+            let _ = idb_fire(mut rt,obj,"error")
+            rt.unroot(mail.constructor)
+        }
+        return
+    }
     if mail.kind is .Error {
         if mail.target < rt.roots.len() {
             let v = rt.rooted(js.Root { ix: mail.target })
@@ -467,12 +478,11 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated }
             target = rt.rooted(js.Root { ix: mail.target })
         }
     }
-    if mail.kind is .PortFailed || mail.packed == "messageerror" {
-        if mail.kind is .PortFailed {
-            let port = unwrap(rt,target)
-            if port.cls == CLS_MESSAGE_PORT { MessagePort_close(mut rt,Handle { ix:port.ix }) }
-        }
-        let _ = idb_fire(mut rt,target,"messageerror")
+    if mail.kind is .PortFailed | .MessageError {
+        // Queue behind earlier deliveries and recheck close at dispatch.
+        let event = rt.new_object()
+        win_event(mut rt,target,"messageerror",event)
+        if mail.kind is .PortFailed { win_job(mut rt,15,[target],0) }
         return
     }
     if !mail.packed.is_empty() {
