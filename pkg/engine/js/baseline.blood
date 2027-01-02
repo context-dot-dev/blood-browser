@@ -2725,6 +2725,61 @@ priv fn native_quick(rt:Runtime, bits:u64) -> u8 {
     if q == Q_RX_TEST && rt.heap[v.ix()+2]>>40 != rt.realm.to_u64() { 0 } else { q }
 }
 
+/// Fast primitive conversions inside a checked, committed native
+/// window. Neither operation coerces an object here. On any miss
+/// return through the ordinary pad with its original operands.
+priv fn Lower.convert_window(mut c:Lower, q:u8, from:u32, dst:u32, complete:u32) {
+    let pad = c.m.label()
+    let ready = c.m.label()
+    c.m.slot(true,RAX,from)
+    c.tag(R10,RAX)
+    if q == Q_STRING {
+        c.m.alu_imm(jsjit.CMP,false,R10,TAG_STRING.to_u32())
+        c.m.jump(NOT_EQUAL,pad)
+    } else {
+        c.m.alu_imm(jsjit.CMP,false,R10,TAG_INT.to_u32())
+        c.m.jump(NOT_ABOVE,ready)
+        c.m.alu_imm(jsjit.CMP,false,R10,TAG_STRING.to_u32())
+        c.m.jump(NOT_EQUAL,pad)
+        c.m.mov(false,RAX,RAX)
+        c.inside(RAX,pad)
+        c.m.test_byte(cell(RAX,5),3) // HF_WIDE | HF_ROPE
+        c.m.jump(NOT_EQUAL,pad)
+        // The unsigned, nonempty subset of fast_parse_int_bytes.
+        // Nine decimal digits cannot overflow int32. Signs (including
+        // negative zero), whitespace and larger numbers use the pad.
+        c.m.load(false,R10,cell(RAX,0))
+        c.m.dec(false,R10)
+        c.m.alu_imm(jsjit.CMP,false,R10,8)
+        c.m.jump(ABOVE,pad)
+        c.m.load(false,RSI,cell(RAX,8))
+        c.m.alu(jsjit.ADD,true,R10,RSI)
+        // Last byte index in R10, directly in the entry (no CALL).
+        c.m.alu_load(jsjit.CMP,true,R10,jsjit.at(RSP,TEXT_ARGS))
+        c.m.jump(NOT_BELOW,pad)
+        c.m.alu_load(jsjit.ADD,true,RSI,jsjit.at(RSP,TEXT_ARGS-8))
+        c.m.alu_load(jsjit.ADD,true,R10,jsjit.at(RSP,TEXT_ARGS-8))
+        c.m.imm32(RAX,0)
+        let digit = c.m.label()
+        c.m.bind(digit)
+        c.m.load_byte(R11,jsjit.at(RSI,0))
+        c.m.alu_imm(jsjit.SUB,false,R11,48)
+        c.m.alu_imm(jsjit.CMP,false,R11,9)
+        c.m.jump(ABOVE,pad)
+        c.m.mul_imm(false,RAX,RAX,10)
+        c.m.alu(jsjit.ADD,false,RAX,R11)
+        c.m.inc(true,RSI)
+        c.m.alu(jsjit.CMP,true,RSI,R10)
+        c.m.jump(NOT_ABOVE,digit)
+        c.m.alu_load(jsjit.OR,true,RAX,c.pooled(POOL_INT))
+    }
+    c.m.bind(ready)
+    c.m.slot(false,RAX,dst)
+    c.charge_builtin()
+    c.m.jump(ALWAYS,complete)
+    c.m.bind(pad)
+}
+
 /// A generated-to-native tail transfer, separate from the script call
 /// template. Only the declared native descriptor is specialized: no
 /// function, property site or heap address becomes part of the guard.
@@ -2759,6 +2814,11 @@ priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, a
         c.constant(RSI,UNDEFINED.bits)
         c.m.slot(false,RSI,window+1)
     }
+    let converted = NIL
+    if argc != 0 && (q == Q_STRING || (q == Q_NUMBER && TEXT_AT_HAND)) {
+        converted = c.m.label()
+        c.convert_window(q,window+2,d.a,converted)
+    }
     c.m.dec(false,R8)
     // The launcher consumed word 12. Deposit the typed continuation
     // there, and RET to the permanent owner gate, never CALL out of
@@ -2771,6 +2831,7 @@ priv fn Lower.native_pad(mut c:Lower, d:BaselineOp, raw:u64, q:u8, window:u32, a
     c.m.alu(jsjit.OR,true,RAX,R8)
     if c.profile { c.m.stamp((TW_LEFT_AT*8).to_u32()) }
     c.m.ret()
+    if converted != NIL { c.m.bind(converted) }
 }
 
 /// CALL, BARE_CALL, INVOKE and NEW. False when there is nothing to emit.
