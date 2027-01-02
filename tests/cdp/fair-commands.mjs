@@ -3,6 +3,7 @@
 // each source, including the checkpoint, not one lucky interleaving.
 import {chromium} from 'playwright-core';
 import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const [, , blood, shell, rounds='4'] = process.argv;
 const seq = (n, tag) => Array.from({length:n}, (_, i) => tag + i);
@@ -70,7 +71,38 @@ async function exercise(browser, dialog) {
     // The port queue stays runnable from command 0 until p63.
     const race = turns.slice(0,turns.indexOf('p63')).map(s => s[0]).join('');
     const longest = tag => Math.max(0,...(race.match(new RegExp(tag+'+','g')) || []).map(x => x.length));
-    return {order, commands:longest('c'), ports:longest('p')};
+    return {order, commands:longest('c')};
+  } finally { await page.close(); }
+}
+
+// More than a typical Unix socket buffer. Send during the first task.
+// There is no ordering guarantee between racing sources, so allow for
+// missed windows on slow machines, but not a systematic extra turn.
+async function split(browser) {
+  const page = await browser.newPage();
+  const c = await page.context().newCDPSession(page);
+  const hits = [];
+  try {
+    for (let i=0; i<5; i++) {
+      await page.evaluate(() => {
+        window.seen = '';
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+          seen += 'p';
+          Promise.resolve().then(() => seen += 'm');
+          const end = performance.now() + 40;
+          while (performance.now() < end) {}
+        };
+        channel.port2.postMessage(0);
+        channel.port2.postMessage(1);
+      });
+      await delay(6);
+      const r = await c.send('Runtime.evaluate', {expression:'/*' + 'x'.repeat(512 * 1024) + '*/seen'});
+      assert(['', 'pm', 'pmpm'].includes(r.result.value), 'command interrupted a checkpoint');
+      hits.push(r.result.value);
+      await page.waitForFunction(() => seen === 'pmpm');
+    }
+    return hits;
   } finally { await page.close(); }
 }
 
@@ -78,6 +110,9 @@ let expected;
 for (const executablePath of [shell, blood]) {
   const browser=await chromium.launch({executablePath});
   try {
+    const hits = await split(browser);
+    console.log(executablePath, 'split', hits);
+    if(executablePath===blood) assert(hits.includes('pm'), 'split commands always missed the boundary');
     for(let i=0;i<+rounds;i++){
       const {order,...runs}=await exercise(browser,i%2===1);
       expected ??= order;
