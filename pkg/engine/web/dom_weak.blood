@@ -3,8 +3,8 @@
 /// A wrapper can hold expandos and listeners, so it may only go when no script could ever get back to
 /// its node. From any node of a tree a script reaches all the others. So a tree lives, wrappers and
 /// all, when it's the document's, when one of its wrappers was reached, or when something the page
-/// does holds one of its nodes. The wrappers of other trees go, with their listeners. Their nodes stay
-/// in the arena: numbers of nodes are never used again.
+/// does holds one of its nodes. The wrappers of other trees go, with their listeners. A full collection can
+/// also release the storage of those trees once the same fixed point is reached.
 ///
 /// The collector calls `mark_trees` until it finds nothing new, then `drop_wrappers`. Nothing else runs meanwhile,
 /// so that what one call found holds for the next: that looks only at the wrappers nobody had reached.
@@ -13,7 +13,15 @@ namespace web
 /// `known` holds the root of every node asked about and of those above it, `NO_SLOT` for the others: climbing from
 /// each node of a deep tree again took a second for 20,000 levels. `live` says of each root whether its tree lives.
 /// `left` has the wrappers that weren't reached yet, as world and node, once all were looked at.
-pub struct Alive { live: Vec<bool> = [], known: Vec<u32> = [], left: Vec<(u32, u32)> = [], begun: bool = false }
+pub struct Alive {
+    live: Vec<bool> = []
+    known: Vec<u32> = []
+    left: Vec<(u32, u32)> = []
+    begun: bool = false
+    // Cross-tree field references become strong when the owner tree lives.
+    links: Map<u32, Vec<base.NodeId>> = Map.new()
+    follow: Vec<u32> = []
+}
 
 /// The root of a node's tree, out of shadow trees and templates into their hosts'.
 @inline
@@ -45,14 +53,17 @@ priv fn Alive.climb(mut a: Alive, d: dom.Document, n: base.NodeId) -> u32 {
     root
 }
 
-priv fn Alive.pin(mut a: Alive, d: dom.Document, n: base.NodeId) {
+pub fn Alive.pin(mut a: Alive, d: dom.Document, n: base.NodeId) {
     if n.ix < d.nodes.len() { let r = a.root(d, n); a.hold(d, r) }
 }
 priv fn Alive.hold(mut a: Alive, d: dom.Document, root: u32) {
     if a.live.is_empty() { a.live = Vec.filled(d.nodes.len(), false) }
-    if root < a.live.len() { a.live[root] = true }
+    if root < a.live.len() && !a.live[root] {
+        a.live[root] = true
+        if !a.links.is_empty() && a.links.contains(root) { a.follow.push(root) }
+    }
 }
-priv fn Alive.lives(mut a: Alive, d: dom.Document, n: base.NodeId) -> bool {
+pub fn Alive.lives(mut a: Alive, d: dom.Document, n: base.NodeId) -> bool {
     let r = a.root(d, n)
     r < a.live.len() && a.live[r]
 }
@@ -70,22 +81,22 @@ priv fn pin_held(mut a: Alive, rt: js.Runtime) {
     let d: view dom.Document = h.doc
     a.pin(d, d.root)
     a.pin(d, dom.PAGE)
+    if !a.begun { pin_native(mut a, h) }
     // What loads or plays will fire events, whoever still knows of it.
-    h.view.images.for_each { n, use => if use.ix < h.images.len() && h.images[use.ix].state is .Loading { a.pin(d, base.NodeId { ix: n }) } }
     for r in h.view.scripts.resources { a.pin(d, r.0) }
     for x in h.view.undecided { a.pin(d, x.0) }
     for s in h.view.scripts.items { a.pin(d, s.node) }
-    h.html_api.media_ix.entries.for_each { key, _ => if (key >> 32).to_u32() == h.at { a.pin(d, base.NodeId { ix: key.to_u32() }) } }
     for w in h.html_api.decodes { if w.doc == h.at { a.pin(d, w.owner) } }
     // So do reactions and records on their way.
     for n in h.dom.custom.queue { a.pin(d, n) }
     for n in h.dom.custom.pending_nodes() { a.pin(d, n) }
-    h.dom.attr_nodes.for_each { owner, list => { for x in list { a.hold(d, x.ix) }; let _ = owner } }
+    for w in h.dom.watched { a.pin(d, w.on); a.pin(d, w.source) }
+    for n in h.dom.signals { a.pin(d, n) }
     let s: view Slots = h.slots
     for o in s.mutation_observer.at.slice(0, s.mutation_observer.at.len()) {
         for q in o.queue {
             let r: view MutationRecord = s.mutation_record.at[q.ix]
-            a.pin(d, r.target)
+            a.pin(d, r.target); a.pin(d, r.prev); a.pin(d, r.next)
             for n in r.added { a.pin(d, n) }
             for n in r.removed { a.pin(d, n) }
         }
@@ -93,8 +104,8 @@ priv fn pin_held(mut a: Alive, rt: js.Runtime) {
     pin_arena(mut a, rt, s.node_list) { a, d, x => { a.pin(d, x.f.root); for n in x.f.items { a.pin(d, n) } } }
     pin_arena(mut a, rt, s.html_collection) { a, d, x => { a.pin(d, x.f.root); for n in x.f.items { a.pin(d, n) } } }
     pin_arena(mut a, rt, s.abstract_range) { a, d, x => { a.pin(d, x.start.node); a.pin(d, x.end.node) } }
-    pin_arena(mut a, rt, s.mutation_record) { a, d, x => { a.pin(d, x.target); for n in x.added { a.pin(d, n) }; for n in x.removed { a.pin(d, n) } } }
-    pin_arena(mut a, rt, s.node_iterator) { a, d, x => a.pin(d, x.root) }
+    pin_arena(mut a, rt, s.mutation_record) { a, d, x => { a.pin(d, x.target); a.pin(d, x.prev); a.pin(d, x.next); for n in x.added { a.pin(d, n) }; for n in x.removed { a.pin(d, n) } } }
+    pin_arena(mut a, rt, s.node_iterator) { a, d, x => { a.pin(d, x.root); a.pin(d, x.at) } }
     pin_arena(mut a, rt, s.tree_walker) { a, d, x => { a.pin(d, x.root); a.pin(d, x.at) } }
     pin_arena(mut a, rt, s.x_path_result) { a, d, x => { for n in x.nodes { a.pin(d, n) } } }
     pin_arena(mut a, rt, s.canvas_rendering_context2_d) { a, d, x => a.pin(d, x.node) }
@@ -115,12 +126,26 @@ priv fn pin_held(mut a: Alive, rt: js.Runtime) {
     pin_arena(mut a, rt, s.style_sheet_list) { a, d, x => a.pin(d, x.root) }
     pin_arena(mut a, rt, s.text_track) { a, d, x => a.pin(d, x.owner) }
     pin_arena(mut a, rt, s.text_track_list) { a, d, x => a.pin(d, x.owner) }
+    pin_arena(mut a, rt, s.css_style_declaration) { a, d, x =>
+        match x.of {
+            .Inline(n) | .Computed { node: n, .. } => a.pin(d, n)
+            _ => {}
+        }
+    }
+    pin_arena(mut a, rt, s.dom_rect_read_only) { a, d, x => a.pin(d, x.owner) }
+    pin_arena(mut a, rt, s.svg_animated_length) { a, d, x => a.pin(d, x.n) }
+    pin_arena(mut a, rt, s.svg_length) { a, d, x => a.pin(d, x.n) }
+    pin_arena(mut a, rt, s.svg_length_list) { a, d, x => a.pin(d, x.n) }
+    pin_arena(mut a, rt, s.svg_angle) { a, d, x => a.pin(d, x.n) }
+    pin_arena(mut a, rt, s.svg_preserve_aspect_ratio) { a, d, x => a.pin(d, x.n) }
+    pin_arena(mut a, rt, s.navigation) { a, d, x => a.pin(d, x.ask.source) }
+    pin_arena(mut a, rt, s.animation_timeline) { a, d, x => if x.scroll is .Some(v) { a.pin(d, v.source) } }
     pin_arena(mut a, rt, s.validity_state) { a, d, x => a.pin(d, x.owner) }
 }
 
 /// Mark the wrappers of trees that live. True when that reached something new. Each collection begins with an empty `a`.
 pub fn mark_trees(mut rt: js.Runtime, mut a: Alive) -> bool {
-    if rt.host.bindings.nodes.is_empty() && rt.host.bindings.parked.is_empty() { return false }
+    if rt.host.doc.nodes.len() <= 1 && rt.host.bindings.nodes.is_empty() { return false }
     pin_held(mut a, rt)
     if a.begun {
         for i in 0..a.left.len() {
@@ -144,6 +169,9 @@ pub fn mark_trees(mut rt: js.Runtime, mut a: Alive) -> bool {
 /// Mark what `left` has of trees that live and take it out.
 priv fn Alive.revive(mut a: Alive, mut rt: js.Runtime) -> bool {
     let new = false
+    while (try a.follow.pop()).ok() is .Some(root) {
+        if a.links.remove(root) is .Some(nodes) { for n in nodes { a.pin(rt.host.doc, n) } }
+    }
     let left = std.mem.take(mut a.left)
     for x in left {
         let o = table(rt, x.0.to_u64())[x.1]
@@ -170,4 +198,244 @@ pub fn drop_wrappers(mut rt: js.Runtime) {
 /// The wrappers of each world by node: the last table is the one in use.
 priv fn table(rt: js.Runtime, w: u64) -> view Vec<u32> {
     if w < rt.host.bindings.parked.len() { rt.host.bindings.parked[w].nodes } else { rt.host.bindings.nodes }
+}
+
+/// A plain replacement can reuse its contiguous tail across collections.
+/// Its scratch root and empty fragment bracket the connected children.
+/// Any observer, wrapper or edit that prevents folding ends this cache.
+priv fn cached_markup(h: Host) -> bool {
+    h.view.markup_target.is_some() && h.view.markup_version == h.doc.version &&
+        h.view.markup_start + 1 < h.doc.nodes.len() && h.doc.nodes[h.doc.nodes.len() - 1].kind is .Fragment &&
+        can_fold(h, h.view.markup_start)
+}
+
+/// Non-JS users of node numbers. Trace these before the ephemeron loop
+/// ends: a listener on one of these trees can itself retain another tree.
+priv fn pin_native(mut a: Alive, h: Host) {
+    let d: view dom.Document = h.doc
+    let v: view View = h.view
+    a.pin(d, d.script_node)
+    a.pin(d, v.base_node)
+    if cached_markup(h) {
+        a.pin(d, base.NodeId { ix: v.markup_start.to_u32() })
+        a.pin(d, base.NodeId { ix: (d.nodes.len() - 1).to_u32() })
+    }
+    if v.selected_range is .Some(r) { a.pin(d, r.start.node); a.pin(d, r.end.node) }
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].published() || d.nodes[i].kind is .Document ||
+            (i < v.styles.of_node.len() && v.styles.of_node[i] != css.NO_STYLE) {
+            a.pin(d, base.NodeId { ix: i.to_u32() })
+        }
+    }
+    // Layout and style may still describe a previous document version.
+    for box in v.tree.boxes { a.pin(d, box.node) }
+    for x in v.layout_touched { a.pin(d, x.node); a.pin(d, x.at) }
+    a.pin(d, v.styles.local_edit)
+    for k in v.styles.base_prints.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for k in v.styles.hits_of.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for k in v.styles.bases.keys_view() { a.pin(d, base.NodeId { ix: k.0 }) }
+    for n in v.styles.containers { a.pin(d, n) }
+    for k in v.styles.asked_for.keys_view() { a.pin(d, base.NodeId { ix: k.0 }) }
+    for k in v.styles.pseudos.keys_view() { a.pin(d, base.NodeId { ix: k.0 }) }
+    for s in v.sheets { a.pin(d, s.owner) }
+    for x in v.anchors {
+        a.pin(d, x.node)
+        if x.at is .Box(n) { a.pin(d, n) }
+        for step in x.way { a.pin(d, base.NodeId { ix: step.0 }) }
+    }
+    for k in h.cssom.scrolls.keys_view() { if k.0 == h.at { a.pin(d, base.NodeId { ix: k.1 }) } }
+    for k in h.cssom.adopted.keys_view() { if k.0 == h.at { a.pin(d, base.NodeId { ix: k.1 }) } }
+    for k in h.cssom.anims_of.keys_view() { if k.0 == h.at { a.pin(d, base.NodeId { ix: k.1 }) } }
+    for x in h.cssom.scrolled { if x.0 == h.at { a.pin(d, x.1) } }
+    for x in h.cssom.smooth { if x.doc == h.at { for l in x.legs { if l.box is .Box(n) { a.pin(d, n) } } } }
+    h.cssom.holds.for_each { k, x => if k.0 == h.at { a.pin(d, base.NodeId { ix: k.1 }); a.pin(d, x.x); a.pin(d, x.y) } }
+    for x in h.cssom.effects { a.pin(d, x.target) }
+    for x in h.cssom.anims {
+        if x.doc != h.at { continue }
+        if x.scroll is .Some(s) { a.pin(d, s.source) }
+        match x.kind {
+            .Css { node, .. } | .Transition { node, .. } => a.pin(d, node)
+            _ => {}
+        }
+    }
+    for k in d.top_layer.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    d.parser_forms.for_each { k, n => { a.pin(d, base.NodeId { ix: k }); a.pin(d, n) } }
+    d.selected_sources.for_each { k, n => { a.pin(d, base.NodeId { ix: k }); a.pin(d, n) } }
+    h.dom.manual.for_each { k, list => { a.pin(d, base.NodeId { ix: k }); for n in list { a.pin(d, n) } } }
+    h.dom.manual_slot.for_each { k, n => { a.pin(d, base.NodeId { ix: k }); a.pin(d, n) } }
+    for f in h.dom.form_customs { a.pin(d, f.node); a.pin(d, f.form) }
+    for def in h.dom.custom.defs { for n in def.building { a.pin(d, n) } }
+    pin_input(mut a, h)
+    pin_loader(mut a, h)
+}
+
+priv fn pin_input(mut a: Alive, h: Host) {
+    let d: view dom.Document = h.doc
+    let i: view InputState = h.events.input
+    if i.leap is .Into(n) { a.pin(d, n) }
+    if i.press is .Some(b) { a.pin(d, b.0.node); a.pin(d, b.1.node) }
+    if i.sizing is .Some(s) { a.pin(d, s.node) }
+    for n in i.styles { a.pin(d, n) }
+    a.pin(d, i.space_target); a.pin(d, i.over); a.pin(d, i.captured)
+    a.pin(d, i.pressed); a.pin(d, i.backdrop_press); a.pin(d, i.pop_light_down)
+    a.pin(d, i.grabbed); a.pin(d, i.edited)
+    for x in h.events.edits.done { a.pin(d, x.node) }
+    for x in h.events.edits.undone { a.pin(d, x.node) }
+    h.events.forwarded.for_each { _, n => a.pin(d, n) }
+    for k in h.events.details.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for x in h.view.dialogs.entries { a.pin(d, x.node) }
+    let api: view HtmlState = h.html_api
+    if api.focused.lookup(h.at) is .Some(n) { a.pin(d, n) }
+    for x in api.popovers { if x.doc == h.at { a.pin(d, x.node); a.pin(d, x.parent) } }
+    for n in api.screen.full { a.pin(d, n) }
+    for x in api.screen.asked { a.pin(d, x.node) }
+    api.fields.entries.for_each { key, ix => if (key >> 32).to_u32() == h.at {
+        let f: view FieldState = api.data[ix]
+        // A queued toggle has an independent lifetime until dispatch.
+        a.pin(d, f.toggle.node); a.pin(d, f.toggle.source)
+        if f.restore_focus.is_some() || f.pop_target.is_some() || f.command_target.is_some() {
+            let root = a.root(d, base.NodeId { ix: key.to_u32() })
+            let edges = a.links.remove(root) ?? []
+            if edges.is_empty() && a.live[root] { a.follow.push(root) }
+            if f.restore_focus.is_some() { edges.push(f.restore_focus) }
+            if f.pop_target.is_some() { edges.push(f.pop_target) }
+            if f.command_target.is_some() { edges.push(f.command_target) }
+            a.links.insert(root, move edges)
+        }
+    } }
+    api.refs.for_each { k, list => { a.pin(d, base.NodeId { ix: (k >> 32).to_u32() }); for n in list { a.pin(d, n) } } }
+    api.ref_arrays.for_each { k, list => { a.pin(d, base.NodeId { ix: (k >> 32).to_u32() }); for n in list.0 { a.pin(d, n) } } }
+    api.inner_aria.for_each { k, x => {
+        a.pin(d, base.NodeId { ix: k })
+        x.refs.for_each { _, list => { for n in list { a.pin(d, n) } } }
+    } }
+    api.past_names.for_each { k, n => { a.pin(d, base.NodeId { ix: k.0.to_u32() }); a.pin(d, n) } }
+    for k in api.radio_lists.keys_view() { a.pin(d, base.NodeId { ix: k.0.to_u32() }) }
+}
+
+priv fn pin_loader(mut a: Alive, h: Host) {
+    let d: view dom.Document = h.doc
+    let v: view View = h.view
+    // Completed uses belong to their element. Queued events and decodes
+    // hold their own references until they run.
+    v.images.for_each { k, use => {
+        if h.images[use.ix].state is .Loading { a.pin(d, base.NodeId { ix: k }) }
+    } }
+    for k in v.sprites.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for k in v.frames.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for k in v.frame_pictures.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for k in v.svg_clocks.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for k in v.spec.hinted.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for x in v.spec.entries { a.pin(d, x.owner) }
+    for x in v.spec.waiting { a.pin(d, x.1) }
+    for x in v.csp_told { a.pin(d, x.node) }
+    for n in v.lazy { a.pin(d, n) }
+    for n in v.autofocus.nodes { a.pin(d, n) }
+    for k in h.canvases.nodes.keys_view() { a.pin(d, base.NodeId { ix: k.to_u32() }) }
+    for k in h.canvases.placeholders.keys_view() { a.pin(d, base.NodeId { ix: k.to_u32() }) }
+    for k in h.canvases.pictures.keys_view() { a.pin(d, base.NodeId { ix: k.to_u32() }) }
+    for k in h.html_api.trusted_scripts.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    h.html_api.media_ix.entries.for_each { key, ix => if (key >> 32).to_u32() == h.at {
+        let x: view HtmlMedia = h.html_api.media[ix]
+        a.pin(d, x.node); a.pin(d, x.candidate)
+        for candidate in x.candidates { a.pin(d, candidate.0) }
+    } }
+    // Retired views can still be reached through their WindowProxy.
+    for doc in 1..h.documents() {
+        let peer: view View = frame_view(h, doc)
+        if !peer.gone && peer.parent == h.at { a.pin(d, peer.owner) }
+    }
+    let s: view Scripts = v.scripts
+    a.pin(d, s.due); a.pin(d, s.current)
+    for n in s.drawings { a.pin(d, n) }
+    for n in s.timed { a.pin(d, n) }
+    for x in s.media_events { a.pin(d, x.2) }
+    for k in s.timing.keys_view() { a.pin(d, base.NodeId { ix: k }) }
+    for k in s.unfolded { a.pin(d, base.NodeId { ix: k }) }
+    s.images.for_each { _, list => { for n in list { a.pin(d, n) } } }
+    for x in h.scheduler.alarms {
+        if x.doc == h.at && x.kind is .Details | .ScriptFailure { a.pin(d, base.NodeId { ix: x.handle }) }
+    }
+}
+
+/// peer_export roots every exported wrapper in its owning heap. Only
+/// a suspended crossing can hold additional bare IDs in native locals.
+/// The document count includes retired and even hollowed frame slots.
+priv fn can_sweep(h: Host) -> bool {
+    h.html_api.bridge.depth == 0 && h.view.parser.is_empty() && h.view.written.is_empty() &&
+        h.view.scripts.parser_edits.is_empty() && h.events.depth == 0 && !h.observe
+}
+
+pub fn dom_pressure(h: Host) -> bool { h.doc.sweep_due() && can_sweep(h) }
+
+/// The field map is page-wide. Release roots only in the owning heap
+/// and update indices for all documents when compacting its dense vector.
+priv fn sweep_fields(mut rt: js.Runtime, keep: [bool]) {
+    let doc = rt.host.at
+    let dead: Vec<u64> = []
+    for key in rt.host.html_api.fields.keys_view() {
+        if (key >> 32).to_u32() == doc && !keep[key.to_u32()] { dead.push(key) }
+    }
+    if dead.is_empty() { return }
+    for key in dead {
+        let ix = rt.host.html_api.fields.remove(key) ?? continue
+        if rt.host.html_api.data[ix].files is .Some(r) { rt.unroot(r) }
+        if rt.host.html_api.data[ix].form_value is .Some(r) { rt.unroot(r) }
+    }
+    let old = std.mem.take(mut rt.host.html_api.data)
+    for key in rt.host.html_api.fields.entries.keys() {
+        let ix = rt.host.html_api.fields.lookup(key) ?? continue
+        let next = rt.host.html_api.data.len().to_u32()
+        rt.host.html_api.data.push(std.mem.replace(mut old[ix], FieldState {}))
+        rt.host.html_api.fields.insert(key, next)
+    }
+}
+
+pub fn sweep_trees(mut rt: js.Runtime, mut a: Alive) {
+    if !a.begun || !can_sweep(rt.host) { return }
+    let keep: Vec<bool> = []
+    for i in 0..rt.host.doc.nodes.len() {
+        keep.push(a.lives(rt.host.doc, base.NodeId { ix: i.to_u32() }))
+    }
+    sweep_fields(mut rt, keep)
+    // Drop the element's use before reusing its slot. The picture is shared.
+    for k in rt.host.view.images.keys() {
+        if !keep[k] { let _ = rt.host.view.images.remove(k) }
+    }
+    // Attached Attr objects climb to their owner, just like shadow roots.
+    // Detached attributes have their own wrapper and are independent.
+    for k in rt.host.dom.attr_nodes.keys() {
+        if !keep[k] { let _ = rt.host.dom.attr_nodes.remove(k) }
+    }
+    for k in rt.host.events.attrs.keys() {
+        if !keep[(k >> 32).to_u32()] { let _ = rt.host.events.attrs.remove(k) }
+    }
+    for key in rt.host.events.index.entries.keys() {
+        let r = Ref { cls: (key >> 32).to_u16(), ix: key.to_u32() }
+        let n = r.as_node()
+        if n.ix < keep.len() && !keep[n.ix] { target_free(mut rt.host, r) }
+    }
+    for key in rt.host.view.stirs.keys() {
+        if !keep[(key >> 32).to_u32()] { let _ = rt.host.view.stirs.remove(key) }
+    }
+    for key in rt.host.view.swarms.keys() {
+        if !keep[key.up] { let _ = rt.host.view.swarms.remove(key) }
+    }
+    for i in 0..keep.len() {
+        if keep[i] { continue }
+        let ix = i.to_u32()
+        if !rt.host.dom.custom.of_node.is_empty() { let _ = rt.host.dom.custom.of_node.remove(ix) }
+        if !rt.host.dom.has_internals.is_empty() { let _ = rt.host.dom.has_internals.remove(ix) }
+        if !rt.host.dom.slot_counts.is_empty() { let _ = rt.host.dom.slot_counts.remove(ix) }
+        if !rt.host.view.scripts.template_details.is_empty() { let _ = rt.host.view.scripts.template_details.remove(ix) }
+        if !rt.host.view.enabled_links.is_empty() { let _ = rt.host.view.enabled_links.remove(ix) }
+        if !rt.host.view.awake.is_empty() { let _ = rt.host.view.awake.remove(ix) }
+        if !rt.host.view.sections.is_empty() { let _ = rt.host.view.sections.remove(ix) }
+    }
+    rt.host.dom.query_reads.clear()
+    rt.host.view.labels = LabelIndex {}
+    rt.host.view.scripts.named.clear()
+    rt.host.view.scripts.named_shape = std.u64.MAX
+    if !cached_markup(rt.host) { rt.host.view.markup_target = base.NO_NODE }
+    rt.host.doc.sweep(keep)
 }

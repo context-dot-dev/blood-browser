@@ -1,5 +1,5 @@
 /// The document tree. Nodes live in one arena and are named by `base.NodeId`, so a node costs one
-/// allocation-free slot and links are 4 bytes. Nodes are never freed while the document lives.
+/// allocation-free slot and links are 4 bytes. Only a full host trace can release detached trees.
 namespace dom
 
 @derive(Copy, Eq, Hash, Show)
@@ -37,7 +37,7 @@ pub struct Attr {
 pub struct Node {
     pub kind: Kind
     pub ns: Ns = .None
-    /// `FORM_*` bits, 0 for what is no part of a form.
+    /// Form membership, form state and arena flags.
     priv form: u8 = 0
     /// The namespace's address when `ns` is `Other`.
     pub uri: base.Atom = base.NO_ATOM
@@ -106,6 +106,15 @@ pub const FORM_OUT_OF_RANGE: u8 = 8
 pub const FORM_PLACEHOLDER: u8 = 16
 /// A form control, a form or a fieldset: one of `Document.form_parts`.
 priv const FORM_PART: u8 = 128
+priv const VACANT: u8 = 64
+priv const PUBLISHED: u8 = 32
+priv const FORM_MASK: u8 = 31
+
+priv const CURSOR: u64 = 0
+priv const END_FREE: u64 = 1
+priv const BOUNDARY: u64 = 2
+priv const SWEEP_AT: u64 = 3
+priv const HEADER: u32 = 4
 
 /// What changed, for mutation observers and for restyling. Recorded only while `log_mutations`.
 pub enum Change {
@@ -171,8 +180,10 @@ pub struct Document {
     /// While `watch_places`: where changes were made, though styles may have read and cleared the log since. The reader empties it.
     pub watch_places: bool = false
     pub places: Vec<Place> = []
-    /// By atom: the first element with that `id`, in no order and in the tree or not.
-    priv id_heads: Vec<base.NodeId> = []
+    /// Rebuilt together on each sweep. After four cursors come the free
+    /// slots in ascending order, then the ID chain heads indexed by atom.
+    /// Keeping one index avoids growing every parser snapshot.
+    priv index: Vec<base.NodeId> = [base.NodeId { ix: HEADER }, base.NodeId { ix: HEADER }, base.NodeId { ix: 0 }, base.NodeId { ix: 32768 }]
     /// Documents scripts made, by the index of their node.
     pub more: Map<u32, DocInfo> = Map.new()
     /// A table can separate a control from the parser's form element pointer.
@@ -229,17 +240,22 @@ pub fn Document.new() -> Document {
 pub fn Document.at(d: Document, n: base.NodeId) -> view Node { d.nodes[n.ix] }
 
 priv fn add(mut d: Document, move n: Node) -> base.NodeId {
-    let id = base.NodeId { ix: d.nodes.len().to_u32() }
+    let id = base.NodeId { ix: if d.index[CURSOR].ix < d.index[END_FREE].ix { d.index[d.index[CURSOR].ix].ix } else { d.nodes.len().to_u32() } }
     let part = n.kind is .Element && n.ns is .Html && (n.name == base.atom.INPUT || n.name == base.atom.BUTTON || n.name == base.atom.SELECT ||
         n.name == base.atom.TEXTAREA || n.name == base.atom.FORM || n.name == base.atom.FIELDSET)
     if n.kind is .Element && n.ns is .Html && n.name == base.atom.TITLE { d.has_title = true }
-    d.nodes.push(move n)
+    if d.index[CURSOR].ix < d.index[END_FREE].ix {
+        d.nodes[id.ix] = move n
+        d.index[CURSOR].ix += 1
+    } else { d.nodes.push(move n) }
     if part { d.add_form_part(id) }
     id
 }
 
 /// From here on `n` is one of `form_parts`, in the tree or not.
 pub fn Document.add_form_part(mut d: Document, n: base.NodeId) {
+    // A reused slot (or custom element upgrade) does not grow the arena.
+    if d.form_nodes == d.nodes.len() { d.form_nodes = 0 }
     d.nodes[n.ix].form |= FORM_PART
     if d.form_end == 0 || n.ix < d.form_first { d.form_first = n.ix }
     d.form_end = std.num.max(d.form_end, n.ix + 1)
@@ -257,9 +273,9 @@ pub fn Document.next_form_part(d: Document, from: u32) -> base.NodeId {
     base.NO_NODE
 }
 
-pub fn Document.form_state(d: Document, n: base.NodeId) -> u8 { d.nodes[n.ix].form & ~FORM_PART }
+pub fn Document.form_state(d: Document, n: base.NodeId) -> u8 { d.nodes[n.ix].form & FORM_MASK }
 pub fn Document.set_form_state(mut d: Document, n: base.NodeId, bits: u8) {
-    d.nodes[n.ix].form = d.nodes[n.ix].form & FORM_PART | bits
+    d.nodes[n.ix].form = d.nodes[n.ix].form & ~FORM_MASK | (bits & FORM_MASK)
 }
 
 /// A new HTML element with no parent. `name` is lower case.
@@ -646,4 +662,71 @@ pub fn Document.disclosure_hidden(d: Document, child: base.NodeId) -> bool {
         at = d.at(at).next
     }
     false
+}
+
+/// A marker for a run of allocations between collections. Unlike the
+/// physical arena length this counts holes filled by a parser or clone.
+@inline
+pub fn Document.allocated(d: Document) -> u64 { d.nodes.len() - (d.index[END_FREE].ix - d.index[CURSOR].ix).to_u64() }
+
+pub fn Document.allocation(d: Document, pos: u64) -> base.NodeId {
+    let boundary = d.index[BOUNDARY].ix.to_u64()
+    if pos < boundary { d.index[pos + d.index[END_FREE].ix.to_u64() - boundary] }
+    else { base.NodeId { ix: pos.to_u32() } }
+}
+
+pub fn Document.occupied(d: Document, n: base.NodeId) -> bool {
+    n.ix < d.nodes.len() && d.nodes[n.ix].form & VACANT == 0
+}
+
+/// Clients can retain numeric IDs independently of wrapper lifetimes.
+pub fn Document.publish(mut d: Document, n: base.NodeId) { d.nodes[n.ix].form |= PUBLISHED }
+pub fn Node.published(n: Node) -> bool { n.form & PUBLISHED != 0 }
+
+/// A streaming parser uses a persistent physical cursor across script
+/// calls. Leave outstanding holes for the next sweep after it closes.
+pub fn Document.append_only(mut d: Document) { d.index[CURSOR].ix = d.index[END_FREE].ix }
+
+pub fn Document.sweep_due(d: Document) -> bool { d.allocated() >= d.index[SWEEP_AT].ix }
+
+/// The host has finished tracing. Every member of a tree (including
+/// shadow and template hosts) has the same liveness. No live ID moves.
+/// Rebuild ID chains in one pass, even for thousands of duplicate IDs.
+pub fn Document.sweep(mut d: Document, keep: [bool]) {
+    assert keep.len() == d.nodes.len() && keep[PAGE.ix] && keep[d.root.ix]
+    d.index.truncate(HEADER.to_u64())
+    d.index[CURSOR].ix = HEADER
+    d.index[BOUNDARY].ix = d.nodes.len().to_u32()
+    for i in 0..d.nodes.len() {
+        if !keep[i] || d.nodes[i].form & VACANT != 0 { d.index.push(base.NodeId { ix: i.to_u32() }) }
+    }
+    d.index[END_FREE].ix = d.index.len().to_u32()
+    let changed = false
+    for i in 0..d.nodes.len() {
+        let ix = i.to_u32()
+        if d.nodes[i].form & VACANT != 0 { continue }
+        if keep[i] {
+            let id = d.nodes[i].id
+            if id != base.NO_ATOM { link_id(mut d, base.NodeId { ix }, id) }
+            continue
+        }
+        if d.nodes[i].flags & F_SHADOW_ROOT != 0 { d.shadows -= 1 }
+        if !d.registries.is_empty() { let _ = d.registries.remove(ix) }
+        if !d.is_names.is_empty() { let _ = d.is_names.remove(ix) }
+        if !d.unstyled.is_empty() { let _ = d.unstyled.remove(ix) }
+        if !d.mixed.is_empty() { let _ = d.mixed.remove(ix) }
+        // Assignment drops all owned text, attributes and token vectors.
+        d.nodes[i] = Node { kind: .Comment, form: VACANT }
+        changed = true
+    }
+    let live = d.allocated()
+    d.index[SWEEP_AT].ix = live.to_u32().saturating_add(std.num.max(32768, live.to_u32() / 2))
+    if changed {
+        // The style journal is a cache, not the observer record queue.
+        d.log_restyle()
+        d.places.retain { p => keep[p.node.ix] }
+        d.inline_target = base.NO_NODE
+        d.inline_version = 0
+        d.form_nodes = 0
+    }
 }

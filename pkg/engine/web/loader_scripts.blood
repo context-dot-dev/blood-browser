@@ -307,21 +307,22 @@ priv fn scan_loader(mut p:Page, mut s:LoaderScan, one:bool) -> bool needs { jsji
     changed
 }
 
-/// Keep the synchronous path's O(1) snapshot. A controller consumes
-/// only the front item and leaves both the tail and any subsequent
-/// appends in the document (so a replacement discards them together).
-priv fn loader_batch<T: std.Storable>(mut queue:Vec<T>, mut left:u64, one:bool) -> Vec<T> {
-    if !one { return std.mem.take(mut queue) }
-    // Count on first entry, after the preceding stage's checkpoint.
-    // The caller advances stages as soon as the count reaches zero.
-    if left == 0 { left = queue.len() }
-    if queue.is_empty() { left = 0; return [] }
+/// Snapshot a count, leaving the targets in the document for the tracer
+/// until their callbacks finish. Appends belong to the next pass.
+priv fn loader_batch(size:u64, mut left:u64, one:bool) -> u64 {
+    if !one { return size }
+    if left == 0 || size == 0 { left = size }
+    if left == 0 { return 0 }
     left -= 1
-    if queue.len() == 1 { return std.mem.take(mut queue) }
-    let item = queue.remove(0) catch { NotFound {} => return [] }
-    let out:Vec<T> = []
-    out.push(move item)
-    move out
+    1
+}
+
+priv fn loader_delivered<T: std.Storable>(mut queue:Vec<T>, count:u64) {
+    if count == 0 { return }
+    if count == queue.len() { queue.clear(); return }
+    if count == 1 { let _ = try queue.remove(0); return }
+    let skip = count
+    queue.retain { _ => if skip == 0 { true } else { skip -= 1; false } }
 }
 
 /// True suspends the scan at this document. False advances to the
@@ -345,29 +346,33 @@ priv fn scan_document(mut p:Page, mut s:LoaderScan, one:bool, mut changed:bool) 
         if one && changed { return true }
     }
     if s.stage is .Media {
-        let media_events = loader_batch(mut p.host.view.scripts.media_events,mut s.left,one)
+        let media = loader_batch(p.host.view.scripts.media_events.len(),mut s.left,one)
         let opened = p.host.view.scripts.opens
-        for (ix, generation, n, kind) in media_events {
+        for j in 0..media {
             if p.host.view.scripts.opens != opened { break }
+            let (ix, generation, n, kind) = p.host.view.scripts.media_events[j].clone()
             // A durationchange handler can start a different load before loadedmetadata.
             if ix >= p.host.html_api.media.len() || p.host.html_api.media[ix].generation != generation { continue }
             fire(mut p, kind, n)
             changed = true
         }
         if p.host.view.scripts.opens != opened { s.left = 0 }
+        else { loader_delivered(mut p.host.view.scripts.media_events,media) }
         if one && s.left != 0 { return true }
         s.stage = .Resources
         if one && changed { return true }
     }
     if s.stage is .Resources {
-        let finished = loader_batch(mut p.host.view.scripts.resources,mut s.left,one)
+        let finished = loader_batch(p.host.view.scripts.resources.len(),mut s.left,one)
         let before = p.host.view.scripts.opens
-        for r in finished {
+        for j in 0..finished {
             if p.host.view.scripts.opens != before { break }
+            let r = p.host.view.scripts.resources[j]
             fire(mut p, if r.1 { "load" } else { "error" }, r.0)
             changed = true
         }
         if p.host.view.scripts.opens != before { s.left = 0 }
+        else { loader_delivered(mut p.host.view.scripts.resources,finished) }
         if one && s.left != 0 { return true }
         s.stage = .Blocking
         if one && changed { return true }

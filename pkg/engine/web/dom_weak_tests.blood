@@ -61,3 +61,269 @@ test "wrappers: each node's root is found once, whatever the order, through shad
         assert a.root(d, n) == d.root_of(n).ix
     }
 }
+
+test "full collections reuse unwrapped markup and discarded wrapper slots" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let html = rt.host.doc.create_element("html")
+    let body = rt.host.doc.create_element("body")
+    rt.host.doc.append(dom.PAGE, html)
+    rt.host.doc.append(html, body)
+    let source = "(()=>{ for(let i=0;i<80;i++){let e=document.createElement('section'); e.innerHTML='<i id=x class=c>text</i>'; e.onclick=()=>e; document.body.append(e); e.remove()} return 42 })()"
+    for _i in 0..8 {
+        assert in_world(mut rt, "", source) == "42"
+        rt.collect()
+        assert rt.host.doc.allocated() < 16
+        assert rt.host.doc.nodes.len() < 512
+    }
+    }
+}
+
+test "platform objects keep detached owners and expandos across reuse" {
+    provide { jsjit.RunGenerated.Off } {
+    assert collected("var style, attr, iter, record; (()=>{const make=()=>{const e=document.createElement('section');e.innerHTML='<i data-k=v>ok</i><b></b>';e.mark=8;return e}; style=make().style;style.color='red';attr=make().firstChild.getAttributeNode('data-k');iter=document.createNodeIterator(make());iter.nextNode();const e=make(),o=new MutationObserver(()=>{});o.observe(e,{childList:true});e.lastChild.remove();record=o.takeRecords()[0];o.disconnect()})();1",
+        "for(let i=0;i<100;i++)document.createElement('u');[style.color,attr.ownerElement.parentNode.mark,iter.nextNode().textContent,record.previousSibling.textContent,record.removedNodes[0].localName].join()")? == "1 red,8,ok,ok,b"
+    }
+}
+
+test "a published detached node keeps its wrapper until the document goes" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let n = rt.host.doc.create_element("div")
+    rt.host.doc.publish(n)
+    let o = wrap_node(mut rt, n)
+    rt.collect()
+    rt.collect()
+    assert rt.host.doc.create_element("i") != n
+    assert wrap_node(mut rt, n).bits == o.bits
+    }
+}
+
+test "field state follows live owners and releases clicked subtrees" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body></body>")
+    let _ = run(mut rt, "var keep=document.createElement('input');keep.value='unchanged'")
+    for _i in 0..6 {
+        assert in_world(mut rt, "", """
+            (() => {
+              for(let i=0;i<60;i++){
+                const e=document.createElement('div');
+                e.innerHTML='<b>gone</b>';
+                e.click();
+              }
+              return keep.value;
+            })()
+            """) == "unchanged"
+        rt.collect()
+        assert rt.host.html_api.fields.entries.len() == 1
+        assert rt.host.html_api.data.len() == 1
+        assert rt.host.doc.nodes.len() < 400
+    }
+    // Two cross-tree links, with no wrappers rooting either target.
+    let a = rt.host.doc.create_element("button")
+    let b = rt.host.doc.create_element("button")
+    let c = rt.host.doc.create_element("button")
+    let i = field_ix(mut rt.host, a)
+    let j = field_ix(mut rt.host, b)
+    rt.host.html_api.data[i].pop_target = b
+    rt.host.html_api.data[j].command_target = c
+    let body = rt.host.doc.find(dom.PAGE, base.atom.BODY)
+    rt.host.doc.append(body, a)
+    rt.collect()
+    assert rt.host.doc.occupied(c)
+    rt.host.doc.remove(a)
+    rt.collect()
+    assert !rt.host.doc.occupied(c) && rt.host.html_api.data.len() == 1
+    }
+}
+
+test "a reused detached form refreshes validity without growing the arena" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body></body>")
+    let hole = rt.host.doc.create_element("div")
+    rt.collect()
+    assert !rt.host.doc.occupied(hole)
+    rt.host.refresh_forms()
+    let size = rt.host.doc.nodes.len()
+    assert run(mut rt, "document.createElement('form').matches(':valid')") == "true"
+    assert rt.host.doc.nodes.len() == size
+    }
+}
+
+test "media fallback survives removal and reuse until its error event" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<div id=t></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var fallback='', player=document.createElement('audio');
+        player.innerHTML='<source src="a.wav"><source id="second">';
+        player.lastChild.saved=42;
+        player.lastChild.addEventListener('error',e=>fallback=e.target.id+e.target.saved);
+        """)?
+    let _ = p.evaluate("t.append(player);player.load();true")?
+    let audio = p.host.doc.find(dom.PAGE, base.atom.AUDIO)
+    let ix = media_ix(mut p.host, audio)
+    let generation = p.host.html_api.media[ix].generation
+    assert p.host.html_api.media[ix].candidates.len() == 1
+    let next = p.host.doc.at(audio).last
+    let _ = p.evaluate("player.lastChild.remove();true")?
+    let hole = p.host.doc.create_element("em")
+    p.collect_garbage(0)
+    assert !p.host.doc.occupied(hole) && p.host.doc.occupied(next)
+    let _ = p.evaluate("for(let i=0;i<100;i++)document.createElement('div')")?
+    assert p.host.doc.occupied(hole)
+    media_arrived(mut p.host, ix, generation, .None)
+    let _ = script_tasks(mut p)
+    assert p.evaluate("fallback==='second42'")? == "true"
+    }
+}
+
+test "resource and media batches trace detached targets during earlier callbacks" {
+    provide { jsjit.RunGenerated.Off } {
+    for (media, one) in [(false, false), (true, false), (false, true), (true, true)] {
+        let p = input_page("<audio></audio><div id=first></div><span id=second></span>")?
+        defer p.close()
+        let first = p.host.doc.find(dom.PAGE, base.atom.DIV)
+        let second = p.host.doc.find(dom.PAGE, base.atom.SPAN)
+        let _ = p.evaluate("""
+            var delivered='';
+            first.addEventListener('error',()=>{
+              for(let i=0;i<20;i++)document.createElement('i');
+              delivered+='first';
+            });
+            second.saved='second';
+            second.addEventListener('error',e=>delivered+=e.target.saved);
+            second.remove();
+            true
+            """)?
+        if media {
+            let audio = p.host.doc.find(dom.PAGE, base.atom.AUDIO)
+            let ix = media_ix(mut p.host, audio)
+            let gen = p.host.html_api.media[ix].generation
+            for n in [first, second] { p.host.view.scripts.media_events.push((ix, gen, n, "error")) }
+        } else {
+            for n in [first, second] { p.host.view.scripts.resources.push((n, false)) }
+        }
+        let realm = p.host.view.scripts.realm
+        p.runtimes[realm].gc_stress = true
+        let _ = script_tasks(mut p, one)
+        if one {
+            p.collect_garbage(0)
+            assert p.host.doc.occupied(second)
+            let _ = script_tasks(mut p, one)
+        }
+        p.runtimes[realm].gc_stress = false
+        assert p.evaluate("delivered==='firstsecond'")? == "true"
+    }
+    }
+}
+
+test "frame exports remain live while active and retired frames allow slot reuse" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<iframe id=frame></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        (() => {
+          const x=document.createElement('div');
+          x.id='exported'; x.saved=42;
+          frame.contentWindow.kept=x;
+          return frame.contentWindow.kept===x;
+        })()
+        """)? == "true"
+    assert p.host.documents() == 2
+    for round in 0..5 {
+        if round == 1 {
+            assert p.evaluate("frame.contentWindow.kept.saved===42 && frame.contentWindow.kept.id==='exported'")? == "true"
+            let _ = p.evaluate("frame.remove()")?
+        }
+        if round == 2 {
+            assert frame_view(p.host, 1).retired && !frame_view(p.host, 1).gone
+            hollow(mut p, 1)
+            assert frame_view(p.host, 1).gone
+        }
+        let _ = p.evaluate("for(let i=0;i<500;i++)document.createElement('section')")?
+        p.collect_garbage(0)
+        assert p.host.doc.allocated() < 40
+        assert p.host.doc.nodes.len() < 600
+    }
+    }
+}
+
+test "pending images and queued events retain their owners only until delivery" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<body></body>")?
+    defer p.close()
+    let _ = p.evaluate("true")?
+    let url = "https://events.test/image.svg"
+    for round in 0..5 {
+        let tree = p.host.doc.create_element("section")
+        let img = p.host.doc.create_element("img")
+        p.host.doc.append(tree, img)
+        // The first use has no event registration to keep it alive.
+        p.host.o.scripts = round != 0
+        show_image(mut p.host, img, url, 1.0)
+        p.host.o.scripts = true
+        let .Some(use) = p.host.view.images.lookup(img.ix) else { assert false }
+        assert use.ix == 0
+        if round == 0 {
+            assert p.host.images[use.ix].state is .Loading
+            assert p.host.view.scripts.images.is_empty()
+            p.collect_garbage(0)
+            assert p.host.doc.occupied(tree) && p.host.doc.occupied(img)
+            let svg = std.bytes.of_str("<svg width='32' height='16'></svg>")
+            image_arrived(mut p.host, use.ix, .Some(move svg), "image/svg+xml")
+        } else {
+            // Cache hits still owe a load event to this particular element.
+            assert p.host.view.scripts.resources.len() == 1
+            p.collect_garbage(0)
+            assert p.host.doc.occupied(tree) && p.host.doc.occupied(img)
+            let _ = script_tasks(mut p)
+            assert p.host.view.scripts.resources.is_empty()
+        }
+        p.collect_garbage(0)
+        p.collect_garbage(0)
+        assert !p.host.doc.occupied(tree) && !p.host.doc.occupied(img)
+        assert p.host.view.images.lookup(img.ix).is_none()
+        assert p.host.images[use.ix].state is .Done
+    }
+    }
+}
+
+test "detached preload owners and duplicate links survive request and event queues" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<body></body>")?
+    defer p.close()
+    let _ = p.evaluate("true")?
+    // Unwrapped targets beyond the speculative scan limit. The duplicate
+    // moves from the shared request's waiting list to the event queue.
+    let links: Vec<base.NodeId> = []
+    for i in 0..61 {
+        let n = p.host.doc.create_element("link")
+        p.host.doc.set_attr(n, base.atom.REL, "modulepreload")
+        p.host.doc.set_attr(n, base.atom.HREF, if i == 60 { "m59.js" } else { "m$i.js" })
+        preload_link(mut p.host, n)
+        links.push(n)
+    }
+    assert p.host.view.spec.entries.len() == 60 && p.host.view.spec.waiting.len() == 1
+    p.collect_garbage(0)
+    for n in links { assert p.host.doc.occupied(n) }
+    let id = p.host.view.spec.entries[59].id
+    p.host.on_event(.Done { id, bytes: std.bytes.of_str("export const x = 1;") })
+    assert p.host.view.spec.waiting.is_empty() && p.host.view.scripts.resources.len() == 2
+    p.collect_garbage(0)
+    assert p.host.doc.occupied(links[60])
+    let _ = script_tasks(mut p)
+    assert p.host.view.scripts.resources.is_empty()
+    p.collect_garbage(0)
+    p.collect_garbage(0)
+    assert !p.host.doc.occupied(links[60])
+    }
+}
