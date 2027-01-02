@@ -50,6 +50,18 @@ const server = http.createServer((req, res) => {
   else if (req.url === '/text') send(200, 'text/markdown', 'word '.repeat(600), { 'content-security-policy': "default-src 'none'" });
   else if (req.url === '/kinds') send(200, 'text/html', KINDS);
   else if (req.url.startsWith('/u.js')) send(200, 'text/javascript', 'window.r=(window.r||[]).concat("\u0161".length)');
+  else if (req.url.startsWith('/hints/')) {
+    const [, , rel, count, missing] = req.url.split('/');
+    const links = Array.from({ length: Number(count) }, (_, i) =>
+      `<link id="l${i}" rel="${rel}" as="script" fetchpriority="${i % 2 ? 'high' : 'low'}" href="/hint/${missing && i === 48 ? 'missing' : i}.js">`).join('');
+    send(200, 'text/html', `<!doctype html><script>
+      window.events = [];
+      for (const type of ['load', 'error']) document.addEventListener(type, e => {
+        if (e.target.rel) events.push(e.target.id + ':' + type);
+      }, true);
+    </script>${links}`);
+  }
+  else if (req.url.startsWith('/hint/')) send(req.url === '/hint/missing.js' ? 404 : 200, 'text/javascript', 'export {}');
   else if (req.url.startsWith('/late')) send(200, 'text/html', LATE[req.url.slice(5)]);
   else if (req.url === '/hung') send(200, 'text/html', `<!doctype html><script src=/never.js></script><h1>Content</h1><script>document.body.append('ran')</script><p>end</p>`);
   else if (req.url === '/never.js') setTimeout(() => send(200, 'text/javascript', ''), 15000).unref();
@@ -194,8 +206,81 @@ if (process.argv.includes('--js')) {
   const t = (await run('markdown', `${base}/js`)).out.toString();
   check('js: innerHTML from a promise', /^## Scripted$/m.test(t) && t.includes('item 2') && !t.includes('loading'), t);
   check('js: timer before networkidle', (await run('markdown', `${base}/js`, '--wait-until', 'networkidle')).out.toString().includes('from a timer'));
+  // Check each link, not just the total: a failed request beyond the old cap must fire error.
+  for (const rel of ['modulepreload', 'preload']) {
+    for (const [count, missing] of [[48, false], [49, false], [60, false], [60, true]]) {
+      const url = `${base}/hints/${rel}/${count}${missing ? '/missing' : ''}`;
+      const expected = Array.from({ length: count }, (_, i) => `l${i}:${missing && i === 48 ? 'error' : 'load'}`).sort().join();
+      const r = await run('eval', url, '--script', `new Promise(resolve => {
+        let tries = 0;
+        function read() {
+          if (events.length >= ${count} || ++tries >= 100) resolve(events.sort().join());
+          else setTimeout(read, 20);
+        }
+        read();
+      })`);
+      check(`js: ${count} ${rel} events${missing ? ' including 404' : ''}`, r.out.toString().trim() === JSON.stringify(expected), r.out + r.err);
+    }
+  }
   const v = await run('eval', `${base}/js`, '--script', 'document.title + document.querySelectorAll("li").length');
   check('js: eval', v.out.toString().trim() === '"After3"', v.out + v.err);
+  const display = await run('eval', '--html',
+    '<select><button><selectedcontent></selectedcontent></button><option>A<option>B</select>', '--script', `
+    const s = document.querySelector('select');
+    s.value = 'B';
+    const copy = s.cloneNode(true);
+    const live = [s.value, s.querySelector('selectedcontent').textContent];
+    s.value = 'A';
+    s.options[0].textContent = 'Updated';
+    const edited = s.cloneNode(true);
+    [live, edited.value, edited.querySelector('selectedcontent').textContent,
+     copy.value, copy.querySelector('selectedcontent').textContent]
+  `);
+  check('js: cloned selectedcontent reflects the default, not the live choice',
+    display.out.toString().trim() === '[["B","B"],"Updated","Updated","A","A"]', display.out + display.err);
+  const labels = await run('eval', '--html',
+    '<select><button><selectedcontent></selectedcontent></button><option><x-label>A</x-label><option>B</select>', '--script', `
+    const s = document.querySelector('select'), made = [];
+    customElements.define('x-label', class extends HTMLElement {
+      constructor() { super(); made.push(this); }
+    });
+    function checkClone() {
+      made.length = 0;
+      const copy = s.cloneNode(true), display = copy.querySelector('selectedcontent').firstChild;
+      return [display.textContent, made.includes(display), made.length];
+    }
+    const current = checkClone();
+    s.value = 'B';
+    const changed = checkClone();
+    const other = document.implementation.createHTMLDocument('');
+    const label = other.importNode(s, true).querySelector('selectedcontent').firstChild;
+    [current, changed, label.ownerDocument === other, label.firstChild.ownerDocument === other]
+  `);
+  check('js: cloned displays upgrade the returned labels and respect the import document',
+    labels.out.toString().trim() === '[["A",true,2],["A",true,2],true,true]', labels.out + labels.err);
+  const defaults = await run('eval', '--html', '<form><select><option>A<option>B</select></form>', '--script', `
+    const s = document.querySelector('select');
+    s.value = 'B';
+    const copy = s.cloneNode(true);
+    const original = s.value;
+    s.selectedIndex = -1;
+    const fallback = s.cloneNode(true).value;
+    const b = s.options[1];
+    b.defaultSelected = true;
+    s.value = 'A';
+    b.setAttribute('selected', 'selected');
+    const beforeReset = s.value;
+    const option = b.cloneNode(true);
+    s.form.reset();
+    const reset = s.value;
+    s.options[0].defaultSelected = true;
+    const both = s.cloneNode(true);
+    [copy.value, original, fallback, option.selected, beforeReset, reset,
+      copy.querySelector('option:checked') === copy.options[0],
+      both.querySelectorAll('option:checked').length, both.value]
+  `);
+  check('js: cloned selects and options use defaults, not live selection',
+    defaults.out.toString().trim() === '["A","B","A",true,"A","B",true,1,"B"]', defaults.out + defaults.err);
   const leaf = await run('eval', `${base}/js`, '--script', `let add=(a,b)=>a+b, sub=(a,b)=>a-b; [add(2,3),sub(2,3),add(2147483647,1),sub(-2147483648,1),add(1.5,2),add('x',2),[1,2147483647,1.5,'x'].map(x=>x+1).join(','),[-2147483648,1].map(x=>x-1).join(',')].join('|')`);
   check('js: numeric leaf add/sub, overflow, doubles and fallback', leaf.out.toString().trim() === '"5|-1|2147483648|-2147483649|3.5|x2|2,2147483648,2.5,x1|-2147483649,0"', leaf.out + leaf.err);
   const long = '<p id=p></p><script>for(let i=0;i<200;i++)alert("x");p.innerHTML="<span>1</span> ".repeat(100000);p.offsetHeight</script>';
@@ -210,6 +295,26 @@ if (process.argv.includes('--js')) {
   const h = (await run('text', `${base}/hung`, '--timeout-ms', '1500')).out.toString();
 check('js: a text page wraps its lines whatever policy came with it', (await run('eval', `${base}/text`, '--script', 'getComputedStyle(document.querySelector("pre")).whiteSpace+(document.documentElement.scrollWidth<=innerWidth)')).out.toString().trim() === '"pre-wraptrue"');
   check('js: the character set of a script, and one that an observer switches off', (await run('eval', `${base}/kinds`, '--script', 'r.join()')).out.toString().trim() === '"1,2,2,end"');
+  const moved = await run('eval', '--html', '<body>', '--script', `
+    function records(whole, subtree) {
+      const fragment = document.createDocumentFragment(), p = document.createElement('p');
+      fragment.append(p);
+      const observer = new MutationObserver(() => {});
+      observer.observe(fragment, {attributes: true, subtree});
+      document.body.append(whole ? fragment : p);
+      p.id = 'x';
+      return observer.takeRecords().length;
+    }
+    const a = document.createElement('a'), b = document.createElement('b');
+    const f = document.createDocumentFragment(), obs = new MutationObserver(() => {});
+    f.append(a, b);
+    obs.observe(f, {attributes: true, subtree: true});
+    document.body.append(f);
+    a.id = 'a';
+    b.id = 'b';
+    [records(false, true), records(true, true), records(true, false), obs.takeRecords().length]
+  `);
+  check('js: fragment subtree observers follow moved children', moved.out.toString().trim() === '[1,1,0,2]', moved.out + moved.err);
     check('js: when time is up the rest of the document is still read, without its scripts', h.includes('Content') && h.includes('end') && !h.includes('ran'), h);
   for (let i = 0; i < LATE.length; i++) {
     const r = await run('eval', `${base}/late${i}`, '--script', 'getComputedStyle(document.body).backgroundColor');
