@@ -33,8 +33,10 @@ class BufferedControl(unittest.TestCase):
         self.addCleanup(self.reader.close)
         self.socket.sendall(frame(2, 0, dict(op='open', id='abc', context='test',
                                             url='about:blank', config={})) +
-                            frame(2, 1, dict(op='attach', win=0, sid='ab')) +
-                            frame(1, 1, dict(id=1, method='Page.enable')))
+                            frame(2, 1, dict(op='attach', win=0, sid='ab')))
+
+    def enable(self):
+        self.socket.sendall(frame(1, 1, dict(id=1, method='Page.enable')))
         self.replies(1)
 
     def read(self):
@@ -55,7 +57,26 @@ class BufferedControl(unittest.TestCase):
                 replies[r['id']] = r['result']
         return replies
 
+    def test_unannounced_dialog_keeps_its_command(self):
+        # Attached, but no Page.enable. The last evaluation is a FIFO
+        # fence: we can detect a dropped reply without waiting for timeout.
+        self.socket.sendall(command(2, "confirm('hidden')") +
+                            frame(1, 1, dict(id=3, method='Page.handleJavaScriptDialog',
+                                             params=dict(accept=True))) +
+                            command(4, '42'))
+        replies = {}
+        while 4 not in replies:
+            r = self.read()
+            self.assertNotEqual(r.get('method'), 'Page.javascriptDialogOpening')
+            if 'id' in r:
+                self.assertNotIn(r['id'], replies)
+                replies[r['id']] = r
+        self.assertEqual(list(replies), [2, 3, 4])
+        self.assertIs(replies[2]['result']['result']['value'], False)
+        self.assertIn('No dialog is showing', replies[3]['error']['message'])
+
     def batch(self, tail, cancel=False):
+        self.enable()
         self.socket.sendall(command(2, "window.ran=0; window.t=setTimeout(()=>ran=confirm('queued'),0); 0") +
                             b''.join(command(i, '0') for i in range(3, 6)) +
                             command(6, 'clearTimeout(t);ran' if cancel else 'ran') + tail)
@@ -69,6 +90,7 @@ class BufferedControl(unittest.TestCase):
         self.assertEqual(self.read(), dict(ready=ticket))
 
     def test_shared_popup_close_behind_fifth_command(self):
+        self.enable()
         # The opener blocks while the popup is announced. Its run
         # control arrives by relay *after* the already buffered close.
         self.socket.sendall(command(2, "window.ran=0; window.t=setTimeout(()=>ran=1,0); window.open(); 0") +
@@ -83,6 +105,7 @@ class BufferedControl(unittest.TestCase):
         self.assertEqual(self.replies(6)[6]['result']['value'], 0)
 
     def test_register_popup_before_routing_its_buffered_attach(self):
+        self.enable()
         self.socket.sendall(command(2, 'window.open(); 0'))
         while self.read().get('op') != 'window':
             pass

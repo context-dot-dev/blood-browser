@@ -827,9 +827,14 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
     // through them in order, leaving ordinary commands (and closes) on
     // the controller FIFO. Only the matching modal answer is consumed.
     h.collect_controls()
+    // An attached session alone does not mean a dialog can open.
+    // Until opening is certain, inspect only shutdown barriers: an
+    // unclaimed answer must still get its normal protocol response.
+    let early = !h.tools.sessions.any({ s => s.page && s.window == window })
     let buffered:Option<(u32,str)> = .None
     for i in h.tools.wire_head..h.tools.wire.len() {
         if closes_dialog_window(h, window, h.tools.wire[i]) { return d }
+        if early { continue }
         buffered = dialog_answer(h, mut d, h.tools.wire[i])
         if buffered.is_some() {
             let _ = h.tools.wire.try_remove(i)
@@ -840,7 +845,6 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
     let name = if h.view.context == NO_SLOT { "" } else { h.tools.frame_names.lookup(h.view.context) ?? "" }
     let opening = "{\"url\":${quoted(h.doc.url)},\"frameId\":${quoted(name)},\"message\":${quoted(message)},\"type\":\"$kind\",\"hasBrowserHandler\":false,\"defaultPrompt\":${quoted(fallback)}}"
     // The script that opened a popup can call it before any client has heard of the window.
-    let early = !h.tools.sessions.any({ s => s.page && s.window == window })
     if early && !announce_window(mut h, window) { return d }
     if !early { tell_all(h.tools, window, "Page.javascriptDialogOpening", opening) }
     let answered = buffered.is_some()
@@ -857,7 +861,8 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
                         .Nobody => { h.tools.wire.push(move bytes); break }
                         .Queued => { bytes[0] = FRAME_QUEUED; h.tools.wire.push(move bytes); continue }
                         .Changed(b) => { h.tools.wire.push(move b); continue }
-                        .Read | .Go => continue
+                        .Go => { early = false; h.tools.wire.push(move bytes); continue }
+                        .Read => continue
                         .Waiting => {}
                     }
                 }
@@ -867,6 +872,7 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
                     h.tools.wire.push(move bytes)
                     break
                 }
+                if early { h.tools.wire.push(move bytes); continue }
                 if move dialog_answer(h, mut d, bytes) is .Some(reply) {
                     h.tools.tell(reply.0, reply.1)
                     answered = true
@@ -875,7 +881,7 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
             other => h.backlog.push(move other)
         }
     }
-    tell_all(h.tools, window, "Page.javascriptDialogClosed", "{\"frameId\":\"\",\"result\":${d.accepted},\"userInput\":${quoted(d.text)}}")
+    if !early { tell_all(h.tools, window, "Page.javascriptDialogClosed", "{\"frameId\":\"\",\"result\":${d.accepted},\"userInput\":${quoted(d.text)}}") }
     d
 }
 
@@ -1029,6 +1035,7 @@ priv fn guest_frame(mut h: Host, window: u32, f: [u8], opening: Option<str>, mut
                 let .Some(opening) = opening else { return .Go }
                 if !h.tools.sessions.any({ s => s.window == window && s.page }) { return .Nobody }
                 tell_all(h.tools, window, "Page.javascriptDialogOpening", opening)
+                return .Go
             }
         }
         return .Waiting
