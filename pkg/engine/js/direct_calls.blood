@@ -58,6 +58,17 @@ priv fn reserve_func(mut rt:Runtime,n:u32) {
     rt.tier[ROW_CONTROL][to+n.to_u64()] = TW_FUNCTIONS+used*ENTRY_STRIDE+TF_WORDS
 }
 
+// copy_from_slice can extend initialized length up to capacity.
+// Reuse the heap grower's zero block; do not allocate a fill vector.
+priv fn zero_words(mut row:Vec<u64>,start:u64,end:u64) {
+    let pos = start
+    while pos < end {
+        let n = std.num.min(end-pos,256)
+        std.buf.copy_from_slice<u64>(mut row.items,pos,NO_WORDS,0,n)
+        pos += n
+    }
+}
+
 /// Grow the independent regions together. Preserve the dense prefix
 /// and rebase the PC directory, never a published code address.
 @cold
@@ -74,11 +85,21 @@ priv fn grow_sites(mut rt:Runtime, count:u64, wanted:u64, slots:u64=0, pages:u64
     let dir = std.num.max(from_dir,TW_FUNCTIONS+slots*ENTRY_STRIDE+1)
     let funcs = dir+std.num.max(pages,from_funcs-from_dir)
     let targets = funcs+count+size+1
-    let row = Vec.filled<u64>(targets+length,0)
-    std.buf.copy_from_slice<u64>(mut row.items,0,rt.tier[ROW_CONTROL],0,from_dir-1)
-    std.buf.copy_from_slice<u64>(mut row.items,dir-1,rt.tier[ROW_CONTROL],from_dir-1,1+from_funcs-from_dir)
-    std.buf.copy_from_slice<u64>(mut row.items,funcs,rt.tier[ROW_CONTROL],from_funcs,old)
-    std.buf.copy_from_slice<u64>(mut row.items,targets-had-1,rt.tier[ROW_CONTROL],from_targets-had-1,had+1+length)
+    // A row replacement followed by the next page append can
+    // allocate twice and leave two dead copies in the allocator.
+    // Grow once, then slide the regions from the high end. Every
+    // destination is at or above its source. Clear only the gaps.
+    let row = std.mem.take(mut rt.tier[ROW_CONTROL])
+    let end = targets+length
+    let len = row.len()
+    if end > row.cap() { row.reserve(std.num.max(len,end-len)) }
+    zero_words(mut row,len,end)
+    row.copy_within(targets-had-1,from_targets-had-1,had+1+length)
+    row.copy_within(funcs,from_funcs,old)
+    row.copy_within(dir-1,from_dir-1,1+from_funcs-from_dir)
+    zero_words(mut row,from_dir-1,dir-1)
+    zero_words(mut row,dir+(from_funcs-from_dir),funcs)
+    zero_words(mut row,funcs+old,targets-had-1)
     for i in 0..(row[TW_TARGETS]+63)/64 { row[dir+i] += targets-from_targets }
     row[TW_DIRECTORY] = dir
     row[TW_FUNCS] = count
