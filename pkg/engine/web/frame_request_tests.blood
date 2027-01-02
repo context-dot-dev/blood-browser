@@ -73,3 +73,73 @@ test "sandbox: a nested frame cannot opt out and navigation rechecks its contain
     assert frame_view(p.host, 1).retired && frame_view(p.host, 2).retired
     }
 }
+
+test "inline navigation clients retain the creator without leaking a blank referrer" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let page = "https://outer.test/dir/page"
+    h.set_content("<base href='https://cdn.test/'><iframe srcdoc='<iframe></iframe>'></iframe>", page)
+    assert h.documents() == 3
+    h.enter(1)
+    let src = navigation_from(h, "origin")
+    assert src.url == page && src.policy == "origin"
+    assert navigation_from(h, "no-referrer").policy == "no-referrer"
+    h.enter(2)
+    let blank = navigation_source(h)
+    assert blank.url == page && blank.policy == "no-referrer"
+    let req = net.Request { url: page.clone(), dest: .Frame, mode: .Navigate }
+    h.frame_request_sites(2, mut req)
+    assert req.top == page && req.above.len() == 1 && req.above[0] == page
+    h.enter(1)
+    h.view.opaque_origin = true
+    assert navigation_source(h).url == "about:blank"
+    h.enter(2)
+    assert navigation_source(h).url == "about:blank"
+}
+
+test "inline forms and links snapshot the navigation client before replacement" {
+    provide { jsjit.RunGenerated.Off } {
+    for tag in ["<form action=/next method=post></form>", "<a href=/next>go</a>"] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+        defer p.close()
+        p.host.tools.on = true
+        let _ = p.set_content("<iframe srcdoc='$tag'></iframe>", "https://outer.test/start")
+        p.wait(.Load, 2000)?
+        let action = if tag.starts_with("<form") { "forms[0].submit()" } else { "links[0].click()" }
+        let _ = p.evaluate("frames[0].document.$action; 1")?
+        let .Some(req) = p.take_navigation(1) else { assert false; return }
+        assert req.referrer == "https://outer.test/start" && req.url == "https://outer.test/next"
+    }
+    }
+}
+
+test "navigation clients distinguish an HTTP frame from a sandboxed opaque one at the same URL" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.set_content("<iframe sandbox='allow-scripts allow-same-origin'></iframe><iframe sandbox='allow-scripts'></iframe>", "https://outer.test/page")
+    assert h.documents() == 3
+    let to = "https://frame.test/next"
+    for doc in [1u32, 2] {
+        h.enter(doc)
+        // The document has a network URL in both cases. An opaque frame
+        // must not regain its URL's authority just by requesting origin.
+        h.doc.url = "https://frame.test/path"
+        let source = navigation_from(h, "origin")
+        let sent = document_referrer_policy(source.url, to, source.policy)
+        if doc == 1 {
+            assert source.url == "https://frame.test/path" && sent == "https://frame.test/"
+        } else {
+            assert source.url == "about:blank" && sent == ""
+        }
+        // A more permissive policy can expose the path only for a
+        // nonopaque client. It cannot supply a missing referrer source.
+        let full = navigation_from(h, "unsafe-url")
+        assert full.policy == "unsafe-url" && full.url == source.url
+        let expected = if doc == 1 { "https://frame.test/path" } else { "" }
+        assert document_referrer_policy(full.url, to, full.policy) == expected
+        let quiet = navigation_from(h, "no-referrer")
+        assert document_referrer_policy(quiet.url, to, quiet.policy) == ""
+    }
+}
