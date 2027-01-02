@@ -380,6 +380,19 @@ t('pdf outline is opt-in per print', async ({ page, context, eq }) => {
     eq(/\/Outlines\s+\d+\s+0\s+R/.test(pdf), !!options.generateDocumentOutline);
   }
 });
+t('pdf header and footer templates replace the defaults', async ({ page, context, eq }) => {
+  await page.setContent('<title>T</title><p>Hello</p>');
+  const session = await context.newCDPSession(page);
+  const size = async options => Buffer.from((await session.send('Page.printToPDF', options)).data, 'base64').length;
+  const blank = { displayHeaderFooter: true, headerTemplate: '<span></span>', footerTemplate: '<span></span>' };
+  const none = await size({});
+  const defaults = await size({ displayHeaderFooter: true });
+  const empty = await size(blank);
+  const words = await size({ ...blank, footerTemplate: '<div style="font-size:9px">Quick brown fox <span class="pageNumber"></span></div>' });
+  // Every new letter adds an outline to the embedded font.
+  eq(empty < defaults && empty < none + 200, true);
+  eq(words > empty + 300, true);
+});
 t('pdf text structure is opt-in per print', async ({ page, context, eq }) => {
   await page.setContent('<h1>Introduction</h1><p>A <strong>small</strong> example.</p>');
   const session = await context.newCDPSession(page);

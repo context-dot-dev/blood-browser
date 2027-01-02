@@ -1,0 +1,114 @@
+/// The header and footer that a DevTools client gives as HTML. As in Chrome they are one document of
+/// their own, as large as the sheet: neither the page's styles nor its scale apply, and nothing is loaded.
+namespace print
+
+/// `headerTemplate` and `footerTemplate` of `Page.printToPDF`. An empty one leaves its margin to `furniture`.
+pub struct Templates {
+    pub header: str = ""
+    pub footer: str = ""
+    /// What elements of the classes `url` and `date` show.
+    pub url: str = ""
+    pub date: str = ""
+}
+
+priv struct Template {
+    doc: dom.Document
+    styles: css.Styles
+    /// The text nodes in elements of the classes `pageNumber` and `totalPages`.
+    numbers: Vec<base.NodeId> = []
+    totals: Vec<base.NodeId> = []
+    /// Nanoseconds spent on drawing it so far.
+    spent: u64 = 0
+}
+
+/// For all pages together. A template is usually a line of text, but its sender decides.
+priv const TEMPLATE_TIME: u64 = 30_000_000_000
+
+priv const TEMPLATE_CSS: str = "html,body{height:100%}html{font-size:1px}body{display:flex;flex-direction:column;margin:0;font-family:sans-serif}#header,#footer{display:flex;flex:none}#header{padding-top:20px}#content{flex:auto}#footer{align-items:flex-end;padding-bottom:20px}"
+
+/// A title or an address goes on every page, so a huge one is cut as in `furniture`.
+priv fn template_text(s: str) -> str { base.own(s[..s.floor_char_boundary(std.num.min(4096u64,s.len()))]) }
+
+/// The templates, parsed and styled once for all pages. Empty without any.
+priv fn template(o: Options) -> Vec<Template> {
+    let paper = o.paper
+    let top = if o.header_footer { o.templates.header.clone() } else { "" }
+    let bottom = if o.header_footer { o.templates.footer.clone() } else { "" }
+    if top.is_empty() && bottom.is_empty() { return [] }
+    let d = html.parse_text("<!doctype html><body><div id=header></div><div id=content></div><div id=footer></div>",html.Options {})
+    let body = d.find(d.root,base.atom.BODY)
+    let header = d.nodes[body.ix].first
+    let footer = d.nodes[body.ix].last
+    let above = html.parse_fragment(mut d,header,top)
+    d.append(header,above)
+    let below = html.parse_fragment(mut d,footer,bottom)
+    d.append(footer,below)
+    let sheets: Vec<css.Sheet> = [css.parse_sheet(TEMPLATE_CSS,"")]
+    let media = css.Media { print:true,width:paper.w,height:paper.h }
+    let numbers: Vec<base.NodeId> = []
+    let totals: Vec<base.NodeId> = []
+    let at = d.next_in(body,body)
+    while at.is_some() {
+        if d.is_element(at,base.atom.STYLE) && css.media_matches(media,d.attr(at,base.atom.MEDIA) ?? "") { sheets.push(css.parse_sheet(d.text_content(at),"")) }
+        let classes: Vec<str> = []
+        for c in d.nodes[at.ix].classes { classes.push(base.own(d.atoms.text(c))) }
+        // In Chrome's order: the last of several classes counts.
+        for name in ["date","title","url","pageNumber","totalPages"] {
+            if !classes.contains(name) { continue }
+            let value = match name {
+                "date" => o.templates.date.clone()
+                "title" => template_text(o.title)
+                "url" => template_text(o.templates.url)
+                // Every digit, so that the layout before printing asks for their fonts.
+                _ => "0123456789"
+            }
+            while d.nodes[at.ix].first.is_some() {
+                let child = d.nodes[at.ix].first
+                d.remove(child)
+            }
+            let text = d.create_text(value)
+            d.append(at,text)
+            if name == "pageNumber" { numbers.push(text) }
+            if name == "totalPages" { totals.push(text) }
+        }
+        at = d.next_in(at,body)
+    }
+    let engine = css.Engine.new(media)
+    engine.set_sheets(move sheets)
+    let styles = engine.style_all(mut d)
+    [Template { doc:move d,styles:move styles,numbers:move numbers,totals:move totals }]
+}
+
+priv fn template_layout(m: Template, mut db: fonts.FontDb, paper: Paper) -> layout.Tree {
+    layout.run(m.doc,m.styles,mut db,Map.new(),layout.Options { viewport:base.Size { w:paper.w,h:paper.h } })
+}
+
+/// Makes `db` name the font files that the templates need and that aren't read yet.
+pub fn want_template_fonts(o: Options, mut db: fonts.FontDb) {
+    let made = template(o)
+    for m in made {
+        let _ = template_layout(m,mut db,o.paper)
+        paint.want_svg_fonts(m.doc,m.styles,mut db,true)
+    }
+}
+
+/// Like Chrome, without the background of the canvas, and with those of elements only where
+/// `print-color-adjust` is `exact`, whatever the page itself prints.
+priv fn draw_template(mut p: Pdf, mut s: str, mut db: fonts.FontDb, mut m: Template, o: Options, page: u64, total: u64) fails { Error } {
+    if m.spent > TEMPLATE_TIME { fail Error { message:"the header and footer templates take too long to print" } }
+    let start = std.perf.now_ns()
+    for i in 0..m.numbers.len() {
+        let n = m.numbers[i]
+        m.doc.set_text(n,"$page")
+    }
+    for i in 0..m.totals.len() {
+        let n = m.totals[i]
+        m.doc.set_text(n,"$total")
+    }
+    let t = template_layout(m,mut db,o.paper)
+    let scene = paint.print_scene(t,m.doc,m.styles,[])
+    let sheet = Paper { w:o.paper.w,h:o.paper.h,margin:base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 } }
+    let clip = base.Rect { x:0.0,y:0.0,w:sheet.w,h:sheet.h }
+    band(mut p,mut s,mut db,scene,t,m.doc,m.styles,paint.Images.new(),sheet,clip,0.0,false,false,false)
+    m.spent += std.perf.now_ns()-start
+}

@@ -17,9 +17,9 @@ Pages get 60 frames a second, as on a screen. Tests that wait for frames, like P
 
 ## PDF headers and footers
 
-`Page.printToPDF` ignores the HTML in `headerTemplate` and `footerTemplate`. With `displayHeaderFooter: true`, Blood Browser uses the document title and page numbers instead, if the margins are large enough.
+With `displayHeaderFooter: true`, `Page.printToPDF` prints the HTML of `headerTemplate` and `footerTemplate` 20px from the top and bottom of the sheet, over the page. Leave margins for them. Elements of the classes `date`, `title`, `url`, `pageNumber` and `totalPages` get those values. The page's own styles don't apply to a template. As in Chrome its text is 1px until you set a `font-size`, and backgrounds need `print-color-adjust: exact`. Unlike in Chrome, a template loads nothing (use inline SVG, not `<img>`) and its links can't be clicked. A title or address is cut after 4096 bytes, and templates that take more than 30 seconds to lay out fail the print. Without a template, Blood Browser prints the document title at the top and page numbers at the bottom, if the margins are large enough.
 
-For custom text and page counters, set `displayHeaderFooter` to `false` and use CSS margin boxes. This Puppeteer example leaves the header blank and prints `Page 1 of 1` at the bottom right:
+CSS margin boxes do the same from inside the page. Set `displayHeaderFooter` to `false` for them. This Puppeteer example leaves the header blank and prints `Page 1 of 1` at the bottom right:
 
 ```js
 await page.setContent(`<!doctype html>
