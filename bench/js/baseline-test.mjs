@@ -247,8 +247,13 @@ async function worker(n) {
       if (name === 'doubled text') assert.ok(+fields[2] < 8 * +fields[1], `${fields[2]} ns against ${fields[1]}`);
       if (name === 'inline builtin fuel') assert.ok(+fields[11] >= 80, 'fuel exits: ' + fields[11]);
       if (name === 'poll') assert.ok(+fields[11] > 0);
-      // Each is asked about once and handed to the native, not called from the loop 70 times.
-      if (name.startsWith('callbacks that') && !/heat=[13]\b/.test(process.env.BLOOD_JS_TIER)) assert.ok(+fields[7] + +fields[8] + +fields[9] + +fields[10] < 4000, 'callbacks handed back: ' + fields.slice(6, 12));
+      if (name === 'callbacks that are not compiled') {
+        // Each callback sees 6 * 70 calls, but the caller has 6 * 240
+        // backedges. Keep the former cold and exercise the latter natively.
+        const cold = await measure({ ...process.env, BLOOD_JS_TIER: process.env.BLOOD_JS_TIER + ' heat=512' });
+        assert.ok(entered(cold), 'caller did not enter compiled code');
+        assert.ok(+cold[7] + +cold[8] + +cold[9] + +cold[10] < 4000, 'callbacks handed back: ' + cold.slice(6, 12));
+      }
       if (name.startsWith('tail call')) assert.ok(+fields[8] < 600, 'tail calls stay native');
       // A tail call takes its caller's frame: two calls of a step, one return. Only a stack trace shows it otherwise.
       if (name.startsWith('tail call')) assert.ok(+fields[13] > 1000 && +fields[13] > 1.5 * +fields[14], `tail calls push no frame: ${fields[13]} calls, ${fields[14]} returns`);
