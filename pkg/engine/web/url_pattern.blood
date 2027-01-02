@@ -39,9 +39,84 @@ priv fn pattern_path(path: str, relative: str) -> str {
     "${path[..i]}$relative"
 }
 
+priv fn pattern_default_port(scheme: str, port: str) -> bool {
+    match std.num.parse_u64(port) ?? 0 {
+        443 => scheme is "https" | "wss"
+        80 => scheme is "http" | "ws"
+        21 => scheme == "ftp"
+        _ => false
+    }
+}
+
+/// The form `s` has in a parsed URL's component: the encoding callbacks of
+/// the URL Pattern Standard. .None when the component cannot hold it.
+priv fn pattern_encode(s: str, part: u64, special: bool) -> Option<str> {
+    if s.is_empty() { return .Some("") }
+    let .Ok(dummy) = try std.url.parse("https://dummy.invalid/") else { return .None }
+    // The URL parser would drop these from a whole URL, a credential setter encodes them.
+    let v = if part == 1 || part == 2 { base.own(s) } else { s.replace("\n","").replace("\r","").replace("\t","") }
+    if v.is_empty() { return .Some("") }
+    match part {
+        0 => {
+            if !valid_scheme(v) { return .None }
+            .Some(std.text.ascii_lower_str(v))
+        }
+        1 => {
+            let u = url_edit(dummy,"username",v)?
+            .Some(base.own(u.username()))
+        }
+        2 => {
+            let u = url_edit(dummy,"password",v)?
+            .Some(base.own(u.password()))
+        }
+        3 => {
+            let u = url_edit(dummy,"hostname",v)?
+            .Some(u.host.clone())
+        }
+        4 => {
+            let i: u64 = 0
+            while i < v.len() && v.byte(i) >= '0' && v.byte(i) <= '9' { i += 1 }
+            let n = std.num.parse_u64(v[..i]) ?? 65536
+            if n > 65535 { return .None }
+            .Some("$n")
+        }
+        5 => {
+            if !special {
+                // An opaque path keeps its spaces and dot segments.
+                let out: str = ""
+                for c in v.chars() {
+                    if c < 32 || c > 126 {
+                        let t: str = ""
+                        t.push_scalar(c)
+                        std.url.encode_component(mut out,t)
+                    } else { out.push_scalar(c) }
+                }
+                return .Some(move out)
+            }
+            if v.starts_with("/") {
+                let u = url_edit(dummy,"pathname",v)?
+                return .Some(u.path.clone())
+            }
+            // Text after a group continues a segment, so the parser must not add a slash or see a dot segment.
+            let u = url_edit(dummy,"pathname","/-$v")?
+            if !u.path.starts_with("/-") { return .None }
+            .Some(base.own(u.path[2..]))
+        }
+        6 => {
+            let u = url_edit(dummy,"search","?$v")?
+            .Some(base.own(u.query ?? ""))
+        }
+        _ => {
+            let u = url_edit(dummy,"hash","#$v")?
+            .Some(base.own(u.fragment ?? ""))
+        }
+    }
+}
+
 priv fn pattern_dict(mut rt: js.Runtime, obj: js.Value, pattern: bool) -> Option<Vec<str>> needs { jsjit.RunGenerated } fails { js.Throw } {
     let base_url = if obj.is_nullish() { js.UNDEFINED } else { rt.get_str(obj,"baseURL")? }
     let fields = Vec.filled<str>(8,"")
+    let given = Vec.filled<bool>(8,false)
     let inherit = !base_url.is_undefined()
     if inherit {
         let s = rt.to_text(base_url)?
@@ -55,6 +130,7 @@ priv fn pattern_dict(mut rt: js.Runtime, obj: js.Value, pattern: bool) -> Option
             continue
         }
         let text = rt.to_text(v)?
+        given[i] = true
         fields[i] = match i {
             0 => if text.ends_with(":") { base.own(text[..text.len()-1]) } else { text.clone() }
             5 if inherit => pattern_path(fields[5],text)
@@ -63,6 +139,16 @@ priv fn pattern_dict(mut rt: js.Runtime, obj: js.Value, pattern: bool) -> Option
             _ => text.clone()
         }
         if i != 1 && i != 2 { inherit = false }
+    }
+    // A pattern still has its syntax here; pattern_compile encodes its text.
+    if !pattern {
+        for i in 0..8 {
+            if !given[i] { continue }
+            let special = fields[0].is_empty() || url_special(fields[0])
+            let .Some(text) = pattern_encode(fields[i],i,special) else { return .None }
+            fields[i] = move text
+        }
+        if pattern_default_port(fields[0],fields[4]) { fields[4] = "" }
     }
     .Some(move fields)
 }
@@ -152,28 +238,121 @@ priv fn pattern_group_end(s: str, at: u64) -> Option<u64> {
     .None
 }
 
-priv fn pattern_compile(mut rt: js.Runtime, s: str, part: u64, insensitive: bool, mut custom: bool) -> PatternPart needs { jsjit.RunGenerated } fails { js.Throw } {
+/// The end of a `{text}` group that has no modifier. Its braces mean nothing,
+/// so its text is encoded together with the text around it.
+priv fn pattern_plain_group(s: str, at: u64) -> Option<u64> {
+    let i = at+1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92 { i += 2; continue }
+        if c is '{' | '(' | '*' | ':' { return .None }
+        if c == '}' {
+            if i+1 < s.len() && s.byte(i+1) is '?' | '+' | '*' { return .None }
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv struct PatternOut {
+    part: u64
+    special: bool
+    ipv6: bool
+    expr: str = "^(?:"
+    source: str = ""
+    // Fixed text read but not written yet.
+    fixed: str = ""
+    // Where a bare `:name` at the end of source starts.
+    name_at: Option<u64> = .None
+}
+
+/// Put braces around the name at the end of source, so that what follows is not read as part of it.
+priv fn pattern_brace_name(mut o: PatternOut, at: u64) {
+    let s = base.own(o.source[..at])
+    s.push("{")
+    s.push(o.source[at..])
+    s.push("}")
+    o.source = move s
+}
+
+/// Encode and write the pending fixed text. False when it is invalid.
+priv fn pattern_flush(mut o: PatternOut, depth: u32) -> bool {
+    let fixed = std.mem.replace(mut o.fixed,"")
+    let name_at = std.mem.replace(mut o.name_at,.None)
+    if fixed.is_empty() { return true }
+    let text: str = ""
+    if o.ipv6 {
+        for i in 0..fixed.len() {
+            if url_hex(fixed.byte(i)) > 15 && !(fixed.byte(i) is '[' | ']' | ':') { return false }
+        }
+        text = std.text.ascii_lower_str(fixed)
+    } else {
+        let .Some(encoded) = pattern_encode(fixed,o.part,o.special) else { return false }
+        text = move encoded
+    }
+    if text.is_empty() { return true }
+    if name_at is .Some(at) && pattern_id(text.byte(0),false) {
+        if depth != 0 { o.source.push("\\") } else { pattern_brace_name(mut o,at) }
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        pattern_literal(mut o.expr,c)
+        if std.bytes.count_byte("+*?:{}()\\",c) > 0 { o.source.push("\\") }
+        o.source.push_scalar(c.to_u32())
+    }
+    true
+}
+
+priv fn pattern_compile(mut rt: js.Runtime, s: str, part: u64, insensitive: bool, special: bool, mut custom: bool) -> PatternPart needs { jsjit.RunGenerated } fails { js.Throw } {
     if s.len() > 65536 { fail rt.type_error("URL pattern too long") }
     let names: Vec<str> = []
     let count: u32 = 0
-    let expr: str = "^(?:"
+    let ipv6 = part == 3 && (s.starts_with("[") || s.starts_with("{[") || s.starts_with("\\["))
+    let o = PatternOut { part,special,ipv6 }
+    let plain_end: u64 = 0
     let pos: u64 = 0
     let depth: u32 = 0
     while pos < s.len() {
         let b = s.byte(pos)
-        if b == '{' { expr.push("(?:"); depth += 1; pos += 1; continue }
-        if b == '}' {
-            if depth == 0 { fail rt.type_error("Unexpected } in URL pattern") }
-            depth -= 1
-            expr.push(")")
+        if b == '{' {
+            if pattern_plain_group(s,pos) is .Some(end) { plain_end = end; pos += 1; continue }
+            if !pattern_flush(mut o,depth) { fail rt.type_error("Invalid text in URL pattern") }
+            o.expr.push("(?:")
+            o.source.push("{")
+            depth += 1
             pos += 1
-            if pos < s.len() && s.byte(pos) is '?' | '+' | '*' { expr.push_scalar(s.byte(pos).to_u32()); pos += 1 }
             continue
         }
-        let slash = part == 5 && b == '/' && pos+1 < s.len() && s.byte(pos+1) is ':' | '('
+        if b == '}' {
+            if plain_end != 0 && pos == plain_end { pos += 1; continue }
+            if depth == 0 { fail rt.type_error("Unexpected } in URL pattern") }
+            if !pattern_flush(mut o,depth) { fail rt.type_error("Invalid text in URL pattern") }
+            depth -= 1
+            o.expr.push(")")
+            o.source.push("}")
+            pos += 1
+            if pos < s.len() && s.byte(pos) is '?' | '+' | '*' {
+                o.expr.push_scalar(s.byte(pos).to_u32())
+                o.source.push_scalar(s.byte(pos).to_u32())
+                pos += 1
+            }
+            continue
+        }
+        // Inside braces the slash is ordinary text of the group.
+        let slash = part == 5 && depth == 0 && b == '/' && pos+1 < s.len() && s.byte(pos+1) is ':' | '(' | '*'
         if slash { pos += 1 }
         let token = s.byte(pos)
         if token is ':' | '(' | '*' {
+            // Only an empty `{}` can stand between a name and a group that is not its own.
+            if token == '(' && !slash && o.fixed.is_empty() && std.mem.replace(mut o.name_at,.None) is .Some(at) { pattern_brace_name(mut o,at) }
+            if !pattern_flush(mut o,depth) { fail rt.type_error("Invalid text in URL pattern") }
+            // A slash that is not this group's prefix must not become one when the source is read again.
+            let apart = part == 5 && depth == 0 && !slash && o.source.ends_with("/")
+            let at = o.source.len()
+            if slash { o.source.push("/") }
+            if apart { o.source.push("{") }
+            let bare = token == ':'
             let name: str = ""
             if token == ':' {
                 pos += 1
@@ -181,6 +360,8 @@ priv fn pattern_compile(mut rt: js.Runtime, s: str, part: u64, insensitive: bool
                 while pos < s.len() && pattern_id(s.byte(pos),pos==from) { pos += 1 }
                 if from == pos { fail rt.type_error("Missing group name") }
                 name = base.own(s[from..pos])
+                o.source.push(":")
+                o.source.push(name)
             } else { name = "$count"; count += 1 }
             if names.contains(name) || names.len() >= 512 { fail rt.type_error("Invalid URL group") }
             names.push(move name)
@@ -189,21 +370,25 @@ priv fn pattern_compile(mut rt: js.Runtime, s: str, part: u64, insensitive: bool
                 let .Some(end) = pattern_group_end(s,pos) else { fail rt.type_error("Unclosed group") }
                 if end == pos+1 { fail rt.type_error("Empty group") }
                 group = base.own(s[pos+1..end])
+                o.source.push(s[pos..end+1])
+                bare = false
                 custom = true
                 pos = end+1
-            } else if token == '*' { group = ".*"; pos += 1 }
+            } else if token == '*' { group = ".*"; o.source.push("*"); pos += 1 }
+            if apart { o.source.push("}") }
             let modifier: u8 = if pos < s.len() && s.byte(pos) is '?' | '*' | '+' { s.byte(pos) } else { 0 }
-            if modifier != 0 { pos += 1 }
+            if modifier != 0 { o.source.push_scalar(modifier.to_u32()); pos += 1 }
+            if bare && !apart && modifier == 0 { o.name_at = .Some(at) }
             let optional = modifier is '?' | '*'
-            if optional { expr.push("(?:") }
-            if slash { expr.push("/") }
-            expr.push("(")
+            if optional { o.expr.push("(?:") }
+            if slash { o.expr.push("/") }
+            o.expr.push("(")
             if modifier is '*' | '+' {
                 let sep = if part == 5 { "/" } else if part == 3 { "\\." } else { "" }
-                expr.push("(?:$group)(?:$sep(?:$group))*")
-            } else { expr.push(group) }
-            expr.push(")")
-            if optional { expr.push(")?") }
+                o.expr.push("(?:$group)(?:$sep(?:$group))*")
+            } else { o.expr.push(group) }
+            o.expr.push(")")
+            if optional { o.expr.push(")?") }
             continue
         }
         if token == 92 {
@@ -211,20 +396,31 @@ priv fn pattern_compile(mut rt: js.Runtime, s: str, part: u64, insensitive: bool
             if pos == s.len() { fail rt.type_error("Dangling escape") }
         } else if token is '?' | '+' | ')' { fail rt.type_error("Invalid URL pattern modifier") }
         let c = s.byte(pos)
-        if c < 128 { pattern_literal(mut expr,c); pos += 1 }
+        if c < 128 { o.fixed.push_scalar(c.to_u32()); pos += 1 }
         else {
             let start = pos
             pos += 1
             while !s.is_char_boundary(pos) { pos += 1 }
-            expr.push(s[start..pos])
+            o.fixed.push(s[start..pos])
         }
     }
     if depth != 0 { fail rt.type_error("Unclosed URL pattern") }
-    expr.push(")$")
-    let units = pattern_units(expr)
+    if !pattern_flush(mut o,0) { fail rt.type_error("Invalid text in URL pattern") }
+    o.expr.push(")$")
+    let units = pattern_units(o.expr)
     let regex = js.regexp.compile(units,if insensitive { "iu" } else { "u" }) catch { _ => fail rt.type_error("Invalid URL regular expression") }
     if regex.group_count != names.len() { fail rt.type_error("Nested capture in URL pattern") }
-    PatternPart { source:base.own(s), names:move names,regex:move regex }
+    PatternPart { source:o.source.clone(), names:move names,regex:move regex }
+}
+
+/// Whether the protocol pattern accepts a scheme whose paths are never opaque.
+priv fn pattern_special(regex: js.regexp.Regex) -> bool {
+    let scratch = js.regexp.Scratch.new()
+    let caps: Vec<i64> = []
+    for scheme in ["https","http","wss","ws","ftp","file"] {
+        if regex.exec(pattern_units(scheme),0,mut caps,mut scratch,1000000) is .Match { return true }
+    }
+    false
 }
 
 pub fn URLPattern_new(mut rt: js.Runtime, a: js.Args) -> Handle needs { jsjit.RunGenerated } fails { js.Throw } {
@@ -246,11 +442,12 @@ pub fn URLPattern_new(mut rt: js.Runtime, a: js.Args) -> Handle needs { jsjit.Ru
         rt.truthy(val)
     }
     let u = URLPattern {}
+    let special = false
     for i in 0..8 {
         let source = fields[i].clone()
-        if (i == 0 || i == 3) && !source.contains(":") && !source.contains("(") { source = std.text.ascii_lower_str(source) }
-        if i == 4 && (source == "443" && fields[0] is "https" | "wss" || source == "80" && fields[0] is "http" | "ws") { source = "" }
-        let compiled = pattern_compile(mut rt,source,i,ignore || i == 0 || i == 3,mut u.custom)?
+        if i == 4 && pattern_default_port(fields[0],source) { source = "" }
+        let compiled = pattern_compile(mut rt,source,i,ignore || i == 0 || i == 3,special,mut u.custom)?
+        if i == 0 { special = pattern_special(compiled.regex) }
         u.parts.push(move compiled)
     }
     add_url_pattern(mut rt,move u)
