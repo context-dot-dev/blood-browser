@@ -176,6 +176,11 @@ function full(dir: string): Group {
     })))];
   };
   const shots = [...new Set(rows.map((r) => r.cell))].filter((c): c is string => !!c && c.startsWith('screenshot ') && c.includes('/'));
+  // A whole page can disappear without leaving any rounds for task() to check.
+  if (meta.mode === '--full') {
+    const passed = new Set(gates.filter((g) => g.pass).map((g) => `screenshot ${g.id}`));
+    if (shots.length !== passed.size || shots.some((c) => !passed.has(c))) throw new Error(`${dir}: screenshot pages do not match the passing gates`);
+  }
   const cold = rows.some((r) => r.cell === 'cold small') ? ['cold small'] : [];
   return {
     id: 'full', title: 'Our test pages', machine: machine(meta),

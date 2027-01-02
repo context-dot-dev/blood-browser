@@ -40,6 +40,12 @@ test('test pages: medians per engine, then over pages', () => {
   assert.deepEqual(values(g, 3), [3.5, 5.5]);
   assert.ok(g.measures.every((m) => m.values.every((v) => v.wait === 'Waits for the load event')));
 });
+test('full runs need screenshots of exactly the pages that passed', () => {
+  for (const cell of ['markdown gen/a', 'screenshot gen/c']) {
+    const d = full(dir(), { row: (r) => r.cell === 'screenshot gen/a' ? { ...r, cell } : r });
+    assert.throws(() => bench(d), /screenshot pages do not match the passing gates/);
+  }
+});
 test('quick, contended and incomplete runs are refused', () => {
   assert.throws(() => bench(full(dir(), { quick: true })), /finished full run/);
   assert.throws(() => bench(full(dir(), { steal: 0.02 })), /finished full run/);
