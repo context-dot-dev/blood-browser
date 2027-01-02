@@ -1,0 +1,55 @@
+/// For-in uses the interpreter's general enumeration state. Hidden
+/// slots 1..3 are the ordered key array, receiver and current position.
+/// A compiled cursor also carries the initial receiver shape in slot
+/// 0 (zero on an ordinary interpreter cursor), epoch and dense list in
+/// slots 4 and 5. On a guard failure the interpreter can continue at
+/// exactly the same key, checking presence against the original snapshot.
+namespace js
+
+/// Only ordinary chains. The general enumerator handles shadowing,
+/// including by non-enumerable keys, numeric order and skipped symbols.
+/// No script can run between testing this chain and publishing its keys.
+priv fn snapshot_keys(mut rt:Runtime, src:Value, pos:u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if rt.lookup == 0 || rt.class_of(src) != CLASS_OBJECT { return EMPTY }
+    let shape = rt.shape_of(src.ix())
+    let list = rt.elems(src.ix())
+    let at = src.ix()
+    while at != 0 {
+        if rt.kind_of(at) != CLASS_OBJECT || rt.heap[at] & HF_LAZY != 0 { return EMPTY }
+        // The shape alone suffices only for an immutable receiver
+        // layout. Dense contents and prototypes can change in place.
+        let s = rt.shapes[rt.shape_of(at)]
+        if at != src.ix() || list != 0 || s.flags & SF_DICT != 0 { rt.heap[at] |= HF_WATCHED }
+        at = s.proto
+    }
+    let keys = enumerate(mut rt,src)?
+    let cursor = rt.new_state_object(NULL,shape,[keys,src,Value.raw(pos.to_u64()),
+        Value.raw(rt.epoch.to_u64()),Value.raw(list.to_u64())])
+    look_put(mut rt,shape|LOOK_KEYS,rt.realm,list,cursor.ix().to_u64())
+    cursor
+}
+
+/// A back edge can enter compiled code halfway through an interpreter
+/// shape walk. Only promote if the entire original snapshot still holds.
+priv fn step_keys(mut rt:Runtime, s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    if s.op == FOR_KEYS {
+        let src = rt.stack[s.base+s.b]
+        let cursor = snapshot_keys(mut rt,src,0)?
+        if cursor.is_empty() { return step_slow_op(mut rt,s)? }
+        rt.stack[s.dst] = cursor
+        return s.next
+    }
+    let at = s.base+s.c
+    let state = rt.stack[at]
+    if state.is_object() { return STEP_OTHER }
+    let src = rt.stack[at+1]
+    if state.ix() == 0 || enumeration_shape(rt,src) != state.ix() { return STEP_OTHER }
+    let i = (state.bits>>32).to_u32()
+    if i >= rt.shapes[state.ix()].count { return s.b }
+    let cursor = snapshot_keys(mut rt,src,i+1)?
+    if cursor.is_empty() { return STEP_OTHER }
+    let keys = rt.hidden(cursor,1)
+    rt.stack[at] = cursor
+    rt.stack[s.dst] = rt.list_get(rt.elems(keys.ix()),i)
+    s.next
+}
