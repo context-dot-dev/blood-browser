@@ -72,9 +72,12 @@ thread's stack position against its pthread bounds before dispatch. It
 raises a RangeError if the bounds are unknown or less than 2 MiB remains
 for unwinding, handlers and nested parser or layout work. A resume asks
 before it marks the generator running, so a refused generator is still
-suspended and continues when it is asked again with more room. Only the
-bounds are cached, not a stack pointer. This is separate from arena
-ownership.
+suspended and continues when it is asked again with more room. A
+continuation after `await` cannot be asked again, because the awaited
+value has been delivered: a refused one ends the async function or
+generator and rejects its promise or the request that was running, as
+an exception from the body would. Only the bounds are cached, not a
+stack pointer. This is separate from arena ownership.
 
 ## Lifetime
 
