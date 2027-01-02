@@ -362,6 +362,23 @@ if (process.platform === 'win32') {
 await workerCleanup(bin, check);
 await depth(bin, check);
 if (process.argv.includes('--js')) await registers(bin, check);
+async function checkTemporalZone(env, hour) {
+  const script = `
+    const f = new Intl.DateTimeFormat('en-US', {hour:'numeric', minute:'2-digit', hourCycle:'h23'});
+    const ms = 1768478400000;
+    function view(a, b) {
+      return [f.format(a), f.formatToParts(a).map(p => p.value).join(''), f.formatRange(a, b)];
+    }
+    const instant = t => Temporal.Instant.fromEpochMilliseconds(t);
+    const plain = h => new Temporal.PlainDateTime(2026, 1, 15, h);
+    [view(new Date(ms), new Date(ms + 3600000)), view(instant(ms), instant(ms + 3600000)), view(plain(12), plain(13))]
+  `;
+  const r = await runWith(env, 'eval', 'data:text/html,x', '--script', script);
+  const expected = h => [`${h}:00`, `${h}:00`, `${h}:00 – ${h + 1}:00`];
+  check(`tz: Date and Instant use ${env.TZ} rules, PlainDateTime stays local`,
+    r.code === 0 && r.out.toString().trim() === JSON.stringify([expected(hour), expected(hour), expected(12)]), r.err || r.out);
+}
+
 // Named time zones from a relocated zoneinfo tree: TZDIR is read before the standard roots
 // (#755). The fixture copies Europe/London in as America/New_York, so a January date that
 // formats with an hour offset proves the bytes came from TZDIR, not the system tree.
@@ -370,6 +387,7 @@ if (fs.existsSync(zoneSrc)) {
   const zones = path.join(dir, 'zoneinfo');
   fs.mkdirSync(path.join(zones, 'America'), { recursive: true });
   fs.writeFileSync(path.join(zones, 'America', 'New_York'), fs.readFileSync(zoneSrc));
+  await checkTemporalZone({ TZDIR: zones, TZ: 'America/New_York' }, 12);
   const tzRun = (args) => new Promise((resolve) => {
     const p = spawn(bin, args, { timeout: 20000, env: { ...process.env, TZDIR: zones } }), out = [], err = [];
     p.stdout.on('data', (d) => out.push(d)); p.stderr.on('data', (d) => err.push(d));
