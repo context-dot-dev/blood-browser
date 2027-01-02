@@ -60,27 +60,98 @@ priv fn literal_parent(doc: dom.Document, parent: base.NodeId, scripting: bool) 
     t is .Script | .Style | .Xmp | .Iframe | .Noembed | .Noframes | .Plaintext || (scripting && t is .Noscript)
 }
 
+@inline
+priv fn scan_escape_html_text(b: [u8], from: u64) -> u64 {
+    let i = from
+    let v_amp = std.simd.u8x16.splat('&')
+    let v_lt = std.simd.u8x16.splat('<')
+    let v_gt = std.simd.u8x16.splat('>')
+    let v_c2 = std.simd.u8x16.splat(194)
+    while i + 16 <= b.len() {
+        let v = std.simd.u8x16.load(b, i)
+        let m = ((v == v_amp) | (v == v_lt) | (v == v_gt) | (v == v_c2)).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < b.len() {
+        let c = b[i]
+        if c == '&' || c == '<' || c == '>' || c == 194 { return i }
+        i += 1
+    }
+    i
+}
+
+@inline
+priv fn scan_escape_html_attr(b: [u8], from: u64) -> u64 {
+    let i = from
+    let v_amp = std.simd.u8x16.splat('&')
+    let v_lt = std.simd.u8x16.splat('<')
+    let v_gt = std.simd.u8x16.splat('>')
+    let v_qt = std.simd.u8x16.splat('"')
+    let v_c2 = std.simd.u8x16.splat(194)
+    while i + 16 <= b.len() {
+        let v = std.simd.u8x16.load(b, i)
+        let m = ((v == v_amp) | (v == v_lt) | (v == v_gt) | (v == v_qt) | (v == v_c2)).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < b.len() {
+        let c = b[i]
+        if c == '&' || c == '<' || c == '>' || c == '"' || c == 194 { return i }
+        i += 1
+    }
+    i
+}
+
 priv fn escaped(mut out: str, s: str, attr: bool, xml_mode: bool) {
     let b: [u8] = s
+    let n = b.len()
+    if n == 0 { return }
+    if !xml_mode {
+        let i = if attr { scan_escape_html_attr(b, 0) } else { scan_escape_html_text(b, 0) }
+        if i == n { out.push(s); return }
+        let start: u64 = 0
+        while i < n {
+            let c = b[i]
+            let entity: str = match c {
+                '&' => "&amp;"
+                '<' => "&lt;"
+                '>' => "&gt;"
+                '"' if attr => "&quot;"
+                194 if i + 1 < n && b[i + 1] == 160 => "&nbsp;"
+                _ => ""
+            }
+            if entity.len() > 0 {
+                if i > start { out.push(s[start..i]) }
+                out.push(entity)
+                i += if c == 194 { 2 } else { 1 }
+                start = i
+            } else {
+                i += 1
+            }
+            i = if attr { scan_escape_html_attr(b, i) } else { scan_escape_html_text(b, i) }
+        }
+        if start < n { out.push(s[start..]) }
+        return
+    }
     let start: u64 = 0
-    for i in 0..b.len() {
+    for i in 0..n {
         let entity: str = match b[i] {
             '&' => "&amp;"
             '<' => "&lt;"
             '>' => "&gt;"
             '"' if attr => "&quot;"
-            '\r' if xml_mode => "&#13;"
-            '\n' if xml_mode && attr => "&#10;"
-            '\t' if xml_mode && attr => "&#9;"
-            194 if !xml_mode && i + 1 < b.len() && b[i + 1] == 160 => "&nbsp;"
+            '\r' => "&#13;"
+            '\n' if attr => "&#10;"
+            '\t' if attr => "&#9;"
             _ => ""
         }
         if entity.len() == 0 { continue }
         if i > start { out.push(s[start..i]) }
         out.push(entity)
-        start = i + (if b[i] == 194 { 2 } else { 1 })
+        start = i + 1
     }
-    if start < b.len() { out.push(s[start..]) }
+    if start < n { out.push(s[start..]) }
 }
 
 priv fn tag_markup(mut out: str, doc: dom.Document, id: base.NodeId, closing: bool, xml_mode: bool, utf8: bool = false) {
@@ -178,6 +249,12 @@ priv struct Visit { node: base.NodeId, close: bool = false, siblings: bool = fal
 priv fn markup(doc: dom.Document, root: base.NodeId, outer: bool, options: Serialization, xml_mode: bool) -> str {
     if root.is_none() || (!outer && !xml_mode && serial_void(doc.at(root))) { return "" }
     let out: str = ""
+    let root_node: view dom.Node = doc.at(root)
+    if root_node.kind is .Document {
+        out.reserve(std.num.min(doc.nodes.len() * 32, 16_777_216))
+    } else if root_node.kids > 4 {
+        out.reserve(std.num.min(root_node.kids.to_u64() * 48, 262_144))
+    }
     let stack: Vec<Visit> = [Visit { node: if outer { root } else { serial_first(doc, doc.at(root)) }, siblings: !outer, detached: true }]
     if !outer { shadow_markup(mut out, mut stack, doc, doc.at(root), options) }
     let utf8 = options.utf8
