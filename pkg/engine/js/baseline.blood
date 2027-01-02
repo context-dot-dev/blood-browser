@@ -2080,16 +2080,35 @@ priv fn Lower.extend_routine(mut c:Lower, rt:Runtime) {
     c.refuse(no)
 }
 
-/// The `arguments` of a strict function: length, iterator and the accessor
-/// that throws, then the pair of that accessor and the list, all in one go.
+/// Strict arguments have a throwing callee accessor. Mapped arguments
+/// instead keep the environment and a private list of parameter names.
+/// In both cases allocate the object, auxiliary cell and elements together.
 priv fn Lower.arguments_cell(mut c:Lower, rt:Runtime, f:Func, dst:u32) -> bool {
-    let ast = rt.units[f.unit].tree.funcs[f.index]
-    if mapped_arguments(ast) { return false }
-    let shape = find_transition(rt,rt.proto(P_OBJECT).ix()|0x8000_0000,0,(6<<16)|CLASS_PLAIN_ARGUMENTS.to_u32())
-    for (key,flags) in [(js.sym.LENGTH,HIDDEN),(js.sym.AT_ITERATOR,HIDDEN),(js.sym.CALLEE,ACCESSOR)] {
-        if shape != 0 { shape = find_transition(rt,shape,key.bits,flags) }
+    let mapped = mapped_arguments(rt.units[f.unit].tree.funcs[f.index])
+    let class = if mapped { CLASS_ARGUMENTS } else { CLASS_PLAIN_ARGUMENTS }
+    let words = if mapped { 8u32 } else { 6u32 }
+    let id = (words<<16) | (if mapped { 2u32<<8 } else { 0u32 }) | class.to_u32()
+    let shape = find_transition(rt,rt.proto(P_OBJECT).ix()|0x8000_0000,0,id)
+    let flags = if mapped { HIDDEN } else { ACCESSOR }
+    for (key,attrs) in [(js.sym.LENGTH,HIDDEN),(js.sym.AT_ITERATOR,HIDDEN),(js.sym.CALLEE,flags)] {
+        if shape != 0 { shape = find_transition(rt,shape,key.bits,attrs) }
     }
-    if shape == 0 || rt.shapes[shape].words != 6 { return false }
+    if shape == 0 || rt.shapes[shape].words != words { return false }
+    if mapped {
+        let .Some(names) = rt.units[f.unit].shared_params.get_view(f.index) else { return false }
+        // The same bound as the actuals below. Unit names are rooted
+        // until the code is invalidated. Never embed an unmade name.
+        if names.len() > 64 { return false }
+        for i in 0..names.len() { if !rt.units[f.unit].names[names[i]].is_string() { return false } }
+        c.emit_arguments(rt,f,shape,words,class,names.view_of(),dst)
+    } else { c.emit_arguments(rt,f,shape,words,class,[],dst) }
+    true
+}
+
+priv fn Lower.emit_arguments(mut c:Lower, rt:Runtime, f:Func, shape:u32, words:u32, class:u8, names:[u32], dst:u32) {
+    let mapped = class == CLASS_ARGUMENTS
+    let capacity = names.len().to_u32() | 1
+    let list = if mapped { words+1+capacity } else { words+4 }
     let miss = c.out()
     let again = c.m.label()
     let done = c.m.label()
@@ -2099,11 +2118,15 @@ priv fn Lower.arguments_cell(mut c:Lower, rt:Runtime, f:Func, dst:u32) -> bool {
     c.m.load(false,RSI,jsjit.at(R11,0xffff_ffe4))
     c.m.alu_imm(jsjit.CMP,false,RSI,64)
     c.m.jump(ABOVE,miss)
-    // Six words, four for the pair, one before the list's odd number.
+    // With fewer actuals the map would need a shorter live prefix.
+    if mapped && !names.is_empty() {
+        c.m.alu_imm(jsjit.CMP,false,RSI,names.len().to_u32())
+        c.m.jump(BELOW,miss)
+    }
     c.m.load(false,RAX,control(18))
     c.m.mov(false,R10,RSI)
     c.m.alu_imm(jsjit.OR,false,R10,1)
-    c.m.alu_imm(jsjit.ADD,true,R10,11)
+    c.m.alu_imm(jsjit.ADD,true,R10,list+1)
     c.m.alu(jsjit.ADD,true,R10,RAX)
     c.m.alu_load(jsjit.CMP,true,R10,control(19))
     c.m.jump(ABOVE,miss)
@@ -2113,33 +2136,54 @@ priv fn Lower.arguments_cell(mut c:Lower, rt:Runtime, f:Func, dst:u32) -> bool {
     let int = c.pooled(POOL_INT)
     c.m.load(true,RSI,empty)
     c.m.store(true,cell(R10,0xffff_fff8),RSI)
-    c.m.imm(RSI,head(CLASS_PLAIN_ARGUMENTS,shape,6))
+    c.m.imm(RSI,head(class,shape,words))
     c.m.store(true,cell(RAX,0),RSI)
-    c.m.lea(RSI,jsjit.at(RAX,10))
+    c.m.lea(RSI,jsjit.at(RAX,list))
     c.m.store(true,cell(RAX,8),RSI)
+    let slots = (words-4)*8
     c.m.load(false,RSI,jsjit.at(R11,0xffff_ffe4))
     c.m.alu_load(jsjit.OR,true,RSI,int)
-    c.m.store(true,cell(RAX,16),RSI)
+    c.m.store(true,cell(RAX,slots),RSI)
     c.m.imm(RSI,rt.proto(F_ARRAY_VALUES).bits)
-    c.m.store(true,cell(RAX,24),RSI)
+    c.m.store(true,cell(RAX,slots+8),RSI)
     c.m.imm(RSI,TAG_CELL<<48)
-    c.m.lea(R10,jsjit.at(RAX,6))
+    c.m.lea(R10,jsjit.at(RAX,words))
     c.m.alu(jsjit.OR,true,RSI,R10)
-    c.m.store(true,cell(RAX,32),RSI)
+    if mapped {
+        c.m.store(true,cell(RAX,24),RSI)
+        c.m.slot(true,RSI,1)
+        c.m.store(true,cell(RAX,16),RSI)
+        c.m.slot(true,RSI,3)
+        c.m.store(true,cell(RAX,slots+16),RSI)
+        c.m.imm(RSI,(KIND_LIST.to_u64()<<32)|capacity.to_u64())
+        c.m.store(true,cell(RAX,words*8),RSI)
+        // Only the last occurrence of a repeated parameter aliases.
+        for i in 0u32..capacity {
+            let bits = EMPTY.bits
+            if i < names.len() {
+                bits = rt.units[f.unit].names[names[i]].bits
+                for j in i.to_u64()+1..names.len() { if names[j] == names[i] { bits = EMPTY.bits; break } }
+            }
+            c.constant(RSI,bits)
+            c.m.store(true,cell(RAX,(words+1+i)*8),RSI)
+        }
+    } else {
+        c.m.store(true,cell(RAX,32),RSI)
+        c.m.imm(RSI,head(KIND_ACCESSOR,0,4))
+        c.m.store(true,cell(RAX,48),RSI)
+        c.m.imm(RSI,rt.proto(F_THROW_TYPE_ERROR).bits)
+        c.m.store(true,cell(RAX,56),RSI)
+        c.m.store(true,cell(RAX,64),RSI)
+        c.m.alu(jsjit.XOR,false,RSI,RSI)
+        c.m.store(true,cell(RAX,72),RSI)
+    }
     c.constant(RSI,UNDEFINED.bits)
-    c.m.store(true,cell(RAX,40),RSI)
-    c.m.imm(RSI,head(KIND_ACCESSOR,0,4))
-    c.m.store(true,cell(RAX,48),RSI)
-    c.m.imm(RSI,rt.proto(F_THROW_TYPE_ERROR).bits)
-    c.m.store(true,cell(RAX,56),RSI)
-    c.m.store(true,cell(RAX,64),RSI)
-    c.m.alu(jsjit.XOR,false,RSI,RSI)
-    c.m.store(true,cell(RAX,72),RSI)
+    c.m.store(true,cell(RAX,slots+24),RSI)
     c.m.load(false,R10,jsjit.at(R11,0xffff_ffe4))
     c.m.alu_imm(jsjit.OR,false,R10,1)
     c.m.imm(RSI,KIND_LIST.to_u64()<<32)
     c.m.alu(jsjit.OR,true,RSI,R10)
-    c.m.store(true,cell(RAX,80),RSI)
+    c.m.store(true,cell(RAX,list*8),RSI)
     // RSI walks the new list from its end; R11 is such that the same index
     // finds the argument.
     c.m.load(false,RSI,jsjit.at(R11,0xffff_ffe4))
@@ -2154,13 +2198,12 @@ priv fn Lower.arguments_cell(mut c:Lower, rt:Runtime, f:Func, dst:u32) -> bool {
     c.m.hop(EQUAL,done)
     c.m.alu_imm(jsjit.SUB,true,RSI,1)
     c.m.load(true,R10,jsjit.indexed(R11,RSI,0))
-    c.m.store(true,cell(RSI,88),R10)
+    c.m.store(true,cell(RSI,(list+1)*8),R10)
     c.m.hop(ALWAYS,again)
     c.m.bind(done)
     let object = c.pooled(7)
     c.m.alu_load(jsjit.OR,true,RAX,object)
     c.m.slot(false,RAX,dst)
-    true
 }
 
 priv fn Lower.step_routine(mut c:Lower, rt:Runtime) {
