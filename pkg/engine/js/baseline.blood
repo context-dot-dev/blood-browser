@@ -2906,8 +2906,8 @@ priv fn Lower.convert_window(mut c:Lower, q:u8, from:u32, dst:u32, complete:u32)
     let ready = c.m.label()
     c.m.slot(true,RAX,from)
     c.tag(R10,RAX)
-    if q == Q_STRING {
-        c.m.alu_imm(jsjit.CMP,false,R10,TAG_STRING.to_u32())
+    if q == Q_STRING || q == PAD_OBJECT {
+        c.m.alu_imm(jsjit.CMP,false,R10,if q == Q_STRING { TAG_STRING.to_u32() } else { TAG_OBJECT.to_u32() })
         c.m.jump(NOT_EQUAL,pad)
     } else {
         c.m.alu_imm(jsjit.CMP,false,R10,TAG_INT.to_u32())
@@ -3037,6 +3037,41 @@ priv fn Lower.key_vector(mut c:Lower, rt:Runtime, key:u32, arg:u32, dst:u32, pad
     c.m.slot(false,RAX,dst)
 }
 
+/// Reduce a primitive string window with the same guarded PLUS as
+/// binary addition. A string accumulator makes PLUS refuse every
+/// non-string operand. The only possible effect before the final
+/// store is a bump allocation of an unobserved rope. Undo the whole
+/// chain on refusal; conversions then happen once in the native.
+priv fn Lower.text_sum(mut c:Lower, window:u32, argc:u32, dst:u32, pad:u32) {
+    let undo = c.m.label()
+    let again = c.m.label()
+    let done = c.m.label()
+    let index = jsjit.RBX
+    c.want(window+1,STRING_HI,pad)
+    c.m.slot(true,RAX,window+1)
+    c.m.load(true,R10,control(18))
+    c.m.push(R10)
+    c.m.push(index)
+    c.m.imm32(index,window+2)
+    c.m.bind(again)
+    c.m.load(true,RSI,jsjit.indexed(RDI,index,0))
+    c.call(PLUS)
+    c.m.hop(BELOW,undo)
+    c.m.inc(false,index)
+    c.m.alu_imm(jsjit.CMP,false,index,window+2+argc)
+    c.m.hop(BELOW,again)
+    c.m.pop(index)
+    c.m.pop(R10)
+    c.m.slot(false,RAX,dst)
+    c.m.hop(ALWAYS,done)
+    c.m.bind(undo)
+    c.m.pop(index)
+    c.m.pop(R10)
+    c.m.store(true,control(18),R10)
+    c.m.jump(ALWAYS,pad)
+    c.m.bind(done)
+}
+
 /// A generated-to-native tail transfer, separate from the script call
 /// template. Only the declared native descriptor is specialized: no
 /// function, property site or heap address becomes part of the guard.
@@ -3060,14 +3095,15 @@ priv fn Lower.native_pad(mut c:Lower, rt:Runtime, d:BaselineOp, raw:u64, quick:u
         c.m.slot(false,RSI,window+1)
     }
     let converted = NIL
-    if q == PAD_KEY_VECTOR && argc > 0 && rt.lookup != 0 && plain_array_shape(rt) != 0 {
+    if q == PAD_TEXT_SUM || (q == PAD_KEY_VECTOR && rt.lookup != 0 && plain_array_shape(rt) != 0) {
         converted = c.m.label()
         let pad = c.m.label()
-        c.key_vector(rt,raw.to_u32() & 0x0fff_ffff,window+2,d.a,pad)
+        if q == PAD_TEXT_SUM { c.text_sum(window,argc,d.a,pad) }
+        else { c.key_vector(rt,raw.to_u32() & 0x0fff_ffff,window+2,d.a,pad) }
         c.charge_builtin()
         c.m.jump(ALWAYS,converted)
         c.m.bind(pad)
-    } else if converts_primitive(q,argc.to_u64()) {
+    } else if q == PAD_OBJECT || converts_primitive(q,argc.to_u64()) {
         converted = c.m.label()
         c.convert_window(q,window+2,d.a,converted)
     }
@@ -3075,8 +3111,9 @@ priv fn Lower.native_pad(mut c:Lower, rt:Runtime, d:BaselineOp, raw:u64, quick:u
     // The launcher consumed word 12. Deposit the typed continuation
     // there, and RET to the permanent owner gate, never CALL out of
     // the arena. Only the gate can end the synchronous slice borrow.
+    let landing = if q == PAD_KEY_VECTOR { q } else { quick }
     let spec = window.to_u64() | (d.a.to_u64()<<8) | (argc.to_u64()<<16) |
-        (q.to_u64()<<24) | (d.next.to_u64()<<32)
+        (landing.to_u64()<<24) | (d.next.to_u64()<<32)
     c.m.imm(R10,spec)
     c.m.store(true,control(TW_TARGET.to_u32()),R10)
     c.m.imm(RAX,(c.pc.to_u64()<<32) | (PAD_REASON<<24))
