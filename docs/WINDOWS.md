@@ -60,6 +60,9 @@ This works for `--spec`, `--actions` and `--script`. `'@-'` reads standard input
 
 ## Servers, MCP and agents through WSL
 
+For a ready-made launcher, the `blood-cdp` WSL helper, and measured numbers
+against headless Chrome, see [WINDOWS-WORKFLOW.md](WINDOWS-WORKFLOW.md).
+
 The Linux program runs all of these inside [WSL 2](https://learn.microsoft.com/windows/wsl/install), and Windows programs can connect to it. In a WSL terminal with Ubuntu 20.04 or newer, install it with the same line as on Linux.
 
 ```sh
