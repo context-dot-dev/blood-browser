@@ -238,6 +238,9 @@ priv const LATER_TOP:u32 = 14
 /// For tools that attribute code to bytecodes.
 pub fn opcode_at(rt:Runtime, pc:u32) -> u32 { decode_base(rt,pc).op }
 
+@derive(Copy)
+priv struct ExitSite { label:u32, pc:u32, reason:u32 }
+
 struct Lower {
     m:jsjit.X64
     id:u32
@@ -249,8 +252,7 @@ struct Lower {
     pool:u32 = 0
     miss:u32 = NIL
     poll:u32 = NIL
-    /// Triples of label, bytecode position and reason.
-    exits:Vec<u32> = []
+    exits:Vec<ExitSite> = []
     later:Vec<Later> = []
     /// A TRY or FINALLY stands before this instruction.
     guarded:bool = false
@@ -307,7 +309,7 @@ priv fn Lower.to_stub(mut c:Lower, address:u64, word:u32) {
 /// Jump unless the register has this tag.
 @inline
 fn Lower.want(mut c:Lower, slot:u32, hi:u32, other:u32) {
-    c.m.cmp_id(high(slot),hi)
+    c.m.compare_tag(slot,hi)
     c.m.jump(NOT_EQUAL,other)
 }
 
@@ -3930,14 +3932,15 @@ priv fn Lower.foresee(mut c:Lower, rt:Runtime, f:Func, d:BaselineOp) {
 /// that share the first position: two bytes for the distance, two to get to
 /// the end of the group, which adds the position up.
 priv fn Lower.leave(mut c:Lower) {
+    let exits = std.mem.take(mut c.exits)
     for reason in 1u32..5 {
         let first = NIL
         let group = 0u32
         let members = 0u32
-        for i in 0..c.exits.len()/3 {
-            let label = c.exits[i*3]
-            let pc = c.exits[i*3+1]
-            if c.exits[i*3+2] != reason || !c.m.used(label) { continue }
+        for site in exits {
+            if site.reason != reason || !c.m.used(site.label) { continue }
+            let label = site.label
+            let pc = site.pc
             if first != NIL && (pc-first > 255 || members == 28) {
                 c.sum_up(group,first,reason)
                 first = NIL
@@ -3990,14 +3993,12 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
     if !reaches(rt.lookup,16) || !reaches(rt.proto(P_ARRAY).ix(),8) || !reaches(rt.proto(P_OBJECT).ix(),8) { return Baseline {} }
     let words = (f.end-f.start).to_u64()
     let c = Lower { m:jsjit.X64.new(), id:function_id, epoch:rt.epoch, profile }
-    c.m.reserve_plan(words)
-    for _ in f.start..f.end { let _ = c.m.label() }
-    c.shared = c.m.label()
-    for _ in 0..4 { let _ = c.m.label() }
-    c.routines = c.m.label()
-    for _ in 1u32..ROUTINES { let _ = c.m.label() }
-    c.pool = c.m.label()
-    for _ in 1..POOL.len() { let _ = c.m.label() }
+    c.shared = words.to_u32()
+    c.routines = c.shared+5
+    c.pool = c.routines+ROUTINES
+    c.m.plan_labels(words,c.pool.to_u64()+POOL.len())
+    c.later = Vec.with_capacity(words/2+1)
+    c.exits = Vec.with_capacity(words)
     c.guess = Vec.filled(f.regs.to_u64(),0u64)
     if !rt.tier.is_empty() {
         c.call_stub = rt.tier[ROW_CONTROL][TW_CALL_STUB]
@@ -4047,8 +4048,8 @@ pub fn baseline_compile(rt:Runtime, f:Func, profile:bool=false, function_id:u32=
             c.m.jump(ALWAYS,c.shared+1)
             reason = 1
         }
-        if c.miss != NIL { c.exits.push(c.miss); c.exits.push(pc); c.exits.push(reason) }
-        if c.poll != NIL { c.exits.push(c.poll); c.exits.push(pc); c.exits.push(4) }
+        if c.miss != NIL { c.exits.push(ExitSite { label:c.miss, pc, reason }) }
+        if c.poll != NIL { c.exits.push(ExitSite { label:c.poll, pc, reason:4 }) }
         c.foresee(rt,f,d)
         pc = after
         count += 1
