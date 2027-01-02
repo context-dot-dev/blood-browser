@@ -1,0 +1,192 @@
+/// RFC 4180 CSV parser for browser password exports (Chrome `name,url,username,password,note`,
+/// minimal `url,username,password`, and compatible browser CSV formats).
+namespace logins
+
+pub struct CsvLogin {
+    pub origin: str
+    pub url: str
+    pub username: str
+    pub password: str
+    pub name: str
+    pub note: str
+}
+
+pub struct CsvImportReport {
+    pub logins: Vec<CsvLogin>
+    pub skipped: u32
+}
+
+/// Parse an HTTP(S) URL into its exact lowercase origin (`scheme://host[:port]`),
+/// stripping default ports (`:80` for http, `:443` for https).
+/// Returns `.None` for non-HTTP(S) URLs (such as `android://...`) or malformed inputs.
+pub fn normalize_origin(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let scheme = ""
+    let rest = ""
+    if s.len() >= 8 && base.own(s[0..8]).ascii_lower_str() == "https://" {
+        scheme = "https"
+        rest = s[8..]
+    } else if s.len() >= 7 && base.own(s[0..7]).ascii_lower_str() == "http://" {
+        scheme = "http"
+        rest = s[7..]
+    } else {
+        return .None
+    }
+    // Authority ends at '/', '?', or '#'.
+    let end: u64 = 0
+    while end < rest.len() {
+        let ch = rest.byte(end)
+        if ch == '/' || ch == '?' || ch == '#' { break }
+        end += 1
+    }
+    if end == 0 { return .None }
+    let authority = rest[0..end]
+    // Reject embedded userinfo (`user:pass@host`) to avoid spoofing.
+    if authority.contains("@") { return .None }
+    let host = ""
+    let port = ""
+    if authority.starts_with("[") {
+        // IPv6 literal `[::1]:8080`
+        let close: u64 = 1
+        while close < authority.len() && authority.byte(close) != ']' { close += 1 }
+        if close >= authority.len() { return .None }
+        host = base.own(authority[0..close + 1]).ascii_lower_str()
+        if close + 1 < authority.len() {
+            if authority.byte(close + 1) != ':' { return .None }
+            port = base.own(authority[close + 2..])
+        }
+    } else {
+        let colon: u64 = authority.len()
+        for i in 0..authority.len() {
+            if authority.byte(i) == ':' { colon = i; break }
+        }
+        host = base.own(authority[0..colon]).ascii_lower_str()
+        if colon < authority.len() { port = base.own(authority[colon + 1..]) }
+    }
+    if host.is_empty() || host.contains(" ") || host.contains("\t") { return .None }
+    if !port.is_empty() {
+        for i in 0..port.len() {
+            let b = port.byte(i)
+            if b < '0' || b > '9' { return .None }
+        }
+        if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+            port = ""
+        }
+    }
+    if port.is_empty() { .Some("$scheme://$host") } else { .Some("$scheme://$host:$port") }
+}
+
+/// Parse RFC 4180 CSV text into rows of fields, stripping an optional UTF-8 BOM.
+priv fn parse_csv_rows(text: str) -> Vec<Vec<str>> {
+    let s = text
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        s = s[3..]
+    }
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let field = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = s.len()
+    let in_quotes = false
+    let field_started = false
+    while i < n {
+        let b = s.byte(i)
+        if in_quotes {
+            if b == '"' {
+                if i + 1 < n && s.byte(i + 1) == '"' {
+                    field.push_byte('"')
+                    i += 2
+                    continue
+                }
+                in_quotes = false
+                i += 1
+                continue
+            }
+            field.push_byte(b)
+            i += 1
+            continue
+        }
+        if !field_started && field.len() == 0 && b == '"' {
+            in_quotes = true
+            field_started = true
+            i += 1
+            continue
+        }
+        if b == ',' {
+            row.push(field.to_str() ?? "")
+            field = std.bytes.Bytes.new()
+            field_started = false
+            i += 1
+            continue
+        }
+        if b == '\r' || b == '\n' {
+            if b == '\r' && i + 1 < n && s.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+            row.push(field.to_str() ?? "")
+            field = std.bytes.Bytes.new()
+            field_started = false
+            if !(row.len() == 1 && row[0].is_empty()) { rows.push(move row) }
+            row = []
+            continue
+        }
+        field.push_byte(b)
+        field_started = true
+        i += 1
+    }
+    if field_started || field.len() > 0 || !row.is_empty() {
+        row.push(field.to_str() ?? "")
+        if !(row.len() == 1 && row[0].is_empty()) { rows.push(move row) }
+    }
+    rows
+}
+
+/// Parse a browser password export CSV (Chrome `name,url,username,password,note`,
+/// standard `url,username,password`, etc.).
+/// Header names are matched case-insensitively and in any column order.
+pub fn parse_browser_csv(text: str) -> CsvImportReport {
+    let rows = parse_csv_rows(text)
+    if rows.is_empty() { return CsvImportReport { logins: [], skipped: 0 } }
+    let header = rows[0]
+    let url_col: u64 = header.len()
+    let user_col: u64 = header.len()
+    let pass_col: u64 = header.len()
+    let name_col: u64 = header.len()
+    let note_col: u64 = header.len()
+    for c in 0..header.len() {
+        let h = base.own(header[c].trim()).ascii_lower_str()
+        if h is "url" | "origin" | "website" | "login_uri" { url_col = c }
+        else if h is "username" | "user" | "login" | "login_username" { user_col = c }
+        else if h is "password" | "pass" | "login_password" { pass_col = c }
+        else if h is "name" | "title" { name_col = c }
+        else if h is "note" | "notes" { note_col = c }
+    }
+    if url_col >= header.len() || user_col >= header.len() || pass_col >= header.len() {
+        return CsvImportReport { logins: [], skipped: (rows.len() - 1).to_u32() }
+    }
+    let logins: Vec<CsvLogin> = []
+    let skipped: u32 = 0
+    for r in 1..rows.len() {
+        let cols = rows[r]
+        let raw_url = if url_col < cols.len() { cols[url_col].trim() } else { "" }
+        let username = if user_col < cols.len() { cols[user_col] } else { "" }
+        let password = if pass_col < cols.len() { cols[pass_col] } else { "" }
+        let name = if name_col < cols.len() { cols[name_col] } else { "" }
+        let note = if note_col < cols.len() { cols[note_col] } else { "" }
+        if password.is_empty() || password.len() > 4096 || username.len() > 1024 {
+            skipped += 1
+            continue
+        }
+        let .Some(origin) = normalize_origin(raw_url) else {
+            skipped += 1
+            continue
+        }
+        logins.push(CsvLogin {
+            origin,
+            url: base.own(raw_url),
+            username: base.own(username),
+            password: base.own(password),
+            name: base.own(name),
+            note: base.own(note),
+        })
+    }
+    CsvImportReport { logins, skipped }
+}

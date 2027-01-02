@@ -1,0 +1,349 @@
+/// Encrypted local login store with per-origin allow/deny policy and Chrome CSV import.
+namespace logins
+
+priv const MAGIC: [u8; 5] = ['B', 'B', 'L', 'G', 1]
+priv const AAD: str = "blood-browser-logins-v1"
+priv const STORE_LIMIT: u64 = 16_000_000
+
+@derive(Copy, Eq)
+pub enum OriginPolicy {
+    Ask
+    Allow
+    Deny
+}
+
+pub fn policy_name(p: OriginPolicy) -> str {
+    match p {
+        .Ask => "ask"
+        .Allow => "allow"
+        .Deny => "deny"
+    }
+}
+
+pub fn parse_policy(s: str) -> OriginPolicy {
+    match base.own(s.trim()).ascii_lower_str() {
+        "allow" => .Allow
+        "deny" => .Deny
+        _ => .Ask
+    }
+}
+
+pub struct LoginEntry {
+    pub origin: str
+    pub username: str
+    pub password: str
+    pub name: str
+    pub note: str
+}
+
+/// Redacted view returned by `list_redacted` — never contains passwords.
+pub struct RedactedLogin {
+    pub origin: str
+    pub username: str
+    pub name: str
+    pub policy: OriginPolicy
+}
+
+pub struct LoginStore {
+    pub entries: Vec<LoginEntry> = []
+    pub policies: Vec<(str, OriginPolicy)> = []
+}
+
+pub struct ImportSummary {
+    pub imported: u32
+    pub updated: u32
+    pub skipped: u32
+    pub csv_removed: bool
+}
+
+pub fn LoginStore.new() -> LoginStore { LoginStore {} }
+
+/// Upsert logins parsed from a Chrome / browser CSV string.
+/// Existing entries with the same `(origin, username)` are updated in place.
+/// Newly seen origins default to `.Ask` unless `auto_allow` is true.
+pub fn LoginStore.import_csv_text(mut s: LoginStore, text: str, auto_allow: bool) -> ImportSummary {
+    let report = parse_browser_csv(text)
+    let imported: u32 = 0
+    let updated: u32 = 0
+    for item in report.logins {
+        let found = false
+        for i in 0..s.entries.len() {
+            if s.entries[i].origin == item.origin && s.entries[i].username == item.username {
+                s.entries[i].password = item.password.clone()
+                if !item.name.is_empty() { s.entries[i].name = item.name.clone() }
+                if !item.note.is_empty() { s.entries[i].note = item.note.clone() }
+                updated += 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            s.entries.push(LoginEntry {
+                origin: item.origin.clone(),
+                username: item.username.clone(),
+                password: item.password.clone(),
+                name: item.name.clone(),
+                note: item.note.clone(),
+            })
+            imported += 1
+        }
+        if auto_allow {
+            let _ = s.set_policy(item.origin, .Allow)
+        } else if !s.has_policy(item.origin) {
+            s.policies.push((item.origin.clone(), .Ask))
+        }
+    }
+    ImportSummary { imported, updated, skipped: report.skipped, csv_removed: false }
+}
+
+priv fn LoginStore.has_policy(s: LoginStore, origin: str) -> bool {
+    for kv in s.policies { if kv.0 == origin { return true } }
+    false
+}
+
+/// Set the per-origin allow/deny/ask decision.
+pub fn LoginStore.set_policy(mut s: LoginStore, origin_or_url: str, policy: OriginPolicy) -> Option<str> {
+    let norm = normalize_origin(origin_or_url) ?? return .None
+    for i in 0..s.policies.len() {
+        if s.policies[i].0 == norm {
+            s.policies[i].1 = policy
+            return .Some(norm)
+        }
+    }
+    s.policies.push((norm.clone(), policy))
+    .Some(norm)
+}
+
+/// Current policy for an exact origin (defaults to `.Ask`).
+pub fn LoginStore.policy_for(s: LoginStore, origin: str) -> OriginPolicy {
+    for kv in s.policies {
+        if kv.0 == origin { return kv.1 }
+    }
+    .Ask
+}
+
+/// Look up saved logins for an **exact** origin.
+/// Returns entries ONLY when the origin's policy is `.Allow`.
+/// Never matches subdomains, different schemes, or different ports.
+pub fn LoginStore.lookup_allowed(s: LoginStore, origin: str) -> Vec<LoginEntry> {
+    let norm = normalize_origin(origin) ?? return []
+    if !(s.policy_for(norm) is .Allow) { return [] }
+    let out: Vec<LoginEntry> = []
+    for e in s.entries {
+        if e.origin == norm {
+            out.push(LoginEntry {
+                origin: e.origin.clone(),
+                username: e.username.clone(),
+                password: e.password.clone(),
+                name: e.name.clone(),
+                note: e.note.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// List all saved logins without exposing passwords.
+pub fn LoginStore.list_redacted(s: LoginStore) -> Vec<RedactedLogin> {
+    let out: Vec<RedactedLogin> = []
+    for e in s.entries {
+        out.push(RedactedLogin {
+            origin: e.origin.clone(),
+            username: e.username.clone(),
+            name: e.name.clone(),
+            policy: s.policy_for(e.origin),
+        })
+    }
+    out
+}
+
+/// Remove saved logins for an exact origin (or a specific username on that origin when non-empty).
+pub fn LoginStore.remove(mut s: LoginStore, origin_or_url: str, username: str = "") -> u32 {
+    let .Some(norm) = normalize_origin(origin_or_url) else { return 0 }
+    let kept: Vec<LoginEntry> = []
+    let removed: u32 = 0
+    for e in s.entries {
+        let hit = e.origin == norm && (username.is_empty() || e.username == username)
+        if hit { removed += 1 }
+        else { kept.push(e) }
+    }
+    s.entries = move kept
+    if username.is_empty() {
+        let kept_p: Vec<(str, OriginPolicy)> = []
+        for kv in s.policies { if kv.0 != norm { kept_p.push(kv) } }
+        s.policies = move kept_p
+    }
+    removed
+}
+
+priv fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+/// Serialize the store to JSON bytes (in memory only — always encrypted before writing to disk).
+priv fn encode_store_json(s: LoginStore) -> str {
+    let out = "{\"version\":1,\"policies\":["
+    for i in 0..s.policies.len() {
+        if i > 0 { out.push(",") }
+        let kv = s.policies[i]
+        out.push("{\"origin\":${json_quote(kv.0)},\"policy\":${json_quote(policy_name(kv.1))}}")
+    }
+    out.push("],\"entries\":[")
+    for i in 0..s.entries.len() {
+        if i > 0 { out.push(",") }
+        let e = s.entries[i]
+        out.push("{\"origin\":${json_quote(e.origin)},\"username\":${json_quote(e.username)},\"password\":${json_quote(e.password)},\"name\":${json_quote(e.name)},\"note\":${json_quote(e.note)}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn j_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { base.own(x.as_str() ?? "") } else { "" }
+}
+
+priv fn decode_store_json(text: str) -> Option<LoginStore> {
+    let root = (try std.json.Value.parse(text)).ok() ?? return .None
+    let s = LoginStore.new()
+    if root.get_view("policies") is .Some(pv) && pv.is_array() {
+        for i in 0..pv.len() {
+            if pv.at_view(i) is .Some(item) {
+                let it = item.to_owned()
+                let origin = j_str(it, "origin")
+                let pol = j_str(it, "policy")
+                if !origin.is_empty() { s.policies.push((origin, parse_policy(pol))) }
+            }
+        }
+    }
+    if root.get_view("entries") is .Some(ev) && ev.is_array() {
+        for i in 0..ev.len() {
+            if ev.at_view(i) is .Some(item) {
+                let it = item.to_owned()
+                let origin = j_str(it, "origin")
+                let password = j_str(it, "password")
+                if origin.is_empty() || password.is_empty() { continue }
+                s.entries.push(LoginEntry {
+                    origin,
+                    username: j_str(it, "username"),
+                    password,
+                    name: j_str(it, "name"),
+                    note: j_str(it, "note"),
+                })
+            }
+        }
+    }
+    .Some(s)
+}
+
+/// Encrypt the store using AES-256-GCM with a fresh 96-bit nonce.
+pub fn seal_store(s: LoginStore, key: [u8; 32], nonce: [u8; 12]) -> Option<Vec<u8>> {
+    let plain = encode_store_json(s)
+    let gcm: std.crypto.AesGcmKey = std.crypto.Wipe.wipe_blank()
+    if !(try gcm.init_in_place(key)).is_ok() { return .None }
+    let cipher = std.bytes.Bytes.new()
+    let ok = (try gcm.seal_spans(nonce, AAD, plain, "", "", mut cipher)).is_ok()
+    gcm.wipe()
+    if !ok { return .None }
+    let cvec = cipher.into_vec()
+    let blob: Vec<u8> = Vec.with_capacity(5 + 12 + cvec.len())
+    for b in MAGIC { blob.push(b) }
+    for b in nonce { blob.push(b) }
+    for b in cvec { blob.push(b) }
+    .Some(blob)
+}
+
+/// Decrypt and authenticate an encrypted login store blob.
+pub fn open_store(blob: [u8], key: [u8; 32]) -> Option<LoginStore> {
+    if blob.len() < 5 + 12 + 16 { return .None }
+    for i in 0u64..5 { if blob[i] != MAGIC[i] { return .None } }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0u64..12 { nonce[i] = blob[5 + i] }
+    let gcm: std.crypto.AesGcmKey = std.crypto.Wipe.wipe_blank()
+    if !(try gcm.init_in_place(key)).is_ok() { return .None }
+    let plain = std.bytes.Bytes.new()
+    let ok = (try gcm.open(nonce, AAD, blob[17..], mut plain)).is_ok()
+    gcm.wipe()
+    if !ok { return .None }
+    let text = plain.to_str() ?? return .None
+    decode_store_json(text)
+}
+
+priv fn chmod_0600(path: str) needs { std.sys.Process } {
+    if std.os.target() is .Windows { return }
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "600")
+    std.sys.arg(mut cmd, path)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// Load or create a 32-byte encryption key for the store directory, protecting the
+/// key file with mode 0600 on Unix.
+pub fn load_or_create_key(dir: str) -> Option<[u8; 32]> needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let key_path = std.path.join(dir, ".logins.key")
+    if (try std.sys.Fs.read_regular_bounded(key_path, 64)).ok() is .Some(existing) {
+        let raw = existing.into_vec()
+        if raw.len() == 32 {
+            let k: [u8; 32] = [0; 32]
+            for i in 0u64..32 { k[i] = raw[i] }
+            return .Some(k)
+        }
+    }
+    let rand = std.sys.Random.bytes(32) ?? return .None
+    if rand.len() != 32 { return .None }
+    let _ = (try std.sys.Fs.write_atomic(key_path, rand.view_of())).ok() ?? return .None
+    chmod_0600(key_path)
+    let k: [u8; 32] = [0; 32]
+    for i in 0u64..32 { k[i] = rand[i] }
+    .Some(k)
+}
+
+/// Default directory for the local login store (`$BLOOD_BROWSER_LOGINS_DIR`,
+/// `$XDG_DATA_HOME/blood-browser`, or `$HOME/.local/share/blood-browser`).
+pub fn default_store_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_BROWSER_LOGINS_DIR") is .Some(d) && !d.is_empty() { return d }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return std.path.join(xdg, "blood-browser")
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "blood-browser")
+}
+
+/// Save the encrypted login store atomically with mode 0600.
+pub fn save_store_to_dir(s: LoginStore, dir: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let key = load_or_create_key(dir) ?? return false
+    let nvec = std.sys.Random.bytes(12) ?? return false
+    if nvec.len() != 12 { return false }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0u64..12 { nonce[i] = nvec[i] }
+    let blob = seal_store(s, key, nonce) ?? return false
+    let path = std.path.join(dir, "logins.enc")
+    if !(try std.sys.Fs.write_atomic(path, blob.view_of())).is_ok() { return false }
+    chmod_0600(path)
+    true
+}
+
+/// Load the encrypted login store from `dir` (returns an empty store if none exists yet).
+pub fn load_store_from_dir(dir: str) -> LoginStore needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let path = std.path.join(dir, "logins.enc")
+    let .Some(bytes) = (try std.sys.Fs.read_regular_bounded(path, STORE_LIMIT)).ok() else { return LoginStore.new() }
+    let key = load_or_create_key(dir) ?? return LoginStore.new()
+    open_store(bytes.into_vec().view_of(), key) ?? LoginStore.new()
+}
+
+/// Import a Chrome / browser CSV file from disk into the encrypted store in `dir`.
+/// By default (`keep_csv == false`), removes the plaintext CSV file after the encrypted
+/// store is safely written to disk.
+pub fn import_csv_file(dir: str, csv_path: str, keep_csv: bool, auto_allow: bool) -> Option<ImportSummary> needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let raw = (try std.sys.Fs.read_regular_bounded(csv_path, STORE_LIMIT)).ok() ?? return .None
+    let text = std.bytes.to_str(raw.into_vec()) ?? return .None
+    let store = load_store_from_dir(dir)
+    let summary = store.import_csv_text(text, auto_allow)
+    if !save_store_to_dir(store, dir) { return .None }
+    if !keep_csv {
+        if (try std.sys.Fs.remove(csv_path)).is_ok() { summary.csv_removed = true }
+    }
+    .Some(summary)
+}

@@ -1,0 +1,113 @@
+namespace logins
+
+test "parses Chrome Password Manager CSV with BOM, quoted fields, and android entries" {
+    let csv = "\u{FEFF}name,url,username,password,note\r\nExample App,https://App.Example.com:443/login?next=/home,alice@example.com,\"p@ss, \"\"quoted\"\"!\",work account\r\nLocal Dev,http://localhost:8080/signin,dev,devpass123,\r\nAndroid Only,android://hash@com.example.app/,bob,secret,\r\nEmpty Pass,https://empty.test/login,carol,,\r\n"
+    let r = parse_browser_csv(csv)
+    assert r.logins.len() == 2
+    assert r.skipped == 2
+    assert r.logins[0].origin == "https://app.example.com"
+    assert r.logins[0].username == "alice@example.com"
+    assert r.logins[0].password == "p@ss, \"quoted\"!"
+    assert r.logins[0].name == "Example App"
+    assert r.logins[0].note == "work account"
+    assert r.logins[1].origin == "http://localhost:8080"
+    assert r.logins[1].username == "dev"
+    assert r.logins[1].password == "devpass123"
+}
+
+test "parses minimal url,username,password CSV in any column order" {
+    let csv = "password,url,username\nsekret,https://site.test/auth,jane\n"
+    let r = parse_browser_csv(csv)
+    assert r.logins.len() == 1 && r.skipped == 0
+    assert r.logins[0].origin == "https://site.test"
+    assert r.logins[0].username == "jane"
+    assert r.logins[0].password == "sekret"
+}
+
+test "enforces exact-origin matching and per-origin allow/deny policy" {
+    let s = LoginStore.new()
+    let csv = "name,url,username,password,note\nPortal,https://portal.example.test/login,alice,s3cr3t-pass,\nOther,https://other.example.test/login,bob,other-pass,\n"
+    let sum = s.import_csv_text(csv, false)
+    assert sum.imported == 2 && sum.updated == 0 && sum.skipped == 0
+
+    // Newly imported origins default to Ask -> lookup must return nothing.
+    assert s.policy_for("https://portal.example.test") is .Ask
+    assert s.lookup_allowed("https://portal.example.test").is_empty()
+
+    // Allow exact origin -> only that exact origin is returned.
+    assert s.set_policy("https://portal.example.test/any/path", .Allow) == .Some("https://portal.example.test")
+    let hits = s.lookup_allowed("https://portal.example.test")
+    assert hits.len() == 1 && hits[0].username == "alice" && hits[0].password == "s3cr3t-pass"
+
+    // Subdomain, different scheme, or different port must NEVER match.
+    assert s.lookup_allowed("https://sub.portal.example.test").is_empty()
+    assert s.lookup_allowed("http://portal.example.test").is_empty()
+    assert s.lookup_allowed("https://portal.example.test:8443").is_empty()
+
+    // Explicitly deny -> lookup returns nothing.
+    assert s.set_policy("https://portal.example.test", .Deny) == .Some("https://portal.example.test")
+    assert s.lookup_allowed("https://portal.example.test").is_empty()
+
+    // Redacted listing returns metadata without passwords.
+    let list = s.list_redacted()
+    assert list.len() == 2
+    assert list[0].origin == "https://portal.example.test" && list[0].policy is .Deny
+}
+
+test "encrypted store hides plaintext passwords at rest and authenticates ciphertext" {
+    let s = LoginStore.new()
+    let _ = s.import_csv_text("url,username,password\nhttps://bank.test/login,alice,SuperSecretPassword999\n", true)
+    let key: [u8; 32] = [7; 32]
+    let nonce: [u8; 12] = [3; 12]
+    let .Some(blob) = seal_store(s, key, nonce) else { assert false; return }
+
+    // Plaintext password must NOT appear anywhere in the sealed blob.
+    let as_text = std.bytes.to_str(blob.clone()) ?? ""
+    assert !as_text.contains("SuperSecretPassword999")
+
+    // Wrong key must fail authentication.
+    let wrong_key: [u8; 32] = [9; 32]
+    assert open_store(blob.view_of(), wrong_key).is_none()
+
+    // Correct key decrypts and preserves entries + policies.
+    let .Some(opened) = open_store(blob.view_of(), key) else { assert false; return }
+    let hits = opened.lookup_allowed("https://bank.test")
+    assert hits.len() == 1 && hits[0].username == "alice" && hits[0].password == "SuperSecretPassword999"
+}
+
+test "re-importing a Chrome CSV updates existing credentials in place and removes plaintext CSV on disk" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-logins-test-635"
+        let csv_path = "/tmp/blood-logins-test-635/chrome_export.csv"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.remove(std.path.join(dir, "logins.enc"))
+        let _ = try std.sys.Fs.remove(std.path.join(dir, ".logins.key"))
+        let csv1 = "name,url,username,password,note\nGitHub,https://github.com/login,octocat,old-pass-123,dev\n"
+        let _ = std.sys.Fs.write_atomic(csv_path, csv1)?
+        let .Some(s1) = import_csv_file(dir, csv_path, false, false) else { assert false; return }
+        assert s1.imported == 1 && s1.updated == 0 && s1.csv_removed
+        // Plaintext CSV must have been deleted.
+        assert (try std.sys.Fs.stat(csv_path)).ok().is_none()
+
+        // Encrypted file on disk must NOT contain the plaintext password.
+        let enc_bytes = std.sys.Fs.read_regular_bounded(std.path.join(dir, "logins.enc"), 1_000_000)?
+        let enc_str = enc_bytes.to_str() ?? ""
+        assert !enc_str.contains("old-pass-123")
+
+        // Re-import with updated password and --keep-csv.
+        let csv2 = "name,url,username,password,note\nGitHub,https://github.com/login,octocat,new-pass-456,dev\n"
+        let _ = std.sys.Fs.write_atomic(csv_path, csv2)?
+        let .Some(s2) = import_csv_file(dir, csv_path, true, true) else { assert false; return }
+        assert s2.imported == 0 && s2.updated == 1 && !s2.csv_removed
+        assert (try std.sys.Fs.stat(csv_path)).ok().is_some()
+
+        let reloaded = load_store_from_dir(dir)
+        let hits = reloaded.lookup_allowed("https://github.com")
+        assert hits.len() == 1 && hits[0].username == "octocat" && hits[0].password == "new-pass-456"
+
+        // Clean up temp test files.
+        let _ = try std.sys.Fs.remove(csv_path)
+        let _ = try std.sys.Fs.remove(std.path.join(dir, "logins.enc"))
+        let _ = try std.sys.Fs.remove(std.path.join(dir, ".logins.key"))
+    }
+}

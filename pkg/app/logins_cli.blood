@@ -1,0 +1,91 @@
+/// CLI subcommand (`blood-browser logins ...`) and ToolPolicy integration for saved logins.
+namespace app
+
+priv const LOGINS_HELP: str = "blood-browser logins <import|list|allow|deny|remove> [options]\n\n  import FILE.csv [--keep-csv] [--allow]  Import logins from a Chrome/browser CSV export\n                                          into the encrypted local store. Removes the\n                                          plaintext CSV by default unless --keep-csv is set.\n  list                                    List saved origins, usernames, and allow/deny policy\n                                          (never prints passwords).\n  allow ORIGIN                            Allow saved logins to fill forms on this exact origin.\n  deny ORIGIN                             Deny saved logins on this exact origin.\n  remove ORIGIN [USERNAME]                Remove saved logins for an exact origin.\n"
+
+/// Load allowed saved logins from the encrypted local store into `opts` as
+/// exact-origin grants (`saved:username` / `saved:password`). Values are stored
+/// in `opts.secret_values` and automatically masked in `browser.masks` on use.
+priv fn saved_logins_startup(mut opts: ToolPolicy) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } {
+    let dir = logins.default_store_dir()
+    let store = logins.load_store_from_dir(dir)
+    for e in store.entries {
+        if !(store.policy_for(e.origin) is .Allow) { continue }
+        let user_key = "saved:username"
+        let pass_key = "saved:password"
+        if !e.username.is_empty() && !opts.grants.any({ g => g.0 == user_key && g.1 == e.origin }) {
+            opts.grants.push((base.own(user_key), e.origin.clone()))
+            opts.secret_values.insert((e.origin.clone(), base.own(user_key)), e.username.clone())
+        }
+        if !e.password.is_empty() && !opts.grants.any({ g => g.0 == pass_key && g.1 == e.origin }) {
+            opts.grants.push((base.own(pass_key), e.origin.clone()))
+            opts.secret_values.insert((e.origin.clone(), base.own(pass_key)), e.password.clone())
+        }
+    }
+}
+
+priv fn logins_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { ApiError, std.sys.IoError } {
+    let sub = args.get(0) ?? "help"
+    let dir = logins.default_store_dir()
+    match sub {
+        "help" | "--help" | "-h" => {
+            std.sys.Stdio.write_out(LOGINS_HELP)?
+            return 0
+        }
+        "import" => {
+            let path = ""
+            let keep_csv = false
+            let auto_allow = false
+            for i in 1..args.len() {
+                let a = args[i]
+                if a == "--keep-csv" { keep_csv = true }
+                else if a == "--allow" { auto_allow = true }
+                else if a.starts_with("-") { fail bad("unknown flag for logins import: $a") }
+                else if path.is_empty() { path = a.clone() }
+                else { fail bad("unexpected argument: $a") }
+            }
+            if path.is_empty() { fail bad("Usage: blood-browser logins import <file.csv> [--keep-csv] [--allow]") }
+            let .Some(sum) = logins.import_csv_file(dir, path, keep_csv, auto_allow) else {
+                fail bad("Could not import CSV file: $path")
+            }
+            let note = if sum.csv_removed { " (plaintext CSV removed)" } else { "" }
+            std.sys.Stdio.write_out("Imported ${sum.imported} login(s), updated ${sum.updated}, skipped ${sum.skipped}$note.\n")?
+            return 0
+        }
+        "list" => {
+            let store = logins.load_store_from_dir(dir)
+            let rows = store.list_redacted()
+            if rows.is_empty() {
+                std.sys.Stdio.write_out("No saved logins.\n")?
+                return 0
+            }
+            for r in rows {
+                let pol = logins.policy_name(r.policy)
+                let label = if r.name.is_empty() { "" } else { "\t${r.name}" }
+                std.sys.Stdio.write_out("${r.origin}\t${r.username}\t[$pol]$label\n")?
+            }
+            return 0
+        }
+        "allow" | "deny" => {
+            let target = args.get(1) ?? ""
+            if target.is_empty() { fail bad("Usage: blood-browser logins $sub <origin>") }
+            let store = logins.load_store_from_dir(dir)
+            let pol = if sub == "allow" { logins.OriginPolicy.Allow } else { logins.OriginPolicy.Deny }
+            let .Some(norm) = store.set_policy(target, pol) else { fail bad("Invalid HTTP(S) origin: $target") }
+            if !logins.save_store_to_dir(store, dir) { fail bad("Could not save login store") }
+            std.sys.Stdio.write_out("$norm -> $sub\n")?
+            return 0
+        }
+        "remove" => {
+            let target = args.get(1) ?? ""
+            if target.is_empty() { fail bad("Usage: blood-browser logins remove <origin> [username]") }
+            let user = args.get(2) ?? ""
+            let store = logins.load_store_from_dir(dir)
+            let n = store.remove(target, user)
+            if !logins.save_store_to_dir(store, dir) { fail bad("Could not save login store") }
+            std.sys.Stdio.write_out("Removed $n login(s).\n")?
+            return 0
+        }
+        _ => fail bad("unknown logins subcommand: $sub (try: blood-browser logins --help)")
+    }
+}
