@@ -182,8 +182,8 @@ broad working set more time to distinguish frequently called functions.
 Immediate mode (heat=1) is unchanged.
 
 Publication charges the size of the function's machine code to allocation
-debt and growth once. It is not live JS heap. Once per chunk of published
-function bytes, after dropping the temporary plan, ask the allocator to
+debt and growth once. It is not live JS heap. Once per chunk of combined scratch and published
+function bytes (two copies), after dropping the plan, ask the allocator to
 return unused pages. This does not reset or unmap generated code.
 
 Every side exit is charged to it in
