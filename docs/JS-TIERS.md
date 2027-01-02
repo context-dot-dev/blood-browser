@@ -250,7 +250,7 @@ first_site/prefix, realm/mode, constructor shape, spill offset, prototype, new
 object header, flags: 2 for a constructor that is not derived), call feedback growing backwards
 from word 35's origin, a direct-transfer counter, then the target table.
 
-Up to two chunks of target addresses, this last table is flat. Beyond
+Up to half a chunk of target addresses, this last table is flat. Beyond
 that, word 35 points to a directory indexed by PC >> 6. Adding the PC to
 the directory entry (modulo 2⁶⁴) gives the word index of the target.
 Unpopulated groups share a page of 64 zeros. A control-row resize rebases
