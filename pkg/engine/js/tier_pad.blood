@@ -17,8 +17,8 @@ priv fn pad_form(raw:u64,q:u8,realm:u32) -> bool {
 
 /// The driver has published the common fields and charged the trial.
 /// Consume the window and publish the continuation before any GC.
-@inline(never)
-priv fn land_native(mut rt:Runtime,fi:u64) -> bool needs { jsjit.RunGenerated } fails { Throw } {
+@inline(always)
+priv fn land_native(mut rt:Runtime,fi:u64,base:u32) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     let spec = rt.tier[ROW_CONTROL][TW_TARGET]
     let age = rt.tier[ROW_CONTROL][TW_GENERATION]
     let collection = rt.gc_count
@@ -29,38 +29,47 @@ priv fn land_native(mut rt:Runtime,fi:u64) -> bool needs { jsjit.RunGenerated } 
         rt.tier[ROW_CONTROL][TW_STRESS] = count+1
         if count <= 200 || count%512 == 0 { rt.collect() }
     }
-    native_pad(mut rt,fi,offsets,age,collection)?
+    native_pad(mut rt,fi,base,offsets,age,collection)?
 }
 
 /// The permanent side of Lower.native_pad. The callee and its receiver
 /// are rooted in the committed frame, not values borrowed from the
 /// launcher. Call exactly once. Throw propagates to unwind_frames.
-/// False means the interpreter owns the already advanced continuation.
+/// Return the revalidated PC itself so the caller need not reopen
+/// the frame a second time. NIL gives the advanced PC to the interpreter.
 @inline(always)
 @overflow(wrap)
-priv fn native_pad(mut rt:Runtime,fi:u64,spec:u32,age:u64,collection:u64) -> bool needs { jsjit.RunGenerated } fails { Throw } {
-    let base = rt.frames[fi].base
+priv fn native_pad(mut rt:Runtime,fi:u64,base:u32,spec:u32,age:u64,collection:u64) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     let window = base+(spec&255)
     let dst = base+((spec>>8)&255)
     let argc = (spec>>16)&255
     let q = (spec>>24).to_u8()
-    let v = if q == PAD_METHOD {
-        node_call(mut rt,rt.stack[window],rt.stack[window+1],window+2,argc)?
-    } else if q == 0 { EMPTY } else { quick_call(mut rt,q,window,argc)? }
-    if v.is_empty() { v = native_window(mut rt,rt.heap[rt.stack[window].ix()+2],window+2,argc)? }
+    let v = call_pad(mut rt,q,window,argc)?
     rt.stack[dst] = v
 
     // A callback can collect evaluated units, retire its own caller,
     // change coverage, grow the table or reset the arena. Never carry
     // a function number, PC, site or target through that call.
     if collection != rt.gc_count || rt.host.tools.recording_coverage ||
-        rt.tier.is_empty() || rt.tier[ROW_CONTROL][TW_GENERATION] != age { return false }
+        rt.tier.is_empty() || rt.tier[ROW_CONTROL][TW_GENERATION] != age { return NIL }
     let frame: view Frame = rt.frames[fi]
     let f: view Func = rt.funcs[frame.func]
     // write_entry fetches the live PC's target afresh; bb_code_run
     // independently checks the owner and live generation.
-    frame.realm == rt.realm && f.realm == rt.realm && f.heat >= HEAT_SPARES &&
-        frame.pc >= f.start && frame.pc < f.end
+    if frame.realm == rt.realm && f.realm == rt.realm && f.heat >= HEAT_SPARES &&
+        frame.pc >= f.start && frame.pc < f.end { frame.pc } else { NIL }
+}
+
+/// Keep the native implementation out of the hot continuation;
+/// only pass offsets into the published activation to the call.
+@inline(never)
+@overflow(wrap)
+priv fn call_pad(mut rt:Runtime,q:u8,window:u32,argc:u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let v = if q == PAD_METHOD {
+        node_call(mut rt,rt.stack[window],rt.stack[window+1],window+2,argc)?
+    } else if q == 0 { EMPTY } else { quick_call(mut rt,q,window,argc)? }
+    if v.is_empty() { v = native_window(mut rt,rt.heap[rt.stack[window].ix()+2],window+2,argc)? }
+    v
 }
 
 /// Extra profile totals, outside the fixed-size per-site table.
