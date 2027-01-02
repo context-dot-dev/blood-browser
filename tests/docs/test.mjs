@@ -109,6 +109,9 @@ const checks = {
   playwright: ['cdp-server', (out,cwd)=>{
     assert.equal(out,'Saved\n');
     png('page.png',1280,720)(out,cwd);
+  },'Saved\n',async (_,cwd,env)=>{
+    const show = "import config from './sample.mjs'; console.log(config.use.launchOptions.executablePath)";
+    assert.equal(await command('node',['--input-type=module','-e',show],{cwd,env,timeout:5000}),bin+'\n');
   }],
   migrate: ['cdp-server','1\n1\n'],
   puppeteer: ['cdp-server', '["Tea","Coffee"]\n'],
@@ -214,6 +217,7 @@ async function page(slug, blocks) {
   const env = {...process.env, PREFIX:tmp, CDP_PORT:String(await freePort()), WD_PORT:String(await freePort()), BB_PORT:String(await freePort())};
   while (env.CDP_PORT === env.BB_PORT) env.BB_PORT = String(await freePort());
   if (!install) env.PATH = path.dirname(bin)+':'+env.PATH;
+  if (slug==='playwright') env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = bin;
   if (slug==='guides/shop') {
     env.SHOP_PORT=String(await freePort());
     env.SHOP_URL='http://127.0.0.1:'+env.SHOP_PORT;
