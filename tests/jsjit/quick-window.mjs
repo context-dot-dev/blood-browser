@@ -114,6 +114,9 @@ for(const [mode,tuning] of [['0',''],['baseline',''],['baseline','heat=1 exit=0 
   });
   const z=await cdp.send('Blood.getJitStats');
   assert.equal(answer,20000);
+  const entries = z.baselineEntries - a.baselineEntries;
+  if (mode === '0') assert.equal(entries, 0);
+  else if (required) assert(entries > 0, mode + ': no compiled entry');
   if(mode==='profile'&&(required||z.baselineEntries)){
     const exits=z.baselineCallExits-a.baselineCallExits;
     assert(z.baselineEntries>a.baselineEntries);

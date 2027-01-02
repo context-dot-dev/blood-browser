@@ -58,6 +58,9 @@ for (const [mode, knobs] of [['0',''], ['baseline',''], ['baseline','heat=1 exit
     const before = await stats();
     assert.deepEqual(await page.evaluate(exercise), exercise());
     const after = await stats();
+    const entries = after.baselineEntries - before.baselineEntries;
+    if (mode === '0') assert.equal(entries, 0);
+    else if (required) assert(entries > 0, mode + ': no compiled entry');
     if (mode === 'profile' && (required || after.baselineEntries)) {
       const pads = after.baselineNativePads - before.baselineNativePads;
       assert(pads > 0 && pads < after.baselineCallExits - before.baselineCallExits, JSON.stringify({pads}));

@@ -100,6 +100,8 @@ for (const mode of ['0','baseline','profile']) {
   try {
     const page=await browser.newPage();
     await page.goto('data:text/html,<body>');
+    const session = await page.context().newCDPSession(page);
+    const before = await session.send('Blood.getJitStats');
     assert.deepEqual(await page.evaluate(conversions),conversions());
     assert.deepEqual(await page.evaluate(keys),keys());
     const sum=await page.evaluate(deletions);
@@ -110,6 +112,10 @@ for (const mode of ['0','baseline','profile']) {
     if (mode==='0') ref=result;
     assert.deepEqual(result,ref);
     assert.deepEqual(result,[1800,200,2,false,false]);
+    const after = await session.send('Blood.getJitStats');
+    const entries = after.baselineEntries - before.baselineEntries;
+    if (mode === '0') assert.equal(entries, 0);
+    else if (required) assert(entries > 0, mode + ': no compiled entry');
     console.log(mode, 'conversions, key operations and projections ok');
   } finally { await browser.close(); }
 }
