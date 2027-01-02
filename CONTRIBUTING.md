@@ -23,7 +23,7 @@ Build from source as in the [README](README.md#build-from-source):
 out. Before sending a change, run the smoke test against your build:
 
 ```sh
-node tests/smoke/smoke.mjs out/blood-browser --js
+node tests/smoke/smoke.mjs "$HOME/.local/bin/blood-browser" --js
 ```
 
 and the tests next to the code you changed (most directories under `tests/`
