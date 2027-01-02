@@ -159,6 +159,9 @@ pub linear struct Tools {
     pub downloads: Vec<(str, str, Option<Vec<u8>>)> = []
     /// What came from the front process and hasn't been handled.
     pub wire: Vec<Vec<u8>> = []
+    /// The pending suffix is shared with modal waits. Nothing before
+    /// this cursor is a control (not even the moved-out empty slots).
+    pub wire_head:u64 = 0
     /// The controller waits, not the engine (`Page.pump_ready`), and until when it may.
     priv outside: bool = false
     priv wake: u64 = 0
@@ -821,35 +824,106 @@ pub fn Page.name_frame(mut p: Page, doc: u32, id: str) {
     if context != NO_SLOT { p.host.tools.frame_names.insert(context, base.own(id)) }
 }
 
-/// The initial window is numbered zero even before a popup creates the tops list.
-priv fn closes_dialog_window(h: Host, window: u32, f: [u8]) -> bool {
+pub const FRAME_RETIRE:u8 = 0xF1
+
+priv fn wire_end(f:[u8]) -> bool { f.is_empty() || f[0] == FRAME_RETIRE }
+
+/// The controller must not start a callback ahead of *any* window
+/// close. A modal wait, on the other hand, is for one specific window.
+pub fn wire_barrier(f:[u8]) -> bool {
+    if wire_end(f) { return true }
     if f.len() < 5 || f[0] != FRAME_FRONT { return false }
-    let number = if top_index(h, window) is .Some(i) { h.tops[i].number }
-        else if window == 0 && h.tops.is_empty() { 0u32 } else { return false }
-    if std.bytes.load_u32_le(f, 1) != number { return false }
     let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return false }
     json_text(v, "op") is "unload" | "close_window"
+}
+
+priv fn closes_dialog_window(h: Host, window: u32, f: [u8]) -> bool {
+    if wire_end(f) { return true }
+    if !wire_barrier(f) { return false }
+    let number = if top_index(h, window) is .Some(i) { h.tops[i].number }
+        else if window == 0 && h.tops.is_empty() { 0u32 } else { return false }
+    std.bytes.load_u32_le(f, 1) == number
+}
+
+/// Synchronous resource reads can park relay frames on the I/O
+/// backlog. Return those frames to the same FIFO before a modal wait
+/// or a burst decision. Do not deliver or reorder network callbacks.
+pub fn Host.collect_controls(mut h:Host) {
+    if !h.backlog.any({ ev => event_id(ev) == net.WIRE.raw }) { return }
+    for ev in move std.mem.take(mut h.backlog) {
+        if event_id(ev) == net.WIRE.raw { h.on_event(move ev) }
+        else { h.backlog.push(move ev) }
+    }
+}
+
+priv fn trim_wire(mut t:Tools) {
+    if t.wire_head == t.wire.len() || t.wire_head >= 64 && t.wire_head >= t.wire.len()/2 {
+        t.wire.drop_front(t.wire_head)
+        t.wire_head = 0
+    }
+}
+
+pub fn Tools.take_command(mut t:Tools) -> Vec<u8> {
+    let frame = std.mem.take(mut t.wire[t.wire_head])
+    t.wire_head += 1
+    trim_wire(mut t)
+    move frame
+}
+
+/// Take the pending suffix only once the wait can acknowledge commands.
+/// The ordinary handler writes deferred frames to the now-empty FIFO.
+/// Pop in arrival order, then put any unexamined tail after those frames.
+pub fn modal_pending(mut t:Tools) -> Vec<Vec<u8>> {
+    let frames = std.mem.take(mut t.wire)
+    frames.drop_front(t.wire_head)
+    t.wire_head = 0
+    frames.reverse()
+    move frames
+}
+
+/// A synchronous network wait must also stop at tap notes, so
+/// preserve its single receive and original timeout.
+pub fn modal_next(mut h:Host, mut pending:Vec<Vec<u8>>, timeout:Option<u64> = .None) -> Option<net.Event> {
+    if move pending.try_pop() is .Some(bytes) {
+        return .Some(.WsMessage { id:net.WIRE, text:false, bytes:move bytes })
+    }
+    if timeout is .Some(ns) { return h.io.next(ns) }
+    h.io.next_until(now() + 3_600_000_000_000)
+}
+
+pub fn modal_done(mut t:Tools, move pending:Vec<Vec<u8>>) {
+    while move pending.try_pop() is .Some(bytes) { t.wire.push(move bytes) }
 }
 
 pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog {
     let d = Dialog { kind: base.own(kind), message: base.own(message), fallback: base.own(fallback) }
     let window = h.window_of(h.at)
-    // A resumed script may ask again before the page loop consumes the close.
-    for f in h.tools.wire { if closes_dialog_window(h, window, f) { return d } }
+    h.collect_controls()
+    // Only a subscribed window can decide without running the guest
+    // handshake. The first applicable frame wins; leave the answer in
+    // place for the ordinary handler, including its acknowledgement.
+    let early = !h.tools.sessions.any({ s => s.page && s.window == window })
+    if !early {
+        for i in h.tools.wire_head..h.tools.wire.len() {
+            let f = h.tools.wire[i]
+            if closes_dialog_window(h, window, f) { return d }
+            if dialog_command(h, f).is_some() { break }
+        }
+    }
     let name = if h.view.context == NO_SLOT { "" } else { h.tools.frame_names.lookup(h.view.context) ?? "" }
     let opening = "{\"url\":${quoted(h.doc.url)},\"frameId\":${quoted(name)},\"message\":${quoted(message)},\"type\":\"$kind\",\"hasBrowserHandler\":false,\"defaultPrompt\":${quoted(fallback)}}"
     // The script that opened a popup can call it before any client has heard of the window.
-    let early = !h.tools.sessions.any({ s => s.page && s.window == window })
     if early && !announce_window(mut h, window) { return d }
     if !early { tell_all(h.tools, window, "Page.javascriptDialogOpening", opening) }
     let answered = false
+    let pending = modal_pending(mut h.tools)
     let preloads: u64 = 0
     while !answered {
-        let ev = match move h.io.next_until(now() + 3_600_000_000_000) { .Some(e) => move e, .None => break }
+        let ev = match move modal_next(mut h, mut pending) { .Some(e) => move e, .None => break }
         match move ev {
             .WsMessage { id, text, bytes } => {
                 if id != net.WIRE { h.backlog.push(.WsMessage { id, text, bytes: move bytes }); continue }
-                if bytes.is_empty() { h.tools.wire.push(move bytes); break }
+                if wire_end(bytes) { h.tools.wire.push(move bytes); break }
                 if early {
                     match move guest_frame(mut h, window, bytes, .Some(opening.clone()), mut preloads) {
                         .Nobody => { h.tools.wire.push(move bytes); break }
@@ -871,19 +945,27 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
             other => h.backlog.push(move other)
         }
     }
+    modal_done(mut h.tools, move pending)
     tell_all(h.tools, window, "Page.javascriptDialogClosed", "{\"frameId\":\"\",\"result\":${d.accepted},\"userInput\":${quoted(d.text)}}")
     d
 }
 
-/// Whether the frame `f` answers the open dialog. Its command gets its reply here.
-priv fn dialog_answer(mut h: Host, mut d: Dialog, f: [u8]) -> bool {
-    if f.len() < 5 || f[0] != 1 { return false }
-    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return false }
+/// Shared, read-only recognition for both the close lookahead and delivery.
+priv fn dialog_command(h: Host, f: [u8]) -> Option<std.json.Value> {
+    if f.len() < 5 || f[0] != 1 { return .None }
+    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return .None }
     let method = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
-    if method != "Page.handleJavaScriptDialog" { return false }
+    if method != "Page.handleJavaScriptDialog" { return .None }
     let window = h.window_of(h.at)
     let session = std.bytes.load_u32_le(f, 1)
-    if !h.tools.sessions.any({ s => s.window == window && s.ix == session }) { return false }
+    if !h.tools.sessions.any({ s => s.window == window && s.ix == session }) { return .None }
+    .Some(move v)
+}
+
+/// Whether the frame `f` answers the open dialog. Its command gets its reply here.
+priv fn dialog_answer(mut h: Host, mut d: Dialog, f: [u8]) -> bool {
+    let .Some(v) = move dialog_command(h, f) else { return false }
+    let session = std.bytes.load_u32_le(f, 1)
     let id = if v.get_view("id") is .Some(m) { m.as_i64() ?? 0 } else { 0 }
     d.text = ""
     if v.get_view("params") is .Some(p) {
@@ -968,14 +1050,18 @@ priv fn announce_window(mut h: Host, window: u32) -> bool {
 /// opened it stands still until then, and finds init scripts and bindings there on its next line. Where nobody
 /// asked to hold it the front process says so at once.
 priv fn hold_window(mut h: Host, window: u32) {
+    h.collect_controls()
+    // A pending release or setup command must not be skipped just
+    // because a retirement marker follows it. Consume in wire order.
     if !announce_window(mut h, window) { return }
+    let pending = modal_pending(mut h.tools)
     let preloads: u64 = 0
     loop {
-        let ev = match move h.io.next_until(now() + 3_600_000_000_000) { .Some(e) => move e, .None => break }
+        let ev = match move modal_next(mut h, mut pending) { .Some(e) => move e, .None => break }
         match move ev {
             .WsMessage { id, text, bytes } => {
                 if id != net.WIRE { h.backlog.push(.WsMessage { id, text, bytes: move bytes }); continue }
-                if bytes.is_empty() { h.tools.wire.push(move bytes); break }
+                if wire_end(bytes) { h.tools.wire.push(move bytes); break }
                 match move guest_frame(mut h, window, bytes, .None, mut preloads) {
                     .Nobody => { h.tools.wire.push(move bytes); break }
                     .Go => { h.tools.wire.push(move bytes); land_window(mut h, window); break }
@@ -988,6 +1074,7 @@ priv fn hold_window(mut h: Host, window: u32) {
             other => h.backlog.push(move other)
         }
     }
+    modal_done(mut h.tools, move pending)
 }
 
 /// A window that was opened without an address commits its blank document before the script goes on: what that
