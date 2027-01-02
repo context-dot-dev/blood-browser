@@ -85,9 +85,48 @@ priv fn insert_peer(mut rt:js.Runtime, parent:base.NodeId, source:u32, n:base.No
     for alias in aliases {
         while i < alias.0 && at.is_some() { at = rt.host.doc.next_in(at,target); i += 1 }
         if at.is_none() { fail rt.type_error("Incomplete frame copy") }
-        let wrapper = wrap_node(mut rt,at)
-        let local = peer_export(mut rt,wrapper)
         let key = peer_key(source,alias.1.ix)
+        let wrapper = js.UNDEFINED
+        // When a node comes back, rebind its original wrapper instead of
+        // leaving it forwarding to the frame it has just left.
+        if rt.host.html_api.bridge.imports.lookup((dest,key)) is .Some(old) && is_moved_wrapper(rt, old) {
+            let previous = unwrap(rt, old).as_node()
+            if previous.ix < rt.host.bindings.nodes.len() && rt.host.bindings.nodes[previous.ix] == old.ix() {
+                let old_key = peer_key(dest,old.ix())
+                let _ = rt.host.html_api.bridge.wrappers.remove(old_key)
+                rt.host.bindings.nodes[previous.ix] = NO_OBJ
+                // Do not allocate a disposable wrapper: its finalizer would clear
+                // listeners belonging to this same node when it is collected.
+                bind_node_wrapper(mut rt.host, at, old.ix())
+                let ref = js.Value.raw((rt.hidden(old,0).bits & 0xFFFFFFFF00000000u64) | at.ix.to_u64())
+                rt.set_hidden(old,0,ref)
+                // Retarget held [SameObject] views without replacing them.
+                let memo = rt.hidden(old,1)
+                if memo.is_cell() {
+                    let j: u32 = 1
+                    while j < rt.list_cap(memo.ix()) {
+                        let value = rt.list_get(memo.ix(),j)
+                        if value.is_object() {
+                            let style = unwrap(rt,value)
+                            if style.cls == CLS_CSS_STYLE_PROPERTIES &&
+                                rt.host.slots.css_style_declaration.at[style.ix].of == StyleOf.Inline(previous) {
+                                rt.host.slots.css_style_declaration.at[style.ix].of = .Inline(at)
+                            } else if style.cls == CLS_DOM_TOKEN_LIST && rt.host.slots.dom_token_list.at[style.ix].on == previous {
+                                rt.host.slots.dom_token_list.at[style.ix].on = at
+                            } else if style.cls == CLS_NODE_LIST {
+                                rebind_list(mut rt.host.slots.node_list.at[style.ix].f,previous,at)
+                            } else if style.cls == CLS_HTML_COLLECTION {
+                                rebind_list(mut rt.host.slots.html_collection.at[style.ix].f,previous,at)
+                            }
+                        }
+                        j += 2
+                    }
+                }
+                wrapper = old
+            }
+        }
+        if wrapper.is_undefined() { wrapper = wrap_node(mut rt,at) }
+        let local = peer_export(mut rt,wrapper)
         let index = rt.host.html_api.bridge.refs.len().to_u32()
         rt.host.html_api.bridge.refs.push(local.object)
         rt.host.html_api.bridge.wrappers.insert(key,index)
@@ -96,6 +135,13 @@ priv fn insert_peer(mut rt:js.Runtime, parent:base.NodeId, source:u32, n:base.No
     }
     insert_node(mut rt,parent,target,before)
     target
+}
+
+priv fn rebind_list(mut f: Found, previous: base.NodeId, at: base.NodeId) {
+    if f.root == previous {
+        f.root = at
+        f.version = 0xFFFF_FFFF_FFFF_FFFF
+    }
 }
 
 /// Keep the original object's prototype, identity and expandos. Its IDL
@@ -108,7 +154,7 @@ pub fn moved_dispatch(mut rt:js.Runtime,id:u32,base:u32,argc:u32) -> bool needs 
     while area < rt.host.bindings.modules.len() && rt.host.bindings.modules[area] != module { area += 1 }
     if area >= rt.host.bindings.modules.len() { return rt.threw(rt.type_error("Unknown frame binding").v) }
     let receiver = rt.this(a)
-    if rt.class_of(receiver) is js.CLASS_HOST | js.CLASS_HOST_EXOTIC &&
+    if is_moved_wrapper(rt, receiver) &&
         rt.host.html_api.bridge.wrappers.lookup(peer_key(rt.host.at,receiver.ix())) is .Some(ix) {
         let target = rt.host.html_api.bridge.refs[ix]
         let value = moved_call(mut rt,target,area,id,a) catch { js.Throw { v } => return rt.threw(v) }
