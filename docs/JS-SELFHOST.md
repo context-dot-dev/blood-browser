@@ -19,6 +19,11 @@ shape facts, class function instead of native. `Func.first_site` is NIL for the 
 property sites. By that the rest of the engine leaves them out of error stacks, `caller`, script lists and coverage,
 prints `[native code]`, and never lets one take its caller's frame in a tail call.
 
+With the tier off no cell has that room and nothing is rewritten. Every built-in above then has the place in
+`rt.quick` that it had before there were texts: a number for the six that the older tiers know by name (forEach,
+map, filter, reduce, sort and slice of arrays), none for the others. `hot_native` calls the numbered ones as the
+natives they are (`hot_text`), also through `call`, and `forward_call` doesn't ask for a text.
+
 ## When the native still runs
 
 Each text begins with `$native()`. It hands the call to the native
