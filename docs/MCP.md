@@ -80,6 +80,10 @@ provider. The tests use a local search endpoint, not a live provider.
   the browser makes, including redirects, frames, `fetch`, WebSockets and
   pop-ups, to exactly those origins. It's the strongest protection when a
   model may act on pages you don't control.
+- `--proxy http://proxy.example:3128` sends every request of every page
+  through that proxy, as `--proxy` does for the one-shot commands, and
+  `--no-proxy` names hosts that go direct. Both are fixed when the server
+  starts: no call can change them.
 - Local paths and `file:` are disabled. Private network destinations are
   blocked unless the operator chooses `--allow-private-networks`. The
   upload tool takes a filename and base64 bytes, never a path. Downloads
