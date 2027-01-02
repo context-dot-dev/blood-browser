@@ -69,35 +69,36 @@ priv fn png_icc(b:[u8]) -> Vec<u8> {
     let opts = std.compress.deflate.Options { max_out:4194304,max_blocks:65536 }
     std.compress.deflate.inflate_zlib(b[k+2..r.1],opts) ?? []
 }
-priv fn png_gamma(mut px:[u8],b:[u8]) {
+priv fn png_gamma(b:[u8]) -> avif.PixelMap {
     let r = metadata_chunk(b,true,b"gAMA")
-    if metadata_chunk(b,true,b"sRGB").0!=0 { return }
+    if metadata_chunk(b,true,b"sRGB").0!=0 { return avif.PixelMap {} }
     let gamma = if r.1-r.0==4 { tiff_int(b,r.0,4,false) } else { 0u64 }
-    if png_primaries(mut px,b,gamma) { return }
-    if gamma<1000 || gamma>1000000 || gamma==45455 { return }
-    let lut:[u8;256] = [0;256]
+    if png_primaries(b,gamma) is .Some(map) { return move map }
+    if gamma<1000 || gamma>1000000 || gamma==45455 { return avif.PixelMap {} }
+    let lut:Vec<u8> = []
     let tr:color.Transfer = .Srgb
     for i in 0u64..256 {
         let v = std.f64.pow(i.to_f64()/255.0,100000.0/gamma.to_f64())
-        lut[i] = (std.num.clamp(tr.encode(v),0.0,1.0)*255.0+0.5).to_u8()
+        lut.push((std.num.clamp(tr.encode(v),0.0,1.0)*255.0+0.5).to_u8())
     }
-    for i in 0..px.len()/4 {
-        for j in 0u64..3 { px[i*4+j] = lut[px[i*4+j]] }
-    }
+    avif.PixelMap { bytes:move lut }
 }
-priv fn manage_raster(mut px:[u8],b:[u8]) {
-    if b.len()<12 { return }
+/// What makes the pixels of the file `b` sRGB.
+priv fn raster_map(b:[u8]) -> avif.PixelMap {
+    if b.len()<12 { return avif.PixelMap {} }
     if b[0]==255 && b[1]==216 {
         let profile = jpeg_icc(b)
-        if !profile.is_empty() { avif.apply_icc(mut px,profile) }
+        if !profile.is_empty() { return avif.icc_map(profile) }
     } else if b[0..8].eq(b"\x89PNG\r\n\x1a\n") {
         let profile = png_icc(b)
-        if profile.is_empty() { png_gamma(mut px,b) }
-        else { avif.apply_icc(mut px,profile) }
+        return if profile.is_empty() { png_gamma(b) } else { avif.icc_map(profile) }
     } else if b[0..4].eq(b"RIFF") && b[8..12].eq(b"WEBP") {
+        // Chrome doesn't use the profile of one that is animated.
+        if b.len()>20 && b[12..16].eq(b"VP8X") && b[20]&2!=0 { return avif.PixelMap {} }
         let r = metadata_chunk(b,false,b"ICCP")
-        if r.1!=0 { avif.apply_icc(mut px,b[r.0..r.1]) }
+        if r.1!=0 { return avif.icc_map(b[r.0..r.1]) }
     }
+    avif.PixelMap {}
 }
 /// Chrome's WebP output multiplies by alpha with truncation, unlike PNG.
 priv fn webp_premultiply(mut px:[u8]) {
@@ -121,27 +122,27 @@ priv fn cone(xyz:[f64;3]) -> [f64;3] {
 }
 /// Recover primary scales from the white point, Bradford-adapt to D65
 /// and convert to linear sRGB. Invalid chromaticities are ignored.
-priv fn png_primaries(mut px:[u8],b:[u8],gamma:u64) -> bool {
+priv fn png_primaries(b:[u8],gamma:u64) -> Option<avif.PixelMap> {
     let r = metadata_chunk(b,true,b"cHRM")
-    if r.1-r.0!=32 { return false }
+    if r.1-r.0!=32 { return .None }
     let xyz:[[f64;3];4] = [[0.0;3];4]
     for i in 0u64..4 {
         let x = tiff_int(b,r.0+8*i,4,false).to_f64()/100000.0
         let y = tiff_int(b,r.0+8*i+4,4,false).to_f64()/100000.0
-        if y<0.00001 || x+y>1.00001 { return false }
+        if y<0.00001 || x+y>1.00001 { return .None }
         xyz[i] = [x/y,1.0,(1.0-x-y)/y]
     }
     let det = determinant(xyz[1],xyz[2],xyz[3])
-    if det.abs()<0.000001 { return false }
+    if det.abs()<0.000001 { return .None }
     let white = cone(xyz[0])
     let d65 = cone([0.95045593,1.0,1.08905775])
     let mat:[f64;9] = [0.0;9]
     for i in 0u64..3 {
         let scale = determinant(xyz[0],xyz[1+(i+1)%3],xyz[1+(i+2)%3])/det
-        if scale<0.0 || scale>2.0 { return false }
+        if scale<0.0 || scale>2.0 { return .None }
         let p = cone(xyz[i+1])
         for j in 0u64..3 {
-            if white[j]<0.000001 { return false }
+            if white[j]<0.000001 { return .None }
             p[j] *= scale*d65[j]/white[j]
         }
         let x = 0.9869929*p[0]-0.1470543*p[1]+0.1599627*p[2]
@@ -159,6 +160,5 @@ priv fn png_primaries(mut px:[u8],b:[u8],gamma:u64) -> bool {
             lin.push(if gamma==0 { tr.decode(x) } else { std.f64.pow(x,100000.0/gamma.to_f64()) })
         }
     }
-    avif.map_pixels(mut px,lin,mat)
-    true
+    .Some(avif.pixel_map(lin,mat))
 }
