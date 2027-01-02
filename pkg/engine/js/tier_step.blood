@@ -58,6 +58,16 @@ priv fn step_rest(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fai
     match op {
         LOOP_LT | STEP_LOCAL | AWAIT_VALUE | REJECT_ASYNC | PAUSE | PAUSE_DELEGATE | MOV | LOAD | ARG |
         JMP | JF | JT | JNULL | JDEF | JEMPTY | SCOPED | SET_SCOPED | ENUM_NEXT | DIRECT | RET | RESUME | RAISE => { return STEP_OTHER }
+        DEL => {
+            let o = rt.stack[base+b]
+            let key = rt.stack[base+c]
+            if !key.is_string() || rt.class_of(o) != CLASS_OBJECT { return step_slow_op(mut rt,s)? }
+            rt.frames[fi].pc = next
+            let k = rt.key_of(key)
+            let ok = ordinary_delete(mut rt,o.ix(),k)
+            if !ok && rt.funcs[rt.frames[fi].func].strict { fail rt.type_error("Cannot delete property") }
+            rt.stack[dst] = Value.bool(ok)
+        }
         ENV => { rt.stack[dst] = new_scope(mut rt,rt.stack[dst],b,c) }
         LEAVE => { rt.stack[dst] = Value { bits: rt.heap[rt.stack[dst].ix()+2] } }
         CLEAR => { for i in 0u32..b { rt.stack[dst+i] = if c == 0 { UNDEFINED } else { EMPTY } } }
@@ -134,7 +144,10 @@ priv fn step_binary(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } f
     let v = if k >= 12 && k < 16 { quick_equal(rt,k,x,y) } else { EMPTY }
     if v.is_empty() {
         rt.frames[fi].pc = next
-        v = binary(mut rt,k,x,y)?
+        if k == 20 && x.is_string() && y.is_object() {
+            let key = rt.key_of(x)
+            v = Value.bool(rt.has_prop(y.ix(),key)?)
+        } else { v = binary(mut rt,k,x,y)? }
     }
     if !branch { rt.stack[dst] = v } else if v == FALSE { return b }
     next
@@ -281,7 +294,7 @@ priv fn step_call(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fai
 
 @inline(never)
 priv fn step_index(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
-    let Step { base, op, dst, b, c, next, .. } = s
+    let Step { fi, base, op, dst, b, c, next, .. } = s
     let read = op == INDEX
     if s.learn && !rt.stack[base+c].is_int() { learn(mut rt,s) }
     let list = rt.stack[base+b]
@@ -297,6 +310,14 @@ priv fn step_index(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fa
         if !v.is_empty() { rt.stack[dst] = v; return next }
     }
     if !read {
+        if place.is_string() && rt.class_of(list) == CLASS_OBJECT && rt.heap[place.ix()] & HF_ATOM != 0 {
+            let key = Key { bits:place.bits }
+            let value = rt.stack[dst]
+            if store_named(mut rt,list.ix(),key,value) { return next }
+            rt.frames[fi].pc = next
+            assign_property(mut rt,list,key,value,rt.funcs[rt.frames[fi].func].strict)?
+            return next
+        }
         if set_index_fast(mut rt,rt.stack[base+b],rt.stack[base+c],rt.stack[dst]) { return next }
         return step_slow_op(mut rt,s)?
     }
@@ -354,4 +375,29 @@ priv fn switch_target(rt:Runtime,x:Value,table:u32,otherwise:u32,mask:u32) -> u3
         i = (i+1) & mask
     }
     otherwise
+}
+
+/// Ordinary named stores need only one search of the receiver. An
+/// absent key can be added directly if no prototype can intercept it.
+/// No user actions or cache changes on refusal.
+priv fn store_named(mut rt:Runtime, o:u32, key:Key, value:Value) -> bool {
+    if rt.heap[o] & HF_LAZY != 0 { return false }
+    let shape = rt.shape_of(o)
+    let pos = rt.find_prop(shape,key)
+    if pos != NIL {
+        let p = rt.prop_at(shape,pos)
+        if p.flags & (ACCESSOR|WRITABLE) != WRITABLE { return false }
+        rt.set_val(rt.slot_at(o,shape,p.slot),value)
+        return true
+    }
+    if rt.shapes[shape].flags & SF_NO_EXTEND != 0 || rt.heap[o] & HF_NO_EXTEND != 0 { return false }
+    let proto = rt.shapes[shape].proto
+    while proto != 0 {
+        if rt.kind_of(proto) != CLASS_OBJECT || rt.heap[proto] & HF_LAZY != 0 { return false }
+        let parent = rt.shape_of(proto)
+        if rt.find_prop(parent,key) != NIL { return false }
+        proto = rt.shapes[parent].proto
+    }
+    rt.add_prop(o,key,PLAIN,value)
+    true
 }
