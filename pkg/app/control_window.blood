@@ -5,6 +5,7 @@ namespace app
 priv struct ClientWindow {
     t: u32
     state: str = "normal"
+    fullscreen_id: i64 = 0
     x: i32 = 0, y: i32 = 0
     width: u32, height: u32
 }
@@ -28,7 +29,13 @@ priv fn window_update(mut f: Front, d: u64, win: ClientWindow) needs { std.sys.P
     f.drivers[d].windows.retain { w => w.t != win.t }
     f.drivers[d].windows.push(win.clone())
     let s = control_session(mut f,win.t)
-    let msg = "{\"id\":0,\"op\":\"driver.resize\",\"params\":${window_info(f,d,win)}}"
+    let extra = ",\"state\":${q(win.state)}"
+    if win.state == "fullscreen" {
+        let normal = win.clone()
+        normal.state = "normal"
+        extra.push(",\"restore\":${window_rect(normal,"")},\"fullscreenId\":${win.fullscreen_id}")
+    }
+    let msg = "{\"id\":0,\"op\":\"driver.resize\",\"params\":${window_rect(win,extra)}}"
     to_page(mut f,win.t.to_u64(),FRAME_DRIVER,s,msg)
 }
 
@@ -57,19 +64,52 @@ priv fn driver_rect(mut f: Front, d: u64, t: u32, op: str, v: std.json.Value) ->
             win.y = j_num(v,"y",win.y.to_f64()).to_i32()
         }
     }
+    if win.state == "fullscreen" {
+        f.sequence += 1
+        win.fullscreen_id = f.sequence
+    }
     window_update(mut f,d,win)
     if bidi { window_info(f,d,win) } else { window_rect(win,"") }
 }
 
+/// Publish a page-initiated fullscreen exit before answering a waiting command.
+priv fn sync_fullscreen(mut c: Cdp, mut p: web.Page) needs { jsjit.RunGenerated } {
+    let id = c.driver.fullscreen_id
+    if id == 0 || p.is_fullscreen() { return }
+    c.driver.fullscreen_id = 0
+    c.emit_to(c.driver.session, "Driver.fullscreenExited", "{\"id\":$id}")
+    p.host.enter(p.top)
+    p.host.restore_window()
+    if c.driver.fullscreen_resized { notify_resize(mut c, mut p) }
+}
+
 priv fn driver_resize(mut c: Cdp, mut p: web.Page, v: std.json.Value) needs { jsjit.RunGenerated } {
-    c.driver.minimized = j_str(v,"state") == "minimized"
+    let state = j_str(v,"state")
+    let width = j_num(v,"width",800.0).to_f32()
+    let height = j_num(v,"height",600.0).to_f32()
+    c.driver.fullscreen_id = 0
+    if state == "fullscreen" {
+        let rect = j_at(v,"restore")
+        p.host.view.restore_x = j_num(rect,"x",0.0).to_i32()
+        p.host.view.restore_y = j_num(rect,"y",0.0).to_i32()
+        p.host.view.restore_width = j_num(rect,"width",800.0).to_f32()
+        p.host.view.restore_height = j_num(rect,"height",600.0).to_f32()
+        c.driver.fullscreen_id = j_at(v,"fullscreenId").as_i64() ?? 0
+        c.driver.fullscreen_resized = width != p.host.view.restore_width || height != p.host.view.restore_height
+    } else {
+        // Resize and visibility listeners must already see the fullscreen exit.
+        p.host.view.restore_width = 0.0
+        p.window_fullscreen(false)
+    }
+    c.driver.minimized = state == "minimized"
     c.actual_screen = .Some(base.Size { w: 1920.0, h: 1080.0 })
     if !c.override_screen { let screen = c.actual_screen.clone(); set_desktop(mut c, mut p, screen) }
     p.host.tools.window_x = j_num(v,"x",0.0).to_i32()
     p.host.tools.window_y = j_num(v,"y",0.0).to_i32()
     let scale = p.host.o.scale
-    resize(mut c,mut p,j_num(v,"width",800.0).to_f32(),j_num(v,"height",600.0).to_f32(),scale)
+    resize(mut c,mut p,width,height,scale)
     driver_visibility(c,mut p)
+    if state == "fullscreen" { p.window_fullscreen(true) }
 }
 
 priv fn tab_visibility(mut f: Front, t: u32, hidden: bool) needs { std.sys.Poll, Sys } {
