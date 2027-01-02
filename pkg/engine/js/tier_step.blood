@@ -321,6 +321,26 @@ priv fn step_index(mut rt:Runtime,s:Step) -> u32 needs { jsjit.RunGenerated } fa
         if set_index_fast(mut rt,rt.stack[base+b],rt.stack[base+c],rt.stack[dst]) { return next }
         return step_slow_op(mut rt,s)?
     }
+    // A computed read that already had to search an ordinary
+    // object can publish its own data offset without a second
+    // search. Don't extend the sample for dictionary identities.
+    if place.is_string() && rt.class_of(list) == CLASS_OBJECT && rt.heap[list.ix()] & HF_LAZY == 0 {
+        let k = Key { bits:place.bits }
+        if look_key(rt,k) {
+            let shape = rt.shape_of(list.ix())
+            let pos = rt.find_prop(shape,k)
+            if pos != NIL {
+                let p = rt.prop_at(shape,pos)
+                if p.flags & ACCESSOR != 0 { return step_slow_op(mut rt,s)? }
+                if !s.learn && rt.shapes[shape].flags & SF_DICT == 0 {
+                    look_put(mut rt,shape,k.ix(),look_offset(rt,shape,p.slot),0)
+                }
+                rt.stack[dst] = rt.val(rt.slot_at(list.ix(),shape,p.slot))
+                return next
+            }
+            if rt.shapes[shape].proto == 0 { rt.stack[dst] = UNDEFINED; return next }
+        }
+    }
     let v = index_fast(mut rt,rt.stack[base+b],rt.stack[base+c])
     if v.is_empty() { return step_slow_op(mut rt,s)? }
     rt.stack[dst] = v
@@ -399,5 +419,21 @@ priv fn store_named(mut rt:Runtime, o:u32, key:Key, value:Value) -> bool {
         proto = rt.shapes[parent].proto
     }
     rt.add_prop(o,key,PLAIN,value)
+    // An actual transition proves the old shape lacked the key.
+    // The prototype walk above proved no inherited property; watch
+    // those exact objects before recording the epoch-dependent facts.
+    let to = rt.shape_of(o)
+    // Bound opportunistic training to the region the compiled
+    // writer can build itself (inline slots and one initial list).
+    if rt.lookup != 0 && rt.shapes[to].flags & SF_DICT == 0 &&
+        rt.shapes[to].count <= rt.shapes[to].inline_slots.to_u32()+3 && look_key(rt,key) {
+        proto = rt.shapes[shape].proto
+        while proto != 0 {
+            rt.heap[proto] |= HF_WATCHED
+            proto = rt.shapes[rt.shape_of(proto)].proto
+        }
+        look_put(mut rt,shape|LOOK_ADD,key.ix(),look_offset(rt,to,rt.shapes[to].count-1),to.to_u64())
+        look_put(mut rt,shape|LOOK_IN,key.ix(),LOOK_FIXED,0)
+    }
     true
 }
