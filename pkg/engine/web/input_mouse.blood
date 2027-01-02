@@ -1,16 +1,53 @@
 namespace web
 
+/// The element that has the pointer, and the one that is to have it from the next pointer event on, if they
+/// are of the current document. What left the page can't get it.
+priv fn captures(h: Host) -> (base.NodeId, base.NodeId) {
+    if h.events.input.capture_doc != h.at { return (base.NO_NODE, base.NO_NODE) }
+    let now = h.events.input.captured
+    let next = h.events.input.capture_next
+    let count = h.doc.nodes.len()
+    if now.is_some() && now.ix >= count { now = base.NO_NODE }
+    if next.is_some() && (next.ix >= count || !connected(h.doc, next)) { next = base.NO_NODE }
+    (now, next)
+}
+
+priv fn capture_changes(h: Host) -> bool {
+    let (now, next) = captures(h)
+    now != next
+}
+
+priv fn request_capture(mut h: Host, node: base.NodeId) {
+    if h.events.input.capture_doc != h.at {
+        h.events.input.capture_doc = h.at
+        h.events.input.captured = base.NO_NODE
+    }
+    h.events.input.capture_next = node
+}
+
+/// Nothing has the pointer any more.
+priv fn end_capture(mut h: Host) {
+    h.events.input.captured = base.NO_NODE
+    h.events.input.capture_next = base.NO_NODE
+}
+
 pub fn Element_set_pointer_capture(mut rt: js.Runtime, this: base.NodeId, id: i32) needs { jsjit.RunGenerated } fails { js.Throw } {
     if id != 1 { fail dom_error(mut rt, "NotFoundError", "No such pointer") }
     if !connected(rt.host.doc, this) { fail dom_error(mut rt, "InvalidStateError", "Detached element") }
-    if rt.host.events.input.down { rt.host.events.input.captured = this }
+    if rt.host.events.input.down && !rt.host.events.input.dragging { request_capture(mut rt.host, this) }
 }
 pub fn Element_has_pointer_capture(rt: js.Runtime, this: base.NodeId, id: i32) -> bool {
-    id == 1 && rt.host.events.input.captured == this
+    id == 1 && captures(rt.host).1 == this
 }
 pub fn Element_release_pointer_capture(mut rt: js.Runtime, this: base.NodeId, id: i32) needs { jsjit.RunGenerated } fails { js.Throw } {
     if id != 1 { fail dom_error(mut rt, "NotFoundError", "No such pointer") }
-    if Element_has_pointer_capture(rt, this, id) { rt.host.events.input.captured = base.NO_NODE }
+    if Element_has_pointer_capture(rt, this, id) { rt.host.events.input.capture_next = base.NO_NODE }
+}
+
+/// An element that left the page can't hear that it lost the pointer: the document does.
+priv fn capture_lost(mut rt: js.Runtime, node: base.NodeId) needs { jsjit.RunGenerated } {
+    let target = if connected(rt.host.doc, node) { node } else { rt.host.doc.root }
+    let _ = mouse_notify(mut rt, target, "lostpointercapture", 0, base.NO_NODE)
 }
 
 priv fn mouse_init(rt: js.Runtime, name: str, detail: i32, other: base.NodeId) -> MouseEventInit {
@@ -22,11 +59,12 @@ priv fn mouse_init(rt: js.Runtime, name: str, detail: i32, other: base.NodeId) -
     let cancelable = !enter && !capture && !(name is "dragend" | "dragleave" | "pointercancel" | "pointerrawupdate")
     let flags = EventInit { bubbles: !enter, cancelable, composed: !enter }
     let ui = UIEventInit { base: move flags, detail, r#view: WINDOW }
-    let button: i16 = if name.starts_with("pointer") && name != "pointerup" && name != "pointerdown" { -1 } else if name is "mousemove" | "click" | "dblclick" || enter { 0 } else { rt.host.events.input.button }
     let m = rt.host.events.input.mods
     let held = rt.host.events.input.mask
+    let buttons = if held != 0 { held } else if rt.host.events.input.down && rt.host.events.input.button == 0 { 1 } else { 0 }
+    let button: i16 = if capture && buttons != 0 { -1 } else if name.starts_with("pointer") && name != "pointerup" && name != "pointerdown" { -1 } else if name is "mousemove" | "click" | "dblclick" || enter { 0 } else { rt.host.events.input.button }
     MouseEventInit { base: EventModifierInit { base: move ui, shift_key: m & 1 != 0, ctrl_key: m & 2 != 0, alt_key: m & 4 != 0, meta_key: m & 8 != 0 }, screen_x: x, screen_y: y, client_x: x, client_y: y,
-        button, buttons: if held != 0 { held } else if rt.host.events.input.down && rt.host.events.input.button == 0 { 1 } else { 0 }, related_target: node_target(rt.host.doc, other)
+        button, buttons, related_target: node_target(rt.host.doc, other)
         movement_x: if name is "mousemove" | "pointermove" | "pointerrawupdate" { rt.host.events.input.step.x.to_f64() } else { 0.0 }, movement_y: if name is "mousemove" | "pointermove" | "pointerrawupdate" { rt.host.events.input.step.y.to_f64() } else { 0.0 } }
 }
 
@@ -83,17 +121,21 @@ priv fn input_move(mut rt: js.Runtime, node: base.NodeId, pt: base.Point) needs 
     pointer_target(mut rt,node,pt,true)
 }
 
+/// Send the events of a pointer that is now at `pt`, over `node`. A change of capture asked for since the
+/// last pointer event takes effect first. One that the handlers ask for waits for the next.
 priv fn pointer_target(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, moving: bool) needs { jsjit.RunGenerated } {
     let previous = rt.host.events.input.over
     let before = rt.host.events.input.point
-    let cap = rt.host.events.input.captured
-    let n = if cap.is_some() && connected(rt.host.doc, cap) { cap } else { node }
-    if previous == n && before == pt { return }
+    let (old, cap) = captures(rt.host)
+    let n = if cap.is_some() { cap } else { node }
+    if previous == n && before == pt && old == cap { return }
+    if old != cap { rt.host.events.input.captured = cap }
     rt.host.events.input.over = n
     rt.host.events.input.point = pt
     let was = rt.host.events.input.step
     rt.host.events.input.step = if rt.host.events.input.moved { base.Point { x: pt.x - before.x, y: pt.y - before.y } } else { was }
     rt.host.events.input.moved = true
+    if old != cap && old.is_some() { capture_lost(mut rt, old) }
     if previous != n {
         let leave = input_ancestors(rt.host.doc, previous)
         let enter = input_ancestors(rt.host.doc, n)
@@ -112,6 +154,10 @@ priv fn pointer_target(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, mo
             let _ = mouse_notify(mut rt, n, "${prefix}over", 0, previous)
             for item in enter { let _ = mouse_notify(mut rt, item, "${prefix}enter", 0, previous) }
         }
+    }
+    if old != cap && cap.is_some() {
+        let _ = mouse_notify(mut rt, cap, "gotpointercapture", 0, base.NO_NODE)
+        if !connected(rt.host.doc, cap) { return }
     }
     if !moving { return }
     if WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) {
@@ -152,21 +198,35 @@ priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, 
     } else { false }
     // Capture a range only after its default press ran; a cancelled press must
     // not affect CDP selection or drag processing. Explicit page capture stays.
-    if go && rt.host.events.input.button == 0 && rt.host.events.input.captured.is_none() && rt.host.doc.is_element(node, base.atom.INPUT) && input_type(rt.host.doc, node) == "range" { rt.host.events.input.captured = node }
-    let cap = rt.host.events.input.captured
-    if cap.is_some() { let _ = mouse_notify(mut rt, cap, "gotpointercapture", 0, base.NO_NODE) }
+    // This capture is part of the press, so it doesn't wait for the next event.
+    let (now, cap) = captures(rt.host)
+    if go && rt.host.events.input.button == 0 && (cap.is_none() || cap == node) && rt.host.doc.is_element(node, base.atom.INPUT) && input_type(rt.host.doc, node) == "range" {
+        request_capture(mut rt.host, node)
+        if now.is_none() {
+            rt.host.events.input.captured = node
+            let _ = mouse_notify(mut rt, node, "gotpointercapture", 0, base.NO_NODE)
+        }
+    }
     (compat, allow_selection, preserve_selection)
 }
 
-priv fn input_up(mut rt: js.Runtime, pressed: base.NodeId, node: base.NodeId, count: i32, compat: bool) needs { jsjit.RunGenerated } {
+/// `settled`: a change of capture took effect already in this step.
+priv fn input_up(mut rt: js.Runtime, pressed: base.NodeId, node: base.NodeId, count: i32, compat: bool, settled: bool = false) needs { jsjit.RunGenerated } {
     rt.host.events.input.down = false
     if pressed.is_some() { html_flag(mut rt.host.doc, pressed, dom.F_ACTIVE, false) }
-    let cap = rt.host.events.input.captured
-    let n = if cap.is_some() { cap } else { node }
+    let at = rt.host.events.input.point
+    if !settled && capture_changes(rt.host) { pointer_target(mut rt, node, at, false) }
+    let (cap, _) = captures(rt.host)
+    let n = if cap.is_some() && connected(rt.host.doc, cap) { cap } else { node }
     let _ = mouse_notify(mut rt, n, "pointerup", 0, base.NO_NODE)
     if compat && n.is_some() && connected(rt.host.doc, n) && !click_disabled(rt.host.doc, n) { let _ = mouse_notify(mut rt, n, "mouseup", count, base.NO_NODE) }
-    rt.host.events.input.captured = base.NO_NODE
-    if cap.is_some() { let _ = mouse_notify(mut rt, cap, "lostpointercapture", 0, base.NO_NODE) }
+    end_capture(mut rt.host)
+    if cap.is_some() {
+        capture_lost(mut rt, cap)
+        // The pointer is over what lies under it again.
+        let under = if node.is_some() && connected(rt.host.doc, node) { node } else { base.NO_NODE }
+        pointer_target(mut rt, under, at, false)
+    }
 }
 
 priv fn input_click(mut rt: js.Runtime, node: base.NodeId, count: i32) needs { jsjit.RunGenerated } {

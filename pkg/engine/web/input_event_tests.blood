@@ -154,3 +154,120 @@ test "an external default button takes precedence over multiple blocking fields"
     assert p.evaluate("sent.length")? == "1"
     }
 }
+
+/// What a page with the boxes `#x` and, below it, `#y` hears of the pointer while `steps` are done. Each is
+/// a kind and a place, or a script. A change of capture shows its place, `button` and `buttons`.
+priv fn capture_log(mut p: Page, script: str, steps: Vec<(str, f32, f32)>) -> str needs { jsjit.RunGenerated } fails { LoadError, ScriptError } {
+    let _ = p.set_content("<style>body{margin:0}#x,#y{position:absolute;left:10px;top:10px;width:100px;height:40px}#y{top:70px}</style><div id=x tabindex=0></div><div id=y></div>", "https://events.test/")
+    let _ = p.evaluate("""
+    var log=[],x=document.querySelector('#x'),y=document.querySelector('#y');
+    for(const k of ['pointerdown','pointermove','pointerup','pointercancel','gotpointercapture','lostpointercapture','keydown','dragstart'])
+      addEventListener(k,e=>log.push((e.target.id||e.target.nodeName)+' '+e.type.replace('pointercapture','')+(k.endsWith('capture')?' '+[e.clientX,e.clientY,e.button,e.buttons].join(':'):'')),true);
+    """)?
+    let _ = p.evaluate(script)?
+    for (kind, left, top) in steps {
+        if !(kind is "down" | "right" | "move" | "up" | "key" | "cancel") { let _ = p.evaluate(kind)?; continue }
+        let n = pointer_hit(mut p.host, left, top)
+        let .Some(heap) = p.open_heap(0) else { assert false; return "" }
+        let to = Pointer { at: base.Point { x: left, y: top }, count: 1 }
+        match kind {
+            "down" => user_down(mut p.runtimes[heap.ix], n, Pointer { buttons: 1, ..to })
+            "right" => user_down(mut p.runtimes[heap.ix], n, Pointer { button: 2, buttons: 3, ..to })
+            "move" => user_move(mut p.runtimes[heap.ix], n, Pointer { buttons: 1, ..to })
+            "up" => user_up(mut p.runtimes[heap.ix], n, to)
+            "cancel" => user_cancel_press(mut p.runtimes[heap.ix])
+            _ => user_key_down(mut p.runtimes[heap.ix], Key { key: "q", code: "KeyQ", vk: 81 })
+        }
+        p.close_heap(heap)
+    }
+    p.evaluate("log.join()")?
+}
+
+priv const CAPTURE_X: str = "x.addEventListener('pointerdown',e=>{x.setPointerCapture(e.pointerId);log.push(x.hasPointerCapture(e.pointerId))});"
+
+test "input: a capture asked for in the press comes with the next pointer event" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("")?
+    defer p.close()
+    // A held move, with a key before it.
+    let log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("key", 0.0, 0.0), ("move", 30.0, 80.0), ("move", 31.0, 81.0), ("up", 31.0, 81.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x keydown,x got 30:80:-1:1,x pointermove,x pointermove,x pointerup,x lost 31:81:0:0\""
+    // A release where the press was, and one elsewhere, which is no move.
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("key", 0.0, 0.0), ("up", 20.0, 20.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x keydown,x got 20:20:0:0,x pointerup,x lost 20:20:0:0\""
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("up", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 30:80:0:0,x pointerup,x lost 30:80:0:0\""
+    // A move to where the pointer is already.
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("move", 20.0, 20.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 20:20:-1:1,x pointermove\""
+    // The press of a second button settles it too, and is no move.
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("right", 20.0, 20.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 20:20:-1:3,x pointerdown,true\""
+    // One asked for in a move waits for the next, one in the release never comes.
+    log = capture_log(mut p, "x.onpointermove=e=>{if(e.buttons)x.setPointerCapture(1)}", [("down", 20.0, 20.0), ("move", 21.0, 21.0), ("move", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,x pointermove,x got 30:80:-1:1,x pointermove\""
+    log = capture_log(mut p, "x.onpointerup=()=>{x.setPointerCapture(1);log.push(x.hasPointerCapture(1))}", [("down", 20.0, 20.0), ("up", 20.0, 20.0), ("move", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,x pointerup,false,y pointermove\""
+    // From inside a shadow tree.
+    log = capture_log(mut p, "var s=x.attachShadow({mode:'open'});s.innerHTML='<p style=\"margin:0;height:40px\">';s.firstChild.onpointerdown=()=>s.firstChild.setPointerCapture(1);s.firstChild.ongotpointercapture=e=>log.push('inner '+e.clientX)", [("down", 20.0, 20.0), ("move", 30.0, 80.0), ("up", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,x got 30:80:-1:1,inner 30,x pointermove,x pointerup,x lost 30:80:0:0\""
+    }
+}
+
+test "input: an explicit release or another capture comes with the next pointer event" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("")?
+    defer p.close()
+    let release = "x.releasePointerCapture(1);log.push(x.hasPointerCapture(1))"
+    let log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), (release.clone(), 0.0, 0.0), ("move", 30.0, 80.0), ("up", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,false,y pointermove,y pointerup\""
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("move", 21.0, 21.0), (release.clone(), 0.0, 0.0), ("key", 0.0, 0.0), ("move", 30.0, 80.0), ("up", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 21:21:-1:1,x pointermove,false,x keydown,x lost 30:80:-1:1,y pointermove,y pointerup\""
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("move", 30.0, 80.0), (release.clone(), 0.0, 0.0), ("up", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 30:80:-1:1,x pointermove,false,x lost 30:80:0:0,y pointerup\""
+    // A release by the handler of the capture that the pointerup brought: that event still goes to it.
+    log = capture_log(mut p, "$CAPTURE_X;x.addEventListener('gotpointercapture',()=>x.releasePointerCapture(1))", [("down", 20.0, 20.0), ("up", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 30:80:0:0,x pointerup,x lost 30:80:0:0\""
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("move", 21.0, 21.0), ("y.setPointerCapture(1);log.push(x.hasPointerCapture(1),y.hasPointerCapture(1))", 0.0, 0.0), ("move", 22.0, 22.0), ("up", 22.0, 22.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 21:21:-1:1,x pointermove,false,true,x lost 22:22:-1:1,y got 22:22:-1:1,y pointermove,y pointerup,y lost 22:22:0:0\""
+    }
+}
+
+test "input: cancellation, a drag and removal end a capture" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("")?
+    defer p.close()
+    let log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("cancel", 0.0, 0.0), ("log.push(x.hasPointerCapture(1))", 0.0, 0.0), ("move", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 20:20:0:0,x pointercancel,x lost 20:20:0:0,false,y pointermove\""
+    log = capture_log(mut p, "$CAPTURE_X;x.draggable=true", [("down", 20.0, 20.0), ("move", 40.0, 30.0), ("log.push(x.hasPointerCapture(1))", 0.0, 0.0), ("up", 40.0, 30.0), ("move", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 40:30:-1:1,x pointermove,x dragstart,x pointercancel,x lost 20:20:-1:1,false,y pointermove\""
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("x.remove();log.push(x.hasPointerCapture(1))", 0.0, 0.0), ("move", 30.0, 80.0), ("up", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,false,y pointermove,y pointerup\""
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("move", 21.0, 21.0), ("x.remove()", 0.0, 0.0), ("move", 30.0, 80.0), ("up", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 21:21:-1:1,x pointermove,#document lost 30:80:-1:1,y pointermove,y pointerup\""
+    // Back in the page before the next event, it has lost the pointer all the same.
+    log = capture_log(mut p, CAPTURE_X, [("down", 20.0, 20.0), ("move", 21.0, 21.0), ("x.remove();document.body.append(x)", 0.0, 0.0), ("move", 30.0, 80.0)])?
+    assert log == "\"x pointermove,x pointerdown,true,x got 21:21:-1:1,x pointermove,x lost 30:80:-1:1,y pointermove\""
+    }
+}
+
+test "input: a slider that captures the pointer itself has it at once, and a click leaves no hover behind" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<input id=x type=range>")?
+    defer p.close()
+    let _ = p.evaluate("var log=[];x.onpointerdown=()=>x.setPointerCapture(1);for(const k of ['gotpointercapture','keydown','pointerup','lostpointercapture'])x.addEventListener(k,e=>log.push(e.type))")?
+    let n = p.find("#x")?
+    let .Some(heap) = p.open_heap(0) else { assert false; return }
+    let at = Pointer { at: base.Point { x: 60.0, y: 30.0 }, count: 1 }
+    user_down(mut p.runtimes[heap.ix], n, Pointer { buttons: 1, ..at })
+    user_key_down(mut p.runtimes[heap.ix], Key { key: "q", code: "KeyQ", vk: 81 })
+    user_up(mut p.runtimes[heap.ix], n, at)
+    p.close_heap(heap)
+    assert p.evaluate("log.join()")? == "\"gotpointercapture,keydown,pointerup,lostpointercapture\""
+    let log = capture_log(mut p, "x.onpointerdown=()=>y.setPointerCapture(1)", [])?
+    assert log == "\"\""
+    p.click_at(20.0, 20.0)?
+    assert p.evaluate("log.join()")? == "\"x pointermove,x pointerdown,y got 20:20:0:0,y pointerup,y lost 20:20:0:0\""
+    assert p.evaluate("[x.matches(':hover'),y.matches(':hover')].join()")? == "\"true,false\""
+    }
+}

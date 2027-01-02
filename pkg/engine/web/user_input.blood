@@ -186,10 +186,13 @@ priv fn start_drag(mut rt: js.Runtime, n: base.NodeId) -> bool needs { jsjit.Run
     rt.host.slots.data_transfer_item_list.at[items.ix].writable = false
     rt.host.slots.data_transfer_item_list.at[items.ix].protected = true
     if !go { rt.host.events.input.transfer = NO_HANDLE; return false }
-    let _ = mouse_notify(mut rt, n, "pointercancel", 0, base.NO_NODE)
+    let (cap, _) = captures(rt.host)
+    let _ = mouse_notify(mut rt, if cap.is_some() && connected(rt.host.doc, cap) { cap } else { n }, "pointercancel", 0, base.NO_NODE)
+    end_capture(mut rt.host)
     rt.host.events.input.dragging = true
     rt.host.events.input.operation = "none"
     rt.host.events.input.over = base.NO_NODE
+    if cap.is_some() { capture_lost(mut rt, cap) }
     true
 }
 
@@ -280,7 +283,8 @@ priv fn drop_drag(mut rt: js.Runtime) -> bool needs { jsjit.RunGenerated } {
 }
 
 pub fn user_down(mut rt: js.Runtime, n: base.NodeId, p: Pointer) needs { jsjit.RunGenerated } {
-    if p.pen.is_some() && !rt.host.events.input.dragging { hold(mut rt, p); pointer_target(mut rt, n, p.at, false) } else { user_move(mut rt, n, p) }
+    // As in `user_up`, a change of capture that waited for this press brings no move.
+    if !rt.host.events.input.dragging && (p.pen.is_some() || capture_changes(rt.host)) { hold(mut rt, p); pointer_target(mut rt, n, p.at, false) } else { user_move(mut rt, n, p) }
     activate(mut rt.host)
     rt.host.events.input.pressed = n
     rt.host.events.input.backdrop_press = base.NO_NODE
@@ -326,10 +330,15 @@ pub fn user_down(mut rt: js.Runtime, n: base.NodeId, p: Pointer) needs { jsjit.R
 /// Cancel the press without synthesizing a mouseup, click or drop.
 pub fn user_cancel_press(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     let from = rt.host.events.input.pressed
-    let cap = rt.host.events.input.captured
     rt.host.events.input.down = false
     rt.host.events.input.mask = 0
-    let target = if cap.is_some() { cap } else { from }
+    if capture_changes(rt.host) {
+        let over = rt.host.events.input.over
+        let at = rt.host.events.input.point
+        pointer_target(mut rt, over, at, false)
+    }
+    let (cap, _) = captures(rt.host)
+    let target = if cap.is_some() && connected(rt.host.doc, cap) { cap } else { from }
     if target.is_some() { let _ = mouse_notify(mut rt, target, "pointercancel", 0, base.NO_NODE) }
     rt.host.events.input.press = .None
     rt.host.events.input.sizing = .None
@@ -338,16 +347,22 @@ pub fn user_cancel_press(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     rt.host.events.input.pop_light_down = base.NO_NODE
     rt.host.events.input.pressed = base.NO_NODE
     rt.host.events.input.backdrop_press = base.NO_NODE
-    rt.host.events.input.captured = base.NO_NODE
+    end_capture(mut rt.host)
     if from.is_some() { html_flag(mut rt.host.doc, from, dom.F_ACTIVE, false) }
     if !drop_drag(mut rt) { rt.host.events.input.grabbed = base.NO_NODE }
-    if cap.is_some() { let _ = mouse_notify(mut rt, cap, "lostpointercapture", 0, base.NO_NODE) }
+    if cap.is_some() { capture_lost(mut rt, cap) }
 }
 
 pub fn user_up(mut rt: js.Runtime, n: base.NodeId, p: Pointer) needs { jsjit.RunGenerated } {
     let input: view InputState = rt.host.events.input
     let still = input.dragging && input.over == n && input.point.x == p.at.x && input.point.y == p.at.y
-    if !still { user_move(mut rt, n, p) }
+    // A release that a change of capture waited for is no move, wherever it happens.
+    let settled = !rt.host.events.input.dragging && capture_changes(rt.host)
+    if settled {
+        hold(mut rt, p)
+        rt.host.events.input.down = false
+        pointer_target(mut rt, n, p.at, false)
+    } else if !still { user_move(mut rt, n, p) }
     let from = rt.host.events.input.pressed
     let backdrop = rt.host.events.input.backdrop_press
     let light_down = rt.host.events.input.pop_light_down
@@ -370,7 +385,7 @@ pub fn user_up(mut rt: js.Runtime, n: base.NodeId, p: Pointer) needs { jsjit.Run
     let slid = if rt.host.events.input.press is .Some(x) { x.0.node } else { base.NO_NODE }
     rt.host.events.input.press = .None
     if light_primary && p.button == 0 { pop_light_dismiss(mut rt, light_down, n) }
-    input_up(mut rt, from, n, p.count, compat)
+    input_up(mut rt, from, n, p.count, compat, settled)
     // Only a matching down/up on the same top modal's backdrop is a light
     // dismiss request. Pointer capture, drags, and inside clicks do not match.
     if p.button == 0 && n == backdrop && backdrop.is_some() && connected(rt.host.doc, backdrop) && rt.host.doc.at(backdrop).flags & dom.F_MODAL != 0 {
