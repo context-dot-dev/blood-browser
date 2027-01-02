@@ -349,3 +349,18 @@ More polymorphic sites, callbacks from pkg/engine/web natives, and native
 code for resumed activations. Before optimizing, measure dispatch
 bypasses separately and add deoptimization maps and explicit safepoints
 against this same frame/stack representation.
+
+### Driver regression checks
+
+The Linux x64 PR integration job runs the browser-only late-name check.
+Run the following separately on a Linux x64 development
+or evaluation host with executable mappings enabled, permission to trace child
+processes with strace (including fault injection) and setarch linux32 support.
+The browser-only job does not build the two extra entry points or require
+tracing. Missing prerequisites are errors, not passes.
+
+    blood build jsbench.main -o /tmp/jsbench
+    blood build jsprobe.main -o /tmp/jsprobe
+    node tests/jsjit/realm.mjs /tmp/jsbench
+    python3 tests/jsjit/refused.py /tmp/jsbench /tmp/jsprobe /path/to/blood-browser
+    python3 tests/jsjit/dispatch.py /path/to/blood-browser
