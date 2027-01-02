@@ -1,0 +1,152 @@
+name: PR vouch labels
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  issue_comment:
+    types: [created]
+  push:
+    branches: [main]
+    paths: [.github/VOUCHED.td, .github/workflows/vouch.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  sync:
+    if: >-
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request && github.event.comment.body == '/recheck-vouch'))
+    # Serialize single PRs with backfills without replacing unrelated pending jobs.
+    concurrency:
+      group: vouch-labels
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Never check out a PR or execute contributor-controlled content.
+      - name: Sync review labels from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64
+          import json
+          import os
+          import re
+          import time
+          from functools import cache
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          if os.environ["GITHUB_EVENT_NAME"] == "issue_comment":
+              # Actions string comparisons are case insensitive.
+              if event["comment"]["body"] != "/recheck-vouch" or not event["issue"].get("pull_request"):
+                  raise SystemExit
+              number = event["issue"]["number"]
+          else:
+              number = event.get("number")
+
+          api = f'{os.environ["GITHUB_API_URL"]}/repos/{os.environ["GITHUB_REPOSITORY"]}'
+          headers = {"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["GH_TOKEN"]}
+
+          def request(path, method="GET", **body):
+              data = json.dumps(body).encode() if body else None
+              req = Request(api + path, data=data, headers=headers, method=method)
+              for attempt in range(4):
+                  if method != "GET":
+                      time.sleep(1)  # Space mutations to avoid secondary limits.
+                  try:
+                      with urlopen(req, timeout=30) as response:
+                          if method == "DELETE":
+                              return
+                          return json.load(response)
+                  except HTTPError as error:
+                      if attempt == 3 or error.code not in (403, 429):
+                          raise
+                      retry = error.headers.get("Retry-After")
+                      if retry:
+                          delay = int(retry)
+                      elif error.headers.get("X-RateLimit-Remaining") == "0":
+                          delay = int(error.headers["X-RateLimit-Reset"]) - time.time() + 1
+                      elif error.code == 429 or b"rate limit" in error.read().lower():
+                          delay = 60 * 2**attempt
+                      else:
+                          raise
+                      time.sleep(max(1, delay))
+
+          def pages(path):
+              page = 1
+              while True:
+                  rows = request(f"{path}per_page=100&page={page}")
+                  yield from rows
+                  if len(rows) < 100:
+                      break
+                  page += 1
+
+          source = request("/contents/.github/VOUCHED.td?ref=main")
+          trusted, denounced = set(), set()
+          login_pattern = r"((?=[a-z0-9-]{1,39}(?![a-z0-9-]))[a-z0-9]+(?:-[a-z0-9]+)*(?:\[bot\])?)"
+          for line_no, raw in enumerate(base64.b64decode(source["content"]).decode().splitlines(), 1):
+              line = raw.strip()
+              if not line or line.startswith("#"):
+                  continue
+              if match := re.fullmatch("github:" + login_pattern, line, re.I | re.ASCII):
+                  trusted.add(match[1].lower())
+              elif match := re.fullmatch("-github:" + login_pattern + r"\s+\S.*", line, re.I | re.ASCII):
+                  denounced.add(match[1].lower())
+              else:
+                  print(f"::warning file=.github/VOUCHED.td,line={line_no}::Invalid vouch entry")
+
+          @cache
+          def can_write(login):
+              try:
+                  result = request(f"/collaborators/{quote(login, safe='')}/permission")
+              except HTTPError as error:
+                  if error.code == 404:
+                      return False
+                  raise
+              return result["permission"] in ("write", "maintain", "admin")
+
+          def classify(user):
+              if not user or not user.get("login"):
+                  return "vouch:unvouched"
+              login = user["login"].lower()
+              if login in denounced:
+                  return "vouch:denounced"
+              if user["type"] == "Bot" or login in trusted or can_write(login):
+                  return "vouch:trusted"
+              return "vouch:unvouched"
+
+          labels = {
+              "vouch:trusted": ("22863a", "Write collaborator, vouched contributor or GitHub bot"),
+              "vouch:unvouched": ("d1d5da", "Contributor not yet vouched for"),
+              "vouch:denounced": ("b60205", "Explicitly denounced in VOUCHED.td"),
+          }
+          existing = {label["name"].lower() for label in pages("/labels?")}
+          for name, (color, description) in labels.items():
+              if name not in existing:
+                  request("/labels", "POST", name=name, color=color, description=description)
+
+          pulls = ([request(f"/pulls/{number}")] if number else
+                   list(pages("/pulls?state=open&sort=created&direction=asc&")))
+          for pr in pulls:
+              if pr["state"] != "open":
+                  continue
+              desired = classify(pr.get("user"))
+              current = {label["name"].lower() for label in pr["labels"]}
+              path = f'/issues/{pr["number"]}/labels'
+              if desired not in current:
+                  request(path, "POST", labels=[desired])
+              for stale in (current & labels.keys()) - {desired}:
+                  try:
+                      request(path + "/" + quote(stale), "DELETE")
+                  except HTTPError as error:
+                      if error.code != 404:  # A stale label may already be gone.
+                          raise

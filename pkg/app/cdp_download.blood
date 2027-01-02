@@ -3,6 +3,7 @@
 namespace app
 
 priv struct Download {
+    tool_seq: u64 = 0
     req: u64
     guid: str
     body: std.bytes.Bytes
@@ -38,7 +39,11 @@ priv fn disposition_name(d: str) -> str {
             if !std.text.eq_ignore_ascii_case(v[..first], "utf-8") { continue }
             let decoded = ""
             if (try std.url.decode_segment(v[last + 1..], mut decoded)).is_ok() && !decoded.is_empty() { return decoded }
-        } else if key == "filename" { name = v }
+        } else if key == "filename" {
+            // Many servers escape this one too, and Chrome undoes it.
+            let plain = percent_decoded(v)
+            name = if plain == "" { v } else { plain }
+        }
     }
     name
 }
@@ -46,11 +51,38 @@ priv fn disposition_name(d: str) -> str {
 priv fn suggested_name(head: net.Head, url: str, hint: str) -> str {
     let name = disposition_name(web.header(head, "content-disposition"))
     if name != "" { return safe_name(name) }
-    if hint != "" { return safe_name(hint) }
-    if url.starts_with("data:") || url.starts_with("blob:") { return "download" }
+    let kind = web.header(head, "content-type")
+    if hint != "" { return typed_name(safe_name(hint), kind) }
+    if url.starts_with("data:") || url.starts_with("blob:") { return typed_name("download", kind) }
     let path = if (try std.url.parse(url)) is .Ok(u) { u.path.clone() } else { "" }
     let at = if (try path.rfind("/")) is .Ok(i) { i + 1 } else { 0 }
-    safe_name(percent_decoded(path[at..]))
+    typed_name(safe_name(percent_decoded(path[at..])), kind)
+}
+
+/// A name that the server didn't give gets the extension of the type if it has none.
+priv fn typed_name(name: str, kind: str) -> str {
+    if name.contains(".") { return base.own(name) }
+    let end = match lower_ascii(kind[..kind.find(";") ?? kind.len()].trim()) {
+        "application/pdf" => ".pdf", "application/zip" => ".zip", "application/json" => ".json"
+        "application/gzip" | "application/x-gzip" => ".gz", "application/x-tar" => ".tar"
+        "application/msword" => ".doc", "application/vnd.ms-excel" => ".xls"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ".docx"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => ".xlsx"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => ".pptx"
+        "text/plain" => ".txt", "text/csv" => ".csv", "text/html" => ".html", "text/xml" => ".xml", "text/calendar" => ".ics"
+        "image/png" => ".png", "image/jpeg" => ".jpeg", "image/gif" => ".gif", "image/webp" => ".webp", "image/svg+xml" => ".svg"
+        "audio/mpeg" => ".mp3", "audio/wav" => ".wav", "video/mp4" => ".mp4", "video/webm" => ".webm"
+        _ => ""
+    }
+    if end == "" { return base.own(name) }
+    // `safe_name` cuts at 220 bytes, also when the file is saved: the end has to fit in.
+    let stem = ""
+    for c in name.chars() {
+        let before = stem.len()
+        stem.push_scalar(c)
+        if stem.len() + end.len() > 220 { return "${stem[..before]}$end" }
+    }
+    "$stem$end"
 }
 
 /// A server must not choose the directory.
@@ -61,8 +93,28 @@ priv fn safe_name(s: str) -> str {
     if t is "" | "." | ".." { "download" } else { t }
 }
 
-pub fn Cdp.begin_download(mut c: Cdp, guid: str, url: str, name: str) {
-    c.tell_front("{\"op\":\"download\",\"guid\":\"$guid\",\"url\":${q(url)},\"name\":${q(name)},\"frameId\":\"${c.frames[0].id}\"}")
+/// Whether Chrome saves the body of this answer. It cancels the download for any other status: an error
+/// page is not the file. Part of a file counts only if it starts at the first byte.
+priv fn saves_body(head: net.Head) -> bool {
+    if head.status == 206 {
+        let range = web.header(head, "content-range")
+        if range.len() < 11 || !std.text.eq_ignore_ascii_case(range[..6], "bytes ") { return false }
+        let dash = range.find("-") ?? return false
+        let slash = range.find("/") ?? return false
+        if dash <= 6 || slash <= dash + 1 || slash + 1 >= range.len() { return false }
+        for i in 6..range.len() {
+            if i != dash && i != slash && (range.byte(i) < '0' || range.byte(i) > '9') { return false }
+        }
+        let first = std.num.parse_u64(range[6..dash]) ?? return false
+        let last = std.num.parse_u64(range[dash + 1..slash]) ?? return false
+        let total = std.num.parse_u64(range[slash + 1..]) ?? return false
+        return first == 0 && last < total
+    }
+    head.status is 200 | 201 | 202 | 203
+}
+
+pub fn Cdp.begin_download(mut c: Cdp, guid: str, url: str, name: str, frame: u32 = 0) {
+    c.tell_front("{\"op\":\"download\",\"guid\":\"$guid\",\"url\":${q(url)},\"name\":${q(name)},\"frameId\":\"${c.frames[frame].id}\"}")
 }
 
 pub fn Cdp.end_download(mut c: Cdp, guid: str, body: [u8]) {
@@ -70,11 +122,12 @@ pub fn Cdp.end_download(mut c: Cdp, guid: str, body: [u8]) {
 }
 
 /// The navigation `id` turned out to be a file: keep its body for the client.
-priv fn nav_download(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head, url: str) {
+priv fn nav_download(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head, url: str, tool_seq: u64 = 0, frame: u32 = 0) {
     let guid = c.fresh_id()
-    c.begin_download(guid, url, suggested_name(head, url, ""))
+    c.begin_download(guid, url, suggested_name(head, url, ""), frame)
     p.host.io.tap.bodies = true
-    c.downloads.push(Download { req: id, guid, announced: true, total: std.num.parse_u64(web.header(head, "content-length")) ?? 0, body: std.bytes.Bytes.new() })
+    c.downloads.push(Download { tool_seq, req: id, guid: guid.clone(), announced: true, total: std.num.parse_u64(web.header(head, "content-length")) ?? 0, body: std.bytes.Bytes.new() })
+    if !saves_body(head) { refuse_download(mut c, mut p, guid, head.status) }
 }
 
 /// Links with `download` that were followed since the last turn.
@@ -89,11 +142,11 @@ priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
         }
         p.host.io.tap.bodies = true
         let id = p.host.io.start(net.Request { url: l.0.clone(), dest: .Other, stream: true, referrer: p.host.doc.url.clone() })
-        c.downloads.push(Download { req: id.raw, guid, name: l.1.clone(), url: l.0.clone(), body: std.bytes.Bytes.new() })
+        c.downloads.push(Download { tool_seq: c.tools.seq, req: id.raw, guid, name: l.1.clone(), url: l.0.clone(), body: std.bytes.Bytes.new() })
     }
 }
 
-priv fn download_head(mut c: Cdp, id: u64, head: net.Head) {
+priv fn download_head(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head) {
     let i = c.downloads.find_index({ d => d.req == id }) ?? return
     if c.downloads[i].announced { return }
     let guid = c.downloads[i].guid.clone()
@@ -102,6 +155,16 @@ priv fn download_head(mut c: Cdp, id: u64, head: net.Head) {
     c.downloads[i].announced = true
     c.downloads[i].total = std.num.parse_u64(web.header(head, "content-length")) ?? 0
     c.begin_download(guid, url, name)
+    if !saves_body(head) { refuse_download(mut c, mut p, guid, head.status) }
+}
+
+/// End an announced download without a file, and don't wait for the rest of the error page.
+priv fn refuse_download(mut c: Cdp, mut p: web.Page, guid: str, status: u16) {
+    c.tell_front("{\"op\":\"downloaded\",\"guid\":\"$guid\",\"failed\":true}")
+    // A late answer must not fail the next tool call.
+    let seq = c.tools.seq
+    if seq != 0 && c.downloads.any({ d => d.guid == guid && d.tool_seq == seq }) { c.tools.refused = status }
+    cancel_download(mut c, mut p, guid)
 }
 
 priv fn cancel_download(mut c: Cdp, mut p: web.Page, guid: str) {
@@ -192,8 +255,9 @@ priv fn save_download(dir: str, suggested: str, data: [u8]) -> str needs { std.s
     ""
 }
 
-priv fn front_cancel_download(mut f: Front, ctx: u64, guid: str) needs { std.sys.Poll, Sys } {
+priv fn front_cancel_download(mut f: Front, ctx: u64, guid: str) needs { std.sys.Clock, std.sys.Poll, Sys } {
     if f.contexts[ctx].names.remove(guid).is_none() { return }
+    driver_download_end(mut f, ctx, guid, "")
     let msg = "{\"op\":\"cancelDownload\",\"guid\":${q(guid)}}"
     for i in 0..f.targets.len() {
         if f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }

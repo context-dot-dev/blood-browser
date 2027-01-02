@@ -32,6 +32,8 @@ pub struct PageOptions {
     /// How deep natives and the scripts they call may nest, as in `list.forEach(walk)`: see `js.Runtime.native_limit`.
     pub native_depth: u32 = 92
     pub standalone: bool = false
+    /// The time between two frames of a page: its animation callbacks, animations and observers.
+    pub frame_ns: u64 = FRAME_NS
     pub pointing: PointingDevice = .Mouse
     /// Optional replay seed for Math.random only. WebCrypto still needs fresh entropy.
     pub random_seed: str = ""
@@ -56,6 +58,10 @@ pub struct PageOptions {
     pub lcd_text: bool = false
     /// Optional installed family for the generic monospace preference.
     pub fixed_font: str = ""
+    /// A zoneinfo tree named time zones are read from before the standard roots: the
+    /// operator's `TZDIR`, for systems that keep it out of `/usr/share`. Empty reads the
+    /// standard roots only.
+    pub zoneinfo_dir: str = ""
     pub print: bool = false
     pub scripts: bool = false
     /// Off when only the text matters: no image, font or frame is loaded, and with `styles` off no
@@ -67,6 +73,8 @@ pub struct PageOptions {
     /// Load `loading=lazy` images wherever they are, for a picture of the whole page.
     pub load_lazy: bool = false
     pub timings: bool = false
+    /// Note where each console line was written, add uncaught errors, and keep what `console.clear` would drop.
+    pub console: bool = false
     pub layout_mode: LayoutMode = .Batch
     /// Test probes only: compare with a cold solve, record one row per pass.
     pub check_layout: bool = false
@@ -160,12 +168,16 @@ pub struct View {
     /// The debugger of this document's target needs script source records.
     pub debug_evals: bool = false
     pub autofocus: FocusQueue = FocusQueue {}
+    priv labels: LabelIndex = LabelIndex {}
     pub dialogs: DialogList = DialogList {}
     priv svg_clocks: Map<u32,SvgClock> = Map.new()
     pub spec: Speculation = Speculation {}
     /// Response of the document: status, headers, final URL. `None` until it came.
     pub head: Option<net.Head> = .None
+    /// Already filtered for this document, independent of its own response policy.
     pub referrer: str = ""
+    /// The control loop owns a pending navigation until its response arrives.
+    pub stop_requested: bool = false
     pub stopped: bool = false
     pub referer_policy: str = ""
     /// Index of the document that has this one in a frame, and the frame's element there.
@@ -185,6 +197,14 @@ pub struct View {
     /// `allow-top-navigation`.
     boxed: bool = false
     no_top: bool = false
+    /// Also refuses top-level navigation when the user activated the page.
+    no_top_active: bool = false
+    no_forms: bool = false
+    /// Transient user activation belongs to this document, not the process-wide HTML state.
+    activated: u64 = 0
+    ever_active: bool = false
+    /// Only restrictions inherited at window creation survive a new document.
+    popup_sandbox: u32 = 0
     pub opaque_origin: bool = false
     pub context: u32 = NO_SLOT
     /// Of a popup's blank document: the document that opened it, whose origin it has.
@@ -200,7 +220,13 @@ pub struct View {
     /// What the navigation that ends this document does to the history, and whether it's the empty one
     /// a frame or window begins with.
     pub arrival: Arrival = .Auto
+    /// How this document arrived. Keep at most one predecessor, out of line:
+    /// history entries can hold uploads and are too large to embed in every View.
+    priv activated_by: Arrival = .Auto
+    priv activation_from: Vec<Showing> = []
     pub blank: bool = false
+    priv popup_url: str = ""
+    priv popup_referrer: str = ""
     /// The frame was created with a script URL, not a navigation to its blank document.
     pub initial_script_url: bool = false
     /// Its `load` event has been and gone: navigations from here on add to the history.
@@ -224,11 +250,13 @@ pub struct View {
     scroll_pending: Option<base.Point> = .None
     /// It hears `beforeunload` or `unload` now, and has heard that it goes: win_unload.blood.
     /// `javascript:` addresses it was sent to.
-    script_urls: Vec<str> = []
+    script_urls: Vec<(str, NavigationSource)> = []
+    /// Identify this document when reporting a redirect from another frame.
+    form_page: u64 = 0
     /// The frame has been laid out by its parent; until then its size is a guess.
     sized: bool = false
-    /// What scripts have written so far to documents without a window, by the document.
-    pub written: Map<u32, str> = Map.new()
+    /// Open inert HTML streams, one parser per document without a window.
+    pub written: Map<u32, html.Parser> = Map.new()
     leaving: bool = false
     departed: bool = false
     hidden: bool = false
@@ -241,6 +269,8 @@ pub struct View {
     /// Sandboxed without `allow-popups`; with `allow-popups-to-escape-sandbox`.
     pub no_popups: bool = false
     pub free_popups: bool = false
+    /// Sandboxed without `allow-downloads`.
+    pub no_downloads: bool = false
     pub retired: bool = false
     pub redirects: u32 = 0
     pub depth: u32 = 0
@@ -251,6 +281,7 @@ pub struct View {
     pub parser: Vec<html.Parser> = []
     /// Nodes below this index have been looked at for things to load.
     pub seen: u32 = 0
+    priv handled_referrers: Set<u32> = Set.new()
     /// Bytes of a document that isn't parsed as it comes: images, text, JSON.
     pub body: std.bytes.Bytes
     pub shape: Shape = .Html
@@ -268,6 +299,9 @@ pub struct View {
     pub css: css.Engine
     pub sheets: Vec<SheetSlot> = []
     pub sheets_dirty: bool = true
+    /// Cascade order and tree scopes, last checked at this Document.elements revision.
+    priv sheet_order_stamp: u64 = 0
+    priv sheet_elements: u64 = 0
     /// The title of the first sheet that has one: other titled sheets are off until a script turns them on.
     pub preferred: str = ""
     /// `<link>` elements whose `disabled` attribute was taken away: they apply though alternates.
@@ -280,6 +314,9 @@ pub struct View {
     pub tree: layout.Tree
     priv inline_reads: InlineReads = InlineReads {}
     priv row_reads: RowReads = RowReads {}
+    /// What hit testing keeps (geom_index.blood), and how many layouts were solved.
+    priv hits: HitIndex = HitIndex {}
+    priv solves: u64 = 0
     priv solved: LayoutStamp = LayoutStamp {}
     /// Styles that take part in scroll snapping.
     pub snaps: SnapStyles = SnapStyles {}
@@ -302,6 +339,8 @@ pub struct View {
     pub sprites: Map<u32,u32> = Map.new()
     /// By `NodeId.ix` of the `<iframe>`: the index of its document.
     pub frames: Map<u32, u32>
+    /// Frame owners removed from the flat tree until they get a box again.
+    unslotted_frames: Set<u32> = Set.new()
     /// Pictures of those frames in `Host.pictures`, by the same key.
     pub frame_pictures: Map<u32, u32>
     /// `loading=lazy` images that nothing has asked for yet.
@@ -338,8 +377,14 @@ pub struct View {
     pub custom_names: CustomNames = CustomNames {}
     /// Loads that hold back this document's `load` event.
     pub pending: u32 = 0
-    /// `<meta http-equiv=refresh>`: seconds and absolute URL.
-    pub refresh: Option<(f64, str)> = .None
+    /// Where the page goes by itself: seconds, absolute URL and initiator.
+    pub refresh: Option<(f64, str, NavigationSource)> = .None
+    /// What `<meta http-equiv=refresh>` or the `Refresh` header asks for. It counts from the end of the load.
+    pub declared: Option<(f64, str, NavigationSource)> = .None
+    /// Last plain innerHTML insertion that may still be unobserved.
+    priv markup_target: base.NodeId = base.NO_NODE
+    priv markup_start: u64 = 0
+    priv markup_version: u64 = 0
 }
 
 @derive(Copy)
@@ -374,6 +419,10 @@ pub enum Load {
 }
 
 pub struct Pending {
+    /// POST waiting for its document response.
+    upload: Option<net.Request> = .None
+    /// Permit response delivery only for a fetch initiated by automation.
+    client_fetch: bool = false
     pub cause: Cause = Cause {}
     pub doc: u32
     pub what: Load
@@ -384,7 +433,7 @@ pub struct Pending {
     pub mute: bool = false
 }
 
-pub struct BoundEvent { pub cause: Cause = Cause {}, pub doc: u32, pub api: u32, pub token: u32, pub event: net.Event }
+pub struct BoundEvent { client_fetch: bool = false, pub cause: Cause = Cause {}, pub doc: u32, pub api: u32, pub token: u32, pub event: net.Event }
 
 /// An image by URL, shared by every document of the page. Its pixels are decoded only when an
 /// output shows it: `Host.pictures`.
@@ -396,6 +445,8 @@ pub struct ImageSlot {
     pub style_use: bool = false
     /// A redirect to a different origin must not expose referenced elements.
     pub sprite_ok: bool = false
+    /// The request URL when an automatic upgrade changed the selected URL.
+    pub upgraded: str = ""
     pub opaque: bool = false
     /// Asked for with the `crossorigin` attribute by this origin, "" for any other request. When the
     /// server agreed, scripts of that origin may read the pixels.
@@ -437,11 +488,15 @@ pub linear struct Host {
     pub events: Events = Events {}
     pub html_api: HtmlState = HtmlState {}
     pub io: net.Handle
+    pub jit_stats: Vec<u64> = []
+    pub jit: Option<jsjit.Port> = .None
     pub gl_pool: Option<webgl.Pool> = .None
     pub view: View
     pub o: PageOptions
     /// Index of the document now in `doc` and `view`: 0 is the page itself, others are frames.
     pub at: u32
+    /// Caller of a redirected native operation. Suspended while running script in the target heap.
+    pub nav_from: u32 = NO_SLOT
     /// Every other document, by index. The entry at `at` holds nothing of use.
     priv parked: Vec<Parked>
     /// Windows of this process, once there is more than the page itself: win_popup.blood.
@@ -450,8 +505,7 @@ pub linear struct Host {
     pub sweep_at: u32 = 32
     /// The session history of each window, by context, and the journeys to make in them.
     priv journals: Map<u32, Journal> = Map.new()
-    /// By browsing context: how its document came, and what the next one is to have as its state.
-    priv came: Map<u32, Came> = Map.new()
+    /// What the next document in this context is to have as its state.
     priv carry: Option<(u32, WireGraph)> = .None
     /// The page wants to stay where it is: `ask_pages`.
     priv stay: bool = false
@@ -462,7 +516,7 @@ pub linear struct Host {
     /// The context whose document hears `unload` now: nothing sends it elsewhere meanwhile.
     unloading: u32 = NO_SLOT
     /// Documents that went while a script ran, and whether another took their place: win_unload.blood.
-    leaving: Vec<(u32, bool)> = []
+    leaving: Vec<u64> = []
     telling: bool = false
     objected: bool = false
     /// Heaps of such documents, made new and waiting for a document.
@@ -489,7 +543,7 @@ pub linear struct Host {
     pub bound: Vec<BoundEvent>
     /// Things a person debugging the page would want to know: failed loads, script errors.
     pub notes: Vec<str>
-    priv rejection_counts: Map<str, (u64, u64)> = Map.new()
+    priv rejection_counts: Map<str, u64> = Map.new()
     pub task: Task = .None
     pub result: str = ""
     /// The promise `Page.evaluate` waits for, and the heap it's in.
@@ -559,6 +613,10 @@ pub fn Host.enter(mut h: Host, ix: u32) {
     h.db.enter_document(ix)
 }
 
+pub fn Host.stop_requested(h: Host, doc: u32) -> bool {
+    doc < h.documents() && frame_view(h, doc).stop_requested
+}
+
 /// Change the view of document `ix` without entering it.
 pub fn Host.view_at(mut h: Host, ix: u32, f: (mut View) -> ()) {
     if ix == h.at { f(mut h.view) } else { f(mut h.parked[ix].view) }
@@ -613,4 +671,12 @@ pub fn Stages.add(mut s: Stages, name: str, us: u64) {
     }
     s.names.push(base.own(name))
     s.us.push(us)
+}
+
+/// A named frame queues only GET forms. NavigationSource carries the
+/// referrer and policy; avoid embedding a full network request in every View.
+priv struct SentForm {
+    secure: bool
+    origin: str
+    policies: str
 }

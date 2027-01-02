@@ -2,9 +2,11 @@
 namespace extract
 
 /// The mark for cell `cell`, or nothing when it shows nothing. A label says it best, then what the picture is called, then its
-/// strokes; a picture that stays unknown is a dot, so that the cell doesn't look empty.
-priv fn cell_mark(doc: dom.Document, styles: Option<view css.Styles>, tags: [Tag], cell: base.NodeId) -> str {
+/// strokes, then text beside it that is kept for screen readers; a picture that stays unknown is a dot, so that the cell
+/// doesn't look empty.
+priv fn cell_mark(doc: dom.Document, styles: Option<view css.Styles>, tags: [Tag], known: [ClassFlag], cell: base.NodeId) -> str {
     let drawn = false
+    let unseen: str = ""
     let named: Option<str> = .None
     let strokes: Vec<Vec<(f64, f64)>> = []
     let plain = true
@@ -14,16 +16,19 @@ priv fn cell_mark(doc: dom.Document, styles: Option<view css.Styles>, tags: [Tag
         hops += 1
         let n: view dom.Node = doc.nodes[at.ix]
         if !(n.kind is .Element) { at = doc.next_in(at, cell); continue }
-        if styles is .Some(st) && at.ix.to_u64() < st.of_node.len() && st.of_node[at.ix] != css.NO_STYLE {
-            let c: view css.ComputedStyle = st.pool[st.of_node[at.ix]]
-            if c.display is .None { at = doc.next_skipping(at, cell); continue }
+        // The title of a drawing is never displayed, but it is what screen readers say.
+        let title = n.ns is .Svg && doc.atoms.text(n.name) == "title"
+        if !title && hidden_label(doc, styles, at) { at = doc.next_skipping(at, cell); continue }
+        if styles is .Some(st) && !title && at.ix.to_u64() < st.of_node.len() && st.of_node[at.ix] != css.NO_STYLE {
             if has_glyph(st, at) { drawn = true }
         }
+        let calls = "${attr_or(doc, at, base.atom.CLASS)} ${attr_or(doc, at, base.atom.ID)}"
         for a in [base.atom.ARIA_LABEL, base.atom.TITLE] {
-            let said = attr_or(doc, at, a).trim()
-            if !said.is_empty() && mark_of(said).is_none() && !said.contains("-") && !said.contains("_") { return base.own(said) }
+            let said = base.own(attr_or(doc, at, a).trim())
+            if said.is_empty() { continue }
+            if names_picture(said) { calls.push(" "); calls.push(said); continue }
+            return label_mark(said) ?? said
         }
-        let calls = "${attr_or(doc, at, base.atom.CLASS)} ${attr_or(doc, at, base.atom.ID)} ${attr_or(doc, at, base.atom.ARIA_LABEL)} ${attr_or(doc, at, base.atom.TITLE)}"
         for x in n.attrs { if x.name == base.atom.HREF { calls.push(" "); calls.push(x.value) } }
         if doc.atoms.find("data-icon") is .Some(i) { calls.push(" "); calls.push(attr_or(doc, at, i)) }
         if named.is_none() { named = mark_of(calls) }
@@ -33,14 +38,47 @@ priv fn cell_mark(doc: dom.Document, styles: Option<view css.Styles>, tags: [Tag
             if tag == "path" { if !path_strokes(attr_text(doc, at, "d"), mut strokes) { plain = false } }
             if tag == "polyline" || tag == "polygon" { if !path_strokes("M${attr_text(doc, at, "points")}", mut strokes) { plain = false } }
             if tag == "line" { if !path_strokes("M${attr_text(doc, at, "x1")} ${attr_text(doc, at, "y1")}L${attr_text(doc, at, "x2")} ${attr_text(doc, at, "y2")}", mut strokes) { plain = false } }
-            if tag == "title" { let t = base.own(doc.text_content(at).trim()); if named.is_none() { named = mark_of(t) } }
+            // Drawing programs put names of their own here, "Page 1": only a title that speaks of a mark counts.
+            if title && named.is_none() {
+                let t = base.own(doc.text_content(at).trim())
+                if mark_of(t) is .Some(m) { named = .Some(if names_picture(t) { m.clone() } else { label_mark(t) ?? t }) }
+            }
+        } else if unseen.is_empty() {
+            unseen = unseen_text(doc, styles, tags, known, at)
         }
         at = doc.next_in(at, cell)
     }
     if named is .Some(m) { return m.clone() }
     if !drawn { return "" }
     if plain && shape_of(strokes) is .Some(m) { return m.clone() }
+    if !unseen.is_empty() { return label_mark(unseen) ?? unseen }
     "•"
+}
+
+priv fn hidden_label(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId) -> bool {
+    if styles is .Some(st) && n.ix.to_u64() < st.of_node.len() && st.of_node[n.ix] != css.NO_STYLE {
+        let c: view css.ComputedStyle = st.pool[st.of_node[n.ix]]
+        return c.display is .None || c.content_visibility_hidden
+    }
+    doc.has_attr(n, base.atom.HIDDEN)
+}
+
+/// The text of `n` when it is there for screen readers only, as with `sr-only`, or "".
+priv fn unseen_text(doc: dom.Document, styles: Option<view css.Styles>, tags: [Tag], known: [ClassFlag], n: base.NodeId) -> str {
+    let flags = flags_of(doc, n, known)
+    if flags & CF_ICON != 0 { return "" }
+    // Without styles only the class tells it from text that nobody gets.
+    if styles.is_none() && flags & (CF_HIDDEN | CF_READER) == 0 { return "" }
+    if !(shows(doc, styles, n, tag_of(tags, doc.nodes[n.ix]), tags, known) is .No) { return "" }
+    let text = ""
+    let at = doc.next_in(n, n)
+    while at.is_some() {
+        let child: view dom.Node = doc.nodes[at.ix]
+        if child.kind is .Element && hidden_label(doc, styles, at) { at = doc.next_skipping(at, n); continue }
+        if child.kind is .Text | .CData { text.push(child.text) }
+        at = doc.next_in(at, n)
+    }
+    collapse(text)
 }
 
 priv fn attr_text(doc: dom.Document, n: base.NodeId, name: str) -> str {
@@ -50,24 +88,78 @@ priv fn attr_text(doc: dom.Document, n: base.NodeId, name: str) -> str {
     ""
 }
 
-/// What names like `icon-check`, `#cross` or `fa fa-times` mean. Whole words only: `checkout` isn't a check mark.
-priv fn mark_of(names: str) -> Option<str> {
+/// What one word says about a cell, or "".
+priv fn mark_word(word: str) -> str {
+    match word {
+        "check" | "checkmark" | "checked" | "tick" | "yes" | "included" | "available" => "✓"
+        "cross" | "xmark" | "times" | "close" | "no" | "x" | "excluded" | "unavailable" | "unchecked" => "✗"
+        "dash" | "minus" | "hyphen" => "–"
+        _ => ""
+    }
+}
+
+/// Whether a label is the name of a picture, `icon-check`, and not a phrase.
+priv fn names_picture(said: str) -> bool {
+    for b in std.bytes.of_str(said) { if is_ws(b) { return false } }
+    said.contains("-") || said.contains("_")
+}
+
+/// The runs of letters in `s`, in lower case.
+priv fn letter_runs(s: str) -> Vec<str> {
+    let out: Vec<str> = []
     let word = ""
-    let found: Option<str> = .None
-    let low = std.text.lower(names)
-    for i in 0..low.len() + 1 {
-        let b: u8 = if i < low.len() { low.byte(i) } else { ' ' }
+    let low = std.text.lower(s)
+    for b in std.bytes.of_str(low) {
         if b >= 'a' && b <= 'z' { word.push_byte(b); continue }
-        let m = match word {
-            "check" | "checkmark" | "checked" | "tick" | "yes" | "included" | "available" => "✓"
-            "cross" | "xmark" | "times" | "close" | "no" | "x" | "excluded" | "unavailable" | "unchecked" => "✗"
-            "dash" | "minus" | "hyphen" => "–"
-            _ => ""
-        }
-        if !m.is_empty() { found = .Some(base.own(m)) }
+        if !word.is_empty() { out.push(word.clone()) }
         word = ""
     }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// The mark that a label stands for when it says nothing else: "Yes", "Green check mark". In "Not included", "No limits" or
+/// "Included in Pro" the other words count too, and the label itself is the answer.
+priv fn label_mark(said: str) -> Option<str> {
+    let found = ""
+    // Letters that aren't English belong to words that aren't on the list.
+    for b in std.bytes.of_str(said) { if b >= 128 || b >= '0' && b <= '9' { return .None } }
+    for word in letter_runs(said) {
+        if word is "mark" | "icon" | "sign" | "symbol" | "circle" | "heavy" | "green" | "red" | "white" | "black" { continue }
+        let m = mark_word(word)
+        if m.is_empty() || !found.is_empty() && found != m { return .None }
+        found = m
+    }
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// What names like `icon-check`, `#cross` or `fa fa-times` mean. Whole words only: `checkout` isn't a check mark. Classes that
+/// lay the picture out aren't names of it: `no-print`, `gap-x-3` and `checked:bg-white` say nothing about the cell.
+priv fn mark_of(names: str) -> Option<str> {
+    let found: Option<str> = .None
+    for name in words(names) {
+        // What stands before a colon is a condition or the set that an icon is from: `hover:`, `mdi:check`.
+        let from: u64 = 0
+        for i in 0..name.len() { if name.byte(i) == ':' { from = i + 1 } }
+        let parts = letter_runs(name[from..])
+        let before = ""
+        for i in 0..parts.len() {
+            let part = parts[i].clone()
+            let m = mark_word(part)
+            let placed = part == "no" && i + 1 < parts.len() || part == "x" && is_axis(before)
+            if !m.is_empty() && !placed {
+                let denied = m == "✓" && (before == "not" || before == "no")
+                found = .Some(if denied { "✗" } else { m })
+            }
+            before = move part
+        }
+    }
     found
+}
+
+/// Whether an `x` after this word is a direction: `overflow-x-auto`, `translate-x-1`.
+priv fn is_axis(before: str) -> bool {
+    before is "gap" | "space" | "overflow" | "overscroll" | "scroll" | "translate" | "scale" | "skew" | "rotate" | "divide" | "inset" | "border" | "repeat" | "pan" | "snap" | "flip" | "resize"
 }
 
 /// The points of a path that has only straight lines, one list per stroke. False for curves.

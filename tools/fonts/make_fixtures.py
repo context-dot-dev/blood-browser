@@ -254,6 +254,21 @@ for table in fb.font["cmap"].tables:
 save("SOUTHEAST",fb)
 
 
+save("BOUNDARY", simple("Fix Boundary", features="""
+languagesystem DFLT dflt;
+table GDEF { GlyphClassDef [space], , , ; } GDEF;
+feature liga { sub f i by f_i; } liga;
+feature ss01 { sub A' space [f_i acutecomb] by B; } ss01;
+feature ss02 { sub f_i space A by B; } ss02;
+feature ss03 { lookupflag IgnoreBaseGlyphs; sub f' [i o] by B; } ss03;
+feature ss04 {
+    pos f_i <0 0 0 0> space <0 0 0 0>;
+    pos space <0 0 -81 0> A <0 0 0 0>;
+    pos B <0 0 -11 0> V <0 0 1 0>;
+} ss04;
+"""))
+
+
 def literal(b):
     return "".join(f"\\x{c:02X}" for c in b)
 

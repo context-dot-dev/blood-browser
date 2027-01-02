@@ -11,7 +11,9 @@
 /// How it works, by file:
 /// - `regexp_parse`: text to a tree, with every flag already applied.
 /// - `regexp_compile`: tree to `Inst`s, and what a search may skip.
-/// - `regexp_exec`: the backtracking matcher.
+/// - `regexp_forms`: searches for patterns without a choice to come back to, and for all matches of a text.
+/// - `regexp_compact`: the matcher for nearly all others, which allocates nothing.
+/// - `regexp_exec`: the matcher for what that leaves: large, explosive and rare patterns.
 /// - `regexp_scan`: SIMD loops over text.
 /// - `regexp_unicode`, `regexp_data`: sets, properties, case.
 namespace js.regexp
@@ -44,6 +46,7 @@ pub struct Regex {
     pub group_names: Vec<GroupName>
 
     code: Vec<Inst>
+    frontier: Vec<Inst>
     /// Captures (two each, the whole match first), then loop counters and positions.
     regs: u32
     loops: Vec<Loop>
@@ -64,12 +67,37 @@ pub struct Regex {
     canon_from: Vec<u32>
     canon_to: Vec<u32>
 
+    /// Lower bound from the straight-line part. Exact if it reaches an
+    /// absolute end assertion without crossing a variable-width operation.
+    minimum: u64 = 0
+    exact_tail: bool = false
+    /// A mandatory literal not already covered by prefix search.
+    inner_from: u32 = 0
+    inner_len: u32 = 0
+    inner_offset: u64 = 0
+    inner_fixed: bool = false
     seek: Seek
+    /// Length of a pattern that is nothing but literal text, or 0.
+    literal: u32 = 0
+    /// What a match begins with in Latin-1, as far as each unit is settled but for some bits, which is
+    /// all that case makes of most letters: each unit and its mask, one after the other. The first eight
+    /// of both also as words.
+    head: Vec<u8>
+    head_len: u64 = 0
+    head_word: u64 = 0
+    head_mask: u64 = 0
+    /// First unit, its mask, last unit, its mask: a byte each, lowest first.
+    head_ends: u32 = 0
+    /// The head is the whole pattern.
+    headed: bool = false
     /// For `Seek.Text`: the text every match starts with, in `text`. For `Seek.Unit`: the one unit.
     seek_from: u32
     seek_len: u32
+    /// The text that was sought is all of the first instruction.
+    led: bool = false
     /// For `Seek.Class`: the characters no match starts with.
     seek_class: u32
+    byte_pair: u32 = 0
     /// Whether a match can be empty at the end of the input.
     seek_end: bool
     /// A character every match has, or `EOF`.
@@ -84,6 +112,18 @@ pub struct Regex {
     live: Vec<Live>
     /// Bits per input position to remember every state, or 0 when states can't be remembered.
     slots: u64
+    /// Which search of `regexp_forms` the pattern gets in Latin-1 text, a `FORM_` number.
+    form: u8 = 0
+    /// What `test` has to do, `ONCE` and its like.
+    pub manner: u8 = 0
+    /// How many instructions of `code` are for the matchers. Those of `RUNS` and `LINE` come after them in the
+    /// same list, so that the runtime reaches no more lists than before: it is close to the number that the
+    /// compiler's ownership check can follow.
+    body: u64 = 0
+    /// How long the head is that the program of a `LINE` leaves out.
+    ahead: u64 = 0
+    /// Whether `Regex.compact` knows the whole pattern.
+    pub linear: bool = false
 }
 
 /// Compiles a pattern given as UTF-16 with its flags.
@@ -96,12 +136,12 @@ pub fn compile(pattern: [u16], flags: str) -> Regex fails { Error } {
 /// The syntax errors of `compile`, without making a program.
 pub fn check(pattern: [u16], flags: str) fails { Error } {
     let f: Flags = parse_flags(flags)?
-    let _ = parse(pattern, f.unicode || f.unicode_sets, f.unicode_sets, f.ignore_case, f.multiline, f.dot_all)?
+    let _ = parse(pattern, f.unicode || f.unicode_sets, f.unicode_sets, f.ignore_case, f.multiline, f.dot_all, true)?
 }
 
 /// Bytes a program holds, roughly.
 pub fn Regex.weight(r: Regex) -> u64 {
-    let n = 512 + r.code.len() * 16 + r.loops.len() * 48 + r.text.len() * 2 + r.refs.len() * 4 + r.bits.len() * 8
+    let n = 512 + (r.code.len() + r.frontier.len()) * 16 + r.loops.len() * 48 + r.head.len() + r.text.len() * 2 + r.refs.len() * 4 + r.bits.len() * 8
         + r.shuffle.len() + r.wide.len() * 12 + r.ranges.len() * 4 + r.tables.len() + (r.canon_from.len() + r.canon_to.len()) * 4
     for t in r.tries { n += 96 + t.nodes.len() * 12 + (t.chars.len() + t.to.len()) * 4 }
     n

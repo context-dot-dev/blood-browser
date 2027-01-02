@@ -1,6 +1,7 @@
 namespace web
 
 test "font demand stays in its own document across frame switches" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = js.Runtime.new()?
     defer rt.close()
     let frame = rt.host.add_document(View.new(rt.host.o,rt.host.view.size))
@@ -14,6 +15,7 @@ test "font demand stays in its own document across frame switches" {
     let _ = rt.host.db.select(q,'A')
     assert rt.host.db.wanted_web() == [id]
     rt.host.enter(0)
+    }
 }
 
 test "optional font aliases share a matching preload even after the first claim" {
@@ -27,6 +29,7 @@ test "optional font aliases share a matching preload even after the first claim"
 }
 
 test "a FontFace is for text only while it is in document.fonts" {
+    provide { jsjit.RunGenerated.Off } {
     let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
     defer p.close()
     let _ = p.set_content("<p>x</p>", "https://example.test/")
@@ -40,9 +43,11 @@ test "a FontFace is for text only while it is in document.fonts" {
     let _ = p.evaluate("document.fonts.delete(f)")?
     let _ = p.host.db.select(q, 'A')
     assert p.host.db.wanted_web().is_empty()
+    }
 }
 
 test "an optional font that is already here isn't given up when its time ran out during a long script" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = js.Runtime.new()?
     defer rt.close()
     let id = rt.host.db.declare_web(fonts.WebFace { family:"Late" })
@@ -55,9 +60,11 @@ test "an optional font that is already here isn't given up when its time ran out
     rt.host.backlog.clear()
     let _ = font_deadline(mut rt.host,soon)
     assert rt.host.font.wants[0].request == 0 && rt.host.db.web_failed(id)
+    }
 }
 
 test "worker fonts: independent set and ready promise without a document load" {
+    provide { jsjit.RunGenerated.Off } {
     let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
     defer p.close()
     let _ = p.set_content("<p>Owner</p>", "https://example.test/")
@@ -79,9 +86,11 @@ test "worker fonts: independent set and ready promise without a document load" {
         """)?
     assert worker_wait(mut p,"report === 'true,true,true,1,error,true,0'")
     assert p.evaluate("document.fonts.size === 1 && document.fonts.has(owner)")? == "true"
+    }
 }
 
 test "worker fonts: starting a second load replaces ready before the next frame" {
+    provide { jsjit.RunGenerated.Off } {
     let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
     defer p.close()
     let _ = p.set_content("<p>Owner</p>", "https://example.test/")
@@ -108,4 +117,76 @@ test "worker fonts: starting a second load replaces ready before the next frame"
         worker.onmessage = e => report = e.data;
         """)?
     assert worker_wait(mut p,"report === true")
+    }
+}
+
+priv fn start_fallback_face(mut p: Page) needs { jsjit.RunGenerated } fails { LoadError, ScriptError } {
+    p.host.io.tap.mode = .Hold
+    let _ = p.set_content("<style>@font-face { font-family: Test; src: url(https://example.test/bad.ttf), url(https://example.test/good.ttf) }</style><p>text</p>", "https://example.test/")
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("""
+        var face, events = [], ready = false, loaded = false, loadedError = false;
+        var loadResolved = false, loadRejected = false;
+        for (let type of ["loading", "loadingdone", "loadingerror"]) {
+            document.fonts.addEventListener(type, e => events.push(type + ":" + e.fontfaces.length));
+        }
+        document.fonts.ready.then(() => ready = true);
+        face = [...document.fonts][0];
+        face.loaded.then(() => loaded = true, () => loadedError = true);
+        document.fonts.load("40px Test", "iiii").then(() => loadResolved = true, () => loadRejected = true);
+        face.status;
+    """)?
+}
+
+priv fn fallback_frame(mut p: Page) needs { jsjit.RunGenerated } {
+    let _ = dispatch(mut p, .Frame { handles: [], stamp_ms: 16.0 })
+}
+
+test "a bad font source stays loading until a later source succeeds" {
+    provide { std.sys.SystemFs, jsjit.RunGenerated.Off } {
+        let good = std.sys.Fs.read("tests/corpus/assets/web.ttf")?
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+        defer p.close()
+        start_fallback_face(mut p)?
+        fallback_frame(mut p)
+        assert p.evaluate("events.join()")? == "\"loading:0\""
+        let first = net.ReqId { raw: p.host.font.wants[0].request }
+        assert first.raw != 0
+        p.host.on_event(.Done { id: first, bytes: std.bytes.of_str("invalid") })
+        fallback_frame(mut p)
+        assert p.host.font.wants[0].at == 2
+        assert p.evaluate("[face.status, ready, loaded, loadedError, loadResolved, loadRejected, document.fonts.check('40px Test', 'iiii')].join()")? == "\"loading,false,false,false,false,false,false\""
+        assert p.evaluate("events.join()")? == "\"loading:0\""
+        let second = net.ReqId { raw: p.host.font.wants[0].request }
+        assert second.raw != 0 && second.raw != first.raw
+        p.host.on_event(.Done { id: second, bytes: move good })
+        fallback_frame(mut p)
+        assert p.evaluate("face.status")? == "\"loaded\""
+        assert p.evaluate("[ready, loaded, loadedError, loadResolved, loadRejected, document.fonts.check('40px Test', 'iiii'), document.fonts.status].join()")? == "\"true,true,false,true,false,true,loaded\""
+        assert p.evaluate("events.join()")? == "\"loading:0,loadingdone:1\""
+    }
+}
+
+test "a font face fails only after every source fails" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+        defer p.close()
+        start_fallback_face(mut p)?
+        fallback_frame(mut p)
+        assert p.evaluate("events.join()")? == "\"loading:0\""
+        let first = net.ReqId { raw: p.host.font.wants[0].request }
+        assert first.raw != 0
+        p.host.on_event(.Done { id: first, bytes: std.bytes.of_str("invalid") })
+        fallback_frame(mut p)
+        assert p.host.font.wants[0].at == 2
+        assert p.evaluate("[face.status, ready, loaded, loadedError, loadResolved, loadRejected, document.fonts.check('40px Test', 'iiii')].join()")? == "\"loading,false,false,false,false,false,false\""
+        assert p.evaluate("events.join()")? == "\"loading:0\""
+        let second = net.ReqId { raw: p.host.font.wants[0].request }
+        assert second.raw != 0 && second.raw != first.raw
+        p.host.on_event(.Done { id: second, bytes: std.bytes.of_str("still invalid") })
+        fallback_frame(mut p)
+        assert p.evaluate("face.status")? == "\"error\""
+        assert p.evaluate("[ready, loaded, loadedError, loadResolved, loadRejected, document.fonts.check('40px Test', 'iiii'), document.fonts.status].join()")? == "\"true,false,true,false,true,false,loaded\""
+        assert p.evaluate("events.join()")? == "\"loading:0,loadingdone:0,loadingerror:1\""
+    }
 }

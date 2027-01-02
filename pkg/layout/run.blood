@@ -12,6 +12,11 @@ pub fn run_inside(doc: dom.Document, parent: base.NodeId, styles: css.Styles, mu
 }
 
 priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, mut db: fonts.FontDb, replaced: Map<u32, Replaced>, o: Options, move previous: Vec<Tree>,local:bool,only:base.NodeId = base.NO_NODE) -> Tree {
+    solve_begun(boxes_of(doc,parent,styles,replaced,o,only),doc,styles,mut db,replaced,o,move previous,local)
+}
+
+/// The boxes of what is inside `parent`, with no text measured and nothing in its place.
+priv fn boxes_of(doc:dom.Document,parent:base.NodeId,styles:css.Styles,replaced:Map<u32,Replaced>,o:Options,only:base.NodeId) -> Begun {
     let v = base.Size { w: fmax(sane(o.viewport.w),0.0), h: fmax(sane(o.viewport.h),0.0) }
     let n = doc.nodes.len()
     // Allow room for anonymous wrappers and markers without doubling
@@ -32,7 +37,7 @@ priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, m
         exprs:css.Styles { shapes:styles.shapes.clone(),of_node:[],pool:[],texts:[],pseudos:Map.new(),exprs:styles.exprs.clone(),strings:[],version:styles.version }
         quirks:doc.quirks is .Yes, quirky_lines:!(doc.quirks is .No), ifcs:Vec.with_capacity(hint / 4), items:Vec.with_capacity(hint)
         segs:Vec.with_capacity(hint), runs:Vec.with_capacity(hint / 2), cuts:Vec.with_capacity(hint), oof:[], sticky:[]
-        flex:[], grids:[], grid_of:Map.new(), pieces:[], ibs:[], line_stack:[], open:[], order:[]
+        flex:[], grids:[], grid_of:base.IdIndex {}, pieces:[], ibs:[], line_stack:[], open:[], order:[]
     }
     c.ls.reserve(std.num.min(styles.pool.len() + styles.texts.len(), hint))
     let root = c.add_box(LBox { kind:.Viewport, style:NONE, w:v.w,h:v.h },0,W_ROOT)
@@ -49,7 +54,7 @@ priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, m
         }
     }
     c.build(mut builder,doc,styles,replaced)
-    c.t.generated.for_each { b, item =>
+    c.t.generated.entries.for_each { b, item =>
         if o.generated.lookup((c.t.boxes[b].style,item)) is .Some(size) { c.w[b].nat = size }
     }
     for grid in c.grids {
@@ -57,6 +62,13 @@ priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, m
         area_aliases(mut c.grid_alias,doc.atoms,grid.rows)
         area_edges(mut c.grid_alias,doc.atoms,grid.areas)
     }
+    Begun { c:move c,texts:std.mem.take(mut builder.texts),prep:Prep.new() }
+}
+
+priv fn solve_begun(move begun:Begun,doc:dom.Document,styles:css.Styles,mut db:fonts.FontDb,replaced:Map<u32,Replaced>,o:Options,move previous:Vec<Tree>,local:bool) -> Tree {
+    let Begun { c,texts,prep,.. } = move begun
+    let root:u32 = 0
+    let v = c.t.viewport
     let keep = (o.retain || !previous.is_empty()) && c.t.boxes.len() <= 100000
     let some = keep && !previous.is_empty() && !previous[0].retained.is_empty()
     let valid = some && previous[0].retained[0].version == db.version
@@ -81,9 +93,9 @@ priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, m
             }
         }
         previous.clear()
-        c.prepare(doc,styles,mut db,builder.texts)
+        c.prepare(mut prep,doc,styles,mut db,texts)
     }
-    c.gen_texts = std.mem.take(mut builder.texts)
+    c.gen_texts = move texts
     previous.clear()
     metric_sizes(mut c,styles)
     ch_sizes(mut c,styles)
@@ -101,6 +113,7 @@ priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, m
         c.old.clear()
     }
     c.measures.reserve(roots)
+    if keep { c.notes = Vec.filled(c.w.len(),Note {}) }
     c.layout_box(root,v.w,v.h,true,v.w,v.h)
     for i in 0..c.oof.len() {
         c.origins.push(c.t.boxes[c.oof[i]].origin)
@@ -437,97 +450,58 @@ priv fn padded_extent(mut c:Ctx,b:u32) -> base.Point {
     base.Point { x:fmax(0.0,bd.l + pad.l - low_x),y:fmax(0.0,bd.t + pad.t - low_y) }
 }
 
-/// Postorder by coordinate origin, not insertion order (anonymous wrappers come last).
+/// How far the contents of every box reach. In a continued solve only boxes that were laid out, moved or restyled
+/// since the last one are measured again, and those around them. Every result is a maximum over what is inside,
+/// so that the others are taken as they were.
 priv fn overflow(mut c: Ctx, styles: css.Styles) {
     let n = c.t.boxes.len().to_u32()
+    let need: Vec<bool> = Vec.filled(n.to_u64(),!c.resuming)
+    let moved: Vec<u32> = []
+    if c.resuming { changed_since(c,mut need,mut moved) }
+    c.before = Vec.filled(n.to_u64(),base.Point { x:0.0,y:0.0 })
     let count: Vec<u32> = Vec.filled(n.to_u64(),0)
-    // How far content reaches beyond the padding box at its start.
-    let left: Vec<f32> = Vec.filled(n.to_u64(),0.0)
-    let top: Vec<f32> = Vec.filled(n.to_u64(),0.0)
     for b in 0..n {
+        if !need[b] {
+            // The web layer measures how far the text of a field scrolls.
+            if c.t.boxes[b].kind is .Replaced { own_extent(mut c,b); settle_overflow(mut c,b,c.before[b].x,c.before[b].y) }
+            continue
+        }
         let p = c.t.boxes[b].origin
         if p != NONE { count[p] += 1 }
-        let bd = c.t.boxes[b].scroll_edges()
-        c.t.boxes[b].scrolls_left = c.tx(b).rtl && c.tx(b).mode is .HorizontalTb
-        c.t.boxes[b].scroll_w = fmax(0.0,c.t.boxes[b].w - bd.l - bd.r)
-        c.t.boxes[b].scroll_h = fmax(0.0,c.t.boxes[b].h - bd.t - bd.b)
-        if !(c.t.boxes[b].kind is .Text | .Inline) { c.t.boxes[b].scroll_back = runs_back(c,b) }
-        if b != 0 && !c.has(b,W_VIEWPORT_OVERFLOW) &&
-            (!(c.st(b).overflow_x is .Visible | .Clip) || !(c.st(b).overflow_y is .Visible | .Clip)) {
-            let begins = padded_extent(mut c,b)
-            left[b] = begins.x
-            top[b] = begins.y
-        }
+        own_extent(mut c,b)
     }
     let root = c.t.boxes[0].first
     if root != NONE { c.t.boxes[0].scrolls_left = c.t.boxes[root].scrolls_left }
+    if c.resuming {
+        for b in 1..n {
+            let p = c.t.boxes[b].origin
+            if !need[b] && p != NONE && need[p] {
+                if !(c.t.boxes[b].kind is .Replaced) { c.before[b] = c.notes[b].before }
+                reach_out(mut c,styles,b)
+            }
+        }
+    }
+    // Postorder by coordinate origin, not insertion order (anonymous wrappers come last).
     for i in 1..n {
-        if count[i] != 0 { continue }
+        if !need[i] || count[i] != 0 { continue }
         let b = i
         while b != 0 && b != NONE {
             let p = c.t.boxes[b].origin
             if p == NONE { break }
-            settle_overflow(mut c,b,left[b],top[b])
-            let x = c.t.boxes[b]
-            let w = x.w
-            let h = x.h
-            let l: f32 = 0.0
-            let t: f32 = 0.0
-            if c.st(b).overflow_x is .Visible || c.has(b,W_VIEWPORT_OVERFLOW) {
-                if x.scroll_back & 1 == 0 { w = fmax(w,x.scroll_w + x.border.l) }
-                l = fmax(0.0,left[b] - x.border.l)
-            }
-            if c.st(b).overflow_y is .Visible || c.has(b,W_VIEWPORT_OVERFLOW) {
-                if x.scroll_back & 2 == 0 { h = fmax(h,x.scroll_h + x.border.t) }
-                t = fmax(0.0,top[b] - x.border.t)
-            }
-            // Spaces that collapse away at the end of a line have no box to scroll to.
-            let nothing = x.kind is .Text && x.w <= 0.0
-            if !nothing && !c.has(b,W_GONE) && !(p == 0 && c.st(b).position is .Fixed) {
-                let bd = c.t.boxes[p].scroll_edges()
-                let back = c.t.boxes[p].scroll_back
-                let right = x.x + w
-                let bottom = x.y + h
-                // Where it begins: before the padding edge it is overflow to the left or top.
-                let low_x = x.x - l
-                let low_y = x.y - t
-                if c.st(b).transformed && x.style < styles.pool.len() &&
-                    !(x.kind is .Text | .Inline | .Break | .WordBreak | .Marker) &&
-                    !styles.pool[x.style].transform.is_empty() {
-                    let s: view css.ComputedStyle = styles.pool[x.style]
-                    let m = css.transform_matrix(styles,s.transform,x.w,x.h)
-                    let ox = styles.resolve(s.transform_origin.0,x.w)
-                    let oy = styles.resolve(s.transform_origin.1,x.h)
-                    // The largest projection on each axis comes from one
-                    // corner of the local overflow box. Transform the subtree
-                    // once as it crosses into the parent's coordinate space.
-                    let origin = m.apply(-ox,-oy)
-                    right = sane(x.x + ox + origin.x + fmax(m.a*w,0.0) + fmax(m.c*h,0.0))
-                    bottom = sane(x.y + oy + origin.y + fmax(m.b*w,0.0) + fmax(m.d*h,0.0))
-                    low_x = sane(x.x + ox + origin.x + fmin(m.a*w,0.0) + fmin(m.c*h,0.0))
-                    low_y = sane(x.y + oy + origin.y + fmin(m.b*w,0.0) + fmin(m.d*h,0.0))
-                    // An in-flow child also occupies its original slot.
-                    // Neither absolute positioning nor the untranslated
-                    // intermediate position of a relative box creates one.
-                    if !c.has(b,W_OOF) {
-                        right = fmax(right,x.x - c.w[b].rx + x.w)
-                        bottom = fmax(bottom,x.y - c.w[b].ry + x.h)
-                        low_x = fmin(low_x,x.x - c.w[b].rx)
-                        low_y = fmin(low_y,x.y - c.w[b].ry)
-                    }
-                }
-                if back & 1 == 0 { c.t.boxes[p].scroll_w = fmax(c.t.boxes[p].scroll_w,right - bd.l) }
-                if back & 2 == 0 { c.t.boxes[p].scroll_h = fmax(c.t.boxes[p].scroll_h,bottom - bd.t) }
-                left[p] = fmax(left[p],bd.l - low_x)
-                top[p] = fmax(top[p],bd.t - low_y)
-            }
+            settle_overflow(mut c,b,c.before[b].x,c.before[b].y)
+            reach_out(mut c,styles,b)
             count[p] -= 1
             if count[p] != 0 { break }
             b = p
             count[p] = NONE
         }
     }
-    settle_overflow(mut c,0,left[0],top[0])
+    if need[0] { settle_overflow(mut c,0,c.before[0].x,c.before[0].y) }
+    if !c.notes.is_empty() {
+        for b in 0..n { if need[b] { note_extent(mut c,b); c.notes[b].before = c.before[b] } }
+        for b in moved { note_extent(mut c,b) }
+    }
+    c.before = []
     // The document scroll extent is in whole CSS pixels. Keep fractional
     // box geometry, but don't let paint ceil a second time at device scale.
     c.t.page = base.Size {
@@ -535,6 +509,107 @@ priv fn overflow(mut c: Ctx, styles: css.Styles) {
         h:fmax(c.t.viewport.h,c.t.boxes[0].scroll_h.round())
     }
 }
+
+priv fn note_extent(mut c:Ctx,b:u32) {
+    let x: view LBox = c.t.boxes[b]
+    c.notes[b].seen = base.Rect { x:x.x,y:x.y,w:x.w,h:x.h }
+    c.notes[b].seen_in = x.origin
+    c.notes[b].touched = false
+}
+
+/// Mark the boxes that the last solve's extents don't hold for, and list those that are somewhere else.
+priv fn changed_since(c:Ctx,mut need:Vec<bool>,mut moved:Vec<u32>) {
+    for b in 0..c.t.boxes.len().to_u32() {
+        let x: view LBox = c.t.boxes[b]
+        let w: view Note = c.notes[b]
+        let own = w.touched || x.w != w.seen.w || x.h != w.seen.h || x.kind is .Replaced && x.first != NONE
+        if own { need[b] = true }
+        if !own && x.x == w.seen.x && x.y == w.seen.y && x.origin == w.seen_in { continue }
+        moved.push(b)
+        for from in [x.origin,w.seen_in] {
+            let p = from
+            while p != NONE && !need[p] { need[p] = true; p = c.t.boxes[p].origin }
+        }
+    }
+}
+
+/// What `b` covers by itself, before its contents are added.
+priv fn own_extent(mut c:Ctx,b:u32) {
+    let bd = c.t.boxes[b].scroll_edges()
+    c.before[b].x = 0.0
+    c.before[b].y = 0.0
+    c.t.boxes[b].scrolls_left = c.tx(b).rtl && c.tx(b).mode is .HorizontalTb
+    c.t.boxes[b].scroll_w = fmax(0.0,c.t.boxes[b].w - bd.l - bd.r)
+    c.t.boxes[b].scroll_h = fmax(0.0,c.t.boxes[b].h - bd.t - bd.b)
+    if !(c.t.boxes[b].kind is .Text | .Inline) { c.t.boxes[b].scroll_back = runs_back(c,b) }
+    if b != 0 && !c.has(b,W_VIEWPORT_OVERFLOW) &&
+        (!(c.st(b).overflow_x is .Visible | .Clip) || !(c.st(b).overflow_y is .Visible | .Clip)) {
+        let begins = padded_extent(mut c,b)
+        c.before[b].x = begins.x
+        c.before[b].y = begins.y
+    }
+}
+
+/// Add the extent of `b`, which is final, to that of the box it is placed in.
+priv fn reach_out(mut c:Ctx,styles:css.Styles,b:u32) {
+    let p = c.t.boxes[b].origin
+    let x = c.t.boxes[b]
+    let w = x.w
+    let h = x.h
+    let l: f32 = 0.0
+    let t: f32 = 0.0
+    // What paint containment clips can't be scrolled to either.
+    let contained = c.st(b).contain & 4 != 0 && !(x.kind is .Inline | .Text | .TableRow | .TableGroup | .TableColumn)
+    if !contained && (c.st(b).overflow_x is .Visible || c.has(b,W_VIEWPORT_OVERFLOW)) {
+        if x.scroll_back & 1 == 0 { w = fmax(w,x.scroll_w + x.border.l) }
+        l = fmax(0.0,c.before[b].x - x.border.l)
+    }
+    if !contained && (c.st(b).overflow_y is .Visible || c.has(b,W_VIEWPORT_OVERFLOW)) {
+        if x.scroll_back & 2 == 0 { h = fmax(h,x.scroll_h + x.border.t) }
+        t = fmax(0.0,c.before[b].y - x.border.t)
+    }
+    // Spaces that collapse away at the end of a line have no box to scroll to.
+    let nothing = x.kind is .Text && x.w <= 0.0
+    if !nothing && !c.has(b,W_GONE) && !(p == 0 && c.st(b).position is .Fixed) {
+        let bd = c.t.boxes[p].scroll_edges()
+        let back = c.t.boxes[p].scroll_back
+        let right = x.x + w
+        let bottom = x.y + h
+        // Where it begins: before the padding edge it is overflow to the left or top.
+        let low_x = x.x - l
+        let low_y = x.y - t
+        if c.st(b).transformed && x.style < styles.pool.len() &&
+            !(x.kind is .Text | .Inline | .Break | .WordBreak | .Marker) &&
+            !styles.pool[x.style].transform.is_empty() {
+            let s: view css.ComputedStyle = styles.pool[x.style]
+            let m = css.transform_matrix(styles,s.transform,x.w,x.h)
+            let ox = styles.resolve(s.transform_origin.0,x.w)
+            let oy = styles.resolve(s.transform_origin.1,x.h)
+            // The largest projection on each axis comes from one
+            // corner of the local overflow box. Transform the subtree
+            // once as it crosses into the parent's coordinate space.
+            let origin = m.apply(-ox,-oy)
+            right = sane(x.x + ox + origin.x + fmax(m.a*w,0.0) + fmax(m.c*h,0.0))
+            bottom = sane(x.y + oy + origin.y + fmax(m.b*w,0.0) + fmax(m.d*h,0.0))
+            low_x = sane(x.x + ox + origin.x + fmin(m.a*w,0.0) + fmin(m.c*h,0.0))
+            low_y = sane(x.y + oy + origin.y + fmin(m.b*w,0.0) + fmin(m.d*h,0.0))
+            // An in-flow child also occupies its original slot.
+            // Neither absolute positioning nor the untranslated
+            // intermediate position of a relative box creates one.
+            if !c.has(b,W_OOF) {
+                right = fmax(right,x.x - c.w[b].rx + x.w)
+                bottom = fmax(bottom,x.y - c.w[b].ry + x.h)
+                low_x = fmin(low_x,x.x - c.w[b].rx)
+                low_y = fmin(low_y,x.y - c.w[b].ry)
+            }
+        }
+        if back & 1 == 0 { c.t.boxes[p].scroll_w = fmax(c.t.boxes[p].scroll_w,right - bd.l) }
+        if back & 2 == 0 { c.t.boxes[p].scroll_h = fmax(c.t.boxes[p].scroll_h,bottom - bd.t) }
+        c.before[p].x = fmax(c.before[p].x,bd.l - low_x)
+        c.before[p].y = fmax(c.before[p].y,bd.t - low_y)
+    }
+}
+
 /// All of a box's content has been seen: add what lies before its start, if that's the way it scrolls.
 priv fn settle_overflow(mut c: Ctx, b: u32, left: f32, top: f32) {
     let x = c.t.boxes[b]

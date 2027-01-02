@@ -9,17 +9,31 @@ pub struct Func {
     pub generator: bool, pub async_fn: bool
     /// Initial contiguous ARG instructions that frame setup can copy directly.
     pub prefix: u8 = 0
+    pub callback: bool = false
+    pub batch: u16 = 0
+    pub reduction: u16 = 0
     pub leaf: u32 = 0
     pub expression: InlineExpr = InlineExpr {}
     pub first_site: u32 = 0
     pub scalar: u32 = 0
     pub self_name: u32 = 0
+    /// Calls and backedges left until it is compiled (tier_driver.blood); 0 before the first.
+    pub heat: u32 = 0
     /// Of a field initializer: its value takes the field's name, being a function without one.
     pub names_value: bool = false
+    /// Names the function sets on `this`: how many properties its instances will have room for.
+    pub slots: u8 = 0
     /// Name of the captured `this` of a derived constructor, or NIL.
     pub this_name: u32 = NIL
+    /// Set once compiled. How a call may enter with nothing but a frame (`DIRECT_STRICT` and so on), 0 when it needs more.
+    pub direct: u8 = 0
+    pub realm: u32 = 0
 }
 pub struct Unit {
+    /// Successful, declaration-free wrapper. The result is never cached.
+    pub call_wrapper: bool = false
+    pub indirect_wrapper: bool = false
+    pub wrapper_web_compat: bool = false
     pub reusable: bool = false
     pub compiled: u32 = 0
     pub frame_program: u32 = NIL
@@ -47,8 +61,14 @@ pub struct Unit {
     pub origin: str = ""
     /// UTF-16 offsets at 1 KiB boundaries, populated only for long stack locations.
     pub columns: Vec<u32> = []
+    /// Whether it can go when nothing reaches it, as code of `eval` and `Function` can: `LIFE_*`.
+    priv life: u8 = LIFE_KEPT
+    /// This exact script, not just its slot, was in the saved heap.
+    /// Both release and linking a replacement construct a fresh Unit.
+    pub checkpointed: bool = false
+    /// What its compiled functions take in the arenas, if it can go: see `place_function`.
+    priv parts: Vec<u32> = []
 }
-pub struct ScopeInfo { pub names: Vec<Key> }
 pub struct Realm { pub lexical: Value }
 
 priv fn unlazy_closure(mut rt: Runtime, f: Value) {
@@ -92,7 +112,7 @@ pub fn Runtime.is_constructor(rt: Runtime, v: Value) -> bool {
     }
 }
 
-pub fn Runtime.proto_from_new_target(mut rt: Runtime, fallback: u32) -> Value fails { Throw } {
+pub fn Runtime.proto_from_new_target(mut rt: Runtime, fallback: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if rt.new_target.is_object() {
         let target = rt.new_target
         let p = rt.get(target, js.sym.PROTOTYPE)?
@@ -112,23 +132,34 @@ priv fn record_hit(mut rt: Runtime, n: u32) {
 }
 
 /// Nothing is collected while `f` runs, so the caller may hold values in variables.
-pub fn Runtime.call(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value fails { Throw } {
-    let v = call_leaf(mut rt, f, args)
-    if !v.is_empty() { return v }
+pub fn Runtime.call(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if rt.class_of(f) == CLASS_FUNCTION {
+        let v = call_leaf(mut rt, rt.hidden(f, 0).ix(), f, args)
+        if !v.is_empty() { return v }
+    }
     apply(mut rt, f, this, args, UNDEFINED)?
 }
 
-/// A native looping over callbacks already protects its inputs. For a proven numeric leaf there are no
-/// allocations, coercions or handlers. EMPTY when `f` isn't one, or not for these arguments.
-@inline
-priv fn call_leaf(mut rt: Runtime, f: Value, args: [Value]) -> Value {
-    if rt.no_gc != 0 && rt.depth != 0 && rt.class_of(f) == CLASS_FUNCTION && rt.fuel > 0 &&
+/// Only for bodies that need no allocations, coercions or handlers.
+/// EMPTY means to run the original body with a frame.
+@inline(always)
+priv fn call_leaf(mut rt: Runtime, n: u32, f: Value, args: [Value], receiver: Value = EMPTY) -> Value {
+    if rt.no_gc != 0 && rt.depth != 0 && rt.fuel > 0 &&
         !rt.terminated && !rt.out_of_memory && rt.depth < rt.max_depth && rt.frames.len() < 16384 {
-        let n = rt.hidden(f, 0).ix()
         let leaf = rt.funcs[n].leaf
-        if leaf != 0 && rt.top.to_u64() + args.len() + 2 + rt.funcs[n].regs.to_u64() <= rt.max_stack {
+        if leaf == 0 && !rt.funcs[n].callback { return EMPTY }
+        if rt.top.to_u64() + args.len() + 2 + rt.funcs[n].regs.to_u64() > rt.max_stack { return EMPTY }
+        if rt.recursion_guard && (rt.depth >= rt.native_limit || rt.frames.len() >= 16000) ||
+            rt.live_bytes + rt.debt > rt.heap_limit { return EMPTY }
+        if leaf != 0 {
             let v = leaf_value(leaf, args)
             if !v.is_empty() { record_hit(mut rt, n); rt.fuel -= 1; return v }
+        } else if (receiver.is_nullish() || receiver.is_object()) && rt.units[rt.funcs[n].unit].realm == rt.realm &&
+            rt.fuel > 8 && !rt.gc_due && !rt.full_due && !rt.gc_stress && !rt.open {
+            // Rooted callbacks only. Match both ticks (apply and execute);
+            // leave realm changes, boxing and safepoints to ordinary entry.
+            let v = callback_value(rt, n, f, args)
+            if !v.is_empty() { record_hit(mut rt, n); rt.fuel -= 8; return v }
         }
     }
     EMPTY
@@ -137,7 +168,7 @@ priv fn call_leaf(mut rt: Runtime, f: Value, args: [Value]) -> Value {
 /// `call` for a caller that needs none of its values afterwards, or has them on the runtime's stack or
 /// in a live object: collections may run meanwhile, unless someone further up forbids them. Whole
 /// programs run below such calls, and would end at the heap limit without them.
-pub fn Runtime.call_open(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value fails { Throw } {
+pub fn Runtime.call_open(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     rt.open = true
     apply(mut rt, f, this, args, UNDEFINED)?
 }
@@ -145,20 +176,33 @@ pub fn Runtime.call_open(mut rt: Runtime, f: Value, this: Value, args: [Value]) 
 /// `call` for a native's loop over a script's callback, when all the native needs afterwards is on the
 /// runtime's stack or in objects there. Garbage of one turn can then go during the next. Without effect
 /// when somebody else is waiting between the native and the script before it.
-pub fn Runtime.call_rooted(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value fails { Throw } {
-    let v = call_leaf(mut rt, f, args)
-    if !v.is_empty() { return v }
-    if rt.no_gc != rt.entry.level + 1 { return apply(mut rt, f, this, args, UNDEFINED)? }
-    // `apply` publishes the callback arguments before entering `execute`.
-    // Tell it this rooted native is the one boundary where a pending request
-    // may be serviced; it keeps the normal stack-limit check and all values live.
-    rt.no_gc -= 1
-    defer { rt.no_gc += 1 }
-    rt.open = true
-    apply(mut rt, f, this, args, UNDEFINED, true)?
+pub fn Runtime.call_rooted(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    // Classify once. Most functions have neither a numeric leaf nor a
+    // scratch program. They need no attempt at call_leaf, and an ordinary
+    // script frame needn't go through apply's general callee dispatch.
+    let direct = false
+    if rt.class_of(f) == CLASS_FUNCTION {
+        let n = rt.hidden(f, 0).ix()
+        if rt.funcs[n].leaf != 0 || rt.funcs[n].callback {
+            let v = call_leaf(mut rt, n, f, args, this)
+            if !v.is_empty() { return v }
+        }
+        direct = enters_directly(rt.funcs[n].direct,rt.funcs[n].realm,rt.realm,this)
+    }
+    // Both paths publish the complete window before their safepoint.
+    // Only the innermost rooted native may release its protection.
+    let release = rt.no_gc == rt.entry.level + 1
+    if release {
+        rt.no_gc -= 1
+        rt.open = true
+    }
+    let result = if direct { try enter_directly(mut rt, f, this, args, release) }
+        else { try apply(mut rt, f, this, args, UNDEFINED, release) }
+    if release { rt.no_gc += 1 }
+    result?
 }
 
-pub fn Runtime.construct(mut rt: Runtime, f: Value, args: [Value]) -> Value fails { Throw } {
+pub fn Runtime.construct(mut rt: Runtime, f: Value, args: [Value]) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.is_constructor(f) { fail rt.type_error("Not a constructor") }
     apply(mut rt, f, UNDEFINED, args, f)?
 }
@@ -177,13 +221,18 @@ pub fn Runtime.set_heap_limit(mut rt: Runtime, bytes: u64) {
     rt.out_of_memory = false
 }
 
+pub fn Runtime.stop_for_memory(mut rt: Runtime, why: str) -> Throw needs { jsjit.RunGenerated } {
+    rt.terminated = true
+    if !rt.asked { web.note_out_of_memory(mut rt.host) }
+    rt.range_error(why)
+}
+
 /// A caller finishing a long operation can ask for a clock read without
 /// also forcing a second RSS sample before a pending collection can run.
-pub fn Runtime.poll(mut rt: Runtime, force_clock: bool = false) fails { Throw } {
+pub fn Runtime.poll(mut rt: Runtime, force_clock: bool = false) needs { jsjit.RunGenerated } fails { Throw } {
     let limit = if rt.asked { rt.read_heap } else { rt.heap_limit }
     if (rt.out_of_memory && !rt.asked) || rt.live_bytes + rt.debt > limit {
-        rt.terminated = true
-        fail rt.range_error("JavaScript heap limit exceeded")
+        fail rt.stop_for_memory("JavaScript heap limit exceeded")
     }
     let made = std.perf.heap_bytes()
     let heavy = rt.unweighed == 0 || made.wrapping_sub(rt.weighed) >= WEIGH_STEP
@@ -202,7 +251,7 @@ pub fn Runtime.poll(mut rt: Runtime, force_clock: bool = false) fails { Throw } 
 
 /// `poll`, but look at the clock only every so often.
 @inline
-pub fn Runtime.tick(mut rt: Runtime) fails { Throw } {
+pub fn Runtime.tick(mut rt: Runtime) needs { jsjit.RunGenerated } fails { Throw } {
     rt.fuel -= 4
     if rt.fuel <= 0 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit {
         rt.poll()?
@@ -230,9 +279,9 @@ priv fn read_limit(used: u64, budget: u64, prior: u64) -> u64 {
     if used > budget && prior > budget { return prior }
     std.num.max(budget, used.saturating_add(READ_RESERVE))
 }
-pub fn Runtime.begin_read(mut rt: Runtime) {
+pub fn Runtime.begin_read(mut rt: Runtime) needs { jsjit.RunGenerated } {
     rt.read_heap = read_limit(rt.live_bytes + rt.debt,rt.heap_limit,rt.read_heap)
-    rt.read_rss = read_limit(std.perf.rss_bytes() ?? 0,page_limit(rt),rt.read_rss)
+    rt.read_rss = read_limit(jsjit.RunGenerated.resident_bytes() ?? 0,page_limit(rt),rt.read_rss)
     rt.asked = true
     rt.unweighed = 0
 }
@@ -253,20 +302,20 @@ priv fn claim_trim(mut rt: Runtime, rss: u64, pending: u64) -> bool {
     true
 }
 
-priv fn resident(mut rt: Runtime, pending: u64) -> u64 {
-    let size = std.perf.rss_bytes() ?? 0
+priv fn resident(mut rt: Runtime, pending: u64) -> u64 needs { jsjit.RunGenerated } {
+    let size = jsjit.RunGenerated.resident_bytes() ?? 0
     if claim_trim(mut rt, size, pending) {
         let _ = std.mem.trim_heap()
         // The budget is unchanged. An unavailable measurement or a trim
         // that didn't release enough pages still goes through the guard.
-        return std.perf.rss_bytes() ?? size
+        return jsjit.RunGenerated.resident_bytes() ?? size
     }
     size
 }
 
 /// For a native about to use about `bytes` more in one go, more than `poll` can see coming: copies of
 /// large trees and strings, large markup to parse. A script may catch this error and go on.
-pub fn Runtime.room(mut rt: Runtime, bytes: u64) fails { Throw } {
+pub fn Runtime.room(mut rt: Runtime, bytes: u64) needs { jsjit.RunGenerated } fails { Throw } {
     if bytes < WEIGH_STEP / 4 { return }
     let limit = if rt.asked { rt.read_rss } else { page_limit(rt) }
     if resident(mut rt, bytes).saturating_add(bytes) > limit {
@@ -281,7 +330,7 @@ priv fn enough(size: u64) -> u64 { size + std.num.max(size / 2, 33_554_432) }
 /// After every few megabytes of new memory, and now and then because reserved memory fills without any
 /// allocation (more often in a large process): is the process growing? A collection retires the native
 /// state of dead wrappers, so ask for one when it has grown by half, and give up when that didn't help.
-priv fn weigh(mut rt: Runtime) fails { Throw } {
+priv fn weigh(mut rt: Runtime) needs { jsjit.RunGenerated } fails { Throw } {
     let limit = if rt.asked { rt.read_rss } else { page_limit(rt) }
     let size = resident(mut rt, 0)
     rt.unweighed = if size > page_limit(rt) / 2 { 64 } else { 1024 }
@@ -293,7 +342,7 @@ priv fn weigh(mut rt: Runtime) fails { Throw } {
             // Mostly it's styles, boxes and pictures that grew. A collection under a native has to keep all
             // older wrappers with their state, and to mark them, so it's for when memory is short. Otherwise
             // wait until nothing is in the way of a full one: after this task at the latest.
-            if size > page_limit(rt) / 2 { rt.want_gc() }
+            if size > page_limit(rt) / 2 { rt.full_due = true; rt.want_gc() }
             else { rt.full_due = true; rt.fuel = 0 }
         }
         return
@@ -303,20 +352,112 @@ priv fn weigh(mut rt: Runtime) fails { Throw } {
         rt.want_gc()
         return
     }
-    rt.terminated = true
-    fail rt.range_error("Page memory limit exceeded")
+    fail rt.stop_for_memory("Page memory limit exceeded")
 }
 
-priv fn apply(mut rt: Runtime, f: Value, this: Value, args: [Value], target: Value, rooted_callback: bool = false) -> Value fails { Throw } {
+/// Whether a plain call of script function `f` needs nothing but a window and a frame: it is compiled, of the
+/// running realm, runs to its end at once, and its receiver is what it will see.
+@inline
+priv fn enters_directly(direct: u8, home: u32, realm: u32, this: Value) -> bool {
+    direct != 0 && home == realm &&
+        (direct & 7 != DIRECT_SLOPPY || this.is_object() || this.is_nullish())
+}
+
+/// `apply`, `execute` and `push_frame` in one for such a call: the most frequent way from a native into a
+/// script. The same limits, clock, roots and collections, each looked at once.
+@overflow(wrap)
+priv fn enter_directly(mut rt: Runtime, f: Value, this: Value, args: [Value], rooted_callback: bool) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let open = std.mem.replace(mut rt.open, false)
+    rt.tick()?
+    let n = rt.heap[f.ix() + 2].to_u32()
+    let top = rt.top
+    let count = args.len().to_u32()
+    let base = top + 2 + count
+    let end = base.to_u64() + rt.funcs[n].regs.to_u64()
+    let depth = rt.frames.len()
+    if rt.depth >= rt.max_depth || end > rt.max_stack.to_u64() || depth >= 16384 ||
+        (rt.recursion_guard && (rt.depth >= rt.native_limit || depth >= 16000)) {
+        fail rt.range_error("Maximum call stack size exceeded")
+    }
+    if !open { rt.no_gc += 1 }
+    let saved = rt.new_target
+    let realm = rt.realm
+    let handler = rt.handlers.len()
+    rt.depth += 1
+    rt.new_target = UNDEFINED
+    defer {
+        rt.unparsed = false
+        rt.frames.truncate(depth)
+        rt.handlers.truncate(handler)
+        rt.realm = realm
+        rt.top = top
+        rt.new_target = saved
+        rt.depth -= 1
+        if !open { rt.no_gc -= 1 }
+    }
+    rt.reserve_stack(end.to_u32())
+    let copied = std.num.min(rt.funcs[n].prefix.to_u64(), args.len())
+    {
+        // The window, then the registers a frame begins with.
+        let w = rt.stack.slice_mut(top.to_u64(), base.to_u64() + 5 + copied)
+        w[0] = f
+        w[1] = this
+        let r = 2 + args.len()
+        for i in 0..args.len() { w[2 + i] = args[i] }
+        w[r] = UNDEFINED
+        w[r + 1] = Value { bits: rt.heap[f.ix() + 3] }
+        w[r + 2] = this
+        w[r + 3] = f
+        w[r + 4] = UNDEFINED
+        for i in 0..copied { w[r + 5 + i] = args[i] }
+    }
+    rt.top = end.to_u32()
+    // A collection keeps what is below `top` and wipes the rest. All of the call is there: see `apply`.
+    if rooted_callback && rt.no_gc == rt.entry.level && (rt.gc_due || rt.full_due || rt.gc_stress) { rt.safepoint() }
+    let kind = rt.funcs[n].direct & 7
+    if kind == DIRECT_MODULE_ARROW { rt.stack[base + 2] = UNDEFINED }
+    else if kind == DIRECT_ARROW || (kind == DIRECT_SLOPPY && this.is_nullish()) { rt.stack[base + 2] = rt.global() }
+    record_hit(mut rt, n)
+    rt.frames.push(Frame {
+        pc: rt.funcs[n].start + copied.to_u32(), base, first_site: rt.funcs[n].first_site, func: n, dst: 0, argc: count, args: top + 2
+        handler: handler.to_u32(), flags: 0, realm, new_target: UNDEFINED
+    })
+    // As in execute: bytes of machine stack, not only native entries.
+    if !jsjit.RunGenerated.stack_room() { fail rt.range_error("Maximum call stack size exceeded") }
+    let result = run_frames(mut rt, depth, handler)?
+    // As in execute: even the final instruction may have crossed a limit.
+    rt.tick()?
+    if rt.gc_due || (rt.full_due && rt.entry.level == 0) { rt.fuel = 0 }
+    result
+}
+
+/// An open call has to consume its permission for collection in apply.
+@inline
+priv fn closed_call(rt: Runtime) -> bool { !rt.open }
+
+/// The same resource boundary for a call through apply and a projected
+/// native getter. Empty fuel means poll and refuel, not necessarily fail.
+@inline
+priv fn check_call_entry(mut rt: Runtime, script: bool, argc: u64) needs { jsjit.RunGenerated } fails { Throw } {
     // Scripts count their own steps. What a native costs can't be known, so ask the clock before one.
-    if rt.class_of(f) == CLASS_FUNCTION { rt.tick()? } else { rt.poll()?; if rt.fuel <= 0 { rt.refuel() } }
-    if rt.depth >= rt.max_depth || rt.top.to_u64() + args.len() + 2 > rt.max_stack {
+    if script { rt.tick()? } else { rt.poll()?; if rt.fuel <= 0 { rt.refuel() } }
+    if rt.depth >= rt.max_depth || rt.top.to_u64() + argc + 2 > rt.max_stack {
         fail rt.range_error("Maximum call stack size exceeded")
     }
     if rt.recursion_guard && rt.depth >= rt.native_limit {
         fail rt.range_error("Maximum call stack size exceeded")
     }
+}
+
+priv fn apply(mut rt: Runtime, f: Value, this: Value, args: [Value], target: Value, rooted_callback: bool = false) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if rt.class_of(f) == CLASS_FUNCTION && target.is_undefined() {
+        let n = rt.hidden(f,0).ix()
+        if enters_directly(rt.funcs[n].direct,rt.funcs[n].realm,rt.realm,this) {
+            return enter_directly(mut rt, f, this, args, rooted_callback)?
+        }
+    }
+    let open = std.mem.replace(mut rt.open, false)
+    check_call_entry(mut rt, rt.class_of(f) == CLASS_FUNCTION, args.len())?
     if !open { rt.no_gc += 1 }
     let top = rt.top
     let saved = rt.new_target
@@ -328,9 +469,14 @@ priv fn apply(mut rt: Runtime, f: Value, this: Value, args: [Value], target: Val
         rt.depth -= 1
         if !open { rt.no_gc -= 1 }
     }
-    let _ = rt.push(f)
-    let _ = rt.push(this)
-    for x in args { let _ = rt.push(x) }
+    // Reserve the whole checked argument window once. Publish all its
+    // roots before realm handling or a callback safepoint can run.
+    let end = top + 2 + args.len().to_u32()
+    rt.reserve_stack(end)
+    rt.stack[top] = f
+    rt.stack[top + 1] = this
+    for i in 0..args.len() { rt.stack[top.to_u64() + 2 + i] = args[i] }
+    rt.top = end
     if rt.worlds {
         let realm = target_realm(mut rt, f)?
         if realm != rt.realm && web.crosses(rt, realm) { return web.world_call(mut rt, f, this, args, target, realm)? }
@@ -359,14 +505,14 @@ priv fn apply(mut rt: Runtime, f: Value, this: Value, args: [Value], target: Val
 }
 
 /// `Runtime.call`, or with a `target` `construct`, for a caller that has entered the realm of `f`.
-pub fn Runtime.apply_here(mut rt: Runtime, f: Value, this: Value, args: [Value], target: Value) -> Value fails { Throw } {
+pub fn Runtime.apply_here(mut rt: Runtime, f: Value, this: Value, args: [Value], target: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     apply(mut rt, f, this, args, target)?
 }
 
 /// CALL already placed the receiver and arguments, but still needs to
 /// enter a native frame. apply() has already entered one (window=false).
 /// Keep the same GC/realm and result protocol for both entry paths.
-priv fn native_window(mut rt: Runtime, f: Value, base: u32, argc: u32, target: Value = UNDEFINED, window: bool = true) -> Value fails { Throw } {
+priv fn native_window(mut rt: Runtime, f: Value, base: u32, argc: u32, target: Value = UNDEFINED, window: bool = true) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let top = rt.top
     let saved = rt.new_target
     if window {
@@ -392,10 +538,9 @@ priv fn native_window(mut rt: Runtime, f: Value, base: u32, argc: u32, target: V
     let previous = rt.realm
     rt.realm = (raw >> 40).to_u32()
     defer { rt.realm = previous }
-    let dispatch = rt.mods[raw & 4095].f
     let protect = raw & (2u64 << 36) == 0
     if protect { rt.no_gc += 1 }
-    let ok = dispatch(mut rt, (raw >> 12).to_u32() & 65535, base, argc)
+    let ok = jsjit.RunGenerated.native(mut rt, (raw & 4095).to_u32(), (raw >> 12).to_u32() & 65535, base, argc)
     if protect { rt.no_gc -= 1 }
     if rt.worlds && (raw & 4095).to_u32() >= rt.core_mods {
         // Page state may hold a value another world stored there.
@@ -421,7 +566,7 @@ priv fn native_window(mut rt: Runtime, f: Value, base: u32, argc: u32, target: V
     result
 }
 
-pub fn Runtime.capture_stack(mut rt: Runtime, e: Value) {
+pub fn Runtime.capture_stack(mut rt: Runtime, e: Value) needs { jsjit.RunGenerated } {
     let stack = stack_text(mut rt, e, UNDEFINED)
     if rt.class_of(e) == CLASS_ERROR {
         rt.set_hidden(e, 0, stack)
@@ -434,7 +579,7 @@ pub fn Runtime.capture_stack(mut rt: Runtime, e: Value) {
 
 /// `String(v)` for a message, whatever `v` is. Scripts can't run after a limit was hit, so the text of
 /// its error is put together from what it holds.
-pub fn Runtime.describe(mut rt: Runtime, v: Value) -> str {
+pub fn Runtime.describe(mut rt: Runtime, v: Value) -> str needs { jsjit.RunGenerated } {
     if !rt.terminated && (try rt.to_text(v)) is .Ok(s) { return s.clone() }
     if rt.class_of(v) == CLASS_ERROR && (try rt.get_own(v.ix(), js.sym.MESSAGE)) is .Ok(.Some(d)) && d.value.is_string() {
         let text = rt.to_utf8(d.value)
@@ -443,7 +588,7 @@ pub fn Runtime.describe(mut rt: Runtime, v: Value) -> str {
     "<unprintable exception>"
 }
 
-pub fn Runtime.format_uncaught(mut rt: Runtime, v: Value) -> str {
+pub fn Runtime.format_uncaught(mut rt: Runtime, v: Value) -> str needs { jsjit.RunGenerated } {
     // No calls after termination, even to the built-in Error.stack getter.
     if rt.terminated {
         let saved = if rt.class_of(v) == CLASS_ERROR { rt.hidden(v, 0) } else { UNDEFINED }
@@ -458,13 +603,13 @@ pub fn Runtime.format_uncaught(mut rt: Runtime, v: Value) -> str {
 
 /// GetPrototypeFromConstructor falls back to the *target's* realm, not the
 /// currently executing constructor's. Unwrap bound functions and proxy chains.
-priv fn default_prototype(mut rt: Runtime, target: Value, fallback: u32) -> Value fails { Throw } {
+priv fn default_prototype(mut rt: Runtime, target: Value, fallback: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let realm = target_realm(mut rt, target)?
     rt.intrinsics[realm * INTRINSICS + fallback]
 }
 
 /// The realm a function's code runs in.
-pub fn target_realm(mut rt: Runtime, target: Value) -> u32 fails { Throw } {
+pub fn target_realm(mut rt: Runtime, target: Value) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     let v = target
     while rt.class_of(v) == CLASS_BOUND || rt.class_of(v) == CLASS_PROXY {
         v = rt.hidden(v, 0)

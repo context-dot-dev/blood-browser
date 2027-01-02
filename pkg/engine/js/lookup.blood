@@ -1,0 +1,440 @@
+/// Facts about shapes and keys, kept where compiled code can read them.
+///
+/// Compiled code sees the heap but neither `shapes` nor `sites`, so a
+/// property site can only use what was known when it was compiled. For
+/// everything else there is this table: a cell of raw words in the heap
+/// (it never moves) with 1024 entries of four words, two places for each
+/// pair of shape and key. The interpreter adds an entry when compiled code
+/// leaves at an instruction that could have used it, and every site of
+/// every function finds it from then on.
+///
+///   word 0  shape | LOOK_* | key << 32, the key being a cell index
+///   word 1  where or what (below) | epoch << 32
+///   word 2  LOOK_ADD: the shape after the property is there
+///
+/// Word 1 is an offset from the object, or with LOOK_SPILL one from its
+/// spill list. With LOOK_FIXED it is an address or a number that holds
+/// while `rt.epoch` is the one in the entry, as in inline caches; with
+/// LOOK_VALUE a number that always holds for this shape.
+///
+/// But for one kind, entries need no care from the collector. Shapes and
+/// what their tables name live as long as the runtime. A dictionary's shape is flagged as
+/// inline caches flag it, and gets a new number once a fact stops being
+/// true. If the key of an absent property dies and its cell becomes another
+/// atom, that one isn't in the shape either: it is younger. A constructor
+/// is named by its cell alone, and another one may take that: `instanceof`
+/// facts about those that die go with them.
+namespace js
+
+/// What an entry is about, in the top bits of the shape's number. There is
+/// no room for so many shapes in any heap.
+priv const LOOK_READ: u32 = 0
+priv const LOOK_WRITE: u32 = 0x1000_0000
+/// Writing adds the property.
+priv const LOOK_ADD: u32 = 0x2000_0000
+/// `delete` finds nothing to delete.
+priv const LOOK_DELETE: u32 = 0x3000_0000
+/// `hasOwnProperty`
+priv const LOOK_OWN: u32 = 0x4000_0000
+/// `in`
+priv const LOOK_IN: u32 = 0x5000_0000
+/// `for (k in o)` can go by the shape alone. The key is the realm, whose
+/// Object.prototype has nothing to add.
+priv const LOOK_KEYS: u32 = 0x6000_0000
+/// The key at a position of that walk, or 0 at the end.
+priv const LOOK_STEP: u32 = 0x7000_0000
+/// `instanceof`; the key is the constructor.
+priv const LOOK_INSTANCE: u32 = 0x8000_0000
+/// A top-level name of a script or module: the unit stands for the shape,
+/// the name's number for the key. Word 2 has the shapes of the scope and of
+/// the global object, if that is where it was found.
+priv const LOOK_NAME: u32 = 0x9000_0000
+priv const LOOK_SET_NAME: u32 = 0xA000_0000
+/// Looked into for reading, or for writing, and nothing to be had: a getter
+/// or setter, say. Compiled code never asks for these.
+priv const LOOK_NO_READ: u32 = 0xB000_0000
+priv const LOOK_NO_WRITE: u32 = 0xC000_0000
+
+priv const LOOK_SPILL: u32 = 0x8000_0000
+priv const LOOK_FIXED: u32 = 0x4000_0000
+priv const LOOK_VALUE: u32 = 0x2000_0000
+
+priv const LOOK_ENTRIES: u32 = 1024
+priv const LOOK_MIX: u32 = 0x9E37_79B1
+priv const LOOK_MIX2: u32 = 0x85EB_CA77
+
+/// Stands for the shape of strings. String.prototype differs by realm.
+@inline(always)
+priv fn string_shape(rt: Runtime) -> u32 { 0x0FFF_FFFE - rt.realm }
+
+@inline(always)
+@overflow(wrap)
+priv fn look_hash(shape: u32, key: u32) -> u32 { (((shape * LOOK_MIX) ^ key) * LOOK_MIX2) >> 22 }
+
+/// Index of the first entry's first word.
+priv fn make_lookup(mut rt: Runtime) {
+    let words = LOOK_ENTRIES * 4
+    let at = rt.alloc(words + 2)
+    rt.heap[at] = head(KIND_RAW, words + 1, 0)
+    for i in at + 1..at + words + 2 { rt.heap[i] = 0 }
+    // The constants are roots.
+    rt.consts.push(Value.cell(at))
+    rt.lookup = at + 2
+}
+
+@overflow(wrap)
+priv fn look_put(mut rt: Runtime, shape: u32, key: u32, what: u32, next: u64) {
+    // An address has 29 bits here. A larger one would set both marks.
+    if rt.lookup == 0 || what & (LOOK_FIXED | LOOK_VALUE) == LOOK_FIXED | LOOK_VALUE { return }
+    let name = shape.to_u64() | (key.to_u64() << 32)
+    let i = look_hash(shape, key)
+    let first = rt.lookup + i * 4
+    let second = rt.lookup + (i ^ 1) * 4
+    let at = if rt.heap[first] == name || (rt.heap[first] == 0 && rt.heap[second] != name) { first }
+        else if rt.heap[second] == name || rt.heap[second] == 0 { second }
+        else {
+            for j in 0u32..3 { rt.heap[second + j] = rt.heap[first + j] }
+            first
+        }
+    rt.heap[at] = name
+    rt.heap[at + 1] = what.to_u64() | (rt.epoch.to_u64() << 32)
+    rt.heap[at + 2] = next
+}
+
+/// During a collection, after marking.
+priv fn forget_dead_constructors(mut rt: Runtime) {
+    if rt.lookup == 0 { return }
+    for i in 0u32..LOOK_ENTRIES {
+        let name = rt.heap[rt.lookup + i * 4]
+        if name.to_u32() & 0xF000_0000 == LOOK_INSTANCE && rt.heap[(name >> 32).to_u32()] & HF_MARK == 0 { rt.heap[rt.lookup + i * 4] = 0 }
+    }
+}
+
+/// Whether there is an answer already, or was none in this epoch. Then the
+/// exit had another reason, and looking again would find nothing new.
+priv fn look_known(rt: Runtime, shape: u32, key: u32) -> bool {
+    let name = shape.to_u64() | (key.to_u64() << 32)
+    let i = look_hash(shape, key)
+    let at = rt.lookup + i * 4
+    if rt.heap[at] != name {
+        at = rt.lookup + (i ^ 1) * 4
+        if rt.heap[at] != name { return false }
+    }
+    let what = rt.heap[at + 1]
+    what.to_u32() & LOOK_FIXED == 0 || what.to_u32() & LOOK_SPILL != 0 || (what >> 32).to_u32() == rt.epoch
+}
+
+/// Give the top-level names of new code their keys, so that a guess can be
+/// made for one that no instruction has looked up yet.
+priv fn name_top_level(mut rt: Runtime, number: u32) {
+    let f = rt.funcs[number]
+    let pc = f.start
+    while pc < f.end {
+        let d = decode_base(rt, pc)
+        if d.op == TOP && d.c & 127 == 0 { let _ = rt.unit_key(f.unit, d.b) }
+        pc = d.next
+        if d.op == SWITCH { pc += 2 * (d.c + 1) }
+    }
+}
+
+/// Compiled code left at this instruction. Note what would have kept it.
+/// Nothing visible to scripts happens here: no getter, trap or conversion.
+@inline(never)
+priv fn learn(mut rt: Runtime, s: Step) {
+    if rt.lookup == 0 { return }
+    let Step { op, b, c, base, .. } = s
+    let frame = rt.frames[s.fi]
+    match op {
+        GET => { let k = rt.sites[frame.first_site + c].key; let o = rt.stack[base + b]; learn_read(mut rt, o, k) }
+        INVOKE => {
+            let site = rt.sites[frame.first_site + c]
+            let o = rt.stack[base + b]
+            learn_read(mut rt, o, site.key)
+            if site.parameter == 0 || native_quick(rt, guess_property(rt, o, site.key)) != Q_HAS_OWN { return }
+            let k = Key { bits: rt.stack[base + site.parameter.to_u32() - 1].bits }
+            if look_key(rt, k) { learn_own(mut rt, o, k) }
+        }
+        PUT => { let k = rt.sites[frame.first_site + c].key; let o = rt.stack[base + b]; learn_write(mut rt, o, k) }
+        INDEX | SETINDEX | DEL => {
+            let o = rt.stack[base + b]
+            let k = Key { bits: rt.stack[base + c].bits }
+            if !look_key(rt, k) { return }
+            if op == INDEX { learn_read(mut rt, o, k) }
+            else if op == SETINDEX { learn_write(mut rt, o, k) }
+            else { learn_delete(mut rt, o, k) }
+        }
+        DEFINE => {
+            let o = rt.stack[s.dst]
+            let k = Key { bits: rt.stack[base + b].bits }
+            if look_key(rt, k) { learn_write(mut rt, o, k) }
+        }
+        TOP | SET_TOP => {
+            // Found in an earlier run of this name.
+            let unit = rt.funcs[frame.func].unit
+            if rt.units[unit].bindings.is_empty() { return }
+            let h = rt.units[unit].bindings[b]
+            if h.scope == 0 || h.module != 0 || (if op == TOP { h.accessor } else { !h.writable }) { return }
+            let holder = if h.owner != 0 { h.owner } else { h.scope }
+            look_put(mut rt, unit | (if op == TOP { LOOK_NAME } else { LOOK_SET_NAME }), b, look_offset(rt, holder, h.slot),
+                h.scope.to_u64() | (h.owner.to_u64() << 32))
+        }
+        23 => {
+            let o = rt.stack[base + b]
+            if c < 128 { let f = rt.stack[base + c]; learn_instance(mut rt, o, f) }
+        }
+        // `in`
+        22 => {
+            let k = Key { bits: rt.stack[base + b].bits }
+            let o = if c < 128 { rt.stack[base + c] } else if c >= 0x8000_0000 { rt.stack[base + (c & 0x7FFF_FFFF)] } else { UNDEFINED }
+            if look_key(rt, k) { learn_in(mut rt, o, k) }
+        }
+        CALL => {
+            let at = base + b
+            let argc = c
+            for _ in 0..2 {
+                if argc == 0 || rt.class_of(rt.stack[at]) != CLASS_NATIVE { return }
+                let q = quick_number(rt, rt.stack[at])
+                if q == Q_HAS_OWN {
+                    let k = Key { bits: rt.stack[at + 2].bits }
+                    let o = rt.stack[at + 1]
+                    if look_key(rt, k) { learn_own(mut rt, o, k) }
+                    return
+                }
+                if q != Q_CALL { return }
+                at += 1
+                argc -= 1
+            }
+        }
+        FOR_KEYS => {
+            let o = rt.stack[base + b]
+            let shape = enumeration_shape(rt, o)
+            if shape == 0 { return }
+            if rt.shapes[shape].proto != 0 { let p = rt.shapes[shape].proto; rt.heap[p] |= HF_WATCHED }
+            look_put(mut rt, shape | LOOK_KEYS, rt.realm, LOOK_FIXED | 1, 0)
+        }
+        ENUM_NEXT => {
+            let state = rt.stack[base + c]
+            let o = rt.stack[base + c + 1]
+            if state.bits >> 48 != 0 || !o.is_object() || rt.shape_of(o.ix()) != state.ix() { return }
+            let s = rt.shapes[state.ix()]
+            if s.count > 64 || rt.heap.len() > LOOK_VALUE { return }
+            for i in (state.bits >> 32).to_u32()..s.count {
+                let k = rt.tables[s.table].props[i].key
+                look_put(mut rt, state.ix() | LOOK_STEP, i, LOOK_VALUE | k.to_u32(), 0)
+            }
+            look_put(mut rt, state.ix() | LOOK_STEP, s.count, LOOK_VALUE, 0)
+        }
+        _ => {}
+    }
+}
+
+/// Interned strings and symbols that scripts can name.
+priv fn look_key(rt: Runtime, k: Key) -> bool {
+    if k.bits == js.sym.CALLER.bits || k.bits == js.sym.ARGUMENTS.bits { return false }
+    if k.is_symbol() { return !is_private(rt, k) }
+    k.is_string() && rt.heap[k.ix()] & HF_ATOM != 0
+}
+
+/// Whether the shape of `o` tells all about its named properties, as `fill_site` asks.
+priv fn look_object(mut rt: Runtime, o: Value, k: Key) -> bool {
+    if !o.is_object() { return false }
+    let at = o.ix()
+    // A host can supply a name after an ordinary chain miss without
+    // changing the wrapper shape or epoch. Never learn that miss.
+    let class = rt.kind_of(at)
+    if class == CLASS_HOST && web.has_late_names(rt, o) { return false }
+    ordinary_names(mut rt, class, k) && !(rt.heap[at] & HF_LAZY != 0 && is_lazy_key(k))
+}
+
+priv fn note_dictionary(mut rt: Runtime, shape: u32, found: bool) {
+    if rt.shapes[shape].flags & SF_DICT != 0 { rt.shapes[shape].flags |= if found { SF_CACHED } else { SF_CACHED_MISS } }
+}
+
+priv fn look_offset(rt: Runtime, shape: u32, slot: u32) -> u32 {
+    let s = rt.shapes[shape]
+    let n = s.inline_slots.to_u32()
+    if slot < n { 2 + s.hidden.to_u32() + slot } else { LOOK_SPILL | (slot - n + 1) }
+}
+
+/// What the prototype chain from `at` says, watching every object on the way.
+@derive(Copy)
+priv struct Chain { known: bool, found: bool, flags: u32, address: u32 }
+
+priv fn look_chain(mut rt: Runtime, from: u32, k: Key) -> Chain {
+    let no = Chain { known: false, found: false, flags: 0, address: 0 }
+    let at = from
+    for _ in 0..8 {
+        if at == 0 { return Chain { known: true, ..no } }
+        let class = rt.kind_of(at)
+        if class == CLASS_STATE || (class != CLASS_ARRAY && class != CLASS_STRING && is_exotic(class)) { return no }
+        if is_lazy_key(k) && (rt.heap[at] & HF_LAZY != 0 || class != CLASS_OBJECT) { return no }
+        let s = rt.shape_of(at)
+        let pos = rt.find_prop(s, k)
+        rt.heap[at] |= HF_WATCHED
+        if pos != NIL {
+            let p = rt.prop_at(s, pos)
+            return Chain { known: true, found: true, flags: p.flags, address: rt.slot_at(at, s, p.slot) }
+        }
+        at = rt.shapes[s].proto
+    }
+    no
+}
+
+priv fn learn_read(mut rt: Runtime, o: Value, k: Key) {
+    if !look_key(rt, k) { return }
+    if o.is_object() {
+        let shape = rt.shape_of(o.ix())
+        if look_known(rt, shape, k.ix()) || look_known(rt, shape | LOOK_NO_READ, k.ix()) { return }
+    }
+    if o.is_string() {
+        if k == js.sym.LENGTH { return }
+        if look_known(rt, string_shape(rt), k.ix()) { return }
+        let chain = look_chain(mut rt, rt.proto(P_STRING).ix(), k)
+        if chain.known && chain.flags & ACCESSOR == 0 {
+            look_put(mut rt, string_shape(rt), k.ix(), LOOK_FIXED | (if chain.found { chain.address } else { rt.absent }), 0)
+        }
+        return
+    }
+    if !o.is_object() || rt.shape_of(o.ix()) == 0 { return }
+    if !learn_object(mut rt, o, k) { look_put(mut rt, rt.shape_of(o.ix()) | LOOK_NO_READ, k.ix(), LOOK_FIXED, 0) }
+}
+
+priv fn learn_object(mut rt: Runtime, o: Value, k: Key) -> bool {
+    if !look_object(mut rt, o, k) { return false }
+    let shape = rt.shape_of(o.ix())
+    let pos = rt.find_prop(shape, k)
+    if pos != NIL {
+        let p = rt.prop_at(shape, pos)
+        if p.flags & ACCESSOR != 0 { return false }
+        note_dictionary(mut rt, shape, true)
+        look_put(mut rt, shape, k.ix(), look_offset(rt, shape, p.slot), 0)
+        return true
+    }
+    // Some lengths and names aren't in the shape.
+    if is_lazy_key(k) && rt.kind_of(o.ix()) != CLASS_OBJECT { return false }
+    let chain = look_chain(mut rt, rt.shapes[shape].proto, k)
+    if !chain.known || chain.flags & ACCESSOR != 0 { return false }
+    note_dictionary(mut rt, shape, false)
+    look_put(mut rt, shape, k.ix(), LOOK_FIXED | (if chain.found { chain.address } else { rt.absent }), 0)
+    true
+}
+
+priv fn learn_write(mut rt: Runtime, o: Value, k: Key) {
+    if !look_key(rt, k) || !look_object(mut rt, o, k) { return }
+    let shape = rt.shape_of(o.ix())
+    // A known addition still leaves when there is no room for it.
+    if look_known(rt, shape | LOOK_WRITE, k.ix()) || look_known(rt, shape | LOOK_ADD, k.ix()) || look_known(rt, shape | LOOK_NO_WRITE, k.ix()) { return }
+    let pos = rt.find_prop(shape, k)
+    if pos != NIL {
+        let p = rt.prop_at(shape, pos)
+        if p.flags & (ACCESSOR | WRITABLE) != WRITABLE { look_put(mut rt, shape | LOOK_NO_WRITE, k.ix(), LOOK_FIXED, 0); return }
+        note_dictionary(mut rt, shape, true)
+        look_put(mut rt, shape | LOOK_WRITE, k.ix(), look_offset(rt, shape, p.slot), 0)
+        return
+    }
+    let class = rt.kind_of(o.ix())
+    if class != CLASS_OBJECT && class != CLASS_HOST && class != CLASS_FUNCTION { return }
+    if rt.heap[o.ix()] & HF_LAZY != 0 || rt.shapes[shape].flags & (SF_DICT | SF_NO_EXTEND) != 0 { return }
+    let chain = look_chain(mut rt, rt.shapes[shape].proto, k)
+    if !chain.known || chain.found { look_put(mut rt, shape | LOOK_NO_WRITE, k.ix(), LOOK_FIXED, 0); return }
+    // The assignment that is about to run takes the same step.
+    let to = rt.shape_with(shape, k, PLAIN)
+    if to != 0 { look_put(mut rt, shape | LOOK_ADD, k.ix(), look_offset(rt, to, rt.shapes[to].count - 1), to.to_u64()) }
+}
+
+priv fn learn_delete(mut rt: Runtime, o: Value, k: Key) {
+    if !look_object(mut rt, o, k) { return }
+    let class = rt.kind_of(o.ix())
+    if class != CLASS_OBJECT && class != CLASS_HOST && class != CLASS_FUNCTION { return }
+    let shape = rt.shape_of(o.ix())
+    if rt.find_prop(shape, k) != NIL { return }
+    note_dictionary(mut rt, shape, false)
+    look_put(mut rt, shape | LOOK_DELETE, k.ix(), LOOK_VALUE | 1, 0)
+}
+
+priv fn learn_own(mut rt: Runtime, o: Value, k: Key) {
+    if rt.class_of(o) != CLASS_OBJECT || rt.heap[o.ix()] & HF_LAZY != 0 { return }
+    let shape = rt.shape_of(o.ix())
+    let found = rt.find_prop(shape, k) != NIL
+    note_dictionary(mut rt, shape, found)
+    look_put(mut rt, shape | LOOK_OWN, k.ix(), LOOK_VALUE | (if found { 1 } else { 0 }), 0)
+}
+
+priv fn learn_in(mut rt: Runtime, o: Value, k: Key) {
+    if !look_object(mut rt, o, k) || (is_lazy_key(k) && rt.kind_of(o.ix()) != CLASS_OBJECT) { return }
+    let shape = rt.shape_of(o.ix())
+    if rt.find_prop(shape, k) != NIL {
+        note_dictionary(mut rt, shape, true)
+        look_put(mut rt, shape | LOOK_IN, k.ix(), LOOK_VALUE | 1, 0)
+        return
+    }
+    let chain = look_chain(mut rt, rt.shapes[shape].proto, k)
+    if !chain.known { return }
+    note_dictionary(mut rt, shape, false)
+    look_put(mut rt, shape | LOOK_IN, k.ix(), LOOK_FIXED | (if chain.found { 1 } else { 0 }), 0)
+}
+
+/// Ordinary `instanceof` with a constructor whose `prototype` can't be
+/// assigned: a built-in or a class. What could change the answer, a new
+/// Symbol.hasInstance or another prototype on the way, moves the epoch.
+priv fn learn_instance(mut rt: Runtime, o: Value, f: Value) {
+    if !o.is_object() || !f.is_object() { return }
+    let class = rt.kind_of(f.ix())
+    if class != CLASS_NATIVE && class != CLASS_FUNCTION { return }
+    let own = rt.kind_of(o.ix())
+    if own == CLASS_PROXY || own == CLASS_HOST_EXOTIC || own == CLASS_HOST_ALL || own == CLASS_MODULE || rt.heap[f.ix()] & HF_LAZY != 0 { return }
+    let shape = rt.shape_of(f.ix())
+    let pos = rt.find_prop(shape, js.sym.PROTOTYPE)
+    if pos == NIL { return }
+    let p = rt.prop_at(shape, pos)
+    if p.flags & (ACCESSOR | WRITABLE | CONFIGURABLE) != 0 { return }
+    let goal = rt.val(rt.slot_at(f.ix(), shape, p.slot))
+    if !goal.is_object() { return }
+    // Watching the chain catches shape changes, not a new value in the
+    // same slot. Only the immutable intrinsic can justify a cached answer.
+    let chain = look_chain(mut rt, f.ix(), js.sym.AT_HAS_INSTANCE)
+    if !chain.known || !chain.found || chain.flags & (ACCESSOR | WRITABLE | CONFIGURABLE) != 0 ||
+        quick_number_of(rt, rt.val(chain.address)) != Q_HAS_INSTANCE { return }
+    let at = rt.shapes[rt.shape_of(o.ix())].proto
+    let found = false
+    for _ in 0..16 {
+        if at == 0 { break }
+        if at == goal.ix() { found = true; break }
+        let kind = rt.kind_of(at)
+        if kind == CLASS_PROXY || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL || kind == CLASS_MODULE { return }
+        rt.heap[at] |= HF_WATCHED
+        at = rt.shapes[rt.shape_of(at)].proto
+    }
+    if !found && at != 0 { return }
+    // A dictionary gets another number with another prototype too.
+    note_dictionary(mut rt, rt.shape_of(o.ix()), false)
+    look_put(mut rt, rt.shape_of(o.ix()) | LOOK_INSTANCE, f.ix(), LOOK_FIXED | (if found { 1 } else { 0 }), 0)
+}
+
+priv fn quick_number_of(rt: Runtime, f: Value) -> u8 { if rt.class_of(f) == CLASS_NATIVE { quick_number(rt, f) } else { 0 } }
+
+test "facts about a constructor go when it does" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    init_tier(mut rt)
+    make_lookup(mut rt)
+    let o = rt.eval_script("globalThis.A = class {}; globalThis.o = new A; delete A.prototype.constructor; o", "facts")?
+    let f = rt.eval_script("A", "facts")?
+    learn_instance(mut rt, o, f)
+    let shape = rt.shape_of(o.ix()) | LOOK_INSTANCE
+    assert look_known(rt, shape, f.ix())
+    rt.collect()
+    assert look_known(rt, shape, f.ix())
+    let _ = rt.eval_script("A = null", "facts")?
+    rt.collect()
+    assert !look_known(rt, shape, f.ix())
+    }
+}
+
+/// Name entries contain unit numbers, not shapes protected by an epoch.
+/// The table can survive a checkpoint without any compiled code.
+priv fn forget_lookup(mut rt: Runtime) {
+    if rt.lookup == 0 { return }
+    for i in 0u32..LOOK_ENTRIES * 4 { rt.heap[rt.lookup + i] = 0 }
+}

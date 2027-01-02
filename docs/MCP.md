@@ -1,7 +1,7 @@
 # Blood Browser MCP
 
-For the client registration commands see [Claude Code, Codex and
-Cursor](../apps/web/content/docs/mcp.mdx). The [server guide](../apps/web/content/docs/mcp-server.mdx)
+For client setup see [Claude Code, Codex, Cursor and
+Pi Roam](../apps/web/content/docs/mcp.mdx). The [server guide](../apps/web/content/docs/mcp-server.mdx)
 shows a JavaScript client reading a heading and saving a PNG, and how
 to authenticate over HTTP. The [tool reference](../apps/web/content/docs/mcp-tools.mdx)
 comes from the live server. All three pages are tested against the browser.
@@ -50,10 +50,20 @@ number you can reuse after a navigation. If it goes stale, request a
 new tree. For replay prefer an explicit, unique locator. Use `wait` for
 a page-specific condition; load does not imply the application is ready.
 
+Rows of `tree`, `elements`, `forms` and `find` end with the states of the
+element, as in `e7 button "Menu" expanded=false`. `checked`, `expanded` and
+`pressed` have a value, and `level` gives the level of a heading.
+`disabled`, `selected`, `required` and `invalid` appear only when they
+apply. The rules are those of the CDP accessibility tree. The value typed
+into a field is not among them; use `evaluate` for that.
+
 Use `markdown`, `html` or `links` for reading, `structured_data` for metadata
 and JSON-LD, and `extract` with a [selector schema](extract.md) for precise
 fields. A clipped result starts with `nextOffset`; repeat with that byte
-offset and the same inputs. Reads are live, not a frozen snapshot.
+offset and the same inputs. `tree`, `elements`, `forms` and `find` search up to
+200,000 nodes and list up to 10,000 elements per frame. When a limit leaves
+part of the page out or unsearched, the list has a line that starts with
+`Cut after`. Reads are live, not a frozen snapshot.
 Repeating `evaluate` re-executes the expression, including its side effects.
 `search` navigates to DuckDuckGo by default. Choose a search URL prefix
 ending in the query assignment with `--search-url`. Queries go to that
@@ -95,7 +105,8 @@ provider. The tests use a local search endpoint, not a live provider.
   send it to a server, or transform it; text redaction cannot prevent a
   malicious recipient from disclosing it. Never put secrets in other
   tool arguments, URLs, prompts or debug logs.
-- 2 MiB maximum request, 8 MiB maximum base64 screenshot, normally 8,000
+- 2 MiB maximum request (a larger one gets an error and the server keeps
+  running), 8 MiB maximum base64 screenshot, normally 8,000
   bytes per text page (up to 64,000, rounded to code point boundaries).
   Calls default to 30 seconds; `timeoutMs` is capped at 60 seconds. Up to
   64 browser contexts with a 15-minute idle lifetime on HTTP. The front

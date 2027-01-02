@@ -5,6 +5,12 @@ namespace web
 /// process page-memory limits still constrain aggregate use.
 priv const WORKER_HEAP_LIMIT: u64 = 134_217_728
 
+/// A controlled page's own realm has a larger limit (initialize_realm), and
+/// so do its workers: a WebAssembly program is usually run in a worker, and
+/// its linear memory alone can take a few hundred megabytes. The process
+/// page-memory limit still bounds the page and its workers together.
+priv const CONTROLLED_WORKER_HEAP_LIMIT: u64 = 536_870_912
+
 /// A hidden document gives each worker the page loop's existing realm swap,
 /// timer queue and lifetime. Only the worker interfaces go on its global.
 priv struct WorkerInfo {
@@ -47,19 +53,26 @@ priv struct WorkerMail {
     channel: str = ""
     origin: str = ""
     before: u64 = 0
+    /// A broadcast from another tab, in place of `graph`.
+    packed: str = ""
+    /// Where an error was thrown. `origin` holds the address of the script then.
+    line: u32 = 0
+    column: u32 = 0
 }
 pub struct Worker { priv ix: u32 = NO_SLOT }
 pub struct SharedWorker { priv port: js.Value = js.NULL }
 pub fn SharedWorker.trace(w: SharedWorker, mut m: Trace) { m.value(w.port) }
 
 priv fn mail_size(mail: WorkerMail) -> u64 {
-    mail.channel.len() + mail.origin.len() + mail.graph.bytes + mail.graph.nodes.len() * 160
+    mail.channel.len() + mail.origin.len() + mail.packed.len() + wire_size(mail.graph)
 }
+/// What the messages that wait may take together: a quarter of the page's memory. One alone has to fit too.
+priv fn mail_limit(h: Host) -> u64 { std.num.max(h.o.memory_limit / 4, 67_108_864) }
 
 priv fn post_worker(mut h: Host, doc: u32, move mail: WorkerMail) {
     if h.platform.mail.len() >= 4096 || doc >= h.documents() || frame_view(h,doc).gone { return }
     let size = mail_size(mail)
-    if h.platform.mail_bytes + size > 67108864 { h.note("Worker queue full"); return }
+    if h.platform.mail_bytes + size > mail_limit(h) { h.note("Worker queue full"); return }
     let old = h.at
     h.enter(doc)
     let index = h.platform.realm.worker_ix
@@ -77,7 +90,7 @@ priv fn post_worker(mut h: Host, doc: u32, move mail: WorkerMail) {
     h.enter(old)
 }
 
-priv fn start_worker(mut rt: js.Runtime, url: str, name: str, shared: bool, module: bool, credentials: RequestCredentials, extended: bool, endpoint: u32) -> u32 fails { js.Throw } {
+priv fn start_worker(mut rt: js.Runtime, url: str, name: str, shared: bool, module: bool, credentials: RequestCredentials, extended: bool, endpoint: u32) -> u32 needs { jsjit.RunGenerated } fails { js.Throw } {
     if !rt.host.o.scripts { fail win_error(mut rt, "InvalidStateError", "Workers need a page event loop") }
     let .Some(script) = rt.host.resolve(url) else { fail win_error(mut rt, "SyntaxError", "Invalid worker URL") }
     let origin = WindowOrWorkerGlobalScope_origin(rt)
@@ -139,7 +152,7 @@ priv fn start_worker(mut rt: js.Runtime, url: str, name: str, shared: bool, modu
     ix
 }
 
-pub fn Worker_new(mut rt: js.Runtime, url: str, opts: WorkerOptions) -> js.Value fails { js.Throw } {
+pub fn Worker_new(mut rt: js.Runtime, url: str, opts: WorkerOptions) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     rt.room(url.len() * 8)?
     let h = add_worker(mut rt, Worker {})
     let v = wrap_worker(mut rt, h)
@@ -165,41 +178,41 @@ pub fn DedicatedWorkerGlobalScope_close(mut rt: js.Runtime) {
 }
 pub fn SharedWorkerGlobalScope_close(mut rt: js.Runtime) { DedicatedWorkerGlobalScope_close(mut rt) }
 pub fn WorkerGlobalScope_self(rt: js.Runtime) -> js.Value { rt.global() }
-pub fn WorkerGlobalScope_location(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_WORKER_LOCATION) }
-pub fn WorkerGlobalScope_navigator(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_WORKER_NAVIGATOR) }
+pub fn WorkerGlobalScope_location(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_WORKER_LOCATION) }
+pub fn WorkerGlobalScope_navigator(mut rt: js.Runtime) -> js.Value needs { jsjit.RunGenerated } { win_object(mut rt, CLS_WORKER_NAVIGATOR) }
 pub fn DedicatedWorkerGlobalScope_name(rt: js.Runtime) -> str {
     let i = rt.host.platform.realm.worker_ix
     if i < rt.host.platform.workers.len() { rt.host.platform.workers[i].name.clone() } else { "" }
 }
 pub fn SharedWorkerGlobalScope_name(rt: js.Runtime) -> str { DedicatedWorkerGlobalScope_name(rt) }
 
-priv fn worker_send(mut rt: js.Runtime, ix: u32, doc: u32, target: u32, value: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
+priv fn worker_send(mut rt: js.Runtime, ix: u32, doc: u32, target: u32, value: js.Value, transfer: Vec<js.Value>) needs { jsjit.RunGenerated } fails { js.Throw } {
     if ix >= rt.host.platform.workers.len() || rt.host.platform.workers[ix].stopped { return }
     let graph = worker_graph(mut rt, doc, value, transfer)?
     let sender = rt.host.at
     post_worker(mut rt.host, doc, WorkerMail { kind: .Message, worker: ix, target, sender, graph: move graph })
 }
-pub fn Worker_post_message(mut rt: js.Runtime, this: Handle, value: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
+pub fn Worker_post_message(mut rt: js.Runtime, this: Handle, value: js.Value, transfer: Vec<js.Value>) needs { jsjit.RunGenerated } fails { js.Throw } {
     let ix = rt.host.slots.worker.at[this.ix].ix
     if ix >= rt.host.platform.workers.len() { return }
     let doc = rt.host.platform.workers[ix].doc
     worker_send(mut rt, ix, doc, NO_SLOT, value, transfer)?
 }
-pub fn Worker_post_message_2(mut rt: js.Runtime, this: Handle, value: js.Value, opts: StructuredSerializeOptions) fails { js.Throw } {
+pub fn Worker_post_message_2(mut rt: js.Runtime, this: Handle, value: js.Value, opts: StructuredSerializeOptions) needs { jsjit.RunGenerated } fails { js.Throw } {
     Worker_post_message(mut rt, this, value, opts.transfer)?
 }
-pub fn DedicatedWorkerGlobalScope_post_message(mut rt: js.Runtime, value: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
+pub fn DedicatedWorkerGlobalScope_post_message(mut rt: js.Runtime, value: js.Value, transfer: Vec<js.Value>) needs { jsjit.RunGenerated } fails { js.Throw } {
     let ix = rt.host.platform.realm.worker_ix
     if ix >= rt.host.platform.workers.len() { return }
     let doc = rt.host.platform.workers[ix].owner
     let target = rt.host.platform.workers[ix].endpoint
     worker_send(mut rt, ix, doc, target, value, transfer)?
 }
-pub fn DedicatedWorkerGlobalScope_post_message_2(mut rt: js.Runtime, value: js.Value, opts: StructuredSerializeOptions) fails { js.Throw } {
+pub fn DedicatedWorkerGlobalScope_post_message_2(mut rt: js.Runtime, value: js.Value, opts: StructuredSerializeOptions) needs { jsjit.RunGenerated } fails { js.Throw } {
     DedicatedWorkerGlobalScope_post_message(mut rt, value, opts.transfer)?
 }
 
-pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Value fails { js.Throw } {
+pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let options = if opts.is_object() { SharedWorkerOptions.from_js(mut rt, opts)? } else { SharedWorkerOptions {} }
     if !opts.is_object() && !opts.is_nullish() { options.base.name = rt.to_text(opts)? }
     let h = add_shared_worker(mut rt, SharedWorker {})
@@ -264,7 +277,7 @@ priv fn stop_workers_of(mut h: Host, doc: u32) {
     }
 }
 
-priv fn install_worker(mut rt: js.Runtime) {
+priv fn install_worker(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     install_bindings(mut rt, true)
     rt.module_loader = .Some(js.ModuleLoader { load: worker_dependency })
     let cls = rt.host.platform.realm.worker_cls
@@ -287,12 +300,12 @@ priv fn install_worker(mut rt: js.Runtime) {
     let key = rt.key("responseXML")
     let _ = try rt.delete(xhr,key)
     install_loop(mut rt, js.NULL)
-    rt.set_heap_limit(WORKER_HEAP_LIMIT)
+    rt.set_heap_limit(if rt.host.tools.on { CONTROLLED_WORKER_HEAP_LIMIT } else { WORKER_HEAP_LIMIT })
     if rt.host.tools.zone is .Some(z) { rt.date_zone = z.clone() }
     tools_world(mut rt)
 }
 
-priv fn run_worker(mut rt: js.Runtime, ix: u32) fails { js.Throw } {
+priv fn run_worker(mut rt: js.Runtime, ix: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
     let url = rt.host.platform.workers[ix].url.clone()
     let snapshot = std.mem.take(mut rt.host.platform.workers[ix].source)
     let source = if move snapshot is .Some(s) { s.clone() } else {
@@ -311,9 +324,33 @@ priv fn run_worker(mut rt: js.Runtime, ix: u32) fails { js.Throw } {
     let tree = js.parse.parse(source, if module { .Module } else { .Script }, js.parse.Options {}) catch {
         js.ast.SyntaxError { message, .. } => fail win_error(mut rt, "SyntaxError", message)
     }
-    let _ = rt.eval_program(move tree, url)?
+    let run = rt.eval_program(move tree, url) catch { js.Throw { v } => {
+        // A module only throws here when it or an import could not be loaded, so none of it ran.
+        // A service worker whose script throws is not registered, and one that hit a limit is over.
+        if rt.terminated || module || rt.host.platform.workers[ix].service != NO_SLOT { fail js.Throw { v } }
+        // Any other goes on after an error, like a page does.
+        report_script_error(mut rt, v, NO_SLOT)
+        js.UNDEFINED
+    } }
+    // What the code of a module throws is in its promise.
+    if module && rt.class_of(run) == js.CLASS_PROMISE && rt.hidden(run, 0).bits == 2 {
+        rt.set_hidden(run, 4, js.TRUE)
+        let v = rt.hidden(run, 1)
+        if rt.terminated || rt.host.platform.workers[ix].service != NO_SLOT { fail js.Throw { v } }
+        report_script_error(mut rt, v, NO_SLOT)
+    }
 }
-priv fn receive_worker(mut rt: js.Runtime, id: u32) fails { js.Throw } {
+
+/// Tell the `Worker` object about an error that nothing in its worker handled.
+priv fn raise_worker_error(mut h: Host, message: str, place: str, line: u32, column: u32) {
+    let ix = h.platform.realm.worker_ix
+    if ix >= h.platform.workers.len() || h.platform.workers[ix].shared || h.platform.workers[ix].service != NO_SLOT { return }
+    let doc = h.platform.workers[ix].owner
+    let target = h.platform.workers[ix].endpoint
+    post_worker(mut h, doc, WorkerMail { kind: .Error, worker: ix, target, channel: base.own(message), origin: base.own(place), line, column })
+}
+
+priv fn receive_worker(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
     let mail = match move rt.host.platform.mail.remove(id) { .Some(m) => m, .None => return }
     rt.host.platform.mail_bytes -= mail_size(mail)
     if mail.kind is .Stream(flight) { stream_deliver(mut rt,flight,mut mail.graph)?; return }
@@ -326,9 +363,15 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) fails { js.Throw } {
         return
     }
     if mail.kind is .Broadcast {
-        if mail.origin != doc_location_origin(rt.host.doc) { return }
+        let here = if mail.packed.is_empty() { doc_location_origin(rt.host.doc) } else { broadcast_origin(rt.host) }
+        if mail.origin != here { return }
         let name = mail.channel.clone()
         let origin = mail.origin.clone()
+        if !mail.packed.is_empty() {
+            let data = unpack_broadcast(mut rt, mail.packed) ?? return
+            broadcast_here(mut rt, data, name, origin, NO_SLOT, mail.before)?
+            return
+        }
         let data = wire_decode(mut rt, mut mail.graph)?
         broadcast_here(mut rt, data, name, origin, NO_SLOT, mail.before)?
         return
@@ -340,7 +383,8 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) fails { js.Throw } {
             let v = rt.rooted(js.Root { ix: mail.target })
             if mail.channel.is_empty() { let _ = idb_fire(mut rt, v, "error") }
             else {
-                let e = ErrorEvent_new(mut rt, "error", ErrorEventInit { base: EventInit { cancelable: true }, message: mail.channel.clone(), filename: rt.host.platform.workers[ix].url.clone() })
+                let filename = if mail.origin.is_empty() { rt.host.platform.workers[ix].url.clone() } else { mail.origin.clone() }
+                let e = ErrorEvent_new(mut rt, "error", ErrorEventInit { base: EventInit { cancelable: true }, message: mail.channel.clone(), filename, lineno: mail.line, colno: mail.column, error: js.NULL })
                 let _ = dispatch_event(mut rt, unwrap(rt, v), e, true)
             }
         }
@@ -358,7 +402,7 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) fails { js.Throw } {
         run_worker(mut rt, ix) catch { js.Throw { v } => {
             // Keep the exception rooted until the controller has reported
             // it in the worker's own execution context.
-            if rt.host.platform.workers[ix].loaded { tools_exception(mut rt, v, false) }
+            if rt.host.platform.workers[ix].loaded { tools_exception(mut rt, v, false); console_exception(mut rt, v, false, .None) }
             retire_worker(mut rt.host,ix)
             let doc = rt.host.platform.workers[ix].owner
             let target = rt.host.platform.workers[ix].endpoint

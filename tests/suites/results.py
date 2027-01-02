@@ -64,6 +64,7 @@ def combine(paths):
                 merged[side]['exits'] = [merged[side].pop('exit')]
         else:
             if (n != count or i in seen or
+                    data.get('ffmpeg') != merged.get('ffmpeg') or
                     data['chrome'].get('sha256') != merged['chrome'].get('sha256') or
                     (data['blood'].get('sha256') or data['blood']['binary']) != expected or
                     any(data[k] != merged[k] for k in ('suite', 'grep', 'timeout', 'upstream', 'version'))):

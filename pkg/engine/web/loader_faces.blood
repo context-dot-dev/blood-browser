@@ -16,9 +16,40 @@ pub struct FaceRule {
     pub written: Vec<(str, str)> = []
 }
 
+priv fn may_have_font_face(text: str) -> bool {
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if b[i] != '@' { i += 1; continue }
+        i += 1
+        // Match `@font-face` ASCII case-insensitively, or any backslash-escaped at-keyword.
+        if i + 9 <= n {
+            let pat: [u8; 9] = b"font-face"
+            let ok = true
+            for k in 0..9u64 {
+                let c = b[i + k]
+                let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                if lc != pat[k] { ok = false; break }
+            }
+            if ok { return true }
+        }
+        let j = i
+        while j < n {
+            let c = b[j]
+            if c == '\\' { return true }
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c >= 128 {
+                j += 1
+            } else { break }
+        }
+        i = j
+    }
+    false
+}
+
 priv fn face_rules(text: str, url: str) -> Vec<FaceRule> {
     let rules: Vec<FaceRule> = []
-    if !text.contains("@") { return rules }
+    if !may_have_font_face(text) { return rules }
     let s = css.tokenize(text)
     scan_faces(s, 0, s.toks.len().to_u32() - 1, url, [], 0, mut rules)
     rules
@@ -70,28 +101,60 @@ priv fn family_name(s: css.Src, from: u32, end: u32) -> str {
     std.text.join(parts, " ")
 }
 
+priv fn supported_font_format(s: css.Src, from: u32, end: u32) -> bool {
+    let i = unspace(s, from, end)
+    if i < end && s.toks[i].kind is .Func && lower(css.tok_text(s, i)) == "format" {
+        let arg = unspace(s, i + 1, end)
+        if arg >= end || !(s.toks[arg].kind is .Str | .Ident) { return false }
+        let close = unspace(s, arg + 1, end)
+        if close < end && !(s.toks[close].kind is .RPar) { return false }
+        match lower(css.tok_text(s, arg)) {
+            "truetype" | "opentype" | "collection" | "woff" | "woff2" => {}
+            "truetype-variations" | "opentype-variations" | "woff-variations" | "woff2-variations" if s.toks[arg].kind is .Str => {}
+            _ => return false
+        }
+        if close == end { return s.toks[close].kind is .Eof }
+        i = unspace(s, close + 1, end)
+    }
+    if i < end && s.toks[i].kind is .Func && lower(css.tok_text(s, i)) == "tech" {
+        i = unspace(s, css.skip_one(s, i, end), end)
+    }
+    i == end
+}
+
 priv fn font_sources(s: css.Src, from: u32, end: u32, url: str) -> Vec<FontSource> {
     let out: Vec<FontSource> = []
-    let i = from
-    while i < end {
-        let next = css.skip_one(s, i, end)
+    let at = from
+    while at < end {
+        let i = unspace(s, at, end)
+        while at < end && !(s.toks[at].kind is .Comma) { at = css.skip_one(s, at, end) }
+        let stop = at
+        at += 1
+        if i >= stop { continue }
+        let next = css.skip_one(s, i, stop)
         let path: str = ""
         if s.toks[i].kind is .Url {
             path = css.tok_text(s, i)
         } else if s.toks[i].kind is .Func {
             let name = lower(css.tok_text(s, i))
-            if name == "local" {
-                let local = family_name(s, i + 1, next - 1)
+            if name == "local" && unspace(s, next, stop) == stop {
+                let close = unspace(s, i + 1, next)
+                if close < next && s.toks[close].kind is .Str {
+                    close = unspace(s, close + 1, next)
+                } else {
+                    while close < next && s.toks[close].kind is .Ident { close = unspace(s, close + 1, next) }
+                }
+                if !(s.toks[close].kind is .RPar | .Eof) { continue }
+                let local = family_name(s, i + 1, close)
                 if !local.is_empty() { out.push(FontSource { local, url: "" }) }
             } else if name == "url" {
                 let k = unspace(s, i + 1, next)
                 if k < next && s.toks[k].kind is .Str { path = css.tok_text(s, k) }
             }
         }
-        if !path.is_empty() {
+        if !path.is_empty() && supported_font_format(s, next, stop) {
             if (try std.url.resolve(url, path)) is .Ok(u) { out.push(FontSource { local: "", url: u.text.clone() }) }
         }
-        i = next
     }
     out
 }
@@ -116,7 +179,10 @@ priv fn descriptors(s: css.Src, from: u32, end: u32, url: str) -> FaceRule {
         let m = if b < z && s.toks[b].kind == t.kind { s.toks[b].num.to_f32() } else { n }
         match lower(css.tok_text(s, first)) {
             "font-family" => r.face.family = family_name(s, a, z)
-            "src" => r.sources = font_sources(s, a, z, url)
+            "src" => {
+                let sources = font_sources(s, a, z, url)
+                if !sources.is_empty() { r.sources = move sources }
+            }
             "font-display" => r.display = match lower(css.tok_text(s, a)) {
                 "swap" => .Swap, "block" => .Block, "optional" => .Optional, "fallback" => .Fallback, _ => .Auto
             }

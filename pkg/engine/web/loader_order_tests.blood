@@ -1,0 +1,158 @@
+/// Compare the controller's resumable loader with the ordinary page
+/// loader. No wall clock, network server or timer decides readiness.
+namespace web
+
+priv fn scan_fixture(seed:u32) -> str {
+    let source = """
+        <!doctype html><body>
+        <script>
+          var records=[], note=x=>records.push(x), seed=$seed, replaced=false;
+          function later(label, callback) {
+            note(label);
+            Promise.resolve().then(()=>{note(label+'!');callback()});
+          }
+          function image() {
+            const n=new Image();
+            n.onerror=()=>{
+              note('late-image');
+              if ((seed & 16) && !replaced) replacePage();
+            };
+            n.src='http://[';
+            document.body.append(n);
+          }
+          function video() {
+            const n=document.createElement('video');
+            n.onerror=()=>note('late-media');
+            n.src='';n.load();
+          }
+          function retry() {
+            image();
+            const link=document.createElement('link');
+            link.rel='stylesheet';link.href='later.css';link.onload=()=>note('late-sheet');
+            document.head.append(link);
+            if (seed & 4) {
+              const frame=document.createElement('iframe');
+              frame.onload=()=>note('late-frame');
+              frame.srcdoc='<body>nested';
+              document.body.append(frame);
+            }
+            const a=document.createElement('script');
+            a.async=true;a.src='late.js';document.head.append(a);
+            for(const type of ['text/javascript','module']){
+              const s=document.createElement('script');
+              s.type=type;s.async=false;s.src=type==='module'?'extra.mjs':'extra.js';
+              document.body.append(s);
+            }
+          }
+          function replacePage() {
+            replaced=true;
+            note('open');
+            document.open();
+            document.write('<body>new<scr'+'ipt>note("replacement")</scr'+'ipt>');
+            document.write('<scr'+'ipt defer src="reopen.js"></scr'+'ipt>');
+            document.close();
+            if (seed & 4) {
+              // Both queues now belong to the replacement. Which
+              // stage of the old pass was running still matters.
+              video();
+              image();
+            }
+          }
+          addEventListener('load',()=>note('load'));
+          document.addEventListener('DOMContentLoaded',()=>note('ready'));
+        </script>
+        <video id="v"></video>
+        <img src="good.svg" onload="later('image',video)">
+        <img src="bad.svg" onerror="later('error',image)">
+        <link rel="stylesheet" href="good.css" onload="later('sheet',image)">
+        <link rel="stylesheet" href="bad.css" onerror="later('failed-sheet',video)">
+        <script async src="async.js"></script>
+        <script defer src="defer.js"></script>
+        <script type="module" src="module.mjs"></script>
+        <script src="block.js"></script>
+        """
+    // More than one ready parser blocker before the async sweep.
+    for i in 0..(seed % 3 + 1) {
+        source.push("<script>note('inline$i')</script>")
+    }
+    if seed & 2 != 0 {
+        source.push(r#"<iframe onload="note('frame')" srcdoc="<script>parent.note('child')</script>"></iframe>"#)
+    }
+    source
+}
+
+/// Deliver a snapshot of actual requests in request-id order or its
+/// reverse. Speculative requests wait until the corresponding DOM
+/// elements claim them. A callback can start a second wave of loads.
+priv fn scan_responses(mut h:Host, reverse:bool) -> bool {
+    let ids:Vec<u64> = []
+    for id in h.loads.keys_view() {
+        if h.loads.get_view(id) is .Some(q) && q.what is .Script(_) | .Image(_) | .Sheet(_) { ids.push(id) }
+    }
+    ids.sort()
+    if reverse { ids.reverse() }
+    for raw in ids {
+        let .Some(q) = h.loads.get_view(raw) else { continue }
+        let url = match q.what {
+            .Script(i) => frame_view(h,q.doc).scripts.items[i].url.clone()
+            .Image(i) => h.images[i].url.clone()
+            .Sheet(i) => frame_view(h,q.doc).sheets[i].url.clone()
+            _ => continue
+        }
+        let id = net.ReqId { raw }
+        if url.contains("/bad.") {
+            h.on_event(.Failed { id, kind:.Aborted, message:"fixture failure" })
+            continue
+        }
+        let name = url[(url.rfind("/") ?? 0)+1..]
+        let (mime,body) = if name.ends_with(".css") { ("text/css","body{color:navy}") }
+            else if name.ends_with(".svg") { ("image/svg+xml","<svg width='3' height='4'/>") }
+            else if name == "block.js" {
+                ("text/javascript","note('block');const v1=document.getElementById('v');v1.onerror=()=>later('media',seed & 8 ? replacePage : retry);v1.src='';v1.load()")
+            } else { ("text/javascript","note('$name')") }
+        h.on_event(.Head { id, head:net.Head { url, status:200, status_text:"OK", protocol:"h2", redirected:false,
+            opaque:false, headers:[net.Header { name:"content-type",value:mime }] } })
+        h.on_event(.Done { id, bytes:std.bytes.of_str(body) })
+    }
+    !ids.is_empty()
+}
+
+priv fn scan_records(seed:u32, one:bool) -> str needs { jsjit.RunGenerated } fails { std.sys.IoError, ScriptError } {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:true })
+    defer p.close()
+    // Page.set_content would do the first scan synchronously in both runs.
+    p.host.set_content(scan_fixture(seed),"https://order.test/")
+    for _wave in 0..12 {
+        let idle = false
+        for _turn in 0..128 {
+            if !script_tasks(mut p,one) { idle = true; break }
+        }
+        assert idle
+        if !scan_responses(mut p.host,seed & 1 != 0) {
+            return p.evaluate("records.join(',')")?
+        }
+    }
+    assert false
+    ""
+}
+
+test "loader order matches one pass across deterministic response and checkpoint schedules" {
+    provide { jsjit.RunGenerated.Off } {
+    for seed in [0u32,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23] {
+        let full = scan_records(seed,false)?
+        let split = scan_records(seed,true)?
+        assert "$seed: $split" == "$seed: $full"
+        if seed & 24 != 0 {
+            if !full.contains("open,") || !full.contains("replacement") || !full.contains("reopen.js") {
+                assert "$seed: $full" == "$seed: missing replacement"
+            }
+            continue
+        }
+        for label in ["block","inline0","async.js","defer.js","module.mjs","image!","error!","sheet!","failed-sheet!","media!","late-image","late-media","late-sheet","extra.js","extra.mjs","late.js","ready","load"] {
+            if !full.contains(label) { assert "$seed: $full" == "$seed: missing $label" }
+        }
+        if seed & 2 != 0 { assert full.contains("child") && full.contains("frame") }
+        if seed & 4 != 0 { assert full.contains("late-frame") }
+    }
+    }
+}

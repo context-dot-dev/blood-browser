@@ -3,7 +3,7 @@ namespace web
 /// A node argument crossing a same-origin WindowProxy belongs to a different
 /// arena. Never use its indices against this document, even for a shallow copy.
 priv fn import_peer(mut rt:js.Runtime, owner:base.NodeId, source:u32, n:base.NodeId,
-                    deep:bool, moving:bool) -> base.NodeId fails { js.Throw } {
+                    deep:bool, moving:bool) -> base.NodeId needs { jsjit.RunGenerated } fails { js.Throw } {
     if !frame_access(rt.host,rt.host.at,source) { fail foreign_error(mut rt) }
     let from = frame_tree(rt.host,source)
     if n.ix >= from.nodes.len() { fail rt.type_error("Invalid frame node") }
@@ -36,14 +36,25 @@ priv fn import_peer(mut rt:js.Runtime, owner:base.NodeId, source:u32, n:base.Nod
     let result = rt.host.doc.graft(rt.host.parked[source].doc,n,deep)
     rt.host.doc.adopt(result,owner)
     // An imported script that already ran must not execute a second time.
-    let old = n
-    let copy = result
-    while old.is_some() && copy.is_some() {
-        let flags = rt.host.parked[source].doc.at(old).flags
-        rt.host.doc.nodes[copy.ix].flags |= flags & (dom.F_SCRIPT_STARTED | dom.F_SCRIPT_MADE | dom.F_CHECKED | dom.F_CHECKED_DIRTY)
-        if !deep { break }
-        old = rt.host.parked[source].doc.next_in(old,n)
-        copy = rt.host.doc.next_in(copy,result)
+    let trees: Vec<(base.NodeId, base.NodeId)> = [(n, result)]
+    while (try trees.pop()).ok() is .Some(pair) {
+        let old = pair.0
+        let copy = pair.1
+        while old.is_some() && copy.is_some() {
+            let flags = rt.host.parked[source].doc.at(old).flags
+            rt.host.doc.nodes[copy.ix].flags |= flags & (dom.F_SCRIPT_STARTED | dom.F_SCRIPT_MADE | dom.F_CHECKED | dom.F_CHECKED_DIRTY)
+            // Both import and adoption copy the applied declaration, not a blocked replacement.
+            if !rt.host.parked[source].doc.nodes[old.ix].cssom_style.is_empty() {
+                rt.host.doc.nodes[copy.ix].cssom_style = rt.host.parked[source].doc.nodes[old.ix].cssom_style.clone()
+                if rt.host.parked[source].doc.unstyled.contains(old.ix) { let _ = rt.host.doc.unstyled.insert(copy.ix) }
+            }
+            if !deep { break }
+            // next_in visits ordinary children only. Graft also copies template fragments.
+            let content = rt.host.parked[source].doc.at(old).content
+            if content.is_some() { trees.push((content, rt.host.doc.at(copy).content)) }
+            old = rt.host.parked[source].doc.next_in(old,pair.0)
+            copy = rt.host.doc.next_in(copy,pair.1)
+        }
     }
     result
 }
@@ -51,7 +62,7 @@ priv fn import_peer(mut rt:js.Runtime, owner:base.NodeId, source:u32, n:base.Nod
 /// Preserve references to the detached tree. Only existing JS wrappers
 /// need an alias; ordinary descendants are wrapped lazily in the new realm.
 priv fn insert_peer(mut rt:js.Runtime, parent:base.NodeId, source:u32, n:base.NodeId,
-                    before:base.NodeId) -> base.NodeId fails { js.Throw } {
+                    before:base.NodeId) -> base.NodeId needs { jsjit.RunGenerated } fails { js.Throw } {
     let owner = doc_of(rt.host.doc,parent)
     let target = import_peer(mut rt,owner,source,n,true,true)?
     check_insert(mut rt,parent,target,before,false)?
@@ -73,7 +84,7 @@ priv fn insert_peer(mut rt:js.Runtime, parent:base.NodeId, source:u32, n:base.No
     // Only the sending realm needs a forwarding path, and only for
     // WebIDL modules. Leave normal native calls and other realms alone.
     if !invalid && !aliases.is_empty() {
-        for m in rt.host.bindings.modules { rt.mods[m] = js.NativeMod { f:moved_dispatch } }
+        for m in rt.host.bindings.modules { rt.mods[m] = js.NativeMod.Moved }
     }
     peer_leave(mut rt,back)
     let count = aliases.len()
@@ -101,7 +112,7 @@ priv fn insert_peer(mut rt:js.Runtime, parent:base.NodeId, source:u32, n:base.No
 /// Keep the original object's prototype, identity and expandos. Its IDL
 /// operations now run in the receiving frame using that realm's bindings.
 /// The proxy table is page-wide, but each rooted value is heap-local.
-priv fn moved_dispatch(mut rt:js.Runtime,id:u32,base:u32,argc:u32) -> bool {
+pub fn moved_dispatch(mut rt:js.Runtime,id:u32,base:u32,argc:u32) -> bool needs { jsjit.RunGenerated } {
     let a = js.Args { base,argc }
     let module = rt.hidden(rt.callee(a),0).ix() & 4095
     let area:u32 = 0
@@ -115,11 +126,10 @@ priv fn moved_dispatch(mut rt:js.Runtime,id:u32,base:u32,argc:u32) -> bool {
         rt.ret = value
         return true
     }
-    let dispatch = module_fn(area).f
-    dispatch(mut rt,id,base,argc)
+    invoke_binding(area, mut rt,id,base,argc)
 }
 
-priv fn moved_call(mut rt:js.Runtime, target:PeerRef, area:u32, id:u32, a:js.Args) -> js.Value fails { js.Throw } {
+priv fn moved_call(mut rt:js.Runtime, target:PeerRef, area:u32, id:u32, a:js.Args) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     if !frame_access(rt.host,rt.host.at,target.doc) { fail foreign_error(mut rt) }
     if a.argc > 65536 { fail rt.range_error("Too many frame arguments") }
     let args:Vec<PeerValue> = []
@@ -140,7 +150,7 @@ priv fn moved_call(mut rt:js.Runtime, target:PeerRef, area:u32, id:u32, a:js.Arg
     v
 }
 
-priv fn moved_run(mut rt:js.Runtime, target:PeerRef, area:u32, id:u32, args:[PeerValue]) -> js.Value fails { js.Throw } {
+priv fn moved_run(mut rt:js.Runtime, target:PeerRef, area:u32, id:u32, args:[PeerValue]) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let receiver = peer_proxy(mut rt,target)?
     let values:Vec<js.Value> = []
     for arg in args { values.push(peer_import(mut rt,arg)?) }
@@ -151,7 +161,7 @@ priv fn moved_run(mut rt:js.Runtime, target:PeerRef, area:u32, id:u32, args:[Pee
 
 /// The node `v` stands for, moved here from another frame's document, without a parent. None when it is no such node.
 /// Inserting a node adopts it, wherever it was made: scripts build things with a fresh frame's document.
-pub fn bring_node(mut rt: js.Runtime, v: js.Value) -> Option<base.NodeId> fails { js.Throw } {
+pub fn bring_node(mut rt: js.Runtime, v: js.Value) -> Option<base.NodeId> needs { jsjit.RunGenerated } fails { js.Throw } {
     let .Some(pair) = far_node(rt, v) else { return .None }
     let source = pair.0
     if !frame_access(rt.host, rt.host.at, source) { fail foreign_error(mut rt) }
@@ -180,7 +190,7 @@ pub fn bring_node(mut rt: js.Runtime, v: js.Value) -> Option<base.NodeId> fails 
 
 /// Refuse a node of another frame that may not go there, while it is still where it was: a copy without
 /// its children is asked for, except for a fragment, where they are what goes there. Nodes of this document are checked where they're inserted.
-priv fn may_take(mut rt: js.Runtime, v: js.Value, parent: base.NodeId, child: base.NodeId, replace: bool) fails { js.Throw } {
+priv fn may_take(mut rt: js.Runtime, v: js.Value, parent: base.NodeId, child: base.NodeId, replace: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
     let .Some(pair) = far_node(rt, v) else { return }
     let owner = doc_of(rt.host.doc, parent)
     let n = pair.1.as_node()
@@ -194,7 +204,7 @@ priv fn may_take(mut rt: js.Runtime, v: js.Value, parent: base.NodeId, child: ba
 }
 
 /// A node argument of a method that inserts it.
-priv fn taken_node(mut rt: js.Runtime, v: js.Value, lo: u16, hi: u16) -> base.NodeId fails { js.Throw } {
+priv fn taken_node(mut rt: js.Runtime, v: js.Value, lo: u16, hi: u16) -> base.NodeId needs { jsjit.RunGenerated } fails { js.Throw } {
     if bring_node(mut rt, v)? is .Some(n) { return n }
     web.bind.to_node(mut rt, v, lo, hi)?
 }

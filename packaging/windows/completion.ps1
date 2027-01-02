@@ -40,16 +40,31 @@ $null = New-Module {
         $cache[$key]
     }
 
-    # Commands and their descriptions, from the first paragraph of the help:
-    #   html: page markup; text: plain text
-    #   tables --format json|csv; run FILE.js: execute a page script
+    # Commands and their descriptions, from the sections of the help. A section is a title in capitals and the lines up
+    # to the next blank one. A command can have several lines, of which the first describes it. The columns may be
+    # aligned or not:
+    #   START HERE
+    #   html URL                          Save page markup
     function Read-Commands([string]$Exe) {
         $commands = [ordered]@{}
+        $listed = $false
         foreach ($line in Read-Help $Exe '--help') {
-            if (-not $line.Trim()) { break }
-            foreach ($entry in $line.Trim() -split ';\s+') {
-                if ($entry -cmatch '^([a-z][a-z-]*)(:| --| [A-Z]\S*:)' -and -not $commands.Contains($Matches[1])) {
-                    $commands[$Matches[1]] = $entry
+            if ($line -cmatch '^[A-Z][A-Z &]+$') { $listed = $true }
+            elseif (-not $line.Trim()) { $listed = $false }
+            elseif ($listed -and $line -cmatch '^\s*([a-z][a-z-]*)\s' -and -not $commands.Contains($Matches[1])) {
+                $commands[$Matches[1]] = $line.Trim() -replace '\s+', ' '
+            }
+        }
+        # Versions up to 0.1.12 have no sections. They list commands and descriptions in the first paragraph:
+        #   html: page markup; text: plain text
+        #   tables --format json|csv; run FILE.js: execute a page script
+        if (-not $commands.Count) {
+            foreach ($line in Read-Help $Exe '--help') {
+                if (-not $line.Trim()) { break }
+                foreach ($entry in $line.Trim() -split ';\s+') {
+                    if ($entry -cmatch '^([a-z][a-z-]*)(:| --| [A-Z]\S*:)' -and -not $commands.Contains($Matches[1])) {
+                        $commands[$Matches[1]] = $entry
+                    }
                 }
             }
         }

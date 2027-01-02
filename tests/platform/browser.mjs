@@ -53,7 +53,8 @@ try {
   await test({send,page,event,sessionId,until,log});
 } finally {
   ws?.close();
-  proc.kill();
+  // It saves its profile on the way out, so the directory can't go before it has.
+  if (proc.exitCode === null && !proc.signalCode) { const done = once(proc, 'exit'); proc.kill(); await done; }
   fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
 }
 }

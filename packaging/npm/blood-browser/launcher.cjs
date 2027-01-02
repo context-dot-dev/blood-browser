@@ -3,8 +3,9 @@
 // It prints nothing of its own unless it can't start the program or, on Windows, an illegal instruction stops it:
 // `blood-browser mcp` speaks on stdout.
 // Run from a shell with Node 22.15+ or 23.11+, it replaces itself with the program, so stdin, stdout, signals
-// and the exit status are the program's own. Under npx and other package managers, and on older Node, it waits
-// for the program with stdin and stdout passed straight through, forwards signals and exits the same way.
+// and the exit status are the program's own. Under npx and other package managers, on older Node, and with
+// --remote-debugging-pipe, it waits for the program with stdin and stdout passed straight through, forwards
+// signals and exits the same way.
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -14,7 +15,7 @@ const SCOPE = '@context-dot-dev/blood-browser';
 // The oldest glibc the Linux programs run on: packaging/glibc.
 const MIN_GLIBC = '2.28';
 const MIN_GLIBC_SYSTEMS = 'Ubuntu 20.04, Debian 10, RHEL 8, Amazon Linux 2023 or newer';
-const DOCKER = 'docker run --rm ghcr.io/context-dot-dev/blood-browser';
+const DOCKER = 'docker run --rm --pull=always ghcr.io/context-dot-dev/blood-browser';
 
 function fail(message) {
   process.stderr.write(NAME + ': ' + message + '\n');
@@ -119,6 +120,16 @@ function preflight() {
   if (version && older(version, MIN_GLIBC)) fail('the program needs glibc ' + MIN_GLIBC + ' or later (' + MIN_GLIBC_SYSTEMS + '), this system has ' + version + '.');
 }
 
+// Whether the caller opened this descriptor as a pipe or socket. If not, Node may have a file of its own there.
+function channel(fd) {
+  try {
+    const stat = fs.fstatSync(fd);
+    return stat.isFIFO() || stat.isSocket();
+  } catch {
+    return false;
+  }
+}
+
 const bin = program();
 preflight();
 const args = process.argv.slice(2);
@@ -128,7 +139,19 @@ const args = process.argv.slice(2);
 // and stop the program when the shell or package manager above has gone. Started from a shell or a supervisor
 // directly (a global install), become the program, so that nothing stays in between.
 const managed = Boolean(process.env.npm_config_user_agent || process.env.npm_lifecycle_event || process.env.npm_execpath);
-if (process.platform !== 'win32' && typeof process.execve === 'function' && !managed) {
+// Only an eligible, due opt-in needs to wait for the executable to close.
+let update;
+if (!managed && process.env.BLOOD_BROWSER_AUTO_UPDATE === '1' &&
+    process.env.CI === undefined && process.env.BLOOD_BROWSER_NO_UPDATE_NOTIFIER === undefined) {
+  try {
+    update = require('./update.cjs').pending(bin);
+  } catch {} // Optional maintenance must never prevent launching the browser.
+}
+// --remote-debugging-pipe talks on descriptors 3 and 4. Node marks all it inherits as close-on-exec when it starts,
+// and execve() clears that for 0 to 2 only, so the program has to be a child that gets them passed on.
+const stdio = ['inherit', 'inherit', 'inherit'];
+if (process.platform !== 'win32' && args.includes('--remote-debugging-pipe') && [3, 4].every(channel)) stdio.push(3, 4);
+if (process.platform !== 'win32' && typeof process.execve === 'function' && !managed && !update && stdio.length === 3) {
   // Become the program: no Node process stays in between.
   try {
     // Node can abort on execve failure before the catch runs. Diagnose missing files and lost execute bits first.
@@ -141,7 +164,7 @@ if (process.platform !== 'win32' && typeof process.execve === 'function' && !man
 
 const { spawn } = require('node:child_process');
 const os = require('node:os');
-const child = spawn(bin, args, { stdio: 'inherit' });
+const child = spawn(bin, args, { stdio });
 // The program stops cleanly on a second SIGINT too, so forwarding what the terminal also sent it does no harm.
 const forwarded = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT', 'SIGUSR2'];
 const relay = (signal) => {
@@ -183,6 +206,9 @@ child.on('exit', (code, signal) => {
   if (process.platform === 'win32' && code === 0xC000001D) {
     process.stderr.write(NAME + ': the program stopped on an illegal instruction. Either this processor has no AVX2 ' +
       '(the program needs x86-64-v3: Intel Haswell, AMD Excavator or newer), or the program crashed.\n');
+  }
+  if (code === 0 && update) {
+    try { update(); } catch {}
   }
   process.exit(code ?? 1);
 });

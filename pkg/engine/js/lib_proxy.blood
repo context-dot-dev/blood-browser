@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_proxy(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: proxy_dispatch })
+    let m = rt.add_mod(NativeMod.Proxy)
     let ctor = rt.new_ctor(m, 0, "Proxy", 2, UNDEFINED)
     rt.unlazy(ctor.ix())
     rt.define_global("Proxy", ctor)
@@ -26,7 +26,7 @@ priv fn install_proxy(mut rt: Runtime) {
     rt.set_tag(r, "Reflect")
 }
 
-priv fn proxy_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+priv fn proxy_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let v = reflect_call(mut rt, id, Args { base, argc }) catch {
         Throw { v } => { return rt.threw(v) }
     }
@@ -34,7 +34,7 @@ priv fn proxy_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
     true
 }
 
-priv fn reflect_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+priv fn reflect_call(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let x = rt.arg(a, 0)
     let y = rt.arg(a, 1)
     let z = rt.arg(a, 2)
@@ -126,13 +126,13 @@ priv struct ProxyTrap {
 /// Third hidden slot of a proxy: 1 can be called, 2 constructs too; this bit marks the engine's own.
 pub const PROXY_FAR: u64 = 4
 
-priv fn proxy_enter(mut rt: Runtime) fails { Throw } {
+priv fn proxy_enter(mut rt: Runtime) needs { jsjit.RunGenerated } fails { Throw } {
     if rt.depth >= rt.max_depth { fail rt.range_error("Proxy recursion limit") }
     rt.depth += 1
     rt.no_gc += 1
 }
 
-priv fn proxy_trap(mut rt: Runtime, o: u32, k: Key) -> ProxyTrap fails { Throw } {
+priv fn proxy_trap(mut rt: Runtime, o: u32, k: Key) -> ProxyTrap needs { jsjit.RunGenerated } fails { Throw } {
     let t = rt.val(o + 2)
     let h = rt.val(o + 3)
     if !t.is_object() { fail rt.type_error("Cannot perform operation on a revoked proxy") }
@@ -140,14 +140,14 @@ priv fn proxy_trap(mut rt: Runtime, o: u32, k: Key) -> ProxyTrap fails { Throw }
     ProxyTrap { t, h, f: rt.get_method(h, k)?, far }
 }
 
-priv fn proxy_invariant(mut rt: Runtime) -> Throw { rt.type_error("Proxy result violates a target invariant") }
+priv fn proxy_invariant(mut rt: Runtime) -> Throw needs { jsjit.RunGenerated } { rt.type_error("Proxy result violates a target invariant") }
 /// The same in Chrome's words, which name the trap and the property.
-priv fn proxy_lies(mut rt: Runtime, trap: str, key: Key, said: str, why: str) -> Throw {
+priv fn proxy_lies(mut rt: Runtime, trap: str, key: Key, said: str, why: str) -> Throw needs { jsjit.RunGenerated } {
     let name = rt.key_text(key)
     rt.type_error("'$trap' on proxy: ${if said.is_empty() { "" } else { "$said " }}property '$name'$why")
 }
 
-priv fn proxy_call(mut rt: Runtime, o: Value, this: Value, args: [Value], target: Value) -> Value fails { Throw } {
+priv fn proxy_call(mut rt: Runtime, o: Value, this: Value, args: [Value], target: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.is_callable(o) || (target.is_object() && !rt.is_constructor(o)) { fail rt.type_error("Proxy is not callable") }
     rt.no_gc += 1
     defer { rt.no_gc -= 1 }
@@ -160,7 +160,7 @@ priv fn proxy_call(mut rt: Runtime, o: Value, this: Value, args: [Value], target
     v
 }
 
-priv fn proxy_access(mut rt: Runtime, o: u32, key: Key, receiver: Value, value: Value) -> Value fails { Throw } {
+priv fn proxy_access(mut rt: Runtime, o: u32, key: Key, receiver: Value, value: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let get = value.is_empty()
@@ -173,7 +173,15 @@ priv fn proxy_access(mut rt: Runtime, o: u32, key: Key, receiver: Value, value: 
     let v = if get { rt.call(p.f, p.h, [p.t, k, receiver])? } else { rt.call(p.f, p.h, [p.t, k, value, receiver])? }
     if !get && !rt.truthy(v) { return FALSE }
     if p.far { return if get { v } else { TRUE } }
-    if rt.get_own(p.t.ix(), key)? is .Some(d) && d.flags & CONFIGURABLE == 0 {
+    // Inspect the current shape, never one captured before calling the
+    // trap. Absent and configurable named properties impose no invariant.
+    let target = p.t.ix()
+    if rt.kind_of(target) == CLASS_OBJECT && rt.heap[target] & HF_LAZY == 0 && !key.is_index() {
+        let shape = rt.shape_of(target)
+        let pos = rt.find_prop(shape, key)
+        if pos == NIL || rt.prop_at(shape, pos).flags & CONFIGURABLE != 0 { return if get { v } else { TRUE } }
+    }
+    if rt.get_own(target, key)? is .Some(d) && d.flags & CONFIGURABLE == 0 {
         if d.is_accessor() {
             if get && d.get.is_undefined() && !v.is_undefined() {
                 let got = rt.describe(v)
@@ -190,7 +198,7 @@ priv fn proxy_access(mut rt: Runtime, o: u32, key: Key, receiver: Value, value: 
     if get { v } else { TRUE }
 }
 
-priv fn proxy_has_delete(mut rt: Runtime, o: u32, k: Key, delete: bool) -> bool fails { Throw } {
+priv fn proxy_has_delete(mut rt: Runtime, o: u32, k: Key, delete: bool) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let p = proxy_trap(mut rt, o, if delete { js.sym.DELETE_PROPERTY } else { js.sym.HAS })?
@@ -208,7 +216,7 @@ priv fn proxy_has_delete(mut rt: Runtime, o: u32, k: Key, delete: bool) -> bool 
     answer
 }
 
-priv fn proxy_proto(mut rt: Runtime, o: u32, proto: Value) -> Value fails { Throw } {
+priv fn proxy_proto(mut rt: Runtime, o: u32, proto: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let get = proto.is_empty()
@@ -225,7 +233,7 @@ priv fn proxy_proto(mut rt: Runtime, o: u32, proto: Value) -> Value fails { Thro
     if get { result } else { TRUE }
 }
 
-priv fn proxy_extensible(mut rt: Runtime, o: u32, prevent: bool) -> bool fails { Throw } {
+priv fn proxy_extensible(mut rt: Runtime, o: u32, prevent: bool) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let p = proxy_trap(mut rt, o, if prevent { js.sym.PREVENT_EXTENSIONS } else { js.sym.IS_EXTENSIBLE })?
@@ -239,7 +247,7 @@ priv fn proxy_extensible(mut rt: Runtime, o: u32, prevent: bool) -> bool fails {
     answer
 }
 
-priv fn proxy_own(mut rt: Runtime, o: u32, k: Key) -> Option<Desc> fails { Throw } {
+priv fn proxy_own(mut rt: Runtime, o: u32, k: Key) -> Option<Desc> needs { jsjit.RunGenerated } fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let p = proxy_trap(mut rt, o, js.sym.GET_OWN_PROPERTY_DESCRIPTOR)?
@@ -267,7 +275,7 @@ priv fn proxy_own(mut rt: Runtime, o: u32, k: Key) -> Option<Desc> fails { Throw
     .Some(d)
 }
 
-priv fn proxy_define(mut rt: Runtime, o: u32, k: Key, d: Desc) -> bool fails { Throw } {
+priv fn proxy_define(mut rt: Runtime, o: u32, k: Key, d: Desc) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let p = proxy_trap(mut rt, o, js.sym.DEFINE_PROPERTY)?
@@ -289,7 +297,7 @@ priv fn proxy_define(mut rt: Runtime, o: u32, k: Key, d: Desc) -> bool fails { T
     true
 }
 
-priv fn proxy_keys(mut rt: Runtime, o: u32) -> Vec<Key> fails { Throw } {
+priv fn proxy_keys(mut rt: Runtime, o: u32) -> Vec<Key> needs { jsjit.RunGenerated } fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let p = proxy_trap(mut rt, o, js.sym.OWN_KEYS)?

@@ -1,6 +1,7 @@
 namespace web
 
 test "a frame that was never shown has no size, one that is hidden keeps its size" {
+    provide { jsjit.RunGenerated.Off } {
     let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, width: 800.0, height: 600.0 })
     defer p.close()
     let _ = p.set_content("""
@@ -10,4 +11,103 @@ test "a frame that was never shown has no size, one that is hidden keeps its siz
     assert p.evaluate("[...document.querySelectorAll('iframe')].map(f => f.contentWindow.innerWidth + 'x' + f.contentWindow.innerHeight).join()")? == "\"0x0,400x300\""
     let _ = p.evaluate("document.querySelectorAll('iframe')[0].style.display = 'block'; document.querySelectorAll('iframe')[1].style.display = 'none'")?
     assert p.evaluate("[...document.querySelectorAll('iframe')].map(f => f.contentWindow.innerWidth).join()")? == "\"400,400\""
+    }
+}
+
+test "nothing is hit in a frame without a box, until it has one again" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, width: 800.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><style>iframe { width: 300px; height: 200px; border: 0 } .off { display: none }</style>
+        <div id=w><iframe id=f srcdoc="<!doctype html><style>body { margin: 0 } p { margin: 0; height: 50px } iframe { border: 0; width: 200px; height: 100px }</style><p id=a>a</p><iframe id=g srcdoc='<!doctype html><style>body { margin: 0 } p { margin: 0; height: 50px }</style><p id=b>b</p>'></iframe>"></iframe></div>
+        <iframe id=n class=off srcdoc="<!doctype html><body style='margin: 0'><p id=c style='margin: 0; height: 50px'>c</p>"></iframe>
+        """, "https://frames.test/")
+    let _ = p.evaluate("""
+        new Promise(r => {
+          const ready = () => f.contentDocument.getElementById('g')?.contentDocument.getElementById('b') && n.contentDocument.getElementById('c') ? r() : setTimeout(ready, 5);
+          ready();
+        })
+        """)?
+    let _ = p.evaluate("""
+        var d = f.contentDocument, g = d.getElementById('g'), e = g.contentDocument;
+        var q = d => { const n = d.elementFromPoint(10, 10); return (n && n.id) + '/' + d.elementsFromPoint(10, 10).map(n => n.id || n.tagName) };
+        var both = () => q(d) + ' ' + q(e);
+        // What is there with a change, and once it is taken back.
+        var turn = (change, back) => { change(); const a = both(); back(); return a + ' ' + (both() === shown) };
+        var shown = both();
+        """)?
+    assert p.evaluate("shown")? == "\"a/a,BODY,HTML b/b,BODY,HTML\""
+    let none = "\"null/HTML null/HTML true\""
+    assert p.evaluate("turn(() => f.style.display = 'none', () => f.style.display = '')")? == none
+    assert p.evaluate("turn(() => w.style.display = 'none', () => w.style.display = '')")? == none
+    assert p.evaluate("turn(() => f.className = 'off', () => f.className = '')")? == none
+    assert p.evaluate("turn(() => f.style.display = 'contents', () => f.style.display = '')")? == none
+    assert p.evaluate("turn(() => g.style.display = 'none', () => g.style.display = '')")? == "\"a/a,BODY,HTML null/HTML true\""
+    // Neither of these takes the box away in Chrome.
+    assert p.evaluate("turn(() => f.style.visibility = 'hidden', () => f.style.visibility = '')")? == "\"a/a,BODY,HTML b/b,BODY,HTML true\""
+    assert p.evaluate("turn(() => w.style.contentVisibility = 'hidden', () => w.style.contentVisibility = '')")? == "\"a/a,BODY,HTML b/b,BODY,HTML true\""
+    // One that was never shown has no room either, and gets it with its box.
+    assert p.evaluate("[q(n.contentDocument), (n.className = '', q(n.contentDocument))].join(' ')")? == "\"null/ c/c,BODY,HTML\""
+    // A host without a slot for it.
+    assert p.evaluate("turn(() => w.attachShadow({ mode: 'open' }), () => w.shadowRoot.innerHTML = '<slot></slot>')")? == none
+    assert p.evaluate("w.shadowRoot.innerHTML = '<div><slot></slot></div>'; both() === shown")? == "true"
+    assert p.evaluate("var box=w.shadowRoot.firstChild; turn(() => box.style.contentVisibility='hidden', () => box.style.contentVisibility='')")? == "\"a/a,BODY,HTML b/b,BODY,HTML true\""
+    assert p.evaluate("turn(() => box.style.display='none', () => box.style.display='')")? == none
+    assert p.evaluate("box.style.contentVisibility='hidden'; f.slot='missing'; both()")? == "\"null/HTML null/HTML\""
+    assert p.evaluate("f.slot=''; both()")? == "\"null/HTML null/HTML\""
+    assert p.evaluate("box.style.contentVisibility=''; both() === shown")? == "true"
+    // Points ask for no layout of the page around when nothing changed.
+    let before = p.host.work.layouts
+    assert p.evaluate("for (let i = 0; i < 20; i++) both(); both() === shown")? == "true"
+    assert p.host.work.layouts == before
+    }
+}
+
+test "a document knows from the layouts around it whether its frame has a box" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=w><iframe id=f></iframe></div>")
+    let f = rt.host.doc.find(rt.host.doc.root, base.atom.IFRAME)
+    let parent = rt.host.at
+    let inner = View.new(rt.host.o, base.Size { w: 300.0, h: 150.0 })
+    inner.parent = parent
+    inner.owner = f
+    let child = rt.host.add_document(move inner)
+    rt.host.view.frames.insert(f.ix, child)
+    rt.host.enter(child)
+    rt.host.set_content("<!doctype html><body style='margin:0'><p style='margin:0;height:50px'>x</p>", "https://example.test/")
+    rt.host.view.parent = parent
+    rt.host.view.owner = f
+    let p = rt.host.doc.find(rt.host.doc.root, base.atom.P)
+    for change in [("f.style.display='none'", false), ("f.style.display=''", true), ("w.style.display='none'", false), ("w.style.display=''", true), ("w.style.contentVisibility='hidden'", true), ("f.style.display='none'", false)] {
+        rt.host.enter(parent)
+        let _ = run(mut rt, change.0)
+        rt.host.enter(child)
+        let want = if change.1 { p } else { base.NO_NODE }
+        assert hit_test(mut rt.host, 10.0, 10.0) == want
+        let before = rt.host.work.layouts
+        assert hit_test(mut rt.host, 10.0, 10.0) == want
+        assert rt.host.work.layouts == before
+    }
+    rt.host.enter(parent)
+    }
+}
+
+test "SVG tspan client rectangles follow the frame owner without losing the viewport" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, width: 800.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><iframe style="width:400px;border:0" srcdoc="<svg><text y='30'><tspan>ABC</tspan></text></svg>"></iframe>
+        """, "https://frames.test/")
+    assert p.evaluate("""
+        var f = document.querySelector('iframe'), s = f.contentDocument.querySelector('tspan');
+        ['block','none','block','none','block'].map(mode => {
+            f.style.display = mode;
+            return [s.getBoundingClientRect().width > 0, s.getClientRects().length, f.contentWindow.innerWidth];
+        })
+        """)? == "[[true,1,400],[false,0,400],[true,1,400],[false,0,400],[true,1,400]]"
+    }
 }

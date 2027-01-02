@@ -18,7 +18,7 @@ try {
     $sums | Set-Content -LiteralPath (Join-Path $root 'SHA256SUMS')
     # -Version downloads that release, and only installs the version it asked for.
     $downloads = [Collections.Generic.List[string]]::new()
-    function Invoke-WebRequest([switch]$UseBasicParsing, $Uri, $OutFile) {
+    function Invoke-WebRequest([switch]$UseBasicParsing, $Uri, $OutFile, $TimeoutSec) {
         $downloads.Add($Uri)
         Copy-Item -LiteralPath (Join-Path $root (Split-Path -Leaf $Uri)) -Destination $OutFile
     }
@@ -31,6 +31,56 @@ try {
         $wanted = @('SHA256SUMS', $asset, 'NOTICES.txt' | ForEach-Object { "$($case.From)/$_" })
         if ("$downloads" -ne "$wanted") { throw "Downloaded $downloads, not $wanted" }
     }
+    $receipt = Join-Path $dest '.blood-browser-auto'
+    if (Test-Path -LiteralPath $receipt) { throw 'Enrolled without consent' }
+    & $installer -InstallDir $dest -UpdateMode auto
+    & $installer -InstallDir $dest
+    $noticeHash = (Get-FileHash -LiteralPath (Join-Path $dest 'NOTICES.txt')).Hash
+    if ([IO.File]::ReadAllText($receipt) -ne "$expected $noticeHash") { throw 'Missing or invalid update receipt' }
+    # Even on a fully enrolled installation, version must not start another check.
+    & $bin version
+    if ([IO.File]::GetLastWriteTimeUtc($receipt) -gt [datetime]::UtcNow.AddDays(-1)) { throw 'Version initiated an update' }
+    # Exercise the embedded helper source offline. CI machines can have an
+    # administrator-owned temp directory, so supply a private ACL fixture.
+    if ($IsWindows -or $PSVersionTable.PSEdition -eq 'Desktop') {
+        $helper = Join-Path $PSScriptRoot '..\update.ps1'
+        $cwd = [Environment]::CurrentDirectory
+        $ci = $env:CI
+        $disabled = $env:BLOOD_BROWSER_NO_UPDATE_NOTIFIER
+        try {
+            [Environment]::CurrentDirectory = $dest
+            $env:CI = $null
+            $env:BLOOD_BROWSER_NO_UPDATE_NOTIFIER = $null
+            function Get-Acl($LiteralPath) {
+                $acl = [Security.AccessControl.FileSecurity]::new()
+                $acl.SetOwner([Security.Principal.WindowsIdentity]::GetCurrent().User)
+                return $acl
+            }
+            function Invoke-RestMethod([switch]$UseBasicParsing, $Uri, $TimeoutSec) {
+                $downloads.Add($Uri)
+                return @{ tag_name = 'v9999.0.0' }
+            }
+            $downloads.Clear()
+            & $helper
+            & $helper
+            # The verified fixture cannot report the requested version, so
+            # the original must remain and the second check must be skipped.
+            if ($downloads.Count -ne 4 -or $downloads[2] -ne "$releases/download/v9999.0.0/$asset") { throw "Helper requested $downloads" }
+            if ((Get-FileHash -LiteralPath $bin).Hash -ne $expected) { throw 'Helper damaged original' }
+        } finally {
+            [Environment]::CurrentDirectory = $cwd
+            $env:CI = $ci
+            $env:BLOOD_BROWSER_NO_UPDATE_NOTIFIER = $disabled
+            Remove-Item Function:\Get-Acl, Function:\Invoke-RestMethod
+        }
+    }
+    & $installer -InstallDir $dest -Version $tag -UpdateMode auto
+    if (Test-Path -LiteralPath $receipt) { throw 'Enrolled pinned install' }
+    & $installer -InstallDir $dest -UpdateMode auto
+    & $installer -InstallDir $dest -UpdateMode off
+    if (Test-Path -LiteralPath $receipt) { throw 'Did not opt out' }
+    & $installer -InstallDir $dest -FromDirectory $root -UpdateMode auto
+    if (Test-Path -LiteralPath $receipt) { throw 'Enrolled offline install' }
     # A syntactically valid but unavailable release is fetched, then rejected without replacing the old installation.
     $downloads.Clear()
     $failure = ''

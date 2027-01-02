@@ -206,6 +206,83 @@ test "a canvas has an allowance for long draws, and after it a short limit" {
     }
 }
 
+test "an indexed draw shades a shared vertex once, with the pixels and feedback of separate vertices" {
+    let v = Shader { vertex:true,source:"""
+        #version 300 es
+        layout(location=0) in vec2 p;
+        out vec3 c;
+        flat out float last;
+        void main() {
+            c = vec3(p*.5+.5, float(gl_InstanceID)*.5);
+            last = p.x*.5+.5;
+            gl_Position = vec4(p*.5+float(gl_InstanceID)*.4-.2, 0., 1.);
+        }
+        """ }
+    let f = Shader { source:"#version 300 es\nprecision highp float; in vec3 c; flat in float last; out vec4 o; void main(){o=vec4(c.xy,last,.5+c.z);}" }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    let g = Context.new(Attributes { two:true },32,32)
+    g.shaders.push(move v)
+    g.shaders.push(move f)
+    g.programs.push(Program { vs:1,fs:2,requested:["last"] })
+    link(mut g.programs[1],g.shaders)
+    g.program = 1
+    // Twelve indices keep twelve vertices, so 0, 12 and 24 want the same place, as do 1, 13 and 25.
+    let ids: [u8;12] = [0,1,12, 1,13,12, 0,12,24, 25,1,0]
+    let shared: Vec<u8> = []
+    for i in 0u32..26 {
+        shared.push((i*37%255).to_u8())
+        shared.push((i*91%255).to_u8())
+    }
+    let apart: Vec<u8> = []
+    for i in ids { apart.push(shared[i.to_u64()*2]); apart.push(shared[i.to_u64()*2+1]) }
+    let index: Vec<u8> = []
+    for i in ids { index.push(i) }
+    g.buffers.push(Buffer { data:move apart })
+    g.buffers.push(Buffer { data:move shared })
+    g.buffers.push(Buffer { data:move index })
+    g.buffers.push(Buffer { data:Vec.filled(48,0) })
+    let bind = Args { id:[0,1,0] }
+    bind.u[0] = 34962
+    let _ = execute(mut g,"bindBuffer",bind)
+    let _ = call(mut g,"vertexAttribPointer",[0,2,5120,1,0,0])
+    let _ = call(mut g,"enableVertexAttribArray",[0])
+    let _ = call(mut g,"drawArraysInstanced",[4,0,12,2])
+    assert g.error == 0
+    let pixels = g.target.color.clone()
+    let samples = g.target.samples
+    let left = g.fuel
+    assert samples > 0
+
+    let _ = call(mut g,"clear",[16384])
+    g.target.samples = 0
+    bind.id = [0,2,0]
+    let _ = execute(mut g,"bindBuffer",bind)
+    let _ = call(mut g,"vertexAttribPointer",[0,2,5120,1,0,0])
+    bind.u[0] = 34963
+    bind.id = [0,3,0]
+    let _ = execute(mut g,"bindBuffer",bind)
+    let _ = call(mut g,"drawElementsInstanced",[4,12,5121,0,2])
+    assert g.error == 0
+    assert g.target.color == pixels && g.target.samples == samples
+    // Per instance only the second triangle finds two of its vertices still there: 1 and 12.
+    let each = g.programs[1].vertex.code.len().to_i64()+8
+    assert g.fuel-left == each*4
+
+    let out = Args { id:[0,0,4] }
+    out.u[0] = 0x8c8e
+    let _ = execute(mut g,"bindBufferBase",out)
+    let _ = call(mut g,"beginTransformFeedback",[4])
+    let _ = call(mut g,"drawElements",[4,12,5121,0])
+    let _ = call(mut g,"endTransformFeedback",[])
+    assert g.error == 0
+    let words = g.buffers[4].data.clone()
+    for i in 0..12 {
+        let x = g.buffers[2].data[ids[i].to_u64()*2].to_i8().to_f32()/127.0
+        assert std.f32.from_bits(bits(words,i*4,4)) == std.num.max(-1.0f32,x)*0.5+0.5
+    }
+}
+
 test "hidden samples are not shaded, and the pixels are those of a shader that must run" {
     let body = "for(int i=0;i<4;i++){v=sin(v*1.7+.3);} if(mod(floor(gl_FragCoord.x),5.)==0.&&k>.5)discard; o=vec4(v*.5+.5,k,.3,.6);"
     let head = "#version 300 es\nprecision highp float; uniform float k; out vec4 o; void main(){float v=gl_FragCoord.x*.01+gl_FragCoord.z;"
@@ -363,4 +440,127 @@ test "a queued draw returns the context with its pixels and GL state" {
     assert g.error == 0 && g.program == 1
     assert g.target.samples == 144*144
     assert g.target.color[1] == 255 && g.target.color[144*144*4-3] == 255
+}
+
+test "a draw moves to the worker at its first large triangle, without drawing the ones before again" {
+    let head = "#version 300 es\nprecision highp float; out vec4 o; void main(){float x=gl_FragCoord.x*.01;"
+    for _ in 0..64 { head.push("x=sin(x)+1.;") }
+    let fragment = compile("${head}o=vec4(x*.2,gl_FragCoord.y/600.,.1,.5);}",false)?
+    // Triangles 0, 1 and 3 are small, 2 and 4 cover the target. All overlap.
+    let vertex = compile("""
+        #version 300 es
+        void main() {
+            int k = gl_VertexID / 3, i = gl_VertexID % 3;
+            float size = k == 2 || k == 4 ? 2. : .1;
+            gl_Position = vec4(vec2(i == 1 ? 1. : -1., i == 2 ? 1. : -1.) * size, 0., 1.);
+        }
+        """,true)?
+    let program = Program { linked:true,vertex:move vertex,fragment:move fragment }
+    let g = Context.new(Attributes { two:true },144,144)
+    let plain = Context.new(Attributes { two:true },144,144)
+    g.programs.push(program.clone())
+    plain.programs.push(move program)
+    g.program = 1
+    plain.program = 1
+    // Added up, so that a triangle drawn twice shows.
+    g.state.blend = true
+    g.state.dst = 1
+    plain.state = g.state
+    // Vertices drawn, and whether the worker takes over.
+    let steps: [(u32,bool);4] = [(6,false),(9,true),(15,true),(3,false)]
+    let good = 0u32
+    provide { std.tasks.PoolTasks } {
+        good = with_pool({ move pool =>
+            let n = 0u32
+            for (count,handed) in steps {
+                let draw = Args { u:[4,0,count,0,0,0,0,0,0,0,0,0] }
+                let _ = draw_until_large(mut g,DrawArgs { indexed:false,instanced:false,u:draw.u })
+                let moved = g.target.handed
+                clear(mut g.target,g.state,16384)
+                clear(mut plain.target,plain.state,16384)
+                g.target.samples = 0
+                plain.target.samples = 0
+                let _ = execute_with_pool(mut g,"drawArrays",draw,pool)
+                let _ = execute(mut plain,"drawArrays",draw)
+                let same = g.target.color == plain.target.color && g.target.samples == plain.target.samples
+                if same && moved == handed && plain.target.samples > 0 { n += 1 }
+            }
+            pool.close()
+            n
+        })
+    }
+    assert good == 4 && g.error == 0 && !g.draw_cut_off
+}
+
+test "independent triangle draws reset stale handoffs and workers retain the current budget" {
+    let vertex = compile("""
+        #version 300 es
+        void main() {
+            int i = gl_VertexID % 3;
+            float size = gl_VertexID < 3 ? .125 : 1.;
+            gl_Position = vec4(vec2(i == 1 ? 1. : -1., i == 2 ? 1. : -1.) * size,0.,1.);
+        }
+        """,true)?
+    let src = "precision highp float; void main(){float x=gl_FragCoord.x*.01;"
+    for _ in 0..64 { src.push("x=sin(x)+1.;") }
+    let fragment = compile("${src}gl_FragColor=vec4(x*.2,.25,.1,.5);}",false)?
+    assert fragment.code.len() >= 96
+    let p = Program { linked:true,vertex:move vertex,fragment:move fragment }
+    let g = Context.new(Attributes { two:true },128,64)
+    let plain = Context.new(Attributes { two:true },128,64)
+    let vertices = Context.new(Attributes { two:true },128,64)
+    g.programs.push(p.clone())
+    plain.programs.push(p.clone())
+    vertices.programs.push(move p)
+    g.program = 1
+    plain.program = 1
+    vertices.program = 1
+    g.state.blend = true
+    g.state.dst = 1
+    plain.state = g.state
+    vertices.state.discard = true
+    let a = Args { u:[4,0,6,0,0,0,0,0,0,0,0,0] }
+    let args = DrawArgs { indexed:false,instanced:false,u:a.u }
+    let _ = draw_until_large(mut g,args)
+    assert g.error == 0 && g.target.handed && g.target.shaded == 1
+    assert g.generous_draw_limit && g.fuel > 150000000
+    let first_cost = 600000000i64-g.fuel
+    assert first_cost > 0 && g.target.samples > 0
+    clear(mut g.target,g.state,16384)
+    g.target.samples = 0
+    // A separate draw begins after the long-draw allowance has been spent.
+    g.spent = DRAW_ALLOWANCE
+    plain.spent = DRAW_ALLOWANCE
+    vertices.spent = DRAW_ALLOWANCE
+    let _ = execute(mut plain,"drawArrays",a)
+    let _ = execute(mut vertices,"drawArrays",a)
+    assert plain.error == 0 && vertices.error == 0
+    assert plain.target.samples > 0 && vertices.target.samples == 0
+    let replay = 150000000i64-vertices.fuel
+    assert replay > 0
+    let before = std.perf.now_ns()
+    let _ = draw_until_large(mut g,args)
+    assert g.error == 0 && g.target.handed && g.target.shaded == 1
+    assert !g.generous_draw_limit && !g.draw_cut_off
+    assert g.fuel == 150000000i64-first_cost
+    assert g.target.samples > 0 && g.target.samples < plain.target.samples
+    let stop = g.state.until
+    let until = g.state.until
+    let remaining = g.fuel
+    let spent = g.spent
+    assert stop >= before+350000000 && stop <= std.perf.now_ns()+350000000
+    provide { std.tasks.PoolTasks } {
+        with_pool({ move pool =>
+            let continuation = DrawArgs { indexed:false,instanced:false,u:a.u }
+            let _ = submit(mut g,pool,move continuation)
+            pool.close()
+        })
+    }
+    assert g.error == 0 && !g.draw_cut_off
+    assert !g.target.handed && g.target.shaded == 0
+    assert !g.generous_draw_limit && g.state.until == until
+    assert g.spent >= spent && g.fuel < remaining
+    assert g.fuel == plain.fuel-replay
+    assert g.target.samples == plain.target.samples
+    assert g.target.color == plain.target.color
 }

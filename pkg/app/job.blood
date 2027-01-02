@@ -23,11 +23,14 @@ pub struct ClipRect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
 pub enum Action {
     Click { selector: str }
     Type { selector: str, text: str }
+    Fill { selector: str, value: str }
     Press { key: str }
     Select { selector: str, value: str }
+    Check { selector: str, checked: bool }
     Hover { selector: str }
     Scroll { selector: str, x: f64, y: f64 }
     WaitFor { selector: str }
+    WaitFunction { source: str }
     Delay { ms: u64 }
     Evaluate { source: str }
 }
@@ -86,6 +89,7 @@ pub struct Job {
     pub landscape: bool = false
     pub print_background: bool = false
     pub header_footer: bool = false
+    pub tagged_pdf: bool = false
     pub page_ranges: str = ""
 
     pub csv: bool = false
@@ -112,13 +116,19 @@ pub struct Job {
     pub session_ticket: u64 = 0
     /// `scheme://user:password@host:port`, with http, https, socks5 or socks5h.
     pub proxy: str = ""
+    /// CLI environment only: when present, proxy serves HTTP and this serves HTTPS.
+    pub env_https_proxy: Option<str> = .None
     pub no_proxy: Vec<str> = []
     /// Read `no_proxy` by Chrome's bypass rules, which also skip the proxy for loopback hosts.
     pub browser_proxy: bool = false
+    /// One-shot Chrome PDF: distinguish explicit patterns from inherited NO_PROXY.
+    pub browser_bypass_set: bool = false
     pub host_rules: str = ""
     pub insecure: bool = false
     pub allow_private: bool = true
     pub allow_file: bool = true
+    /// The only origins the page may contact, in the form `exact_origin` gives. Empty for all.
+    pub allow_origins: Vec<str> = []
     pub http2: bool = true
     /// Request types not to load: "image", "font", "style", "script", "media".
     pub block: Vec<str> = []
@@ -130,6 +140,8 @@ pub struct Job {
     /// Time zone for Date and Intl. UTC and numeric offsets always work; named IANA zones need host zoneinfo. Empty uses TZ, then UTC.
     pub timezone: str = ""
 
+    /// Fill `Output.console`.
+    pub console: bool = false
     /// Fill `Output.timings`.
     pub timings: bool = false
 }
@@ -137,7 +149,7 @@ pub struct Job {
 /// Why a job failed, so a caller can choose an exit status or an HTTP status without reading text.
 @derive(Copy, Eq, Show, std.Json)
 pub enum FailKind {
-    None, BadJob, BadUrl, Dns, Connect, Tls, Proxy, Protocol, Timeout, TooLarge, TooManyRedirects, Blocked, NotFound
+    None, BadJob, BadUrl, Dns, Connect, Tls, Proxy, Protocol, HttpStatus, Timeout, TooLarge, TooManyRedirects, Blocked, NotFound
     NoSuchElement, Script, Unsupported, Internal
 }
 
@@ -161,6 +173,13 @@ pub struct Output {
     pub notes: Vec<str> = []
     /// Trusted renderer observation, separate from arbitrary page notes.
     pub pending_requests: u32 = 0
+    /// Renderer-owned cutoff flag, carried only in the worker frame.
+    pub snapshot_cutoff: bool = false
+    /// What the page wrote to its console and the errors nobody caught, for `Job.console`. Also None when
+    /// the page never opened or its process was stopped.
+    pub console: Option<Vec<web.ConsoleLine>> = .None
+    /// Lines past what the page's process keeps.
+    pub console_left: u64 = 0
     pub timings: Vec<Timing> = []
     /// Only returned to the supervising process; never part of API results.
     pub session_jar: Option<Vec<net.Cookie>> = .None
@@ -180,6 +199,9 @@ priv struct OutputHead {
     height: u32
     notes: Vec<str>
     pending_requests: u32
+    snapshot_cutoff: bool = false
+    console: Option<Vec<web.ConsoleLine>> = .None
+    console_left: u64 = 0
     timings: Vec<Timing>
     session_jar: Option<Vec<net.Cookie>> = .None
     session_cache: str = ""
@@ -188,6 +210,13 @@ priv struct OutputHead {
 pub struct BadFrame {}
 
 pub fn Output.failed(kind: FailKind, message: str) -> Output { Output { fail: kind, message: base.own(message) } }
+
+/// Make `o` a failure that has nothing left of the page but its console.
+pub fn Output.refuse(mut o: Output, kind: FailKind, message: str) {
+    let console = std.mem.take(mut o.console)
+    let console_left = o.console_left
+    o = Output { fail: kind, message: base.own(message), console: move console, console_left }
+}
 
 pub fn Output.ok(o: Output) -> bool { o.fail is .None }
 
@@ -221,7 +250,7 @@ priv fn output_head(o: Output) -> str {
     std.json.encode<OutputHead>(OutputHead {
         fail: o.fail, message: brief(o.message), content_type: o.content_type.clone(), url: o.url.clone()
         status: o.status, title: brief(o.title), width: o.width, height: o.height
-        notes: o.notes.map({ s => brief(s) }), pending_requests: o.pending_requests, timings: o.timings.clone(), session_jar: o.session_jar.clone(), session_cache: o.session_cache.clone()
+        notes: o.notes.map({ s => brief(s) }), pending_requests: o.pending_requests, snapshot_cutoff: o.snapshot_cutoff, console: o.console.clone(), console_left: o.console_left, timings: o.timings.clone(), session_jar: o.session_jar.clone(), session_cache: o.session_cache.clone()
     })
 }
 
@@ -232,8 +261,8 @@ pub fn Output.decode(frame: [u8]) -> Output fails { BadFrame } {
     let text = std.text.from_utf8_slice(frame[4..4 + n]) catch { std.Malformed { .. } => fail BadFrame {} }
     let h = std.json.decode<OutputHead>(text) catch { std.json.Bad { .. } => fail BadFrame {} }
     let body = std.slice.to_vec(frame[4 + n..])
-    let OutputHead { fail: kind, message, content_type, url, status, title, width, height, notes, pending_requests, timings, session_jar, session_cache } = move h
-    Output { fail: kind, message, content_type, body, url, status, title, width, height, notes, pending_requests, timings, session_jar, session_cache }
+    let OutputHead { fail: kind, message, content_type, url, status, title, width, height, notes, pending_requests, snapshot_cutoff, console, console_left, timings, session_jar, session_cache } = move h
+    Output { fail: kind, message, content_type, body, url, status, title, width, height, notes, pending_requests, snapshot_cutoff, console, console_left, timings, session_jar, session_cache }
 }
 
 /// Canonical wording for the renderer-owned pending-request count.

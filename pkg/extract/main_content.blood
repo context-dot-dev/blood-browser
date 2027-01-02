@@ -1,19 +1,102 @@
 namespace extract
 
-priv fn noise(d: dom.Document, n: base.NodeId) -> bool {
+/// Each main element that shows, and everything around it. One pass for a whole reading: a search below
+/// every element with a telling name would go through nested wrappers again and again.
+priv fn main_path(d: dom.Document, st: Option<view css.Styles>, tags: [Tag], known: [ClassFlag]) -> Set<u32> {
+    let path: Set<u32> = Set.new()
+    // Use the reader's composed tree so unused fallback and unassigned children
+    // cannot protect a wrapper. Count visible text once, even under nested mains.
+    let r = Reader { at: d.root, prune: true, landmarks_only: true }
+    let before: Vec<u64> = []
+    let words_seen: u64 = 0
+    while read_event(mut r, d, st, tags, known) is .Some(e) {
+        let x: view dom.Node = d.nodes[e.n.ix]
+        if x.kind is .Text | .CData {
+            if !x.text.trim_view().is_empty() { words_seen += 1 }
+            continue
+        }
+        if !e.leave { before.push(words_seen); continue }
+        let start = before[before.len()-1]
+        before.truncate(before.len()-1)
+        if !(x.kind is .Element) || e.mute && start == words_seen { continue }
+        if x.name != base.atom.MAIN && attr_or(d, e.n, base.atom.ROLE) != "main" { continue }
+        let _ = path.insert(e.n.ix)
+        let i = r.stack.len()
+        while i > 0 {
+            i -= 1
+            let ix = r.stack[i].n.ix
+            if path.contains(ix) { break }
+            let _ = path.insert(ix)
+        }
+    }
+    path
+}
+
+priv fn shown_parent(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let slot = css.assigned_slot(d, n)
+    if slot.is_some() { return slot }
+    if d.nodes[n.ix].flags & dom.F_SHADOW_ROOT != 0 { return d.nodes[n.ix].host }
+    d.nodes[n.ix].parent
+}
+
+// A layout such as contentSidebar can hold both columns of an article.
+// Look only at siblings: a nested aside in a card isn't evidence of a split.
+priv fn sidebar_pair(d: dom.Document, n: base.NodeId) -> bool {
+    let children = kids(d, n, false)
+    let child = children.first
+    let aside = false
+    let column = false
+    while child.is_some() {
+        let name = d.nodes[child.ix].name
+        if name == base.atom.ASIDE { aside = true }
+        if name == base.atom.DIV || name == base.atom.SECTION { column = true }
+        if aside && column { return true }
+        child = next_kid(d, child, children.slot)
+    }
+    false
+}
+
+/// Whether `n` is boilerplate. `keep` is the document's `main_path`.
+priv fn noise(d: dom.Document, n: base.NodeId, keep: Set<u32>, landmarks_only: bool = false) -> bool {
     let a = d.nodes[n.ix].name
     if a == base.atom.BODY || a == base.atom.MAIN { return false }
+    // A class or ID can be about the layout or the topic, so it says nothing against these.
+    let content = a == base.atom.ARTICLE
     if a == base.atom.NAV || a == base.atom.ASIDE || a == base.atom.FOOTER { return true }
     let role: view str = attr_or(d, n, base.atom.ROLE)
     if role == "navigation" || role == "complementary" || role == "contentinfo" || role == "banner" { return true }
+    // A heading is content whatever it is called: Docusaurus puts "anchorTargetStickyNavbar" on every one.
+    if a.ix >= base.atom.H1.ix && a.ix <= base.atom.H6.ix { return false }
     for key in [base.atom.ID, base.atom.CLASS] {
+        if landmarks_only || keep.contains(n.ix) { return false }
         let v = std.text.ascii_lower_str(base.own(attr_or(d, n, key)))
         if v.is_empty() { continue }
+        if content {
+            // A topic like category-cookies is not a reason to drop a story.
+            // Still prune explicit ad and recommendation cards inside a main.
+            for token in words(v) {
+                if token is "advert" | "ads" | "related-posts" {
+                    let parent = shown_parent(d, n)
+                    while parent.is_some() {
+                        if d.nodes[parent.ix].name == base.atom.MAIN || attr_or(d, parent, base.atom.ROLE) == "main" { return true }
+                        parent = shown_parent(d, parent)
+                    }
+                }
+            }
+            continue
+        }
+        let pair: Option<bool> = .None
         for part in words(v) {
             // "has-sidebar" and "no-sidebar" say what stands beside an element, not what it is.
             if part.starts_with("has-") || part.starts_with("no-") { continue }
             for word in ["sidebar", "cookie", "breadcrumb", "newsletter", "share-buttons", "advert", "social-links", "related-posts", "navbar", "pagination", "paywall"] {
-                if part.contains(word) { return true }
+                if !part.contains(word) { continue }
+                // Only discount the sidebar hint. Other noise still counts.
+                if word == "sidebar" && part.contains("content") {
+                    if pair.is_none() { pair = .Some(sidebar_pair(d, n)) }
+                    if pair is .Some(true) { continue }
+                }
+                return true
             }
         }
         if v == "ads" || v == "comments" || v == "menu" { return true }
@@ -33,7 +116,7 @@ priv struct Score {
 /// Aggregate on the way back up, rather than rescanning the text for every candidate.
 /// Unknown wrappers need substantial prose; ambiguous short pages stay whole.
 priv fn main_node(d: dom.Document, st: Option<view css.Styles>, root: base.NodeId, tags: [Tag], known: [ClassFlag]) -> base.NodeId {
-    let r = Reader { at: root, prune: true }
+    let r = Reader { at: root, prune: true, keep: main_path(d, st, tags, known) }
     let stack: Vec<Score> = [Score {}]
     let best = root
     let high: f64 = 0.0

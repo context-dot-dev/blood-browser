@@ -87,7 +87,7 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
         extra = ",\"inspected\":${q(inspected)}"
     }
     let stores: Vec<str> = []
-    f.contexts[c].storage.for_each { origin, items => stores.push("[${q(origin)},$items]") }
+    f.contexts[c].storage.for_each { origin, items => stores.push("[${q(origin)},${storage_items_json(items)}]") }
     control(mut f, t, "{\"op\":\"open\"$extra,\"id\":\"$id\",\"context\":\"${f.contexts[c].id}\",\"url\":${q(url)},\"config\":${std.json.encode<CdpPageConfig>(page)},\"cookies\":${f.contexts[c].cookies},\"storage\":[${std.text.join(stores, ",")}],\"downloads\":${f.contexts[c].downloads},\"grants\":${f.contexts[c].grants}}")
     if inspected == "" && !addon.background && !sole {
         f.tab_serial = f.tab_serial.wrapping_add(1)
@@ -122,7 +122,28 @@ priv fn announce(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sy
     maybe_run(mut f, t.to_u32())
 }
 
+/// How long a closing page may take for its `pagehide` handlers, and to send what they send.
+priv const LEAVE_NS: u64 = 500_000_000
+
+/// Close a target once its page has run its `pagehide` handlers and shared what they stored. A page that
+/// is stuck is closed without them.
+priv fn leave_target(mut f: Front, t: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let x = t.to_u64()
+    if !f.targets[x].live || f.targets[x].leave_by != 0 { return }
+    if f.targets[x].crashed || f.targets[x].waiting || f.targets[x].fresh || f.targets[host_of(f, x)].fd < 0 { close_target(mut f, t); return }
+    f.targets[x].leave_by = std.perf.now_ns() + LEAVE_NS
+    control(mut f, x, "{\"op\":\"unload\"}")
+}
+
+priv fn expire_leaving(mut f: Front) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    for t in 0..f.targets.len() {
+        if f.targets[t].leave_by != 0 && std.perf.now_ns() >= f.targets[t].leave_by { close_target(mut f, t.to_u32()) }
+    }
+}
+
 priv fn close_target(mut f: Front, t: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let leaving = f.targets[t].leave_by != 0
+    f.targets[t].leave_by = 0
     if !f.targets[t].live { return }
     if inspector_of(f,t) is .Some(i) { close_target(mut f,i) }
     driver_closed(mut f,t)
@@ -133,7 +154,7 @@ priv fn close_target(mut f: Front, t: u32) needs { std.sys.Host, std.sys.ProcSys
     let at = host_of(f, t.to_u64())
     let shared = false
     for i in 0..f.targets.len() { if f.targets[i].live && host_of(f, i) == at { shared = true } }
-    if shared { control(mut f, t.to_u64(), "{\"op\":\"close_window\"}") } else if !park_page(mut f, at) { stop_page(mut f, at) }
+    if shared { control(mut f, t.to_u64(), "{\"op\":\"close_window\"}") } else if !park_page(mut f, at, leaving) { stop_page(mut f, at) }
     for w in 0..f.workers.len() { if f.workers[w].live && f.workers[w].target == t { worker_went(mut f, w.to_u32()) } }
     let n = f.sessions.len()
     // Pages go before their tabs, which would otherwise take them along unannounced.
@@ -208,25 +229,39 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
             changed(mut f, t.to_u32(), .Tab)
             changed(mut f, t.to_u32(), .Page)
         }
-        "cookies" => {
-            f.contexts[ctx].cookies = j_at(v, "list").encode()
+        "cookie_changes" => {
+            let changes = std.json.decode<Vec<net.Cookie>>(j_at(v,"list").encode()) ?? return
+            let unix = std.sys.Clock.wall().ns / 1_000_000_000
+            let all = net.merge_cookie_changes(jar_of(f,ctx),changes,unix)
+            f.contexts[ctx].cookies = kept_cookies(all)
             if ctx == 0 { f.unsaved = true }
-            share_cookies(mut f, ctx, .Some(t))
+            let sender = host_of(f,t)
+            share_cookies(mut f, ctx, .Some(sender))
         }
         "database" => share_database(mut f, ctx, t, v)
-        "storage" => {
-            let origin = j_str(v, "origin")
-            f.contexts[ctx].storage.insert(origin.clone(), j_at(v, "items").encode())
-            if ctx == 0 { f.unsaved = true }
-            let msg = std.text.from_utf8_slice(body) ?? return
-            let from = host_of(f, t)
-            for i in 0..f.targets.len() { if i != from && (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == f.contexts[ctx].id { to_page(mut f, i, FRAME_CTL, 0, msg) } }
+        "broadcast" => {
+            let origin = j_str(v,"origin")
+            if origin.is_empty() || origin == "null" { return }
+            let msg = broadcast_frame(origin,j_str(v,"name"),j_str(v,"body"))
+            let id = f.contexts[ctx].id.clone()
+            let sender = host_of(f,t)
+            for i in 0..f.targets.len() {
+                if i != sender && broadcast_room(mut f.targets[i],id,msg) { to_page(mut f,i,FRAME_CTL,0,msg) }
+            }
+        }
+        "broadcast_taken" => {
+            let at = host_of(f,t)
+            f.targets[at].broadcast_due = f.targets[at].broadcast_due.saturating_sub(j_num(v,"size",0.0).to_u64())
         }
         "storage_change" => {
-            let msg = std.text.from_utf8_slice(body) ?? return
+            let origin = j_str(v,"origin")
+            if origin.is_empty() || origin == "null" { return }
+            let old = merge_storage_change(mut f.contexts[ctx],v)
+            if ctx == 0 { f.unsaved = true }
             let from = host_of(f,t)
             for i in 0..f.targets.len() {
-                if i != from && (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == f.contexts[ctx].id {
+                if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == f.contexts[ctx].id {
+                    let msg = storage_change_frame(origin,storage_change_value(j_at(v,"key")),old.clone(),storage_change_value(j_at(v,"value")),j_str(v,"url"),i != from)
                     to_page(mut f,i,FRAME_CTL,0,msg)
                 }
             }
@@ -240,7 +275,8 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
         "worker_info" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_moved(mut f, w, j_str(v, "url")) }
         "worker_gone" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_went(mut f, w) }
         "download" | "downloaded" | "progress" => front_download(mut f, ctx, v)
-        "close" => close_target(mut f, t.to_u32())
+        "leaving" => if f.targets[t].leave_by == 0 { f.targets[t].leave_by = std.perf.now_ns() + LEAVE_NS }
+        "close" => { f.targets[t].leave_by = 0; close_target(mut f, t.to_u32()) }
         _ => {}
     }
 }
@@ -381,7 +417,7 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
     // After the answer, as Chrome does it.
     if r.is_ok() {
         match method {
-            "Target.closeTarget" => { if find_target(f, j_str(params, "targetId")) is .Some(t) { control(mut f, t.to_u64(), "{\"op\":\"unload\"}"); close_target(mut f, t) } }
+            "Target.closeTarget" => { if find_target(f, j_str(params, "targetId")) is .Some(t) { leave_target(mut f, t) } }
             // One client may not close the browser of the others.
             "Browser.close" => if f.cfg.private_clients { f.peers[peer].closing = true } else { f.quit = true }
             _ => {}

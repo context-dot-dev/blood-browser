@@ -2,6 +2,7 @@
 //   node connect.mjs PATH_TO_BLOOD_BROWSER
 import { spawn } from 'node:child_process';
 import net from 'node:net';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import puppeteer from 'puppeteer-core';
 import { chromium } from 'playwright-core';
@@ -32,6 +33,55 @@ for (const kind of ['ws', 'full', 'http']) {
   t(`puppeteer.connect with the ${kind} address`, async () => { const s = await start(); const b = await puppeteer.connect(kind === 'http' ? { browserURL: s.http } : { browserWSEndpoint: s[kind] }); eq((await b.pages()).length, 1); await use(b); await b.disconnect(); s.stop(); });
   t(`chromium.connectOverCDP with the ${kind} address`, async () => { const s = await start(); const b = await chromium.connectOverCDP(s[kind]); eq(b.contexts().length, 1); eq(b.contexts()[0].pages().length, 1); await use(b.contexts()[0]); await use(b); await b.close(); s.stop(); });
 }
+for (const mode of ['pipe', 'serve']) {
+  t(`--allow-origin checks redirects and WebSockets in new contexts over ${mode}`, async () => {
+    const outside = await serve();
+    let hops = 0;
+    const redirect = createServer((req, res) => {
+      hops++;
+      res.writeHead(302, { location: outside.base + '/second' });
+      res.end();
+    });
+    await new Promise(resolve => redirect.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${redirect.address().port}`;
+    const wsOrigin = outside.base.replace('http:', 'ws:');
+    const origins = [site.base, origin, wsOrigin];
+    let server, browser;
+    try {
+      if (mode === 'serve') {
+        server = await start(origins.flatMap(url => ['--allow-origin', url]));
+        browser = await chromium.connectOverCDP(server.ws);
+      } else {
+        browser = await chromium.launch({ executablePath: exe, args: origins.map(url => `--allow-origin=${url}`) });
+      }
+      await use(browser);
+      const page = await browser.newPage();
+      await page.goto(site.base + '/');
+      for (const url of [outside.base + '/', origin + '/redirect']) {
+        const failed = await page.evaluate(url => fetch(url, { mode: 'no-cors' }).then(() => false, () => true), url);
+        ok(failed, `Expected a blocked request for ${url}`);
+      }
+
+      // Listing HTTP leaves WS blocked on the same port, and vice versa.
+      const connects = url => page.evaluate(url => new Promise(resolve => {
+        const socket = new WebSocket(url);
+        socket.onopen = () => { socket.close(); resolve(true); };
+        socket.onerror = () => resolve(false);
+      }), url);
+      eq(await connects(site.base.replace('http:', 'ws:') + '/ws'), false);
+      eq(await connects(wsOrigin + '/ws'), true);
+      eq(hops, 1);
+      eq(outside.seen.length, 0);
+    } finally {
+      await browser?.close();
+      server?.stop();
+      redirect.closeAllConnections();
+      redirect.close();
+      outside.close();
+    }
+  });
+}
+
 t('puppeteer.launch over a port', async () => { const b = await puppeteer.launch({ executablePath: exe }); await use(b); await b.close(); });
 t('puppeteer.launch over a pipe', async () => { const b = await puppeteer.launch({ executablePath: exe, pipe: true }); await use(b); await b.close(); });
 t('chromium.launch over a pipe', async () => { const b = await chromium.launch({ executablePath: exe }); await use(b); await b.close(); });

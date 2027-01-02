@@ -6,6 +6,8 @@ namespace net
 priv enum Stage {
     /// Resolving the server's own name, for a SOCKS5 proxy or to check the policy.
     AskTarget
+    /// A SOCKS server could not reach the early IPv6 target. Only A can help now.
+    AskV4
     /// Resolving the name to dial: the server's or the proxy's.
     AskHost
     Dialing
@@ -53,6 +55,8 @@ pub struct Conn {
     stagger_ns: u64 = 0
     why: str = ""
     target: Option<std.sys.IpAddr> = .None
+    /// When a SOCKS target can use its IPv6 address without waiting for A.
+    target_ns: u64 = std.u64.MAX
     fd: Vec<std.os.Fd>
     writing: bool = false
     /// TLS to an HTTPS proxy.
@@ -98,15 +102,29 @@ priv fn conn_token(ci: u32, gen: u32, attempt: u64) -> std.sys.Token {
     std.sys.Token { raw: TOKEN_CONN | (gen.to_u64() << 32) | (attempt << 24) | ci.to_u64() }
 }
 
+// A port in NO_PROXY qualifies just that entry. Leave unbracketed IPv6
+// literals to the normal host matcher.
+priv fn bypass_at_port(host: str, port: u16, rules: Vec<str>) -> bool {
+    for rule in rules {
+        let at = rule.rfind(":") ?? continue
+        let name = rule[..at]
+        if name.contains(":") && !name.ends_with("]") { continue }
+        if (std.num.parse_u64(rule[at+1..]) ?? 65536) == port.to_u64() && host_in_list(bare_host(host), [net.own(name)]) { return true }
+    }
+    false
+}
+
 /// Which way to a server the settings ask for.
 priv fn via_for(cfg: net.Config, host: str, port: u16, secure: bool, tunnel: bool) -> Via {
     match cfg.proxy_to(secure) {
         .None => .Direct
         .Some(p) => {
-            if cfg.browser_proxy {
+            if cfg.browser_proxy || cfg.browser_patterns_only {
                 if browser_bypass(host, port, secure, cfg.no_proxy) { return .Direct }
-                if p.scheme == "socks5" { return .SocksNames }
-            } else if host_in_list(bare_host(host), cfg.no_proxy) { return .Direct }
+                if cfg.browser_proxy && p.scheme == "socks5" { return .SocksNames }
+            } else if (cfg.implicit_loopback && proxy_local(net.lower(bare_host(host)))) ||
+                host_in_list(bare_host(host), cfg.no_proxy) ||
+                (cfg.split_proxy && bypass_at_port(host, port, cfg.no_proxy)) { return .Direct }
             if p.scheme == "socks5" { .Socks } else if p.scheme == "socks5h" { .SocksNames } else if tunnel { .Tunnel } else { .Plain }
         }
     }
@@ -140,6 +158,10 @@ pub fn Io.conn_open(mut io: Io, group: u32, host: str, port: u16, secure: bool, 
     io.open += 1
     if group != NONE { io.groups[group.to_u64()].conns.push(slot) }
     io.soon(io.conns[slot.to_u64()].deadline_ns)
+    if via != .Direct && io.conn_route(slot) is .Some(p) && p.invalid {
+        io.conn_fail(slot, .Proxy, "invalid environment proxy URL")
+        return slot
+    }
     let first = if io.conns[slot.to_u64()].stage == .AskTarget { net.own(host) } else { io.dial_host(slot) }
     io.conn_ask(slot, first)
     slot
@@ -198,44 +220,80 @@ priv fn Io.conn_ask(mut io: Io, ci: u32, host: str) needs { std.sys.Net, std.sys
                 return
             }
             io.conns[ci.to_u64()].asking = net.own(host)
-            io.dns_ask(host)
+            io.dns_ask(host, ci)
         }
     }
 }
 
-pub fn Io.conn_resolved(mut io: Io, ci: u32, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn Io.conn_resolved(mut io: Io, ci: u32, addrs: Vec<std.sys.IpAddr>, partial: bool = false) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = ci.to_u64()
-    io.conns[c].resolved_ns = io.now
-    io.conns[c].asking = ""
+    if io.conns[c].stage == .AskV4 {
+        if partial { return }
+        for a in addrs {
+            if a is .V4(_) {
+                io.conns[c].target = .Some(a)
+                io.conn_ask_proxy(ci)
+                return
+            }
+        }
+        let why = io.conns[c].why.clone()
+        io.conn_fail(ci, .Proxy, why)
+        return
+    }
     if io.conns[c].stage == .AskTarget {
+        // SOCKS sends one numeric address. Give A its original grace on
+        // this connection only. A public-only target must still check
+        // the other family, which may contain a private address.
+        if partial {
+            if io.config.allow_private && io.conns[c].via == .Socks && io.conns[c].target.is_none() {
+                io.conns[c].target = .Some(addrs[0])
+                io.conns[c].target_ns = io.now + DNS_GRACE_NS
+                io.soon(io.conns[c].target_ns)
+            }
+            return
+        }
         if !io.config.allow_private {
             for a in addrs {
                 if !is_public(a) { io.conn_fail(ci, .Blocked, "${io.conns[c].host} is on a private network (${a.text()})"); return }
             }
         }
         if addrs.is_empty() && (!io.config.allow_private || io.conns[c].via == .Socks) { io.conn_fail(ci, .Dns, "no address found for ${io.conns[c].host}"); return }
+        io.conns[c].target_ns = std.u64.MAX
         for a in addrs { if a is .V4(_) || io.conns[c].target is .None { io.conns[c].target = .Some(a); if a is .V4(_) { break } } }
-        io.conns[c].stage = .AskHost
-        let next = io.dial_host(ci)
-        io.conn_ask(ci, next)
+        io.conn_ask_proxy(ci)
         return
     }
-    if io.conns[c].stage != .AskHost { return }
+    if partial && io.conns[c].stage != .AskHost { return }
+    if !partial { io.conns[c].asking = "" }
+    let dialing = io.conns[c].stage == .Dialing
+    if !dialing && io.conns[c].stage != .AskHost { return }
     if addrs.is_empty() {
         let host = io.dial_host(ci)
         io.conn_fail(ci, if io.conns[c].via == .Direct { .Dns } else { .Proxy }, "no address found for $host")
         return
     }
-    let list = dial_order(addrs)
-    if io.conns[c].via == .Direct && !io.config.allow_private {
-        let open: Vec<std.sys.IpAddr> = []
-        for a in list { if is_public(a) { open.push(a) } }
-        if open.is_empty() { io.conn_fail(ci, .Blocked, "${io.conns[c].host} is on a private network (${addrs[0].text()})"); return }
-        list = move open
+    // Keep live sockets and the next stagger time. If all IPv6 attempts
+    // already failed, resume immediately with the new candidates.
+    let public_only = io.conns[c].via == .Direct && !io.config.allow_private
+    let list = dial_order(addrs, io.conns[c].next_addr, public_only)
+    if !dialing && list.is_empty() {
+        if !partial { io.conn_fail(ci, .Blocked, "${io.conns[c].host} is on a private network (${addrs[0].text()})") }
+        return
     }
     io.conns[c].addrs = move list
+    io.conns[c].next_addr = 0
+    if dialing && io.conns[c].stagger_ns != std.u64.MAX && io.now < io.conns[c].stagger_ns { return }
+    if !dialing { io.conns[c].resolved_ns = io.now }
     io.conns[c].stage = .Dialing
     io.conn_dial(ci)
+}
+
+priv fn Io.conn_ask_proxy(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = ci.to_u64()
+    io.conns[c].asking = ""
+    io.conns[c].stage = .AskHost
+    let next = io.dial_host(ci)
+    io.conn_ask(ci, next)
 }
 
 /// Start the next address, if there is one. Fails the connection when none is left.
@@ -265,6 +323,8 @@ priv fn Io.conn_dial(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std
     }
     io.conns[c].stagger_ns = std.u64.MAX
     for i in 0..io.conns[c].dials.len_linear() { if !io.conns[c].dials[i].is_empty_linear() { return } }
+    // No IPv6 route is common. A can still supply a usable address.
+    if !io.conns[c].asking.is_empty() { return }
     let host = io.dial_host(ci)
     let why = io.conns[c].why.clone()
     io.conn_fail(ci, if io.conns[c].via == .Direct { .Connect } else { .Proxy }, "could not connect to $host:$port: $why")
@@ -299,6 +359,7 @@ pub fn Io.conn_event(mut io: Io, ci: u32, attempt: u32, gen: u32, readable: bool
 priv fn Io.conn_connected(mut io: Io, ci: u32, move fd: std.os.Fd, known: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = ci.to_u64()
+    io.conns[c].asking = ""
     io.conns[c].connected_ns = io.now
     let token = conn_token(ci, io.conns[c].gen, MAIN_ATTEMPT)
     let want = std.sys.Interest.of(.Readable)
@@ -330,7 +391,10 @@ priv fn Io.conn_drop_dials(mut io: Io, c: u64) needs { std.sys.Net, std.sys.Poll
 /// The system's certificates and the caller's, read when the first connection needs them.
 pub fn Io.load_roots(mut io: Io) needs { std.sys.Fs, std.sys.TlsRoots } {
     if !io.roots.is_empty() { return }
-    let store = io.read_roots()
+    let store = if io.config.insecure { tls.TrustStore.new() } else { io.read_roots() }
+    io.roots_loaded = io.unix
+    io.roots_insecure = io.config.insecure
+    io.roots_custom_ca = !io.config.ca_files.is_empty()
     io.roots.push(tls12.Client.new(move store, tls12.Options { insecure: io.config.insecure }))
 }
 
@@ -451,6 +515,36 @@ priv fn Io.socks_connect(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll,
     let _ = io.conn_flush(ci)
 }
 
+/// Retry a refused IPv6 destination only before the SOCKS tunnel opens.
+/// Never retry a policy denial or an authentication failure.
+priv fn Io.socks_fallback(mut io: Io, ci: u32, code: u8) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = ci.to_u64()
+    if io.conns[c].target_ns == std.u64.MAX || !(code == 3 || code == 4 || code == 5 || code == 6 || code == 8) { return false }
+    let host = io.conns[c].host.clone()
+    let cached = io.dns.answer(host, io.now)
+    if cached is .Ask {
+        let pending = false
+        for i in 0..io.lookups.len_linear() {
+            if io.lookups[i].live && io.lookups[i].look.host == host { pending = true; break }
+        }
+        if !pending { return false }
+    }
+    // A rejected CONNECT needs a fresh socket. Leave the job and its
+    // deadline alone and invalidate any events from the rejected socket.
+    io.conn_close_fd(c)
+    io.conns[c].gen = (io.conns[c].gen + 1) & 0xff_ffff
+    io.conns[c].mid.clear()
+    io.conns[c].tx.clear()
+    io.conns[c].tx_at = 0
+    io.conns[c].writing = false
+    io.conns[c].next_addr = 0
+    io.conns[c].target_ns = std.u64.MAX
+    io.conns[c].stage = .AskV4
+    io.conns[c].why = socks_error(code)
+    io.conn_ask(ci, host)
+    true
+}
+
 /// Use what has arrived in `mid`, stage by stage.
 priv fn Io.conn_advance(mut io: Io, ci: u32)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Process } {
@@ -458,7 +552,7 @@ priv fn Io.conn_advance(mut io: Io, ci: u32)
     let gen = io.conns[c].gen
     while io.conns[c].live && io.conns[c].gen == gen {
         match io.conns[c].stage {
-            .AskTarget | .AskHost | .Dialing => return
+            .AskTarget | .AskV4 | .AskHost | .Dialing => return
             .ProxyTls => {
                 if io.conns[c].outer.is_empty() || io.conns[c].outer[0].step != .Open { return }
                 io.conn_proxy(ci)
@@ -513,12 +607,16 @@ priv fn Io.conn_advance(mut io: Io, ci: u32)
                 if n < 2 { return }
                 if io.conns[c].mid.byte(0) != 5 { io.conn_fail(ci, .Proxy, "invalid SOCKS version"); return }
                 let code = io.conns[c].mid.byte(1)
-                if code != 0 { io.conn_fail(ci, .Proxy, socks_error(code)); return }
+                if code != 0 {
+                    if !io.socks_fallback(ci, code) { io.conn_fail(ci, .Proxy, socks_error(code)) }
+                    return
+                }
                 if n < 5 { return }
                 let size: u64 = match io.conns[c].mid.byte(3) { 1 => 10, 4 => 22, 3 => 7 + io.conns[c].mid.byte(4).to_u64(), _ => 0 }
                 if size == 0 { io.conn_fail(ci, .Proxy, "the SOCKS proxy's answer is malformed"); return }
                 if n < size { return }
                 io.conns[c].mid.consume(size)
+                io.conns[c].target_ns = std.u64.MAX
                 io.conn_secure(ci)
             }
             .Tls | .Ready => {
@@ -665,6 +763,13 @@ priv fn Io.conn_eof(mut io: Io, ci: u32, why: str) needs { std.sys.Fs, std.sys.N
     }
 }
 
+priv fn Io.conn_close_fd(mut io: Io, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    if move (try io.conns[c].fd.pop_linear()) is .Ok(f) {
+        let _ = try std.sys.Poll.deregister_fd(mut io.poller, f.borrow())
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
 /// Close a connection. Its jobs must be gone already.
 pub fn Io.conn_shut(mut io: Io, ci: u32, polite: bool) needs { std.sys.Net, std.sys.Poll } {
     let c = ci.to_u64()
@@ -674,10 +779,7 @@ pub fn Io.conn_shut(mut io: Io, ci: u32, polite: bool) needs { std.sys.Net, std.
         if move (try io.conns[c].inner.pop()) is .Ok(t) { t.close(mut io.conns[c].tx) }
         let _ = io.conn_send(c)
     }
-    if move (try io.conns[c].fd.pop_linear()) is .Ok(f) {
-        let _ = try std.sys.Poll.deregister_fd(mut io.poller, f.borrow())
-        std.sys.Net.close_quiet(move f)
-    }
+    io.conn_close_fd(c)
     io.conns[c].outer = []
     io.conns[c].inner = []
     io.conns[c].h2 = []
@@ -746,7 +848,7 @@ pub fn Io.conn_tick(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.
             io.conns[c].deadline_ns = std.u64.MAX
         } else {
             let what = match io.conns[c].stage {
-                .AskTarget | .AskHost => "looking up"
+                .AskTarget | .AskV4 | .AskHost => "looking up"
                 .Dialing => "connecting to"
                 .Tls => "the TLS handshake with"
                 _ => "the proxy's connection to"
@@ -756,6 +858,10 @@ pub fn Io.conn_tick(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.
         }
     }
     io.soon(io.conns[c].deadline_ns)
+    if io.conns[c].stage == .AskTarget {
+        if io.now >= io.conns[c].target_ns { io.conn_ask_proxy(ci); return }
+        io.soon(io.conns[c].target_ns)
+    }
     if io.conns[c].stage == .Dialing {
         if io.now >= io.conns[c].stagger_ns { io.conn_dial(ci); if !io.conns[c].live { return } }
         io.soon(io.conns[c].stagger_ns)
@@ -776,4 +882,28 @@ pub fn Io.proxy_challenge(mut io: Io, ci: u32, headers: Vec<Header>) needs { std
         }
     }
     io.conn_fail(ci, .Proxy, "the proxy rejected the credentials")
+}
+
+test "NO_PROXY port entries match only the selected destination" {
+    assert bypass_at_port("sub.example.test", 8080, ["example.test:8080"])
+    assert !bypass_at_port("sub.example.test", 80, ["example.test:8080"])
+    assert bypass_at_port("[::1]", 80, ["[::1]:80"])
+    assert !bypass_at_port("::1", 80, ["::1:80"])
+}
+
+test "inherited Chrome PDF proxies keep native bypass and SOCKS resolution" {
+    let c = Config { split_proxy: true, implicit_loopback: true, no_proxy: ["example.test:443"],
+        secure_proxy: .Some(Proxy { scheme: "socks5", host: "localhost", port: 1080 }) }
+    assert via_for(c, "sub.example.test", 443, true, true) == .Direct
+    assert via_for(c, "sub.example.test", 8443, true, true) == .Socks
+    assert via_for(c, "127.0.0.1", 443, true, true) == .Direct
+    c.implicit_loopback = false
+    c.browser_patterns_only = true
+    c.no_proxy.push("<-loopback>")
+    assert via_for(c, "127.0.0.1", 443, true, true) == .Socks
+    assert via_for(c, "sub.example.test", 443, true, true) == .Socks
+    assert via_for(c, "example.test", 443, true, true) == .Direct
+    c.browser_patterns_only = false
+    c.browser_proxy = true
+    assert via_for(c, "sub.example.test", 443, true, true) == .SocksNames
 }

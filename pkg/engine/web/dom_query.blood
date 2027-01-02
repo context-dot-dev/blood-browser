@@ -5,9 +5,20 @@ namespace web
 @derive(Copy, Eq)
 priv enum Simple { No, Id, Class, Tag, Any }
 
-pub struct Compiled { simple: Simple, atom: base.Atom, list: css.SelectorList }
+pub struct Compiled { simple: Simple, atom: base.Atom, list: css.SelectorList, cacheable: bool = true, forms: bool = false, own_form: bool = false }
 
 priv const MAX_COMPILED: u64 = 1024
+/// Cache node numbers only. Every querySelectorAll still gets its own
+/// static list and wrappers in the caller's world.
+priv struct QueryRead {
+    selector: u32
+    root: base.NodeId
+    version: u64
+    complete: bool
+    nodes: Vec<base.NodeId>
+}
+priv const QUERY_SLOTS: u32 = 16
+priv const QUERY_LIMIT: u64 = 4096
 
 priv fn plain_name(b: [u8]) -> bool {
     if b.len() == 0 || !(alpha(b[0]) || b[0] == '_') { return false }
@@ -16,7 +27,7 @@ priv fn plain_name(b: [u8]) -> bool {
 }
 
 /// The place in `compiled` of a parsed selector.
-priv fn compile(mut rt: js.Runtime, text: str) -> u32 fails { js.Throw } {
+priv fn compile(mut rt: js.Runtime, text: str) -> u32 needs { jsjit.RunGenerated } fails { js.Throw } {
     if rt.host.dom.selectors.get_view(text) is .Some(i) { return i.to_owned() }
     let s = text.trim()
     let c = Compiled { simple: .No, atom: base.NO_ATOM, list: css.SelectorList.empty() }
@@ -31,10 +42,14 @@ priv fn compile(mut rt: js.Runtime, text: str) -> u32 fails { js.Throw } {
         c.atom = rt.host.doc.atoms.intern(s)
     } else {
         c.list = css.parse_selector(text) catch { css.BadSelector {} => { fail dom_error(mut rt, "SyntaxError", "'$text' is not a valid selector.") } }
+        c.cacheable = c.list.tree_and_attributes()
+        c.forms = c.list.reads_forms()
+        c.own_form = c.list.reads_own_form()
     }
     if rt.host.dom.compiled.len() >= MAX_COMPILED {
         rt.host.dom.compiled.clear()
         rt.host.dom.selectors = Map.new()
+        rt.host.dom.query_reads.clear()
     }
     let ix = rt.host.dom.compiled.len().to_u32()
     rt.host.dom.compiled.push(move c)
@@ -63,11 +78,34 @@ priv fn enter_tree(mut d: dom.Document, n: base.NodeId) -> base.NodeId {
     back
 }
 
-pub fn select(mut rt: js.Runtime, root: base.NodeId, text: str, first: bool) -> Vec<base.NodeId> fails { js.Throw } {
+pub fn select(mut rt: js.Runtime, root: base.NodeId, text: str, first: bool) -> Vec<base.NodeId> needs { jsjit.RunGenerated } fails { js.Throw } {
     let c = compile(mut rt, text)?
+    let k = rt.host.dom.compiled[c].simple
+    if rt.host.doc.nodes[root.ix].first.is_none() { return [] }
+    if !rt.host.dom.compiled[c].cacheable || (first && k is .Id) { return scan_query(mut rt, root, c, first) }
+    // As with live collections, attribute writes cannot change a list
+    // of tags. Check the full identity even when two selectors share a slot.
+    let version = if k is .Tag | .Any { rt.host.doc.shape } else { rt.host.doc.version }
+    let slot = c % QUERY_SLOTS
+    if slot < rt.host.dom.query_reads.len() && rt.host.dom.query_reads[slot] is .Some(read) &&
+        read.selector == c && read.root == root && read.version == version {
+        if first && !read.nodes.is_empty() { return [read.nodes[0]] }
+        if read.complete { return read.nodes.clone() }
+    }
+    let out = scan_query(mut rt, root, c, first)
+    if out.len() <= QUERY_LIMIT {
+        while rt.host.dom.query_reads.len() <= slot { rt.host.dom.query_reads.push(.None) }
+        rt.host.dom.query_reads[slot] = .Some(QueryRead { selector: c, root, version,
+            complete: !first || out.is_empty(), nodes: out.clone() })
+    }
+    out
+}
+
+priv fn scan_query(mut rt: js.Runtime, root: base.NodeId, c: u32, first: bool) -> Vec<base.NodeId> {
     let k = rt.host.dom.compiled[c].simple
     let a = rt.host.dom.compiled[c].atom
     if k is .No {
+        if rt.host.dom.compiled[c].forms { rt.host.refresh_forms() }
         let back = enter_tree(mut rt.host.doc, root)
         let out = css.query(rt.host.doc, root, rt.host.dom.compiled[c].list, first)
         rt.host.doc.root = back
@@ -94,27 +132,28 @@ pub fn select(mut rt: js.Runtime, root: base.NodeId, text: str, first: bool) -> 
     out
 }
 
-pub fn ParentNode_query_selector(mut rt: js.Runtime, this: base.NodeId, text: str) -> base.NodeId fails { js.Throw } {
+pub fn ParentNode_query_selector(mut rt: js.Runtime, this: base.NodeId, text: str) -> base.NodeId needs { jsjit.RunGenerated } fails { js.Throw } {
     let found = select(mut rt, this, text, true)?
     if found.is_empty() { base.NO_NODE } else { found[0] }
 }
-pub fn ParentNode_query_selector_all(mut rt: js.Runtime, this: base.NodeId, text: str) -> Handle fails { js.Throw } {
+pub fn ParentNode_query_selector_all(mut rt: js.Runtime, this: base.NodeId, text: str) -> Handle needs { jsjit.RunGenerated } fails { js.Throw } {
     let found = select(mut rt, this, text, false)?
     static_list(mut rt, move found)
 }
 
-pub fn Element_matches(mut rt: js.Runtime, this: base.NodeId, text: str) -> bool fails { js.Throw } {
+pub fn Element_matches(mut rt: js.Runtime, this: base.NodeId, text: str) -> bool needs { jsjit.RunGenerated } fails { js.Throw } {
     let c = compile(mut rt, text)?
     let k = rt.host.dom.compiled[c].simple
     if !(k is .No) { return simple_ok(rt.host.doc, this, k, rt.host.dom.compiled[c].atom) }
+    if rt.host.dom.compiled[c].forms { if rt.host.dom.compiled[c].own_form { rt.host.refresh_control(this) } else { rt.host.refresh_forms() } }
     let back = enter_tree(mut rt.host.doc, this)
     let ok = css.matches(rt.host.doc, this, rt.host.dom.compiled[c].list)
     rt.host.doc.root = back
     ok
 }
-pub fn Element_webkit_matches_selector(mut rt: js.Runtime, this: base.NodeId, text: str) -> bool fails { js.Throw } { Element_matches(mut rt, this, text)? }
+pub fn Element_webkit_matches_selector(mut rt: js.Runtime, this: base.NodeId, text: str) -> bool needs { jsjit.RunGenerated } fails { js.Throw } { Element_matches(mut rt, this, text)? }
 
-pub fn Element_closest(mut rt: js.Runtime, this: base.NodeId, text: str) -> base.NodeId fails { js.Throw } {
+pub fn Element_closest(mut rt: js.Runtime, this: base.NodeId, text: str) -> base.NodeId needs { jsjit.RunGenerated } fails { js.Throw } {
     let c = compile(mut rt, text)?
     let k = rt.host.dom.compiled[c].simple
     if !(k is .No) {
@@ -122,6 +161,7 @@ pub fn Element_closest(mut rt: js.Runtime, this: base.NodeId, text: str) -> base
         while at.is_some() && !simple_ok(rt.host.doc, at, k, rt.host.dom.compiled[c].atom) { at = rt.host.doc.nodes[at.ix].parent }
         return at
     }
+    if rt.host.dom.compiled[c].forms { rt.host.refresh_forms() }
     let back = enter_tree(mut rt.host.doc, this)
     let n = css.closest(rt.host.doc, this, rt.host.dom.compiled[c].list)
     rt.host.doc.root = back

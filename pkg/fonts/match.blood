@@ -138,7 +138,8 @@ pub fn FontDb.wanted_web(mut db: FontDb) -> Vec<WebId> {
     out
 }
 
-/// The bytes for a rule: TrueType, OpenType, WOFF or WOFF2. False when they're not a font.
+/// The bytes for one source of a rule: TrueType, OpenType, WOFF or WOFF2. False when they're not a font.
+/// The caller marks the rule failed when no source remains.
 pub fn FontDb.load_web(mut db: FontDb, id: WebId, move bytes: Vec<u8>) -> bool {
     let i = id.ix.to_u64()
     if i >= db.web.len() { return false }
@@ -151,11 +152,7 @@ pub fn FontDb.load_web(mut db: FontDb, id: WebId, move bytes: Vec<u8>) -> bool {
         at = o
         break
     }
-    if found.is_none() {
-        db.web[i].failed = true
-        web_changed(mut db, i)
-        return false
-    }
+    if found.is_none() { return false }
     let file = db.files.len().to_u32()
     db.files.push(FontFile { path: base.own(db.web[i].rule.family), size: data.len(), data: move data, web: true })
     db.web[i].failed = false
@@ -198,6 +195,7 @@ pub fn FontDb.web_failed(db: FontDb, id: WebId) -> bool { id.ix.to_u64() >= db.w
 pub fn FontDb.local_web(mut db: FontDb, id: WebId, name: str) -> bool {
     let i = id.ix.to_u64()
     if i >= db.web.len() { return false }
+    ensure_full(mut db)
     if (db.by_full.lookup_str(fold_name(name))) is .Some(e) {
         db.web[i].failed = false
         db.web[i].entry = .Some(e)
@@ -211,7 +209,9 @@ pub fn FontDb.local_web(mut db: FontDb, id: WebId, name: str) -> bool {
 /// A web font in one call. False when the bytes aren't a font.
 pub fn FontDb.add_web(mut db: FontDb, move rule: WebFace, move bytes: Vec<u8>) -> bool {
     let id = db.declare_web(move rule)
-    db.load_web(id, move bytes)
+    let ok = db.load_web(id, move bytes)
+    if !ok { db.fail_web(id) }
+    ok
 }
 
 priv fn in_ranges(r: Vec<u32>, c: u32) -> bool {
@@ -477,7 +477,7 @@ priv fn FontDb.choose_language(mut db:FontDb,q:Query,ch:u32,lang:str,primary:boo
         if native == "noto sans devanagari" && q.weight >= 600 && face.ix < db.faces.len() &&
             db.faces[face.ix].rule.is_none() && db.nearest("noto sans",q.weight.to_f32(),q.slant,q.stretch) is .Some(heavy) &&
             db.faces[face.ix].entry == heavy && !db.stack(q).contains(face) &&
-            db.nearest("noto sans",400.0,.Normal,100.0) is .Some(regular) && db.entries[regular].info.covers(ch) {
+            db.nearest("noto sans",400.0,.Normal,100.0) is .Some(regular) && entry_covers(db, regular.to_u64(), ch) {
             return db.styled(regular,q.weight.to_f32(),q.slant,q.stretch)
         }
         return face
@@ -489,6 +489,16 @@ priv fn FontDb.choose_language(mut db:FontDb,q:Query,ch:u32,lang:str,primary:boo
 /// Other languages keep Chrome's own settings.
 priv fn native_family(lang: str, serif: bool) -> Option<str> {
     if lang.len() < 2 || std.os.target() is .MacOs { return .None }
+    let b: [u8] = lang
+    let b0 = if b[0] >= 'A' && b[0] <= 'Z' { b[0] + 32 } else { b[0] }
+    let b1 = if b[1] >= 'A' && b[1] <= 'Z' { b[1] + 32 } else { b[1] }
+    let has_dash = false
+    for i in 2..std.num.min(32u64, b.len()) { if b[i] == '-' { has_dash = true; break } }
+    if !has_dash {
+        if !(b0 == 'j' && b1 == 'a' || b0 == 'k' && b1 == 'o' || b0 == 'z' && b1 == 'h'
+            || b0 == 'h' && b1 == 'i' || b0 == 'm' && b1 == 'r' || b0 == 'n' && b1 == 'e'
+            || b0 == 's' && b1 == 'a' || b.len() >= 3) { return .None }
+    }
     let tag = std.text.lower(lang[..lang.floor_char_boundary(std.num.min(32,lang.len()))])
     let parts = tag.split("-")
     let script = ""
@@ -530,7 +540,7 @@ priv fn FontDb.select_in(mut db: FontDb, q: Query, ch: u32, lang: str, primary:b
     if !(std.os.target() is .MacOs) && q.families.len() == 1 && q.families[0] == "monospace" && lang.len() >= 2 {
         let family = fixed_locale(lang)
         if family != "" && db.nearest(family,q.weight.to_f32(),q.slant,q.stretch) is .Some(e)
-            && (ch == 32 || db.entries[e].info.covers(ch)) {
+            && (ch == 32 || entry_covers(db, e.to_u64(), ch)) {
             return db.styled(e,q.weight.to_f32(),q.slant,q.stretch)
         }
     }
@@ -549,7 +559,7 @@ priv fn FontDb.select_in(mut db: FontDb, q: Query, ch: u32, lang: str, primary:b
     }
     if east_asian(ch) && !(std.os.target() is .MacOs) {
         let family = cjk_fallback(q,lang)
-        if db.nearest(family,q.weight.to_f32(),q.slant,q.stretch) is .Some(e) && db.entries[e].info.covers(ch) {
+        if db.nearest(family,q.weight.to_f32(),q.slant,q.stretch) is .Some(e) && entry_covers(db, e.to_u64(), ch) {
             return db.styled(e,q.weight.to_f32(),q.slant,q.stretch)
         }
     }
@@ -620,9 +630,19 @@ priv fn FontDb.fall_back(mut db: FontDb, stack: u32, q: Query, ch: u32) -> FaceI
         ensure_order(mut db, stack, q)
         for j in 0..db.stacks[stack].order.len() {
             let e = db.stacks[stack].order[j]
-            if db.entries[e].info.covers(ch) {
+            if entry_covers(db, e.to_u64(), ch) {
                 found = db.styled(e, q.weight.to_f32(), q.slant, q.stretch)
                 break
+            }
+        }
+        if found == NO_FACE {
+            ensure_fallback_tail(mut db)
+            for j in 0..db.fallback_tail.len() {
+                let e = db.fallback_tail[j]
+                if entry_covers(db, e.to_u64(), ch) {
+                    found = db.styled(e, q.weight.to_f32(), q.slant, q.stretch)
+                    break
+                }
             }
         }
     }
@@ -669,16 +689,24 @@ priv fn ensure_order(mut db: FontDb, stack: u32, q: Query) {
         let found = db.nearest(family, q.weight.to_f32(), q.slant, q.stretch)
         if found is .Some(e) { order.push(e) }
     }
+    db.stacks[stack].order = move order
+}
+
+priv fn ensure_fallback_tail(mut db: FontDb) {
+    if !db.fallback_tail.is_empty() { return }
     let rest: Vec<u32> = []
     for i in 0..db.entries.len() {
-        if !db.files[db.entries[i].file].web && !order.contains(i.to_u32()) { rest.push(i.to_u32()) }
+        if !db.files[db.entries[i].file].web { rest.push(i.to_u32()) }
     }
     rest.sort_by { a, b => db.entries[a].info.postscript.cmp(db.entries[b].info.postscript) }
-    if mac { for e in rest { order.push(e) } } else {
-        for e in rest { if db.entries[e].info.weight_min < 600.0 { order.push(e) } }
-        for e in rest { if db.entries[e].info.weight_min >= 600.0 { order.push(e) } }
+    if std.os.target() is .MacOs {
+        db.fallback_tail = move rest
+    } else {
+        let tail: Vec<u32> = Vec.with_capacity(rest.len())
+        for e in rest { if db.entries[e].info.weight_min < 600.0 { tail.push(e) } }
+        for e in rest { if db.entries[e].info.weight_min >= 600.0 { tail.push(e) } }
+        db.fallback_tail = move tail
     }
-    db.stacks[stack].order = move order
 }
 
 /// Effective list for a character, including system substitutes and the embedded Latin face.
@@ -697,7 +725,15 @@ pub fn FontDb.fallback_order(mut db: FontDb, q: Query, ch: u32) -> Vec<FaceId> {
     ensure_order(mut db,s,q)
     for j in 0..db.stacks[s].order.len() {
         let e = db.stacks[s].order[j]
-        if db.entries[e].info.covers(ch) {
+        if entry_covers(db, e.to_u64(), ch) {
+            let id = db.styled(e, q.weight.to_f32(), q.slant, q.stretch)
+            if !out.contains(id) { out.push(id) }
+        }
+    }
+    ensure_fallback_tail(mut db)
+    for j in 0..db.fallback_tail.len() {
+        let e = db.fallback_tail[j]
+        if entry_covers(db, e.to_u64(), ch) {
             let id = db.styled(e, q.weight.to_f32(), q.slant, q.stretch)
             if !out.contains(id) { out.push(id) }
         }
@@ -707,6 +743,13 @@ pub fn FontDb.fallback_order(mut db: FontDb, q: Query, ch: u32) -> Vec<FaceId> {
     // Even when no file covers the scalar, select returns a face for .notdef.
     if out.is_empty() { out.push(db.fall_back(s, q, ch)) }
     out
+}
+
+/// The file of the built-in face: a system font for tests of other packages.
+pub fn built_in() -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(LAST_RESORT)
+    data.into_vec()
 }
 
 priv fn embedded(mut db: FontDb, q: Query) -> FaceId {
@@ -747,13 +790,13 @@ pub fn FontDb.emoji_in(mut db: FontDb, normal: FaceId, ch: u32, families: Vec<st
         else { ["noto color emoji", "apple color emoji", "segoe ui emoji"] }
     for family in names {
         if db.nearest(family, 400.0, .Normal, 100.0) is .Some(e)
-            && db.entries[e].info.color && db.entries[e].info.covers(ch) {
+            && db.entries[e].info.color && entry_covers(db, e.to_u64(), ch) {
             return db.styled(e, 400.0, slant, 100.0)
         }
     }
     for e in 0..db.entries.len() {
         let i = db.entries[e]
-        if i.info.color && !db.files[i.file].web && i.info.covers(ch) {
+        if i.info.color && !db.files[i.file].web && entry_covers(db, e, ch) {
             return db.styled(e.to_u32(), 400.0, slant, 100.0)
         }
     }

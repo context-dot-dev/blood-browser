@@ -1,14 +1,86 @@
 namespace print
 
-priv struct Layer { outer: str, alpha: f32, blend: raster.Blend }
-priv fn replay(mut p: Pdf, mut s: str, mut db: fonts.FontDb, tree: layout.Tree, d: dom.Document, images: paint.Images, ops: [paint.Draw]) {
+/// Exact 4-decimal matrix values written by `matrix(m)` / `num(x)` in the PDF stream.
+@derive(Copy)
+priv struct Matrix64 { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+priv const ID64: Matrix64 = Matrix64 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+priv fn num_val(x: f32) -> f64 {
+    if !(x >= -100_000_000.0 && x <= 100_000_000.0) { return 0.0 }
+    let i = (std.f64.abs(x.to_f64()) * 10000.0 + 0.5).to_u64()
+    let v = i.to_f64() / 10000.0
+    if x < 0.0 && i != 0 { 0.0 - v } else { v }
+}
+
+priv fn pdf_matrix(m: base.Affine) -> Matrix64 {
+    Matrix64 { a: num_val(m.a), b: num_val(m.b), c: num_val(m.c), d: num_val(m.d), e: num_val(m.e), f: num_val(m.f) }
+}
+
+priv fn mul64(m: Matrix64, n: Matrix64) -> Matrix64 {
+    Matrix64 {
+        a: m.a * n.a + m.c * n.b
+        b: m.b * n.a + m.d * n.b
+        c: m.a * n.c + m.c * n.d
+        d: m.b * n.c + m.d * n.d
+        e: m.a * n.e + m.c * n.f + m.e
+        f: m.b * n.e + m.d * n.f + m.f
+    }
+}
+
+priv struct Layer { outer: str, alpha: f32, blend: raster.Blend, ctm: Matrix64 }
+
+/// Map the band's clip rectangle back into the current user space so
+/// sentinel clips and Form XObject bounding boxes stay finite under transforms.
+priv fn local_bounds(ctm: Matrix64, page_clip: base.Rect) -> Option<base.Rect> {
+    let det = ctm.a * ctm.d - ctm.b * ctm.c
+    if !det.is_finite() || std.f64.abs(det) < 1e-12 { return .None }
+    let xs = [page_clip.x.to_f64(), page_clip.right().to_f64()]
+    let ys = [page_clip.y.to_f64(), page_clip.bottom().to_f64()]
+    let lo_x = 0.0
+    let hi_x = 0.0
+    let lo_y = 0.0
+    let hi_y = 0.0
+    let first = true
+    for px in xs {
+        for py in ys {
+            let dx = px - ctm.e
+            let dy = py - ctm.f
+            let x = (ctm.d * dx - ctm.c * dy) / det
+            let y = (ctm.a * dy - ctm.b * dx) / det
+            if !x.is_finite() || !y.is_finite() { return .None }
+            if first { lo_x = x; hi_x = x; lo_y = y; hi_y = y; first = false }
+            else {
+                if x < lo_x { lo_x = x }
+                if x > hi_x { hi_x = x }
+                if y < lo_y { lo_y = y }
+                if y > hi_y { hi_y = y }
+            }
+        }
+    }
+    .Some(base.Rect {
+        x: (lo_x - 1.0).to_f32()
+        y: (lo_y - 1.0).to_f32()
+        w: (hi_x - lo_x + 2.0).to_f32()
+        h: (hi_y - lo_y + 2.0).to_f32()
+    })
+}
+
+priv fn clamp_clip(ctm: Matrix64, page_clip: base.Rect, r: base.Rect) -> base.Rect {
+    let .Some(bounds) = local_bounds(ctm, page_clip) else { return r }
+    r.intersect(bounds)
+}
+
+priv fn replay(mut p: Pdf, mut s: str, mut db: fonts.FontDb, tree: layout.Tree, d: dom.Document, images: paint.Images, ops: [paint.Draw], page_clip: base.Rect) {
     let layers: Vec<Layer> = []
+    let saves: Vec<Matrix64> = []
+    let ctm = ID64
     for op in ops {
         match op {
-            .Save => s.push("q\n")
-            .Restore => s.push("Q\n")
-            .Concat(m) => s.push(matrix(m))
-            .Clip(r) => s.push("${rect(r)}W n\n")
+            .Save => { saves.push(ctm); s.push("q\n") }
+            .Restore => { ctm = saves.pop() ?? ID64; s.push("Q\n") }
+            .Concat(m) => { ctm = mul64(ctm, pdf_matrix(m)); s.push(matrix(m)) }
+            .Clip(r) => s.push("${rect(clamp_clip(ctm, page_clip, r))}W n\n")
             .ClipPath(q,rule) => {
                 path(mut s,q)
                 s.push(if rule is .EvenOdd { "W* n\n" } else { "W n\n" })
@@ -49,11 +121,18 @@ priv fn replay(mut p: Pdf, mut s: str, mut db: fonts.FontDb, tree: layout.Tree, 
                     if strike { s.push("Q\n") }
                 }
             }
-            .Layer(a,blend,_) => layers.push(Layer { outer:std.mem.take(mut s),alpha:a,blend })
+            .Layer(a,blend,_) => layers.push(Layer { outer:std.mem.take(mut s),alpha:a,blend,ctm })
             .EndLayer => {
                 let layer = layers.pop() ?? continue
                 // A form isolates group opacity from overlaps within the group.
-                let id = stream(mut p.w,"/Type /XObject /Subtype /Form /BBox [-10000000 -10000000 10000000 10000000] /Group << /S /Transparency /I true /CS /DeviceRGB >>",s)
+                let bbox_ctm = if layer.blend is .DstIn {
+                    if layers.is_empty() { ID64 } else { layers[layers.len()-1].ctm }
+                } else { layer.ctm }
+                let bbox = local_bounds(bbox_ctm, page_clip) ?? base.Rect {
+                    x: page_clip.x - 1.0, y: page_clip.y - 1.0, w: page_clip.w + 2.0, h: page_clip.h + 2.0
+                }
+                let bounds = "${bound(bbox.x)} ${bound(bbox.y)} ${bound(bbox.right())} ${bound(bbox.bottom())}"
+                let id = stream(mut p.w,"/Type /XObject /Subtype /Form /BBox [$bounds] /Group << /S /Transparency /I true /CS /DeviceRGB >>",s)
                 if layer.blend is .DstIn {
                     // Mask the preceding content of the isolated layer, not
                     // the earlier stacking contexts on the page.

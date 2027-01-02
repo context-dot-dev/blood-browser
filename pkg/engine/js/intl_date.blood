@@ -7,7 +7,7 @@ priv const IC_FIELDS: [str;11] = [
 ]
 
 // mode: 0 constructor; 1 toLocaleString; 2 date only; 3 time only.
-priv fn ic_date_options(mut rt: Runtime, o: Value, mut c: IC, tag: str, mode: u32) fails { Throw } {
+priv fn ic_date_options(mut rt: Runtime, o: Value, mut c: IC, tag: str, mode: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let data = ic_skeletons(c.id).split("|")
     let cal = ic_unicode(mut rt,o,"calendar",ic_ext(tag,"ca"))?
     if !ic_in("gregory buddhist iso8601 persian",cal) { cal = ic_ext(tag,"ca") }
@@ -28,8 +28,15 @@ priv fn ic_date_options(mut rt: Runtime, o: Value, mut c: IC, tag: str, mode: u3
         }
     }
     let zone = ic_zone_identifier(mut rt,o)?
+    let target = ic_zone_target(zone)
     ic_put(mut c,"timeZone",zone)
-    ic_put(mut c,"_zone","${ic_zone_id(ic_zone_target(zone))}")
+    ic_put(mut c,"_zone","${ic_zone_id(target)}")
+    if rt.date_zone.configured && target == ic_zone_target(rt.date_zone.name) {
+        let slot = ic_remember_zone(mut rt.intl_zones, move target, rt.date_zone)
+        ic_put(mut c,"_rules","$slot")
+    } else if ic_zone_slot(rt.intl_zones,target) is .Some(slot) {
+        ic_put(mut c,"_rules","$slot")
+    }
     let fields = IC {}
     for i in 0..IC_FIELDS.len() {
         let k = IC_FIELDS[i]
@@ -172,8 +179,39 @@ priv fn ic_persian(mut p: js.date.Parts, ms: i64) {
     p.day = (cycle+1-(if m < 6 { m*31 } else { 186+(m-6)*30 })).to_u8()
 }
 
-priv fn ic_date_parts(c: IC, t: i64) -> Vec<ICPart> {
-    let offset = ic_offset(ic_num(c,"_zone"),t)
+// Keep immutable slots: changing the page zone or creating another formatter
+// must not switch a saved formatter between bundled and operator rules.
+priv fn ic_remember_zone(mut zones: Vec<js.date.Zone>, move zone: str, rules: js.date.Zone) -> u64 {
+    // Only the snapshot uses the resolved name. Date and default Intl still
+    // expose the spelling chosen for the page.
+    let saved = rules.clone()
+    saved.name = zone
+    for i in 0..zones.len() {
+        if zones[i] == saved { return i }
+    }
+    zones.push(saved)
+    zones.len() - 1
+}
+
+priv fn ic_zone_slot(zones: Vec<js.date.Zone>, zone: str) -> Option<u64> {
+    let i = zones.len()
+    while i > 0 {
+        i -= 1
+        if zones[i].name == zone { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ic_page_offset(rt: Runtime, c: IC, t: i64) -> i64 {
+    let i = std.num.parse_u64(ic(c,"_rules")) ?? rt.intl_zones.len()
+    if ic(c,"_plainWall") != "1" && i < rt.intl_zones.len() {
+        let kept = rt.intl_zones[i].clone()
+        return kept.offset_at((t.to_f64() / 1000.0).floor().to_i64()).to_i64() / 60
+    }
+    ic_offset(ic_num(c,"_zone"),t)
+}
+
+priv fn ic_date_parts(c: IC, t: i64, offset: i64) -> Vec<ICPart> {
     let local = t+offset*60000
     let d = js.date.parts(local)
     let cal = ic(c,"calendar")
@@ -218,9 +256,12 @@ priv fn ic_date_parts(c: IC, t: i64) -> Vec<ICPart> {
                 } else { names[start+d.weekday.to_u64()].clone() }
             }
             'L' | 'b' | 'n' => {
-                let start: u64 = if tok == 'b' { 0 } else if tok == 'L' { 12 } else { 24 }
-                if !spec.contains("%D") && !spec.contains("%d") { start += 36 }
-                names[start+d.month.to_u64()].clone()
+                let ix = (if tok == 'b' { 0u64 } else if tok == 'L' { 12 } else { 24 })+d.month.to_u64()
+                if spec.contains("%D") || spec.contains("%d") { names[ix].clone() } else {
+                    // Some locales have other names next to a year: "Mär", but "März 2020".
+                    let named = if spec.contains("%y") || spec.contains("%Y") { names.get(93+ix) ?? "" } else { "" }
+                    if named != "" { named } else { names[36+ix].clone() }
+                }
             }
             'p' => {
                 let width = ic_index(IC_WIDTH,ic(c,"dayPeriod"))
@@ -314,7 +355,7 @@ priv fn ic_date_kind(rt: Runtime, x: Value) -> u32 {
     IC_LEGACY
 }
 
-priv fn ic_temporal_ms(mut rt: Runtime, c: IC, x: Value, k: u32) -> i64 fails { Throw } {
+priv fn ic_temporal_ms(mut rt: Runtime, c: IC, x: Value, k: u32) -> i64 needs { jsjit.RunGenerated } fails { Throw } {
     let t = tp_load(rt,x)
     if k != 0 && k != 2 {
         // Use the internal calendarId implementation, never a JS property.
@@ -327,11 +368,11 @@ priv fn ic_temporal_ms(mut rt: Runtime, c: IC, x: Value, k: u32) -> i64 fails { 
     tp_ms(t)
 }
 
-priv fn ic_temporal_pattern(mut rt: Runtime, c: IC, k: u32) -> IC fails { Throw } {
+priv fn ic_temporal_pattern(mut rt: Runtime, c: IC, k: u32) -> IC needs { jsjit.RunGenerated } fails { Throw } {
     let result = IC { id:c.id }
-    for key in ["calendar","numberingSystem","timeZone","_zone"] { ic_put(mut result,key,ic(c,key)) }
+    for key in ["calendar","numberingSystem","timeZone","_zone","_rules"] { ic_put(mut result,key,ic(c,key)) }
     // Plain values already contain wall fields, including skipped local dates.
-    if k != 0 { ic_put(mut result,"_zone","0") }
+    if k != 0 { ic_put(mut result,"_zone","0"); ic_put(mut result,"_plainWall","1") }
     let date = k != 2
     let time = k == 0 || k == 2 || k == 3
     let ds = if date { ic(c,"dateStyle") } else { "" }
@@ -374,7 +415,7 @@ priv fn ic_temporal_pattern(mut rt: Runtime, c: IC, k: u32) -> IC fails { Throw 
     result
 }
 
-priv fn ic_format_date(mut rt: Runtime, c: IC, x: Value, y: Value, op: u32) -> Value fails { Throw } {
+priv fn ic_format_date(mut rt: Runtime, c: IC, x: Value, y: Value, op: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let range = op == 5 || op == 6
     if range && (x.is_undefined() || y.is_undefined()) { fail rt.type_error("Missing range endpoint") }
     // Coerce both ordinary endpoints before checking type agreement or
@@ -394,12 +435,13 @@ priv fn ic_format_date(mut rt: Runtime, c: IC, x: Value, y: Value, op: u32) -> V
 
 priv fn ic_render_date(mut rt: Runtime, c: IC, left: i64, right: i64, op: u32) -> Value fails { Throw } {
     let range = op == 5 || op == 6
-    let parts = ic_date_parts(c,left)
+    let lo_offset = ic_page_offset(rt,c,left)
+    let parts = ic_date_parts(c,left,lo_offset)
     if range {
-        let end = ic_date_parts(c,right)
-        let zone = ic_num(c,"_zone")
-        let first = js.date.parts(left+ic_offset(zone,left)*60000)
-        let last = js.date.parts(right+ic_offset(zone,right)*60000)
+        let hi_offset = ic_page_offset(rt,c,right)
+        let end = ic_date_parts(c,right,hi_offset)
+        let first = js.date.parts(left+lo_offset*60000)
+        let last = js.date.parts(right+hi_offset*60000)
         let different = first.day != last.day || first.year != last.year || first.month != last.month
         let interval = c.clone()
         let spec = ic(c,"_pattern")
@@ -415,8 +457,8 @@ priv fn ic_render_date(mut rt: Runtime, c: IC, left: i64, right: i64, op: u32) -
         }
         if spec != ic(c,"_pattern") {
             ic_put(mut interval,"_pattern",spec)
-            parts = ic_date_parts(interval,left)
-            end = ic_date_parts(interval,right)
+            parts = ic_date_parts(interval,left,lo_offset)
+            end = ic_date_parts(interval,right,hi_offset)
         }
         parts = ic_date_range(interval,parts,end)
     }

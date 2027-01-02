@@ -83,7 +83,15 @@ def codex_tools():
 
 
 def clients():
-    claude, remove, codex, undo, cursor, listing = examples('mcp', 'sh sh sh sh python sh')
+    claude, remove, codex, undo, cursor, listing, pi = examples('mcp', 'sh sh sh sh python sh json')
+    assert json.loads(pi) == {
+        'mcpServers': {
+            'blood-browser': {
+                'command': '/absolute/path/to/blood-browser',
+                'args': ['mcp', '--tools', 'tabs,tree'],
+            }
+        }
+    }
     sh = lambda code: run('/bin/sh', '-ec', code)
     assert 'Connected' in sh(claude)
     assert 'Removed' in sh(remove)
@@ -93,7 +101,8 @@ def clients():
     run('python3', '-c', cursor)
     tools = sh(listing)
     assert 'tabs' in tools and 'tree' in tools and 'evaluate' not in tools
-    print('6/6 setup blocks: Claude Code connected; Codex and Cursor discovered tabs and tree')
+    print('7/7 setup blocks: Claude Code connected; Codex and Cursor discovered tabs and tree; '
+          'Pi Roam JSON validated')
 
 
 def policy(port, token):

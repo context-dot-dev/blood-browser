@@ -49,3 +49,120 @@ test "links deduplicate Unicode and ACE host spellings" {
     assert got[0].text == "First"
     assert got[0].internal
 }
+
+test "a single slash after the base scheme keeps the authority" {
+    let b = "https://shop.test:8443/menu/list"
+    assert absolute("https:/tea", b) == "https://shop.test:8443/tea"
+    assert absolute("HTTPS:\\tea?q#x", b) == "https://shop.test:8443/tea?q#x"
+    assert absolute("https:tea", b) == "https://shop.test:8443/menu/tea"
+    assert absolute("https://other.test/tea", b) == "https://other.test/tea"
+    assert absolute("http:/other.test/tea", b) == "http://other.test/tea"
+}
+
+test "only exact inert schemes are treated as inert" {
+    let b = parse_base("https://example.com/")
+    for inert in ["javascript:alert(1)", "JAVASCRIPT:void(0)", "data:text/plain,hi", "blob:https://example.com/1", "vbscript:x"] {
+        let out = std.bytes.Bytes.new()
+        assert resolve(mut out, b, inert) is .Inert
+    }
+    for other in ["javascri:foo", "javascrixx:foo", "javascriptx:foo"] {
+        let out = std.bytes.Bytes.new()
+        assert resolve(mut out, b, other) is .Other
+    }
+}
+
+test "links, Markdown and fields write a query in the encoding of the page" {
+    let d = html.parse(b"<meta charset=gbk><a href='/\xD6\xD0?q=\xD6\xD0\xCE\xC4#\xD6\xD0'>Search</a>", html.Options {})
+    d.url = "http://a.test/"
+    assert d.encoding == "GBK"
+    let url = "http://a.test/%E4%B8%AD?q=%D6%D0%CE%C4#%E4%B8%AD"
+    let got = links(d,.None,Options {})
+    assert got.len() == 1
+    assert got[0].url == url
+    assert markdown(d,.None,Options {}) == "[Search]($url)\n"
+    // The field after the Markdown needs the same base again.
+    let spec = r#"{"m":{"selector":"a","type":"markdown"},"u":{"selector":"a","attr":"href","absolute":true}}"#
+    assert select(d, spec) == "{\"m\":\"[Search]($url)\\n\",\"u\":\"$url\"}"
+}
+
+test "nested fields share the encoding of the page, also after a hidden match" {
+    let d = html.parse(b"<meta charset=gbk><div hidden><a href='?q=\xD6\xD0'>A</a></div><p><a href='?q=\xCE\xC4'>B</a></p>", html.Options {})
+    d.url = "http://a.test/"
+    let spec = r#"{"rows":{"selector":"a","all":true,"fields":{"m":{"type":"markdown"},"u":{"attr":"href","absolute":true}}}}"#
+    assert select(d, spec) == r#"{"rows":[{"m":"","u":"http://a.test/?q=%D6%D0"},{"m":"[B](http://a.test/?q=%CE%C4)\n","u":"http://a.test/?q=%CE%C4"}]}"#
+}
+
+test "only the query of a web address depends on the encoding" {
+    let d = html.parse("", html.Options { charset: "utf-8" })
+    d.url = "https://a.test/d/"
+    for t in [
+        ("UTF-8", "/\u{e9}?\u{e9}#\u{e9}", "https://a.test/%C3%A9?%C3%A9#%C3%A9"),
+        ("windows-1252", "/\u{e9}?\u{e9}#\u{e9}", "https://a.test/%C3%A9?%E9#%C3%A9"),
+        ("windows-1252", "?\u{e9}\n=\u{3042}", "https://a.test/d/?%E9=%26%2312354%3B"),
+        ("windows-1252", "//b.test?a b'\"<>|%20", "https://b.test/?a%20b%27%22%3C%3E|%20"),
+        ("windows-1252", "wss://a.test/?\u{e9}", "wss://a.test/?%C3%A9"), ("windows-1252", "mailto:a?\u{e9}", "mailto:a?%C3%A9"),
+        ("Shift_JIS", "x?\u{3042}", "https://a.test/d/x?%82%A0"), ("UTF-16LE", "?\u{e9}", "https://a.test/d/?%C3%A9"),
+    ] {
+        d.encoding = base.own(t.0)
+        std.test.assert_eq("${t.0} ${t.1}", url_value(base_of(d, ""), t.1), t.2)
+    }
+}
+
+test "fragment and empty references inherit the encoded query of a raw base" {
+    let d = html.parse(b"<meta charset=gbk><base href='/s?q=\xD6\xD0'><a href='#x'>X</a><a href=''>Y</a>", html.Options {})
+    d.url = "http://a.test/"
+    let spec = r#"{"u":{"selector":"a","all":true,"attr":"href","absolute":true}}"#
+    assert select(d, spec) == r#"{"u":["http://a.test/s?q=%D6%D0#x","http://a.test/s?q=%D6%D0"]}"#
+}
+
+test "empty and default ftp ports are stripped as in URL parsing" {
+    for t in [
+        ("https://example.com:/a", "https://example.com/a"),
+        ("https://example.com:", "https://example.com/"),
+        ("https://example.com:?q=1", "https://example.com/?q=1"),
+        ("https://example.com:#frag", "https://example.com/#frag"),
+        ("//example.com:/a", "https://example.com/a"),
+        ("http://example.com:/a", "http://example.com/a"),
+        ("ws://example.com:/a", "ws://example.com/a"),
+        ("wss://example.com:/a", "wss://example.com/a"),
+        ("https://[::1]:/foo", "https://[::1]/foo"),
+        ("https://[::1]:443/foo", "https://[::1]/foo"),
+        ("https://[2001:DB8::1]:/foo", "https://[2001:db8::1]/foo"),
+        ("http://münchen.test:/a", "http://xn--mnchen-3ya.test/a"),
+        ("http://a:/x", "http://a/x"),
+        ("http://user:pass@example.com:/bar", "http://user:pass@example.com/bar"),
+        ("http://user:pass@example.com:80/bar", "http://user:pass@example.com/bar"),
+        ("ftp://example.com:/x", "ftp://example.com/x"),
+        ("ftp://example.com:21/x", "ftp://example.com/x"),
+        ("ftp://example.com:021/x", "ftp://example.com/x"),
+        ("ftp://example.com:2121/x", "ftp://example.com:2121/x"),
+        ("https://example.com:8443/a", "https://example.com:8443/a"),
+        ("http://example.com:00000/", "http://example.com:0/"),
+        ("http://example.com:21/x", "http://example.com:21/x"),
+        ("ftp://example.com:80/x", "ftp://example.com:80/x"),
+    ] {
+        std.test.assert_eq(t.0, absolute(t.0, "https://example.com/"), t.1)
+    }
+}
+
+test "links deduplicate empty and default ftp ports" {
+    let d = html.parse("<a href='https://example.com:/a'>First</a><a href='/a'>Second</a><a href='ftp://example.com:21/x'>FTP1</a><a href='ftp://example.com/x'>FTP2</a>", html.Options { charset: "utf-8" })
+    d.url = "https://example.com:/"
+    let got = links(d, .None, Options {})
+    assert got.len() == 2
+    assert got[0].url == "https://example.com/a" && got[0].text == "First" && got[0].internal
+    assert got[1].url == "ftp://example.com/x" && got[1].text == "FTP1" && !got[1].internal
+}
+
+test "malformed hosts and file URLs do not strip colons" {
+    assert absolute("http://[2001:db8::123/x", "") == "http://[2001:db8::123/x"
+    assert absolute("http://[::1]foo:80/x", "") == "http://[::1]foo:80/x"
+    assert absolute("http://user@:80/x", "") == "http://user@:80/x"
+    assert absolute("https://example.com::443/a", "") == "https://example.com::443/a"
+    assert absolute("https://example.com::/a", "") == "https://example.com::/a"
+    assert absolute("file://C:/Users/foo", "") == "file://c:/Users/foo"
+    let d = html.parse("<a href='https://example.com::443/a'>bad</a>", html.Options { charset: "utf-8" })
+    d.url = "https://example.com/"
+    let got = links(d, .None, Options {})
+    assert got.len() == 1 && got[0].url == "https://example.com::443/a" && !got[0].internal
+}

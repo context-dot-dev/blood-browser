@@ -2,8 +2,8 @@
 namespace web
 
 pub struct Timer { pub cause: Cause = Cause {}, pub ours: bool = false, pub timeout: u64 = std.u64.MAX, pub fn_root: js.Root, pub args: Vec<js.Root>, pub repeat: bool, pub kind: Callback }
-priv fn install_loop(mut rt: js.Runtime, doc: js.Value) {
-    let m = rt.add_mod(js.NativeMod { f: loop_call })
+priv fn install_loop(mut rt: js.Runtime, doc: js.Value) needs { jsjit.RunGenerated } {
+    let m = rt.add_mod(js.NativeMod.LoopCall)
     let g = rt.global()
     rt.install(g, m, [
         js.Def { name: "setTimeout", id: 1, len: 1 }, js.Def { name: "setInterval", id: 2, len: 1 }
@@ -17,13 +17,13 @@ priv fn install_loop(mut rt: js.Runtime, doc: js.Value) {
     }
 }
 
-priv fn loop_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+pub fn loop_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let v = loop_native(mut rt, id, js.Args { base, argc }) catch { js.Throw { v } => return rt.threw(v) }
     rt.ret = v
     true
 }
 
-priv fn loop_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.Throw } {
+priv fn loop_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let f = rt.arg(a, 0)
     if id == 12 {
         let s: str = match rt.host.view.phase { .Interactive => "interactive", .Complete => "complete", _ => "loading" }
@@ -47,7 +47,10 @@ priv fn loop_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails {
         let text = trusted(mut rt, f, .Script, "${if rt.host.platform.realm.worker_cls == 0 { "Window" } else { "WorkerGlobalScope" }} ${if id == 2 { "setInterval" } else { "setTimeout" }}")?
         f = rt.str(text)
     }
-    let delay = if kind is .Timer && a.argc > 1 { rt.to_number(rt.arg(a, 1))?.to_u32() } else { 0 }
+    let delay: u32 = if kind is .Timer && a.argc > 1 {
+        let ms = rt.to_int32(rt.arg(a, 1))?
+        if ms > 0 { ms.to_u32() } else { 0 }
+    } else { 0 }
     let args: Vec<js.Root> = []
     if kind is .Timer && a.argc > 2 {
         for i in 2..a.argc { args.push(rt.root(rt.arg(a, i))) }
@@ -56,7 +59,8 @@ priv fn loop_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails {
     rt.host.scheduler.next = rt.host.scheduler.next.wrapping_add(1)
     let handle = rt.host.scheduler.next
     let repeat = id == 2
-    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, fn_root, args, repeat, kind })
+    let ours = rt.host.tools.asked || rt.host.scheduler.client_callback || rt.realm != 0
+    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, ours, fn_root, args, repeat, kind })
     rt.host.schedule(kind, handle, delay, repeat)
     js.Value.num(handle.to_f64())
 }
@@ -77,19 +81,22 @@ priv fn release_timer(mut rt: js.Runtime, handle: u32) {
     }
 }
 
-priv fn timer_call(mut rt: js.Runtime, kind: Callback, handle: u32, stamp: f64) fails { js.Throw } {
+priv fn timer_call(mut rt: js.Runtime, kind: Callback, handle: u32, stamp: f64) needs { jsjit.RunGenerated } fails { js.Throw } {
     let .Some(t) = rt.host.view.scripts.callbacks.get_view(handle) else { return }
     let previous = rt.host.cause
     defer { rt.host.cause = previous }
     rt.host.cause = rt.host.live_cause(t.cause)
     let timeout = t.timeout
+    let ours = t.ours
     let f = rt.rooted(t.fn_root)
     let args: Vec<js.Value> = []
     for arg in t.args { args.push(rt.rooted(arg)) }
     if !t.repeat { release_timer(mut rt, handle) }
-    // While a client keeps scripts off, intervals go on without being called, and a timeout is lost.
-    // Those of a client's own world still run.
-    if rt.host.tools.scripts_off && (!rt.worlds || !rt.is_callable(f) || js.target_realm(mut rt, f)? == 0) { return }
+    // While a client keeps scripts off or CSP sandboxes scripts, page timers do not run.
+    // Callbacks scheduled by a client evaluation or isolated world still run.
+    if (rt.host.tools.scripts_off || rt.host.view.sandbox_scripts) && !ours && (!rt.worlds || !rt.is_callable(f) || js.target_realm(mut rt, f)? == 0) { return }
+    let previous_client = std.mem.replace(mut rt.host.scheduler.client_callback, ours)
+    defer { rt.host.scheduler.client_callback = previous_client }
     if kind is .Animation { args.push(js.Value.num(stamp)) }
     if kind is .Idle { args.push(win_idle_deadline(mut rt, timeout)) }
     if f.is_string() {
@@ -104,9 +111,9 @@ priv fn timer_call(mut rt: js.Runtime, kind: Callback, handle: u32, stamp: f64) 
 
 /// Parse at the current insertion point. Inline scripts from the written
 /// string run before write returns; an external one suspends the parser.
-pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
+pub fn document_write(mut rt: js.Runtime, text: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     if rt.host.view.parser.is_empty() {
-        if rt.host.view.scripts.ignore_destructive_writes { return }
+        if rt.host.view.scripts.ignore_destructive_writes || rt.host.view.scripts.aborted { return }
         document_open(mut rt)
     }
     if rt.host.view.parser.is_empty() || !(rt.host.view.scripts.opened || rt.host.view.parser[0].has_insertion_point()) { return }
@@ -116,6 +123,8 @@ pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
     defer { rt.host.view.scripts.write_depth -= 1 }
     let first = rt.host.doc.changes.len()
     let made = rt.host.doc.nodes.len()
+    // Written markup (even a partial meta tag) is absent from the cloned input.
+    invalidate_ahead(mut rt.host)
     let step = rt.host.view.parser[0].write(mut rt.host.doc, text)
     loop {
         parser_edits(mut rt.host, first)
@@ -142,7 +151,8 @@ pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
             defer { rt.realm = back }
             let place = rt.host.doc.url.clone()
             let _ = rt.eval_script(src, place) catch { js.Throw { v } => {
-                if rt.terminated { let why = rt.format_uncaught(v); rt.host.note(why) } else { report_script_error(mut rt, v, ix) }
+                let unparsed = rt.unparsed
+                if rt.terminated { let why = rt.format_uncaught(v); rt.host.note(why) } else { report_script_error(mut rt, v, ix, unparsed) }
                 js.UNDEFINED
             } }
             // A written script can open a replacement document or close this parser.

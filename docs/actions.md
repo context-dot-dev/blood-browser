@@ -76,11 +76,14 @@ elements. These are browser actions, not desktop input.
 |---|---|
 | `{"click":"#save"}` | Wait for an actionable element and click it. |
 | `{"type":"#name","text":"Ada"}` | Focus the target and type through keyboard events. It does not first clear the field. |
+| `{"fill":"#name","value":"Ada"}` | Replace what a text field, text area or editable element holds: focus it, select everything and type. An empty value clears it. As with `type`, `change` fires when the field loses the focus. A number is put in as a whole, without key events. Other kinds of input, such as dates and sliders, are an error. |
 | `{"press":"Enter"}` | Send a key to the focused control. |
 | `{"select":"#size","value":"m"}` | Choose an enabled option by value, not by label or index. |
+| `{"check":"#agree"}` | Click a checkbox or radio button unless it is checked already. Add `"checked":false` to uncheck a checkbox. A radio button can't be unchecked: check another one in its group. |
 | `{"hover":".menu"}` | Move the pointer to the element. |
 | `{"scroll":{"x":0,"y":400}}` | Wheel by CSS-pixel deltas at the viewport center. Add `"selector":".pane"` inside `scroll` to target a scroller. |
 | `{"wait_for":".done"}` | Wait for a matching element to exist. `wait-for` is also accepted. |
+| `{"wait_function":"window.ready"}` | Wait until a JavaScript expression is truthy, like `--wait-function`, with the same [limits](#pages-that-never-settle). |
 | `{"delay_ms":100}` | Run the event loop for 100 ms. |
 | `{"evaluate":"document.title = 'Updated'"}` | Execute JS in the current page; requires JavaScript enabled. |
 
@@ -88,7 +91,8 @@ The initial wait, optional top-level `wait_for`, `wait_function`, and
 `delay_ms` all precede the action list. Put a wait **inside** the list if it
 depends on an earlier action. Actions do not automatically wait for unrelated
 fetches, animations or timers. `timeout_ms` (`--timeout`) bounds the job;
-the service also counts queue time.
+the service also counts queue time. `click`, `type`, `fill`, `check`, `hover` and
+`scroll` with a selector wait for their element for as long as the job has left.
 
 ## Choosing the initial wait
 
@@ -170,8 +174,9 @@ The result contains `"content":"Evening walk"`. For a URL, replace
 whole body's text can match a menu or loading message too early. If the
 element starts with a placeholder, test for the expected text or a state
 that marks it ready. Check `content` and `notes` before accepting a result.
-A [soft cutoff](#pages-that-never-settle) can return partial content with
-a successful exit even if the wait never finished.
+A [soft cutoff](#pages-that-never-settle) can return a partial snapshot.
+An explicit wait must still match the final document. An unmet selector
+returns exit 6 and a false predicate returns exit 5.
 
 ## Session boundaries
 
@@ -184,14 +189,11 @@ honors cache control and Vary, and omits authorization-bearing requests.
 Jobs using custom headers, a proxy or insecure TLS skip cache transfer.
 Cookies and cached response bodies are not included in the public envelope.
 
-For the CLI use `--cookie-jar PATH` on successive invocations with one URL
-each. A missing jar starts empty. The file is private JSON, not a Netscape
-file; `--cookie-file` remains a read-only seed. Do not share the jar, put it
-in source control, or use one path from concurrent commands.
+For the CLI use `--cookie-jar PATH` to share one cookie jar across sequential URLs with `-j 1`. A missing jar starts empty. The file is private JSON, not a Netscape file; `--cookie-file` remains a read-only seed. With a shared jar, cookie seeds apply to the first URL only. Do not share the jar, put it in source control, or use one path from concurrent commands.
 
 ```sh
-blood-browser eval https://example.test/a --html '<p>First</p>' --cookie-jar demo.jar --script 'document.cookie="theme=dark; Path=/"'
-blood-browser eval https://example.test/b --html '<p>Second</p>' --cookie-jar demo.jar --script 'document.cookie'
+# Sequential: cookies from the first page carry to the second
+blood-browser text -j 1 --cookie-jar demo.jar https://example.test/a https://example.test/b
 ```
 
 ## Pages that never settle
@@ -210,10 +212,11 @@ including the combined render:
    checkpoint that never returns to the parser is also limited to one
    settlement budget, even before DOM ready. A requested sleep on a quiet
    page is not a retry loop.
-3. At the soft limit, stop page callbacks, skip remaining actions, and return
-   the current document or picture with success and the note
-   `page did not settle`. A final eval can still read the document; an eval
-   that itself overruns the soft limit has no result and returns JSON null.
+3. At the soft limit, page callbacks stop. A passive snapshot can still
+   succeed with the note `page did not settle`. Required waits must match
+   the final state. If the cutoff prevents the next action from running,
+   the job fails with a timeout (exit 5). A final eval can still read the
+   document. An eval that overruns its own soft limit returns JSON null.
    The note appears on stderr for plain CLI output, in `notes` for JSON
    envelopes and in the service's `X-Blood-Note` response header.
 

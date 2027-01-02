@@ -79,7 +79,7 @@ const checks = {
     assert.match(text,/Meet at noon/);
   }],
   'guides/waiting': ['Done','Ready','North','Saved'],
-  'guides/forms': ['Welcome, Ada','"m"'],
+  'guides/forms': ['Welcome, Ada','"m"',json(['Kyoto',true])],
   'guides/sessions': ['"theme=dark"','theme=dark\n'],
   'guides/interception': ['200 Local guide\n','Final\n'],
   'guides/files': ['notes.txt: Meet at noon\n',(out,cwd)=>{
@@ -105,8 +105,11 @@ const checks = {
     out=>assert.deepEqual(out.trim().split('\n').map(s=>JSON.parse(s).content),['North','South'])],
   'about/troubleshooting': [out=>assert.equal(JSON.parse(out.slice(out.indexOf('{'))).content,'Local check')],
   install: [/prerequisites/, /system font files: [1-9]/],
-  cli: ['Final', 'Draft', '# Field notes\n\nTake **care**.\n', png('notes.png',640,360), '2'],
-  playwright: ['cdp-server', 'Saved\n'],
+  cli: ['Final', 'Draft', '# Field notes\n\nTake **care**.\n', png('notes.png',640,360), '2', json({drinks:['Tea','Coffee']})],
+  playwright: ['cdp-server', (out,cwd)=>{
+    assert.equal(out,'Saved\n');
+    png('page.png',1280,720)(out,cwd);
+  }],
   migrate: ['cdp-server','1\n1\n'],
   puppeteer: ['cdp-server', '["Tea","Coffee"]\n'],
 };

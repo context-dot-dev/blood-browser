@@ -1,0 +1,1496 @@
+/// The interpreter's fast loop: instructions whose usual case touches only registers, constants, inline
+/// caches and heap words that exist already, and calls and returns between ordinary functions of one realm.
+/// It changes nothing before it knows that it can finish an instruction. Whatever it can't finish it leaves
+/// to `interpret_all`, which knows every case and comes back here for the next one.
+///
+/// What makes it fast is what it doesn't repeat. The vectors of the runtime are held as slices, and the
+/// registers of the frame as one slice of `WINDOW` values, checked once per call and return: a register
+/// number of one byte is inside it by construction. The first byte of an instruction, with the bit for the
+/// wide form, selects the arm, so no arm has to ask again what it is executing.
+namespace js
+
+/// Registers that the short form of an instruction can name.
+priv const WINDOW: u64 = 256
+
+/// Upper halves of an integer and of an object.
+priv const INT_HIGH: u32 = 0xFFF9_0000
+priv const OBJECT_HIGH: u32 = 0xFFFB_0000
+
+/// How `Func.direct` says that a call needs only a frame, and what `this` is then.
+priv const DIRECT_STRICT: u8 = 1
+priv const DIRECT_SLOPPY: u8 = 2
+priv const DIRECT_ARROW: u8 = 3
+priv const DIRECT_MODULE_ARROW: u8 = 4
+/// With one of these: `hot_answer` may do without the frame.
+priv const DIRECT_ANSWER: u8 = 8
+/// A full frame cannot be proved to fit by checking the hot window alone.
+priv const DIRECT_WIDE: u8 = 16
+
+/// What `Func.direct` of a compiled function is. Those that need an activation or a class go through
+/// the general path.
+priv fn direct_call(f: Func, module: bool) -> u8 {
+    if f.index == 0 || f.generator || f.async_fn || f.reduction != 0 { return 0 }
+    let quick = if f.leaf != 0 || f.expression.op != 0 { DIRECT_ANSWER } else { 0u8 }
+    let wide = if f.regs.to_u64() > WINDOW { DIRECT_WIDE } else { 0u8 }
+    quick | wide | match f.kind {
+        .Normal | .Method | .Getter | .Setter => if f.strict { DIRECT_STRICT } else { DIRECT_SLOPPY }
+        .Arrow => if module { DIRECT_MODULE_ARROW } else { DIRECT_ARROW }
+        _ => { return 0 }
+    }
+}
+
+/// The tags as the loop knows them. They pass through `black_box` once per entry: as constants the compiler
+/// would rebuild each from 64 bits of immediate, twice for every test, where a shift and a compare do.
+@derive(Copy)
+priv struct Tags { int: u64, int_high: u32, object: u32 }
+
+@inline(always)
+priv fn Tags.is_int(t: Tags, v: Value) -> bool { (v.bits >> 32).to_u32() == t.int_high }
+@inline(always)
+priv fn Tags.is_object(t: Tags, v: Value) -> bool { (v.bits >> 32).to_u32() == t.object }
+@inline(always)
+priv fn Tags.are_ints(t: Tags, x: Value, y: Value) -> bool { ((x.bits ^ t.int) | (y.bits ^ t.int)) >> 32 == 0 }
+@inline(always)
+priv fn Tags.make_int(t: Tags, n: i32) -> Value { Value { bits: t.int | n.to_u32().to_u64() } }
+
+/// The exact result of an operation on two integers.
+@inline(always)
+priv fn put_exact(mut regs: [Value], t: Tags, a: u32, n: i64) {
+    regs[a & 255] = if n.to_i32().to_i64() == n { t.make_int(n.to_i32()) } else { Value.double(n.to_f64()) }
+}
+
+/// Operation `k`, counted from BIN, on two integers. False when it needs the general rules.
+@inline(always)
+@overflow(wrap)
+priv fn int_binary(mut regs: [Value], t: Tags, k: u32, a: u32, l: i32, r: i32) -> bool {
+    let v = match k {
+        0 => { put_exact(mut regs, t, a, l.to_i64() + r.to_i64()); return true }
+        1 => { put_exact(mut regs, t, a, l.to_i64() - r.to_i64()); return true }
+        2 => {
+            let n = l.to_i64() * r.to_i64()
+            if n == 0 && (l | r) < 0 { regs[a & 255] = Value.double(-0.0) } else { put_exact(mut regs, t, a, n) }
+            return true
+        }
+        3 => { regs[a & 255] = Value.num(l.to_f64() / r.to_f64()); return true }
+        8 => { regs[a & 255] = Value.uint((l.to_u32() >> (r.to_u32() & 31)).to_u64()); return true }
+        4 => { if l < 0 || r <= 0 { return false }; (l.to_u32() % r.to_u32()).to_i32() }
+        6 => (l.to_u32() << (r.to_u32() & 31)).to_i32()
+        7 => l >> (r & 31)
+        9 => l & r
+        10 => l | r
+        11 => l ^ r
+        _ => { return false }
+    }
+    regs[a & 255] = t.make_int(v)
+    true
+}
+
+/// Operation `k` on two values that aren't both integers. False unless both are numbers.
+@inline(always)
+@overflow(wrap)
+priv fn number_binary(mut regs: [Value], k: u32, a: u32, x: Value, y: Value) -> bool {
+    if k > 3 || !x.is_number() || !y.is_number() { return false }
+    let l = x.as_num()
+    let r = y.as_num()
+    regs[a & 255] = Value.num(match k { 0 => l + r, 1 => l - r, 2 => l * r, _ => l / r })
+    true
+}
+
+/// The short form of a binary operator.
+@inline(always)
+@overflow(wrap)
+priv fn short_binary(mut regs: [Value], t: Tags, k: u32, a: u32, b: u32, c: u32) -> bool {
+    let x = regs[b & 255]
+    if c >= 128 {
+        if t.is_int(x) { return int_binary(mut regs, t, k, a, x.as_int(), (c - 128).to_i32()) }
+        return number_binary(mut regs, k, a, x, Value.int((c - 128).to_i32()))
+    }
+    let y = regs[c & 255]
+    if t.are_ints(x, y) { return int_binary(mut regs, t, k, a, x.as_int(), y.as_int()) }
+    number_binary(mut regs, k, a, x, y)
+}
+
+/// The right operand in wide form, or EMPTY for a register outside the window.
+@inline(always)
+@overflow(wrap)
+priv fn wide_rhs(regs: [Value], consts: [Value], c: u32) -> Value {
+    if c < 128 { regs[c] }
+    else if c < RHS_CONST { Value { bits: INT_BITS | (c - 128).to_u64() } }
+    else if c < 0x8000_0000 { consts[c & ~RHS_CONST] }
+    else if c & 0x7FFF_FFFF < 256 { regs[c & 255] }
+    else { EMPTY }
+}
+
+/// A set of outcomes for each relation, by its number modulo 8: `<`, `<=`, `>`, `>=`, `==`, `!=`, `===`, `!==`.
+/// 1 stands for less, 2 for equal, 4 for greater, 8 for unordered.
+priv const OUTCOMES: u32 = 0xD2D2_6431
+
+/// 1 or 0 for whether relation `k` (12 to 19) holds.
+@inline(always)
+@overflow(wrap)
+priv fn int_relation(k: u32, l: i32, r: i32) -> u32 {
+    let outcome: u32 = if l < r { 1 } else if l == r { 2 } else { 4 }
+    if (OUTCOMES >> ((k & 7) * 4)) & outcome != 0 { 1 } else { 0 }
+}
+
+/// The same for any values, with 2 when it needs the general rules.
+@inline(never)
+@overflow(wrap)
+priv fn hot_relation(heap: [u64], k: u32, x: Value, y: Value) -> u32 {
+    if x.is_number() && y.is_number() {
+        let l = x.as_num()
+        let r = y.as_num()
+        let outcome: u32 = if l < r { 1 } else if l == r { 2 } else if l > r { 4 } else { 8 }
+        return if (OUTCOMES >> ((k & 7) * 4)) & outcome != 0 { 1 } else { 0 }
+    }
+    if k < 16 { hot_equal(heap, k, x, y) } else { 2 }
+}
+
+/// `quick_equal` of two values that aren't both numbers.
+@inline(always)
+priv fn hot_equal(heap: [u64], k: u32, x: Value, y: Value) -> u32 {
+    let same: u32 = if k & 1 == 0 { 1 } else { 0 }
+    if x.bits == y.bits { return same }
+    if x.is_string() && y.is_string() {
+        let a = heap[x.ix()]
+        let b = heap[y.ix()]
+        return if a.to_u32() != b.to_u32() || a & b & HF_ATOM != 0 { same ^ 1 } else { 2 }
+    }
+    if x.is_bigint() || y.is_bigint() { return 2 }
+    if k >= 14 { return same ^ 1 }
+    if x.is_nullish() && y.is_nullish() { return same }
+    if x.is_object() && y.is_object() { return same ^ 1 }
+    2
+}
+
+/// `Runtime.truthy`.
+@inline(never)
+priv fn hot_truthy(heap: [u64], v: Value) -> bool {
+    if v.is_int() { return v.as_int() != 0 }
+    if v.bits < SPECIAL_BITS { return v.as_num() != 0.0 && v.bits != NAN.bits }
+    if v.bits < OBJECT_BITS { return v.bits == TRUE.bits }
+    if v.is_object() { return (heap[v.ix()] >> 32).to_u8() != CLASS_HOST_ALL }
+    if v.is_string() || v.is_bigint() { return heap[v.ix()].to_u32() != 0 }
+    true
+}
+
+/// Where a site that isn't on its first shape finds a property to read, or 0.
+@inline(never)
+@overflow(wrap)
+priv fn read_slot(heap: [u64], s: Site, o: u32, epoch: u32) -> u32 {
+    let h = heap[o]
+    let shape = h.to_u32()
+    if s.key == js.sym.LENGTH && (h >> 32).to_u8() == CLASS_ARRAY { return o + 2 }
+    if s.inherited == shape && s.epoch == epoch && s.holder != 0 {
+        return if s.slot >= ACCESS_SLOT { 0 } else { s.holder }
+    }
+    for i in 0u32..4 {
+        if s.shapes[i] == shape {
+            let off = s.slots[i]
+            if s.watched & (1u8 << i.to_u8()) != 0 { return if s.epoch == epoch && s.accessors & (1u8 << i.to_u8()) == 0 { off } else { 0 } }
+            return if off & OVERFLOW_OFFSET == 0 { o + off } else { (heap[o + 1] >> 32).to_u32() + (off & ~OVERFLOW_OFFSET) }
+        }
+    }
+    0
+}
+
+/// The same for a property to write. An addition that the site remembers gives the object its new shape.
+@inline(never)
+@overflow(wrap)
+priv fn write_slot(mut heap: [u64], shapes: [Shape], s: Site, o: u32, epoch: u32) -> u32 {
+    let h = heap[o]
+    let shape = h.to_u32()
+    if s.inherited == shape && s.epoch == epoch {
+        if s.holder != 0 { return 0 }
+        if h & (HF_WATCHED | HF_LAZY) == 0 {
+            let at = o + 2 + shapes[shape].count
+            heap[o] = (h & 0xFFFF_FFFF_0000_0000) | s.slot.to_u64()
+            return at
+        }
+    }
+    for i in 0u32..4 {
+        if s.shapes[i] == shape {
+            if s.watched & (17u8 << i.to_u8()) != 0 { return 0 }
+            let off = s.slots[i]
+            return if off & OVERFLOW_OFFSET == 0 { o + off } else { (heap[o + 1] >> 32).to_u32() + (off & ~OVERFLOW_OFFSET) }
+        }
+    }
+    0
+}
+
+/// The heap word of slot `c` of the scope `levels` out.
+@inline(always)
+@overflow(wrap)
+priv fn hot_scope(heap: [u64], env: Value, levels: u32, c: u32) -> u32 {
+    let e = env.ix()
+    for _ in 0u32..levels { e = heap[e + 2].to_u32() }
+    if c < ENV_INLINE { e + ENV_FIRST + c } else { (heap[e + 1] >> 32).to_u32() + 1 + c - ENV_INLINE }
+}
+
+/// The binary operators by name: BIN plus the number `binary` knows them by. Patterns need the numbers written out.
+priv const HOT_ADD: u32 = 2
+priv const HOT_SUB: u32 = 3
+priv const HOT_MUL: u32 = 4
+priv const HOT_DIV: u32 = 5
+priv const HOT_MOD: u32 = 6
+priv const HOT_SHL: u32 = 8
+priv const HOT_SHR: u32 = 9
+priv const HOT_USHR: u32 = 10
+priv const HOT_BIT_AND: u32 = 11
+priv const HOT_BIT_OR: u32 = 12
+priv const HOT_BIT_XOR: u32 = 13
+priv const HOT_EQ: u32 = 14
+priv const HOT_NE: u32 = 15
+priv const HOT_SAME: u32 = 16
+priv const HOT_DIFFERS: u32 = 17
+priv const HOT_LESS: u32 = 18
+priv const HOT_LESS_EQ: u32 = 19
+priv const HOT_MORE: u32 = 20
+priv const HOT_MORE_EQ: u32 = 21
+
+/// The wide forms: the number of the opcode, with bit 128.
+priv const WIDE_ADD: u32 = 130
+priv const WIDE_SUB: u32 = 131
+priv const WIDE_MUL: u32 = 132
+priv const WIDE_DIV: u32 = 133
+priv const WIDE_MOD: u32 = 134
+priv const WIDE_SHL: u32 = 136
+priv const WIDE_SHR: u32 = 137
+priv const WIDE_USHR: u32 = 138
+priv const WIDE_AND: u32 = 139
+priv const WIDE_OR: u32 = 140
+priv const WIDE_XOR: u32 = 141
+priv const WIDE_EQ: u32 = 142
+priv const WIDE_NE: u32 = 143
+priv const WIDE_SAME: u32 = 144
+priv const WIDE_DIFFERS: u32 = 145
+priv const WIDE_LESS: u32 = 146
+priv const WIDE_LESS_EQ: u32 = 147
+priv const WIDE_MORE: u32 = 148
+priv const WIDE_MORE_EQ: u32 = 149
+priv const WIDE_CLOSURE: u32 = 168
+priv const WIDE_FINALLY: u32 = 207
+priv const WIDE_JDEF: u32 = 157
+priv const WIDE_JEMPTY: u32 = 205
+priv const WIDE_JF: u32 = 154
+priv const WIDE_JFCMP: u32 = 129
+priv const WIDE_JMP: u32 = 153
+priv const WIDE_JNULL: u32 = 156
+priv const WIDE_JT: u32 = 155
+priv const WIDE_LOOP_LT: u32 = 245
+priv const WIDE_RECORD: u32 = 244
+priv const WIDE_SCOPED: u32 = 210
+priv const WIDE_SET_SCOPED: u32 = 211
+priv const WIDE_OBJECT: u32 = 163
+priv const WIDE_SPREAD: u32 = 166
+priv const WIDE_DEFINE: u32 = 167
+priv const WIDE_COPY: u32 = 186
+priv const WIDE_UNPACK: u32 = 187
+priv const WIDE_PROTO: u32 = 190
+priv const WIDE_METHOD: u32 = 201
+priv const WIDE_ACCESS: u32 = 193
+priv const WIDE_TO_TEXT: u32 = 188
+priv const WIDE_DEL: u32 = 162
+priv const WIDE_TO_ARGS: u32 = 196
+priv const WIDE_REST: u32 = 174
+priv const WIDE_CALL_LIST: u32 = 197
+priv const WIDE_NEW_LIST: u32 = 198
+priv const WIDE_REENV: u32 = 192
+priv const WIDE_READ: u32 = 178
+priv const WIDE_WRITE: u32 = 179
+priv const WIDE_CHECK: u32 = 180
+priv const WIDE_FOR_KEYS: u32 = 204
+priv const WIDE_ITER: u32 = 184
+priv const WIDE_CLOSE_ITER: u32 = 200
+priv const WIDE_NAME_VALUE: u32 = 239
+priv const WIDE_REGEXP_LITERAL: u32 = 247
+priv const WIDE_RESOLVE: u32 = 219
+priv const WIDE_READ_AT: u32 = 220
+priv const WIDE_WRITE_AT: u32 = 221
+priv const WIDE_WITH_THIS: u32 = 222
+priv const WIDE_PARAMETERS_DONE: u32 = 223
+priv const WIDE_TOP: u32 = 203
+priv const WIDE_RARE: u32 = 254
+priv const WIDE_EXIT: u32 = 209
+priv const WIDE_SET_TOP: u32 = 213
+priv const WIDE_ARRAY: u32 = 164
+priv const WIDE_ENV: u32 = 212
+priv const WIDE_TRY: u32 = 182
+priv const WIDE_GET: u32 = 158
+priv const WIDE_PUT: u32 = 159
+priv const WIDE_SUPER_GET: u32 = 214
+priv const WIDE_SUPER_SET: u32 = 215
+priv const WIDE_SUPER_BASE: u32 = 251
+
+/// The heap word of top-level name `name` of `unit`, as `top_slot` finds it, or 0 when it has to be searched
+/// for or may not be used this way. `lexical` and `global` are cells of the realm.
+@inline(never)
+@overflow(wrap)
+priv fn hot_top(heap: [u64], shapes: [Shape], units: [Unit], unit: u32, env: Value, name: u32, c: u32, lexical: u32, global: u32, write: bool) -> u32 {
+    let names: view Vec<NameIC> = units[unit].bindings
+    if names.is_empty() { return 0 }
+    let hit = names[name]
+    if hit.scope == 0 || (if write { !hit.writable } else { hit.accessor }) { return 0 }
+    let at = lexical
+    if c & 127 != 0 {
+        at = env.ix()
+        for _ in 1u32..c & 127 { at = heap[at + 2].to_u32() }
+    }
+    let shape = hit.scope
+    if heap[at].to_u32() != shape { return 0 }
+    if hit.owner != 0 {
+        at = if hit.module != 0 { hit.module } else { global }
+        shape = hit.owner
+        if heap[at].to_u32() != shape { return 0 }
+    }
+    let s: view Shape = shapes[shape]
+    if hit.slot < s.inline_slots.to_u32() { at + 2 + s.hidden.to_u32() + hit.slot }
+    else { (heap[at + 1] >> 32).to_u32() + 1 + hit.slot - s.inline_slots.to_u32() }
+}
+
+/// Instructions that make a cell, and those for which `interpret_all` has nothing but a call of `slow_op`.
+/// Returns the length of the instruction at `pc`.
+@inline(never)
+@overflow(wrap)
+priv fn hot_make(mut rt: Runtime, pc: u32, base: u32) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let ins = rt.code[pc]
+    let a = (ins >> 8) & 255
+    let b = (ins >> 16) & 255
+    let c = ins >> 24
+    let size: u32 = 1
+    if ins & 128 != 0 {
+        a = rt.code[pc + 1]
+        b = rt.code[pc + 2]
+        c = rt.code[pc + 3]
+        size = 4
+    }
+    let v = match ins & 127 {
+        RECORD => {
+            // Its shape has inline data properties only. Every word is written once.
+            let n = rt.shapes[b].count
+            let words = rt.shapes[b].words.to_u32()
+            let o = rt.alloc(words)
+            rt.heap[o] = head(rt.shapes[b].class, b, words)
+            rt.heap[o + 1] = 0
+            for i in 0u32..n { rt.heap[o + 2 + i] = rt.stack[base + c + i].bits }
+            for i in o + 2 + n..o + words { rt.heap[i] = UNDEFINED.bits }
+            Value.object(o)
+        }
+        CLOSURE => closure(mut rt, b, rt.stack[base + 1])
+        ARRAY => {
+            if b == 0 || b > 65535 {
+                let v = rt.new_array_sized(b)
+                let list = rt.elems(v.ix())
+                for i in 0u32..b { rt.heap[list + 1 + i] = rt.stack[base + c + i].bits }
+                v
+            } else {
+                // The array and its list are two cells, but one allocation.
+                let shape = plain_array(mut rt)
+                let room = b | 1
+                let o = rt.alloc(5 + room)
+                rt.heap[o] = head(CLASS_ARRAY, shape, 4)
+                rt.heap[o + 1] = (o + 4).to_u64()
+                rt.heap[o + 2] = Value.int(b.to_i32()).bits
+                rt.heap[o + 3] = UNDEFINED.bits
+                rt.heap[o + 4] = head(KIND_LIST, room, 0)
+                for i in 0u32..b { rt.heap[o + 5 + i] = rt.stack[base + c + i].bits }
+                if room != b { rt.heap[o + 5 + b] = EMPTY.bits }
+                Value.object(o)
+            }
+        }
+        ENV => new_scope(mut rt, rt.stack[base + a], b, c)
+        op => {
+            let last = rt.frames.len() - 1
+            if op == NAME_VALUE && c == 0 {
+                // `const f = () => ...`: the closure made just before, which has no properties yet.
+                let f = rt.stack[base + a]
+                if f.is_object() && (rt.heap[f.ix()] >> 32).to_u8() == CLASS_FUNCTION && rt.heap[f.ix()] & HF_LAZY != 0 {
+                    let unit = rt.funcs[rt.frames[last].func].unit
+                    rt.heap[f.ix() + 6] = rt.unit_name(unit, b).bits
+                    return size
+                }
+            }
+            let frame = rt.frames[last]
+            rt.frames[last].pc = pc + size
+            slow_op(mut rt, frame, op, base + a, b, c)?
+            return size
+        }
+    }
+    rt.stack[base + a] = v
+    size
+}
+
+/// Complete a named property instruction. Short instructions have ruled out a data hit;
+/// wide ones name registers or sites beyond 255, so decode and probe those here.
+/// The continuation is either past the instruction or in the function it called.
+@inline(never)
+@overflow(wrap)
+priv fn hot_property(mut rt: Runtime, pc: u32) needs { jsjit.RunGenerated } fails { Throw } {
+    let ins = rt.code[pc]
+    let last = rt.frames.len() - 1
+    let frame = rt.frames[last]
+    let get = ins & 127 == GET
+    let a = (ins >> 8) & 255
+    let b = (ins >> 16) & 255
+    let c = ins >> 24
+    let size = 1u32
+    if ins & 128 != 0 {
+        a = rt.code[pc + 1]
+        b = rt.code[pc + 2]
+        c = rt.code[pc + 3]
+        size = 4
+    }
+    rt.frames[last].pc = pc + size
+    let o = rt.stack[frame.base + b]
+    let dst = frame.base + a
+    let site = frame.first_site + c
+    if size == 4 {
+        let slot = cached_slot(mut rt, site, o, get)
+        if slot != 0 && slot != NIL {
+            if get { rt.stack[dst] = Value { bits: rt.heap[slot] } } else { rt.heap[slot] = rt.stack[dst].bits }
+            return
+        }
+    }
+    let at = if o.is_object() {
+        let s: view Site = rt.sites[site]
+        if s.slot == ACCESS_SLOT && s.epoch == rt.epoch && s.inherited == rt.heap[o.ix()].to_u32() && s.holder != 0 {
+            s.holder
+        } else { accessor_address(rt, site, o) }
+    } else { 0 }
+    // A get has no source register and no strict assignment semantics.
+    let strict = !get && rt.funcs[frame.func].strict
+    if at == 0 { property_miss(mut rt, site, o, dst, get, strict)?; return }
+    let value = if get { UNDEFINED } else { rt.stack[dst] }
+    let v = accessor_hit(mut rt, site, at, o, value, get, strict, dst)?
+    if get && !v.is_empty() { rt.stack[dst] = v }
+}
+
+/// What `hot_call` did: nothing yet, pushed a frame, or put the result in its register.
+priv const CALL_LEFT: u32 = 0
+priv const CALL_ENTERED: u32 = 1
+priv const CALL_ANSWERED: u32 = 2
+
+/// The frame of an ordinary function of this realm, with `this` bound already, and its first registers.
+@inline(never)
+@overflow(wrap)
+priv fn direct_frame(mut rt: Runtime, number: u32, f: Value, this: Value, args: u32, argc: u32, dst: u32, window: u32) {
+    let info: view Func = rt.funcs[number]
+    let top = rt.top
+    let end = top + info.regs
+    let copied = std.num.min(info.prefix.to_u32(), argc)
+    let start = info.start + copied
+    let first_site = info.first_site
+    rt.top = end
+    rt.frames.items.push(Frame {
+        window, pc: start, base: top, first_site, func: number, dst, argc, args
+        handler: rt.handlers.len().to_u32(), flags: 0, realm: rt.realm, new_target: UNDEFINED
+    })
+    let reach = std.num.max(end, top + 256)
+    if reach.to_u64() > rt.stack.len() { rt.reserve_stack(reach) }
+    for i in 0u32..copied { rt.stack[top + 5 + i] = rt.stack[args + i] }
+    let env = Value { bits: rt.heap[f.ix() + 3] }
+    let regs = rt.stack.items.slice_mut(top.to_u64(), top.to_u64() + 5)
+    regs[0] = UNDEFINED
+    regs[1] = env
+    regs[2] = this
+    regs[3] = f
+    regs[4] = UNDEFINED
+}
+
+/// The part of `push_frame` for calls that need no more than `direct_frame`. False if this isn't one.
+@inline(never)
+@overflow(wrap)
+priv fn push_direct(mut rt: Runtime, args: u32, argc: u32, dst: u32) -> bool {
+    let f = rt.stack[args]
+    let this = rt.stack[args + 1]
+    let number = rt.heap[f.ix() + 2].to_u32()
+    let info: view Func = rt.funcs[number]
+    if info.direct == 0 || info.realm != rt.realm || rt.frames.len() >= 15999 || rt.top.to_u64() + info.regs.to_u64() > rt.max_stack { return false }
+    match info.direct & 7 {
+        DIRECT_STRICT => {}
+        DIRECT_MODULE_ARROW => { this = UNDEFINED }
+        DIRECT_SLOPPY if this.is_object() => {}
+        DIRECT_SLOPPY if !this.is_nullish() => { return false }
+        _ => { this = rt.intrinsics[rt.realm * INTRINSICS + P_GLOBAL] }
+    }
+    let top = rt.top
+    let end = top + info.regs
+    let copied = std.num.min(info.prefix.to_u32(), argc)
+    let start = info.start + copied
+    let first_site = info.first_site
+    let env = Value { bits: rt.heap[f.ix() + 3] }
+    let reach = std.num.max(end, top + 256)
+    if reach.to_u64() > rt.stack.len() { rt.reserve_stack(reach) }
+    rt.top = end
+    // Written out as in `hot_run`: callbacks of sort, filter and the like all come through here.
+    rt.frames.items.push(Frame {
+        pc: start, base: top, first_site, func: number, dst, argc, args: args + 2
+        handler: rt.handlers.len().to_u32(), flags: 0, realm: rt.realm, new_target: UNDEFINED
+    })
+    for i in 0u32..copied { rt.stack[top + 5 + i] = rt.stack[args + 2 + i] }
+    let regs = rt.stack.items.slice_mut(top.to_u64(), top.to_u64() + 5)
+    regs[0] = UNDEFINED
+    regs[1] = env
+    regs[2] = this
+    regs[3] = f
+    regs[4] = UNDEFINED
+    record_hit(mut rt, number)
+    true
+}
+
+/// Calls `f` from the topmost frame, which is at instruction `pc`. The window at `window`, an absolute
+/// register, gets `f` and `this`, and with `given` != 0 the value of that register as the only argument;
+/// other arguments are there already. Nothing has changed when it returns CALL_LEFT.
+@inline(never)
+@overflow(wrap)
+priv fn hot_call(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u32, given: u32, result: u32, pc: u32) -> u32 fails { Throw } {
+    if !f.is_object() || (rt.heap[f.ix()] >> 32).to_u8() != CLASS_FUNCTION { return CALL_LEFT }
+    let number = rt.heap[f.ix() + 2].to_u32()
+    let info = rt.funcs[number]
+    let realm = rt.realm
+    let depth = rt.frames.len()
+    if info.direct == 0 || info.scalar != 0 || info.realm != realm || depth >= 15999 { return CALL_LEFT }
+    let bound = this
+    match info.direct & 7 {
+        DIRECT_STRICT => {}
+        DIRECT_SLOPPY => {
+            if this.is_nullish() { bound = rt.intrinsics[realm * INTRINSICS + P_GLOBAL] }
+            else if !this.is_object() { return CALL_LEFT }
+        }
+        DIRECT_ARROW => { bound = rt.intrinsics[realm * INTRINSICS + P_GLOBAL] }
+        _ => { bound = UNDEFINED }
+    }
+    let top = rt.top
+    if top.to_u64() + info.regs.to_u64() > rt.max_stack { return CALL_LEFT }
+    rt.fuel -= 1
+    {
+        let w = rt.stack.items.slice_mut(window.to_u64(),window.to_u64()+2)
+        w[0] = f
+        w[1] = this
+    }
+    if given != 0 { rt.stack[window + 2] = rt.stack[given] }
+    let last = depth - 1
+    rt.frames[last].pc = pc + 1
+    if info.direct & DIRECT_ANSWER != 0 {
+        let from = (window + 2).to_u64()
+        let v = if info.leaf != 0 { leaf_value(info.leaf, rt.stack[from..from + argc.to_u64()]) } else { inline_expr(mut rt, number, f, window, argc) }
+        if !v.is_empty() { rt.stack[result] = v; return CALL_ANSWERED }
+    }
+    let args = window + 2
+    let dst = result
+    let owned = NIL
+    // The result of a call that is returned at once: a strict function gives up its registers first.
+    let next = rt.code[pc + 1] & 127
+    if next == RET || next == JMP {
+        let frame = rt.frames[last]
+        if frame.flags == 0 && rt.handlers.len() == frame.handler && rt.funcs[frame.func].strict && tail_return(rt.code, pc + 1, result - frame.base) {
+            owned = if frame.window == NIL { frame.base } else { frame.window }
+            for i in 0u32..argc + 2 { rt.stack[owned + i] = rt.stack[window + i] }
+            rt.frames.truncate(last)
+            dst = frame.dst
+            args = owned + 2
+            rt.top = args + argc
+        }
+    }
+    direct_frame(mut rt, number, f, bound, args, argc, dst, owned)
+    CALL_ENTERED
+}
+
+/// The same for a native function. What rewrites a chain of array methods belongs to `interpret_all`, and so does
+/// everything that runs a script function without a native frame: `call`, `apply` and the built-ins written in
+/// JavaScript. `native_window` would give each of them a frame of `native_limit`, which is far below the limit of
+/// script frames, and a recursion through them would end early.
+@inline(never)
+@overflow(wrap)
+priv fn hot_native(mut rt: Runtime, f: Value, this: Value, window: u32, argc: u32, given: u32, dst: u32, pc: u32) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let raw = rt.heap[f.ix() + 2]
+    if raw & (NATIVE_NODE_METHOD.to_u64() << 36) != 0 {
+        // A projected method is neither a forwarding call nor a quick-table
+        // intrinsic. It cannot call back. Leave the scratch window untouched
+        // until we know that the original native really needs it.
+        rt.frames[rt.frames.len() - 1].pc = pc + 1
+        rt.fuel -= 1
+        // As in node_call. Blood leaves that helper out of line even with
+        // inline(always), spilling the window and loading the descriptor again.
+        if !rt.worlds && rt.realm == rt.host.bindings.realm && raw >> 40 == rt.realm.to_u64() &&
+            rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit) &&
+            rt.fuel > 4 && !rt.terminated && !rt.out_of_memory && rt.live_bytes + rt.debt <= rt.heap_limit {
+            let args = if given != 0 { given } else { window + 2 }
+            let v = web.node_method(mut rt, this, rt.heap[f.ix() + 4].to_u32(), args, argc)
+            if !v.is_empty() {
+                rt.fuel -= 4
+                if rt.fuel <= 0 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit { rt.poll()? }
+                rt.ret = UNDEFINED
+                rt.stack[dst] = v
+                return CALL_ANSWERED
+            }
+        }
+        rt.stack[window] = f
+        rt.stack[window + 1] = this
+        if given != 0 { rt.stack[window + 2] = rt.stack[given] }
+        let result = native_window(mut rt, f, window + 2, argc)?
+        rt.stack[dst] = result
+        return CALL_ANSWERED
+    }
+    let place = ((raw & 4095) << 7) | ((raw >> 12) & 65535)
+    let q = if raw & 4095 < 32 && (raw >> 12) & 65535 < 128 { rt.quick[place] } else { 0 }
+    if q >= Q_CALL {
+        if q != Q_CALL { return CALL_LEFT }
+        // Only a small built-in can be called from here: `hasOwnProperty.call(o, key)`.
+        let inner = quick_number_of(rt, this)
+        if inner == 0 || inner >= Q_CALL { return CALL_LEFT }
+    }
+    rt.fuel -= 1
+    {
+        let w = rt.stack.items.slice_mut(window.to_u64(),window.to_u64()+2)
+        w[0] = f
+        w[1] = this
+    }
+    if given != 0 { rt.stack[window + 2] = rt.stack[given] }
+    rt.frames[rt.frames.len() - 1].pc = pc + 1
+    if q != 0 {
+        let v = quick_call(mut rt, q, window, argc)?
+        if !v.is_empty() { rt.stack[dst] = v; return CALL_ANSWERED }
+    }
+    let result = native_window(mut rt, f, window + 2, argc)?
+    rt.stack[dst] = result
+    CALL_ANSWERED
+}
+
+/// `+` of values that aren't both numbers, into register `dst`. The frame goes on at `next`.
+@inline(never)
+priv fn hot_plus(mut rt: Runtime, x: Value, y: Value, dst: u32, next: u32) needs { jsjit.RunGenerated } fails { Throw } {
+    let last = rt.frames.len() - 1
+    rt.frames[last].pc = next
+    let v = binary(mut rt, 0, x, y)?
+    rt.stack[dst] = v
+}
+
+/// The next value of a loop over the genuine iterator of an array, as in `interpret_all`, or EMPTY.
+@inline(never)
+@overflow(wrap)
+priv fn hot_next(mut heap: [u64], state: Value, next: Value, c: u32) -> Value {
+    if !state.is_object() || !(c == 0 || (c == 1 && heap[state.ix() + 5] != TRUE.bits)) || heap[state.ix() + 4] != next.bits { return EMPTY }
+    let it = Value { bits: heap[state.ix() + 3] }
+    if !it.is_object() || (heap[it.ix()] >> 32).to_u8() != CLASS_STATE || heap[it.ix() + 2] != Value.raw(STATE_ARRAY_ITERATOR.to_u64()).bits || heap[it.ix() + 5] != 3 { return EMPTY }
+    let obj = Value { bits: heap[it.ix() + 3] }
+    let index = Value { bits: heap[it.ix() + 4] }
+    if !obj.is_object() || !index.is_int() || (heap[obj.ix()] >> 32).to_u8() != CLASS_ARRAY { return EMPTY }
+    let i = index.ix()
+    let list = heap[obj.ix() + 1].to_u32()
+    if i >= heap[list].to_u32() { return EMPTY }
+    let v = Value { bits: heap[list + 1 + i] }
+    if !v.is_empty() { heap[it.ix() + 4] = Value.uint(i.to_u64() + 1).bits }
+    v
+}
+
+/// `obj[key]` beyond dense arrays, as in `interpret_all`, or EMPTY when the general rules are needed.
+@inline(never)
+@overflow(wrap)
+priv fn hot_index(mut rt: Runtime, obj: Value, key: Value) -> Value needs { jsjit.RunGenerated } {
+    if obj.is_object() {
+        let class = (rt.heap[obj.ix()] >> 32).to_u8()
+        if key.is_int() {
+            if class == CLASS_HOST && key.as_int() >= 0 && !rt.worlds && rt.realm == rt.host.bindings.realm {
+                let v = web.fast_host_index(mut rt, obj.ix(), key.ix())
+                if !v.is_empty() { return v }
+            }
+        } else if class == CLASS_OBJECT && key.is_string() {
+            let s = rt.shapes[rt.heap[obj.ix()].to_u32()]
+            if s.flags & SF_DICT == 0 && s.hidden == 0 && s.count <= s.inline_slots {
+                for i in 0u32..s.count {
+                    let p = rt.tables[s.table].props[i]
+                    if p.key == key.bits {
+                        if p.flags & ACCESSOR == 0 { return Value { bits: rt.heap[obj.ix() + 2 + i] } }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    index_fast(mut rt, obj, key)
+}
+
+/// Whether the frame's window can be held as one slice. `reserve_stack` makes room for it.
+@inline(never)
+priv fn hot_room(mut rt: Runtime, base: u32) { rt.reserve_stack(base + 256) }
+
+/// `hot_run` gives a pc or one of these: the activation at `entry` returned, with its value in `rt.ret`, or a call,
+/// return or back edge came to a place that has generated code. The topmost frame has that place.
+priv const HOT_CODE: u32 = 0xFFFF_FFFE
+priv const HOT_DONE: u32 = 0xFFFF_FFFF
+
+/// Runs until the activation at `entry` returns, or gives EMPTY for the driver to go on with generated code. Short
+/// callbacks never need more than the fast loop, and don't pay for entering the other one.
+@inline(never)
+priv fn interpret(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    // Without fuel the next call or back edge polls, which the full loop does. Generated code often leaves for just that.
+    if !COUNT_FETCHES && !rt.host.tools.recording_coverage && rt.fuel > 1 {
+        let pc = hot_run(mut rt, rt.frames[rt.frames.len() - 1].pc, entry)?
+        if pc == HOT_DONE {
+            let result = std.mem.replace(mut rt.ret, UNDEFINED)
+            if jsjit.RunGenerated.enabled() && result.is_empty() { fail rt.syntax_error("Empty activation result") }
+            return result
+        }
+        if jsjit.RunGenerated.enabled() && pc == HOT_CODE { return EMPTY }
+        let last = rt.frames.len() - 1
+        rt.frames[last].pc = pc
+    }
+    interpret_all(mut rt, entry)?
+}
+
+/// Runs the topmost frame from `start` on, and what it calls, until an instruction needs `interpret_all`.
+/// Returns that instruction's place, whose frame is the topmost one then, or HOT_CODE or HOT_DONE. Calls, returns
+/// and back edges ask the tier in the same places and words as there.
+@inline(never)
+@overflow(wrap)
+priv fn hot_run(mut rt: Runtime, start: u32, entry: u64) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let cold = jsjit.RunGenerated.enabled()
+    let tags = Tags { int: INT_BITS.black_box(), int_high: INT_HIGH.black_box(), object: OBJECT_HIGH.black_box() }
+    let pc = start.to_u64()
+    let realm = rt.realm
+    let base = rt.frames[rt.frames.len() - 1].base
+    let first_site = rt.frames[rt.frames.len() - 1].first_site
+    if base.to_u64() + WINDOW > rt.stack.len() { hot_room(mut rt, base) }
+    // The registers only ever grow, so an old length is good for deciding that something fits.
+    let reach = rt.stack.len()
+    let regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+    loop {
+        let ins = rt.code[pc]
+        // Every arm decodes the operands it has: the longer forms have theirs in the words behind this one.
+        match ins & 255 {
+            MOV => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                regs[a] = regs[b]
+                pc += 1
+            }
+            LOAD => {
+                let a = (ins >> 8) & 255
+                regs[a] = rt.consts[ins >> 16]
+                pc += 1
+            }
+            HOT_ADD => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 0, a, b, c) {
+                    let x = regs[b]
+                    let y = if c < 128 { regs[c] } else { Value.int((c - 128).to_i32()) }
+                    hot_plus(mut rt, x, y, base + a, pc.to_u32() + 1)?
+                    regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                }
+                pc += 1
+            }
+            HOT_SUB => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 1, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_MUL => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 2, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_DIV => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 3, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_MOD => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 4, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_SHL => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 6, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_SHR => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 7, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_USHR => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 8, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_BIT_AND => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 9, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_BIT_OR => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 10, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_BIT_XOR => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if !short_binary(mut regs, tags, 11, a, b, c) { return pc.to_u32() }
+                pc += 1
+            }
+            HOT_EQ | HOT_NE | HOT_SAME | HOT_DIFFERS | HOT_LESS | HOT_LESS_EQ | HOT_MORE | HOT_MORE_EQ => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let x = regs[b]
+                let y = if c < 128 { regs[c] } else { Value.int((c - 128).to_i32()) }
+                let k = (ins & 127) - BIN
+                let held = if tags.are_ints(x, y) { int_relation(k, x.as_int(), y.as_int()) } else { hot_relation(rt.heap, k, x, y) }
+                if held > 1 { return pc.to_u32() }
+                regs[a] = Value { bits: FALSE.bits + held.to_u64() }
+                pc += 1
+            }
+            WIDE_ADD | WIDE_SUB | WIDE_MUL | WIDE_DIV | WIDE_MOD | WIDE_SHL | WIDE_SHR | WIDE_USHR | WIDE_AND | WIDE_OR | WIDE_XOR => {
+                let w = rt.code[pc..pc + 4]
+                if (w[1] | w[2]) > 255 { return pc.to_u32() }
+                let k = (ins & 127) - BIN
+                let x = regs[w[2] & 255]
+                let y = wide_rhs(regs, rt.consts, w[3])
+                if !(if tags.are_ints(x, y) { int_binary(mut regs, tags, k, w[1], x.as_int(), y.as_int()) }
+                    else { number_binary(mut regs, k, w[1], x, y) }) { return pc.to_u32() }
+                pc += 4
+            }
+            WIDE_EQ | WIDE_NE | WIDE_SAME | WIDE_DIFFERS | WIDE_LESS | WIDE_LESS_EQ | WIDE_MORE | WIDE_MORE_EQ => {
+                let w = rt.code[pc..pc + 4]
+                if (w[1] | w[2]) > 255 { return pc.to_u32() }
+                let y = wide_rhs(regs, rt.consts, w[3])
+                if y.is_empty() { return pc.to_u32() }
+                let held = hot_relation(rt.heap, (ins & 127) - BIN, regs[w[2] & 255], y)
+                if held > 1 { return pc.to_u32() }
+                regs[w[1] & 255] = Value { bits: FALSE.bits + held.to_u64() }
+                pc += 4
+            }
+            WIDE_JMP => {
+                let to = rt.code[pc + 2].to_u64()
+                if to <= pc {
+                    if rt.fuel <= 1 { return pc.to_u32() }
+                    rt.fuel -= 1
+                    if cold {
+                        let last = rt.frames.len() - 1
+                        if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                        regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                    }
+                }
+                pc = to
+            }
+            WIDE_JF | WIDE_JT => {
+                let w = rt.code[pc..pc + 4]
+                if w[1] > 255 { return pc.to_u32() }
+                let v = regs[w[1] & 255]
+                let holds = if v.tag() == TAG_SPECIAL { v.bits == TRUE.bits }
+                    else if tags.is_object(v) { (rt.heap[v.ix()] >> 32).to_u8() != CLASS_HOST_ALL }
+                    else if tags.is_int(v) { v.as_int() != 0 }
+                    else { hot_truthy(rt.heap, v) }
+                if holds == (ins & 255 == WIDE_JT) {
+                    let to = w[2].to_u64()
+                    if to <= pc {
+                        if rt.fuel <= 1 { return pc.to_u32() }
+                        rt.fuel -= 1
+                        if cold {
+                            let last = rt.frames.len() - 1
+                            if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                            regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                        }
+                    }
+                    pc = to
+                } else { pc += 4 }
+            }
+            WIDE_JNULL | WIDE_JDEF | WIDE_JEMPTY => {
+                let w = rt.code[pc..pc + 4]
+                if w[1] > 255 { return pc.to_u32() }
+                let v = regs[w[1] & 255]
+                let take = if ins & 255 == WIDE_JNULL { v.is_nullish() }
+                    else if ins & 255 == WIDE_JDEF { !v.is_undefined() } else { v.is_empty() }
+                if take {
+                    let to = w[2].to_u64()
+                    if to <= pc {
+                        if rt.fuel <= 1 { return pc.to_u32() }
+                        rt.fuel -= 1
+                        if cold {
+                            let last = rt.frames.len() - 1
+                            if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                            regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                        }
+                    }
+                    pc = to
+                } else { pc += 4 }
+            }
+            WIDE_LOOP_LT => {
+                let w = rt.code[pc..pc + 4]
+                if rt.fuel <= 1 || w[1] > 255 { return pc.to_u32() }
+                let x = regs[w[1] & 255]
+                if !tags.is_int(x) || x.as_int() == 2147483647 { return pc.to_u32() }
+                let next = x.as_int() + 1
+                let limit = 0i32
+                if w[3] < 128 {
+                    // The limit may be the counter itself.
+                    regs[w[1] & 255] = tags.make_int(next)
+                    let y = regs[w[3]]
+                    if !tags.is_int(y) { regs[w[1] & 255] = x; return pc.to_u32() }
+                    limit = y.as_int()
+                } else if w[3] < RHS_CONST {
+                    regs[w[1] & 255] = tags.make_int(next)
+                    limit = (w[3] - 128).to_i32()
+                } else { return pc.to_u32() }
+                rt.fuel -= 1
+                let to = w[2].to_u64()
+                if next < limit {
+                    pc = to
+                    if cold {
+                        let last = rt.frames.len() - 1
+                        if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                        regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                    }
+                } else { pc += 4 }
+            }
+            STEP_LOCAL => {
+                let a = (ins >> 8) & 255
+                let c = ins >> 24
+                let x = regs[a]
+                if !tags.is_int(x) { return pc.to_u32() }
+                let n = x.as_int().to_i64() + (if c == 0 { 1 } else { -1 })
+                if n.to_i32().to_i64() != n { return pc.to_u32() }
+                regs[a] = Value.int(n.to_i32())
+                pc += 1
+            }
+            UN => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let x = regs[b]
+                if c == 2 { regs[a] = Value.bool(if x.tag() == TAG_SPECIAL { x.bits != TRUE.bits } else { !hot_truthy(rt.heap, x) }) }
+                else {
+                    let v = quick_unary(rt, c, x)
+                    regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                    if v.is_empty() { return pc.to_u32() }
+                    regs[a] = v
+                }
+                pc += 1
+            }
+            AS_NUM => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let x = regs[b]
+                if !x.is_number() { return pc.to_u32() }
+                regs[a] = x
+                pc += 1
+            }
+            WIDE_GET | WIDE_PUT => {
+                hot_property(mut rt, pc.to_u32())?
+                let f: view Frame = rt.frames[rt.frames.len() - 1]
+                base = f.base
+                first_site = f.first_site
+                pc = f.pc.to_u64()
+                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+            }
+            GET => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let o = regs[b]
+                let value = if tags.is_object(o) {
+                    let s: view Site = rt.sites[first_site + c]
+                    let at = if s.shapes[0] == rt.heap[o.ix()].to_u32() && s.inline_offset != 0 {
+                        o.ix() + s.inline_offset.to_u32()
+                    } else {
+                        let slot = read_slot(rt.heap, s, o.ix(), rt.epoch)
+                        if slot == 0 {
+                            hot_property(mut rt, pc.to_u32())?
+                            let f: view Frame = rt.frames[rt.frames.len() - 1]
+                            base = f.base
+                            first_site = f.first_site
+                            pc = f.pc.to_u64()
+                            regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                            continue
+                        }
+                        slot
+                    }
+                    Value { bits: rt.heap[at] }
+                } else if o.is_string() && rt.sites[first_site + c].key == js.sym.LENGTH {
+                    Value.uint(rt.heap[o.ix()].to_u32().to_u64())
+                } else { return pc.to_u32() }
+                regs[a] = value
+                pc += 1
+            }
+            PUT => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let o = regs[b]
+                if !tags.is_object(o) { return pc.to_u32() }
+                let s: view Site = rt.sites[first_site + c]
+                if s.shapes[0] == rt.heap[o.ix()].to_u32() && s.inline_offset != 0 && s.watched & 16 == 0 {
+                    rt.heap[o.ix() + s.inline_offset.to_u32()] = regs[a].bits
+                    pc += 1
+                } else {
+                    let at = write_slot(mut rt.heap, rt.shapes, s, o.ix(), rt.epoch)
+                    if at != 0 {
+                        rt.heap[at] = regs[a].bits
+                        pc += 1
+                    } else {
+                        hot_property(mut rt, pc.to_u32())?
+                        let f: view Frame = rt.frames[rt.frames.len() - 1]
+                        base = f.base
+                        first_site = f.first_site
+                        pc = f.pc.to_u64()
+                        regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                    }
+                }
+            }
+            INDEX => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let o = regs[b]
+                let key = regs[c]
+                let v = EMPTY
+                if tags.is_object(o) && tags.is_int(key) && (rt.heap[o.ix()] >> 32).to_u8() == CLASS_ARRAY {
+                    let list = rt.heap[o.ix() + 1].to_u32()
+                    if key.ix() < rt.heap[list].to_u32() { v = Value { bits: rt.heap[list + 1 + key.ix()] } }
+                }
+                if v.is_empty() {
+                    v = hot_index(mut rt, o, key)
+                    regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                    if v.is_empty() { return pc.to_u32() }
+                }
+                regs[a] = v
+                pc += 1
+            }
+            SETINDEX => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let o = regs[b]
+                let key = regs[c]
+                let at = 0u32
+                if tags.is_object(o) && tags.is_int(key) {
+                    let h = rt.heap[o.ix()]
+                    if (h >> 32).to_u8() == CLASS_ARRAY && h & HF_FROZEN_ELEMS == 0 {
+                        let list = rt.heap[o.ix() + 1].to_u32()
+                        if key.ix() < rt.heap[list].to_u32() && rt.heap[list + 1 + key.ix()] != EMPTY.bits { at = list + 1 + key.ix() }
+                    }
+                }
+                if at != 0 { rt.heap[at] = regs[a].bits }
+                else {
+                    let v = regs[a]
+                    let set = set_index_fast(mut rt, o, key, v)
+                    regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                    if !set { return pc.to_u32() }
+                }
+                pc += 1
+            }
+            SCOPED => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let v = Value { bits: rt.heap[hot_scope(rt.heap, regs[1], b, c)] }
+                if v.is_empty() { return pc.to_u32() }
+                regs[a] = v
+                pc += 1
+            }
+            WIDE_SCOPED => {
+                let w = rt.code[pc..pc + 4]
+                if w[1] > 255 { return pc.to_u32() }
+                let v = Value { bits: rt.heap[hot_scope(rt.heap, regs[1], w[2], w[3])] }
+                if v.is_empty() { return pc.to_u32() }
+                regs[w[1] & 255] = v
+                pc += 4
+            }
+            SET_SCOPED => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let at = hot_scope(rt.heap, regs[1], b >> 1, c)
+                if b & 1 == 0 && rt.heap[at] == EMPTY.bits { return pc.to_u32() }
+                rt.heap[at] = regs[a].bits
+                pc += 1
+            }
+            WIDE_SET_SCOPED => {
+                let w = rt.code[pc..pc + 4]
+                if w[1] > 255 { return pc.to_u32() }
+                let at = hot_scope(rt.heap, regs[1], w[2] >> 1, w[3])
+                if w[2] & 1 == 0 && rt.heap[at] == EMPTY.bits { return pc.to_u32() }
+                rt.heap[at] = regs[w[1] & 255].bits
+                pc += 4
+            }
+            LEAVE => {
+                let a = (ins >> 8) & 255
+                regs[a] = Value { bits: rt.heap[regs[a].ix() + 2] }
+                pc += 1
+            }
+            CLEAR => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if a + b > 256 { return pc.to_u32() }
+                let v = if c == 0 { UNDEFINED } else { EMPTY }
+                for i in a..a + b { regs[i & 255] = v }
+                pc += 1
+            }
+            COERCIBLE => {
+                let a = (ins >> 8) & 255
+                if regs[a].is_nullish() { return pc.to_u32() }
+                pc += 1
+            }
+            ARG => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let f = rt.frames[rt.frames.len() - 1]
+                let v = if b < f.argc { rt.stack[f.args + b] } else { UNDEFINED }
+                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                regs[a] = v
+                pc += 1
+            }
+            TOP | SET_TOP => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let unit = rt.funcs[rt.frames[rt.frames.len() - 1].func].unit
+                let at = hot_top(rt.heap, rt.shapes, rt.units, unit, regs[1], b, c, rt.realms[realm].lexical.ix(), rt.intrinsics[realm * INTRINSICS + P_GLOBAL].ix(), ins & 255 == SET_TOP)
+                if at == 0 || rt.heap[at] == EMPTY.bits { return pc.to_u32() }
+                if ins & 255 == TOP { regs[a] = Value { bits: rt.heap[at] } } else { rt.heap[at] = regs[a].bits }
+                pc += 1
+            }
+            WIDE_TOP | WIDE_SET_TOP => {
+                let w = rt.code[pc..pc + 4]
+                if w[1] > 255 { return pc.to_u32() }
+                let unit = rt.funcs[rt.frames[rt.frames.len() - 1].func].unit
+                let at = hot_top(rt.heap, rt.shapes, rt.units, unit, regs[1], w[2], w[3], rt.realms[realm].lexical.ix(), rt.intrinsics[realm * INTRINSICS + P_GLOBAL].ix(), ins & 255 == WIDE_SET_TOP)
+                if at == 0 || rt.heap[at] == EMPTY.bits { return pc.to_u32() }
+                if ins & 255 == WIDE_TOP { regs[w[1] & 255] = Value { bits: rt.heap[at] } } else { rt.heap[at] = regs[w[1] & 255].bits }
+                pc += 4
+            }
+            RECORD | CLOSURE | ARRAY | ENV | WIDE_RECORD | WIDE_CLOSURE | WIDE_ARRAY | WIDE_ENV |
+            SUPER_BASE | WIDE_SUPER_BASE | SUPER_GET | WIDE_SUPER_GET | SUPER_SET | WIDE_SUPER_SET |
+            OBJECT | WIDE_OBJECT | SPREAD | WIDE_SPREAD | DEFINE | WIDE_DEFINE | COPY | WIDE_COPY |
+            UNPACK | WIDE_UNPACK | PROTO | WIDE_PROTO | METHOD | WIDE_METHOD | ACCESS | WIDE_ACCESS |
+            TO_TEXT | WIDE_TO_TEXT | DEL | WIDE_DEL | TO_ARGS | WIDE_TO_ARGS | REST | WIDE_REST |
+            CALL_LIST | WIDE_CALL_LIST | NEW_LIST | WIDE_NEW_LIST | REENV | WIDE_REENV | READ | WIDE_READ |
+            WRITE | WIDE_WRITE | CHECK | WIDE_CHECK | FOR_KEYS | WIDE_FOR_KEYS | ITER | WIDE_ITER |
+            CLOSE_ITER | WIDE_CLOSE_ITER | NAME_VALUE | WIDE_NAME_VALUE | REGEXP_LITERAL | WIDE_REGEXP_LITERAL | RESOLVE | WIDE_RESOLVE |
+            READ_AT | WIDE_READ_AT | WRITE_AT | WIDE_WRITE_AT | WITH_THIS | WIDE_WITH_THIS | PARAMETERS_DONE | WIDE_PARAMETERS_DONE => {
+                // `slow_op` may run scripts, which may come back here, over and over. With the tier on there are the
+                // frames of the driver below it already, and every level of a recursion would hold all of them.
+                if cold && !(ins & 127 is RECORD | CLOSURE | ARRAY | ENV | NAME_VALUE) { return pc.to_u32() }
+                pc += hot_make(mut rt, pc.to_u32(), base)?.to_u64()
+                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+            }
+            UPDATE => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let x = regs[b]
+                if !tags.is_int(x) { return pc.to_u32() }
+                let n = x.as_int().to_i64() + (if c == 0 { 1 } else { -1 })
+                if n.to_i32().to_i64() != n { return pc.to_u32() }
+                regs[a] = Value.int(n.to_i32())
+                pc += 1
+            }
+            CALL | BARE_CALL | INVOKE => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                if rt.fuel <= 1 { return pc.to_u32() }
+                let f = regs[b]
+                let this = UNDEFINED
+                let window = b
+                let argc = c
+                // The register with the only argument of an INVOKE. Never 0, which is the completion value.
+                let given = 0u32
+                if ins & 255 == INVOKE {
+                    this = f
+                    let s: view Site = rt.sites[first_site + c]
+                    let at = 0u32
+                    if tags.is_object(this) {
+                        let shape = rt.heap[this.ix()].to_u32()
+                        at = if s.inherited == shape && s.slot == DATA_SLOT && s.epoch == rt.epoch { s.holder }
+                            else { read_slot(rt.heap, s, this.ix(), rt.epoch) }
+                    } else if this.is_string() && s.inherited == OF_STRING && s.epoch == rt.epoch { at = s.holder }
+                    if at == 0 { return pc.to_u32() }
+                    f = Value { bits: rt.heap[at] }
+                    window = s.scratch.to_u32()
+                    argc = 0
+                    if s.parameter != 0 { given = s.parameter.to_u32() - 1; argc = 1 }
+                } else if ins & 255 == CALL { this = regs[(b + 1) & 255] }
+                // The callee's register has a byte in the instruction or the site, the receiver and the argument of an
+                // INVOKE after it needn't have one: a function of about 245 variables has them in 256 and beyond, which
+                // `regs` doesn't reach. What was read above is register 0 then.
+                if window > 253 { return pc.to_u32() }
+                // The usual callee needs a frame and no more. Written out here: as a function it was never inlined,
+                // and passing all this to one costs half of the call. `hot_call` knows the other callees.
+                let entered = false
+                let native = false
+                if tags.is_object(f) {
+                    let at = f.ix().to_u64()
+                    // A non-callable object at the very end may have only two words.
+                    if at + 4 > rt.heap.len() { return pc.to_u32() }
+                    let cell = rt.heap[at..at + 4]
+                    native = (cell[0] >> 32).to_u8() == CLASS_NATIVE
+                    if (cell[0] >> 32).to_u8() == CLASS_FUNCTION {
+                        let number = cell[2].to_u32()
+                        let env = Value { bits: cell[3] }
+                        let info: view Func = rt.funcs[number]
+                        let top = rt.top
+                        let end = top + info.regs
+                        let depth = rt.frames.len()
+                        let next = rt.code[pc + 1] & 127
+                        // DIRECT_WIDE and DIRECT_ANSWER go through hot_call. With neither,
+                        // reaching the end of the window covers the entire callee frame.
+                        if info.direct != 0 && info.direct <= DIRECT_MODULE_ARROW && info.scalar == 0 && info.realm == realm &&
+                            (info.direct != DIRECT_SLOPPY || this.is_nullish() || this.is_object()) &&
+                            depth < 15999 && end <= rt.max_stack && top.to_u64() + WINDOW <= reach &&
+                            ((next != RET && next != JMP) || !rt.funcs[rt.frames[depth - 1].func].strict) {
+                            let copied = std.num.min(info.prefix.to_u32(), argc)
+                            let args = base + window + 2
+                            regs[window & 255] = f
+                            regs[(window + 1) & 255] = this
+                            if given != 0 { regs[(window + 2) & 255] = regs[given & 255] }
+                            if info.direct != DIRECT_STRICT {
+                                if info.direct == DIRECT_MODULE_ARROW { this = UNDEFINED }
+                                else if info.direct == DIRECT_ARROW || this.is_nullish() { this = rt.intrinsics[realm * INTRINSICS + P_GLOBAL] }
+                            }
+                            rt.fuel -= 1
+                            rt.top = end
+                            rt.frames[depth - 1].pc = pc.to_u32() + 1
+                            pc = (info.start + copied).to_u64()
+                            first_site = info.first_site
+                            rt.frames.items.push(Frame {
+                                pc: pc.to_u32(), base: top, first_site, func: number, dst: base + a, argc, args
+                                handler: rt.handlers.len().to_u32(), flags: 0, realm, new_target: UNDEFINED
+                            })
+                            for i in 0u32..copied { rt.stack[top + 5 + i] = rt.stack[args + i] }
+                            base = top
+                            regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                            regs[0] = UNDEFINED
+                            regs[1] = env
+                            regs[2] = this
+                            regs[3] = f
+                            regs[4] = UNDEFINED
+                            entered = true
+                            if cold {
+                                let last = rt.frames.len() - 1
+                                if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, pc.to_u32(), true) { return HOT_CODE }
+                                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                            }
+                        }
+                    }
+                }
+                if !entered {
+                    if given != 0 { given += base }
+                    let done = if native { hot_native(mut rt, f, this, base + window, argc, given, base + a, pc.to_u32())? }
+                        else { hot_call(mut rt, f, this, base + window, argc, given, base + a, pc.to_u32())? }
+                    if done == CALL_LEFT { return pc.to_u32() }
+                    reach = rt.stack.len()
+                    if done == CALL_ENTERED {
+                        let f: view Frame = rt.frames[rt.frames.len() - 1]
+                        base = f.base
+                        first_site = f.first_site
+                        pc = f.pc.to_u64()
+                        if cold && heat_event(mut rt.funcs[rt.frames[rt.frames.len() - 1].func], true) && tier_check(mut rt, rt.frames.len() - 1, pc.to_u32(), true) { return HOT_CODE }
+                    } else { pc += 1 }
+                    regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                }
+            }
+            NEW => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                if rt.fuel <= 1 { return pc.to_u32() }
+                let last = rt.frames.len() - 1
+                rt.frames[last].pc = pc.to_u32() + 1
+                if !push_new(mut rt, base + b, ins >> 24, base + a) { return pc.to_u32() }
+                rt.fuel -= 1
+                reach = rt.stack.len()
+                let f: view Frame = rt.frames[last + 1]
+                base = f.base
+                first_site = f.first_site
+                pc = f.pc.to_u64()
+                if cold && heat_event(mut rt.funcs[rt.frames[last + 1].func], true) && tier_check(mut rt, last + 1, pc.to_u32(), true) { return HOT_CODE }
+                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+            }
+            RET => {
+                let a = (ins >> 8) & 255
+                let last = rt.frames.len() - 1
+                let f: view Frame = rt.frames[last]
+                if rt.handlers.len() != f.handler { return pc.to_u32() }
+                let v = regs[a]
+                if f.flags == FRAME_ACCESSOR {
+                    // A property hit entered directly in this realm. Leave a polling
+                    // return or a wide destination to the general return path.
+                    if rt.fuel <= 4 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit ||
+                        f.dst - rt.frames[last - 1].base > 255 { return pc.to_u32() }
+                    rt.fuel -= 4
+                } else if f.flags != 0 {
+                    if f.flags != FRAME_CONSTRUCT || rt.funcs[f.func].kind == js.ast.FuncKind.DerivedConstructor { return pc.to_u32() }
+                    if !v.is_object() { v = regs[2] }
+                }
+                let to = f.dst
+                let owned = if f.window == NIL { base } else { f.window }
+                if last <= entry {
+                    // The end of the script or callback itself. A constructor's caller is another realm's perhaps.
+                    if f.flags != 0 { return pc.to_u32() }
+                    rt.top = owned
+                    rt.frames.truncate(last)
+                    rt.ret = v
+                    return HOT_DONE
+                }
+                let caller: view Frame = rt.frames[last - 1]
+                if caller.realm != realm || to - caller.base > 255 { return pc.to_u32() }
+                rt.top = owned
+                base = caller.base
+                first_site = caller.first_site
+                pc = caller.pc.to_u64()
+                rt.frames.truncate(last)
+                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                regs[(to - base) & 255] = v
+                if cold {
+                    let last = rt.frames.len() - 1
+                    if heat_event(mut rt.funcs[rt.frames[last].func], false) && tier_check(mut rt, last, pc.to_u32(), false) { return HOT_CODE }
+                    regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                }
+            }
+            WIDE_RARE => {
+                let kind = (ins >> 8) & 255
+                let w = rt.code[pc..pc + 4]
+                if w[1] > 255 { return pc.to_u32() }
+                let x = regs[w[1] & 255]
+                if kind == SWITCH {
+                    let mask = w[3]
+                    if x.is_double() || x.is_bigint() || (x.is_string() && rt.heap[x.ix()] & HF_ATOM == 0) { pc += 4 + (mask.to_u64() + 1) * 2 }
+                    else {
+                        // Everything else is strictly equal only to itself.
+                        let i = case_hash(x.bits) & mask
+                        loop {
+                            let constant = rt.code[pc + 4 + i.to_u64() * 2]
+                            if constant == NIL { pc = rt.code[pc + 2].to_u64(); break }
+                            if rt.consts[constant].bits == x.bits { pc = rt.code[pc + 5 + i.to_u64() * 2].to_u64(); break }
+                            i = (i + 1) & mask
+                        }
+                    }
+                } else if kind == LOOP_GT {
+                    if rt.fuel <= 1 || !tags.is_int(x) || x.as_int() == -2147483648 { return pc.to_u32() }
+                    let next = x.as_int() - 1
+                    let y = if w[3] < 128 { if w[3] == w[1] { return pc.to_u32() }; regs[w[3]] } else if w[3] < RHS_CONST { Value.int((w[3] - 128).to_i32()) } else { return pc.to_u32() }
+                    if !tags.is_int(y) { return pc.to_u32() }
+                    regs[w[1] & 255] = tags.make_int(next)
+                    rt.fuel -= 1
+                    let to = w[2].to_u64()
+                    if next > y.as_int() {
+                        pc = to
+                        if cold {
+                            let last = rt.frames.len() - 1
+                            if heat_event(mut rt.funcs[rt.frames[last].func], true) && tier_check(mut rt, last, to.to_u32(), true) { return HOT_CODE }
+                            regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                        }
+                    } else { pc += 4 }
+                } else if kind == NATIVE_LOOP || kind == NATIVE_ITER || kind == NATIVE_MASK {
+                    // Between attempts on the numeric worker these instructions only
+                    // count down. Leave publication, retry and changes of owner to the
+                    // full interpreter. No body or back edge is skipped here.
+                    let at = w[2].to_u64() * KERNEL_WORDS
+                    let heat = rt.kernels[at]
+                    if heat == 0 || heat == NIL { return pc.to_u32() }
+                    rt.kernels[at] = heat - 1
+                    pc += 4
+                } else { return pc.to_u32() }
+            }
+            WIDE_EXIT => {
+                let w = rt.code[pc..pc + 4]
+                if w[1] > 255 || rt.handlers.len() > rt.frames[rt.frames.len() - 1].handler + w[3] { return pc.to_u32() }
+                regs[1] = regs[w[1] & 255]
+                pc = w[2].to_u64()
+            }
+            RESUME => {
+                let a = (ins >> 8) & 255
+                if a == 255 || !regs[(a + 1) & 255].is_undefined() { return pc.to_u32() }
+                regs[0] = regs[a]
+                pc += 1
+            }
+            NEXT => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let c = ins >> 24
+                let v = hot_next(mut rt.heap, regs[b], rt.intrinsics[realm * INTRINSICS + F_ARRAY_ITERATOR_NEXT], c)
+                if v.is_empty() { return pc.to_u32() }
+                regs[a] = v
+                pc += 1
+            }
+            APPEND => {
+                let a = (ins >> 8) & 255
+                let b = (ins >> 16) & 255
+                let list = regs[a]
+                let v = regs[b]
+                rt.array_push(list, v)
+                regs = rt.stack.items.slice_mut(base.to_u64(), base.to_u64() + WINDOW)
+                pc += 1
+            }
+            WIDE_TRY | WIDE_FINALLY => {
+                let w = rt.code[pc..pc + 4]
+                rt.handlers.push(Handler { frame: rt.frames.len().to_u32() - 1, pc: w[2], env: regs[1], dst: base + w[1], cleanup: ins & 255 == WIDE_FINALLY })
+                pc += 4
+            }
+            END_TRY => {
+                let n = rt.handlers.len()
+                if n > rt.frames[rt.frames.len() - 1].handler { rt.handlers.truncate(n - 1) }
+                pc += 1
+            }
+            WIDE_JFCMP => {
+                let w = rt.code[pc..pc + 4]
+                // The compiler emits it for the relations 12 to 19 only.
+                let k = ins >> 24
+                if w[1] > 255 { return pc.to_u32() }
+                let x = regs[w[1] & 255]
+                let c = w[3]
+                let y = EMPTY
+                let held = 2u32
+                if c < 128 {
+                    y = regs[c]
+                    if tags.are_ints(x, y) { held = int_relation(k, x.as_int(), y.as_int()) }
+                } else if c < RHS_CONST {
+                    let r = (c - 128).to_i32()
+                    if tags.is_int(x) { held = int_relation(k, x.as_int(), r) } else { y = Value.int(r) }
+                } else if c < 0x8000_0000 { y = rt.consts[c & ~RHS_CONST] }
+                else if c == NIL {
+                    let equal = if k >= 14 { x.is_null() }
+                        else { x.is_nullish() || (x.is_object() && (rt.heap[x.ix()] >> 32).to_u8() == CLASS_HOST_ALL) }
+                    held = if equal == (k & 1 == 0) { 1 } else { 0 }
+                } else if c & 0x7FFF_FFFF < 256 { y = regs[c & 255] }
+                else { return pc.to_u32() }
+                if held > 1 {
+                    // Identity decides `===` as soon as one side is an object, true, false, undefined or null, and always when it holds for no number.
+                    if k >= 14 && k < 16 && (y.tag() - TAG_SPECIAL < 2 || x.tag() - TAG_SPECIAL < 2 || (x.bits == y.bits && !x.is_number())) {
+                        held = if (x.bits == y.bits) == (k == 14) { 1 } else { 0 }
+                    }
+                    else { held = hot_relation(rt.heap, k, x, y) }
+                }
+                if held > 1 { return pc.to_u32() }
+                pc = if held != 0 { pc + 4 } else { w[2].to_u64() }
+            }
+            _ => { return pc.to_u32() }
+        }
+    }
+    pc.to_u32()
+}

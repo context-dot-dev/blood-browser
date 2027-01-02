@@ -1,0 +1,255 @@
+/// Hit testing without an index: every box is looked at for every point. geom_index_tests.blood compares
+/// what geom_hit.blood finds with it.
+namespace web
+
+priv struct PlainWalk {
+    /// The point in the coordinates `at` uses for the layer being walked.
+    x: f32
+    y: f32
+    /// Top left of every border box from the page's corner, scrolled, without transforms.
+    at: Vec<base.Point>
+    out: Vec<Hit>
+    /// What each inline layer has in lines: the block of the line and the fragment.
+    inlines: Vec<Vec<(u32, u32)>>
+    /// For every box which of those paints it, if one does. Empty without such layers.
+    within: Vec<u32>
+}
+
+priv fn plain_is_layer(h: Host, b: u32) -> bool {
+    let s = box_style(h, b)
+    if b == 0 || s >= h.view.styles.pool.len() || h.view.tree.boxes[b].kind is .Text { return false }
+    let n = h.view.tree.boxes[b]
+    if n.node.is_none() { return false }
+    let p: view css.ComputedStyle = h.view.styles.pool[s]
+    !(p.position is .Static) || plain_is_context(h, b)
+}
+/// A stacking context: its layers are ordered among themselves.
+priv fn plain_is_context(h: Host, b: u32) -> bool {
+    let s = box_style(h, b)
+    if b == 0 || in_top_layer(h,b) { return true }
+    if s >= h.view.styles.pool.len() { return false }
+    let p: view css.ComputedStyle = h.view.styles.pool[s]
+    let node = h.view.tree.boxes[b].node
+    if node.is_some() && node == root_element(h.doc) && h.view.tree.boxes[b].pseudo is .None { return true }
+    let up = h.view.tree.boxes[b].parent
+    if up == 0 && node.is_some() && h.doc.top_layer.contains(node.ix) { return true }
+    let item = up != NO_BOX && h.view.tree.boxes[up].kind is .Flex | .Grid
+    // A line of text can't be transformed, but it counts for one that is positioned.
+    let turned = !p.transform.is_empty() && !(h.view.tree.boxes[b].kind is .Inline && p.position is .Static)
+    let row = h.view.tree.boxes[b].kind is .TableGroup | .TableRow | .TableColumn
+    if !row { for l in p.mask_layers { if !(l.image is .None) { return true } } }
+    if p.contain & 6 != 0 && !row && !(h.view.tree.boxes[b].kind is .Inline) { return true }
+    p.position is .Fixed | .Sticky || p.z_index is .Some(_) && (!(p.position is .Static) || item) || p.opacity < 1.0 || turned || !p.filters.is_empty()
+        || !p.backdrop_filters.is_empty() || p.isolate || p.will_change_stacking || p.blend != 0 || !p.clip_path.is_empty()
+}
+priv fn plain_level_of(h: Host, b: u32) -> i32 {
+    let p: view css.ComputedStyle = h.view.styles.pool[box_style(h, b)]
+    // `z-index` is only for what is positioned, and for flex and grid items.
+    if p.position is .Static && !is_item(h, b) { 0 } else { p.z_index ?? 0 }
+}
+
+/// The layers below `top` that `top`'s context orders, in tree order.
+priv fn plain_layers_in(h: Host, top: u32) -> Vec<(i32, u32)> {
+    let out: Vec<(i32, u32)> = []
+    let b = h.view.tree.boxes[top].first
+    while b != NO_BOX {
+        let deeper = true
+        if plain_is_layer(h, b) {
+            if !in_top_layer(h,b) && !(h.view.tree.boxes[b].pseudo is .Backdrop) { out.push((plain_level_of(h,b),b)) }
+            if plain_is_context(h, b) { deeper = false }
+        }
+        if deeper && h.view.tree.boxes[b].first != NO_BOX { b = h.view.tree.boxes[b].first; continue }
+        while b != top && b != NO_BOX && h.view.tree.boxes[b].next == NO_BOX { b = h.view.tree.boxes[b].parent }
+        if b == top || b == NO_BOX { break }
+        b = h.view.tree.boxes[b].next
+    }
+    // Same level: tree order, which is how they were found.
+    let sorted: Vec<(i32, u32)> = []
+    for x in out {
+        let i = sorted.len()
+        while i > 0 && sorted[i - 1].0 > x.0 { i -= 1 }
+        let _ = try sorted.insert(i, x)
+    }
+    sorted
+}
+priv fn plain_walk_layer(h: Host, b: u32, cx: f32, cy: f32, mut w: PlainWalk, depth: u32) {
+    if depth > layout.MAX_DEPTH { return }
+    let context = plain_is_context(h, b)
+    // The point as this layer's own coordinates see it.
+    let m = box_matrix(h, b, NO_BOX)
+    let det = m.a * m.d - m.b * m.c
+    let invertible = det != 0.0 && det.is_finite()
+    let lx: f32 = 0.0
+    let ly: f32 = 0.0
+    if invertible {
+        let px = cx - m.e
+        let py = cy - m.f
+        lx = (m.d * px - m.c * py) / det + w.at[b].x
+        ly = (m.a * py - m.b * px) / det + w.at[b].y
+        // A fixed descendant can escape ancestor overflow, but this layer's clip-path still applies.
+        if context && !paint.in_clip_path(h.view.tree, h.doc, h.view.styles, h.pictures, b, lx - w.at[b].x, ly - w.at[b].y) { return }
+    }
+    let seen = invertible && layer_shown(h, b, cx, cy)
+    let kids = if context { plain_layers_in(h, b) } else { [] }
+    if seen { w.x = lx; w.y = ly; plain_hit_box(h, b, mut w) }
+    for k in kids { if k.0 < 0 { plain_walk_layer(h, k.1, cx, cy, mut w, depth + 1) } }
+    if seen { w.x = lx; w.y = ly; plain_walk_content(h, b, mut w, depth + 1) }
+    for k in kids { if k.0 >= 0 { plain_walk_layer(h, k.1, cx, cy, mut w, depth + 1) } }
+}
+
+priv fn plain_hit_box(h: Host, b: u32, mut w: PlainWalk) {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    if x.kind is .Inline | .Text | .Break | .WordBreak || x.node.is_none() { return }
+    let dx = w.x - w.at[b].x
+    let dy = w.y - w.at[b].y
+    if dx >= 0.0 && dy >= 0.0 && dx < x.w && dy < x.h && in_corners(h, b, x.w, x.h, dx, dy) { w.out.push(Hit { box: b, frag: NO_BOX }) }
+}
+priv fn plain_blocked_here(h: Host, b: u32, w: PlainWalk) -> bool { b != 0 && clips(h, b) && !in_clip(h, b, w.x - w.at[b].x, w.y - w.at[b].y) }
+
+priv fn plain_push_inline(h: Host, hit: Hit, from: u64, mut w: PlainWalk) {
+    for i in from..w.out.len() {
+        let b = h.view.tree.boxes[w.out[i].box].parent
+        while b != NO_BOX {
+            if b == hit.box { let _ = try w.out.insert(i, hit); return }
+            b = h.view.tree.boxes[b].parent
+        }
+    }
+    w.out.push(hit)
+}
+/// What a box paints besides its own background and its layers: backgrounds of blocks inside, then
+/// floats, then lines.
+priv fn plain_walk_content(h: Host, top: u32, mut w: PlainWalk, depth: u32) {
+    if depth > layout.MAX_DEPTH || plain_blocked_here(h, top, w) { return }
+    let from = w.out.len()
+    for phase in 0..3 {
+        let b = top
+        loop {
+            let deeper = true
+            if b != top {
+                if plain_is_layer(h, b) { deeper = false }
+                else if floats(h, b) {
+                    if phase == 1 { plain_hit_box(h, b, mut w); plain_walk_content(h, b, mut w, depth + 1) }
+                    deeper = false
+                } else if is_item(h, b) {
+                    if phase == 2 { plain_hit_box(h, b, mut w); plain_walk_content(h, b, mut w, depth + 1) }
+                    deeper = false
+                } else if h.view.tree.boxes[b].kind is .Marker {
+                    if phase == 2 { plain_hit_box(h, b, mut w) }
+                    deeper = false
+                } else if h.view.tree.boxes[b].kind is .Inline {
+                    // Its own fragments come with the lines; blocks and floats inside it don't.
+                } else if h.view.tree.boxes[b].inline_level || h.view.tree.boxes[b].kind is .Text | .Replaced && in_line(h, b) { deeper = false }
+                else if phase == 0 { plain_hit_box(h, b, mut w) }
+                if deeper && plain_blocked_here(h, b, w) { deeper = false }
+            }
+            if phase == 2 && b == top && h.view.tree.boxes[b].kind is .Inline && plain_is_layer(h, b) {
+                for x in std.mem.take(mut w.inlines[w.within[b]]) { plain_walk_frag(h, x.0, x.1, from, mut w, depth) }
+            } else if phase == 2 && (deeper || b == top) { plain_walk_lines(h, b, from, mut w, depth) }
+            if deeper && h.view.tree.boxes[b].first != NO_BOX { b = h.view.tree.boxes[b].first; continue }
+            while b != top && b != NO_BOX && h.view.tree.boxes[b].next == NO_BOX { b = h.view.tree.boxes[b].parent }
+            if b == top || b == NO_BOX { break }
+            b = h.view.tree.boxes[b].next
+        }
+    }
+}
+
+/// Sorts what is in lines by the inline layer that paints it, like the scene of a picture.
+priv fn plain_sort_inlines(h: Host, mut w: PlainWalk) {
+    let n = h.view.tree.boxes.len().to_u32()
+    let own: Map<u32, u32> = Map.new()
+    for b in 0..n {
+        if h.view.tree.boxes[b].kind is .Inline && plain_is_layer(h, b) { own.insert(b, w.inlines.len().to_u32()); w.inlines.push([]) }
+    }
+    if own.is_empty() { return }
+    w.within = Vec.filled(n.to_u64(), NO_BOX)
+    let done: Vec<bool> = Vec.filled(n.to_u64(), false)
+    let chain: Vec<u32> = []
+    for i in 0..n {
+        let b = i
+        while b != NO_BOX && !done[b] { done[b] = true; chain.push(b); b = h.view.tree.boxes[b].parent }
+        while (try chain.pop()).ok() is .Some(c) {
+            let up = h.view.tree.boxes[c].parent
+            let around = if up != NO_BOX && h.view.tree.boxes[up].kind is .Inline { w.within[up] } else { NO_BOX }
+            w.within[c] = own.lookup(c) ?? around
+        }
+    }
+    for b in 0..n {
+        for i in h.view.tree.boxes[b].lines_from..h.view.tree.boxes[b].lines_to {
+            for k in h.view.tree.lines[i].from..h.view.tree.lines[i].to {
+                let layer = w.within[h.view.tree.frags[k].box]
+                if layer != NO_BOX { w.inlines[layer].push((b, k)) }
+            }
+        }
+    }
+}
+/// The lines of block `b`, without what inline layers paint.
+priv fn plain_walk_lines(h: Host, b: u32, from: u64, mut w: PlainWalk, depth: u32) {
+    for i in h.view.tree.boxes[b].lines_from..h.view.tree.boxes[b].lines_to {
+        let line = h.view.tree.lines[i]
+        for k in line.from..line.to {
+            if !w.within.is_empty() && w.within[h.view.tree.frags[k].box] != NO_BOX { continue }
+            plain_walk_frag(h, b, k, from, mut w, depth)
+        }
+    }
+}
+/// Fragment `k` in a line of block `b`.
+priv fn plain_walk_frag(h: Host, b: u32, k: u32, from: u64, mut w: PlainWalk, depth: u32) {
+    let f = h.view.tree.frags[k]
+    let kind = h.view.tree.boxes[f.box].kind
+    if !(kind is .Inline) && plain_is_layer(h, f.box) { return }
+    if !(kind is .Inline | .Text | .Break | .WordBreak) {
+        plain_hit_box(h, f.box, mut w)
+        plain_walk_content(h, f.box, mut w, depth + 1)
+        return
+    }
+    let x = w.x - w.at[b].x + h.view.tree.boxes[b].scroll_x
+    let y = w.y - w.at[b].y + h.view.tree.boxes[b].scroll_y
+    if x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h {
+        let hit = Hit { box: f.box, frag: k }
+        if !(kind is .Inline) { w.out.push(hit); return }
+        let s = box_style(h, f.box)
+        if s >= h.view.styles.pool.len() { return }
+        let t: view css.TextStyle = h.view.styles.texts[h.view.styles.pool[s].text]
+        // Whether text runs to the left or up.
+        let back = (t.direction is .Rtl) != (t.writing_mode is .SidewaysLr)
+        let first = if back { f.ends } else { f.starts }
+        let last = if back { f.starts } else { f.ends }
+        if in_corners(h, f.box, f.w, f.h, x - f.x, y - f.y, base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }, first, last, !(t.writing_mode is .HorizontalTb)) { plain_push_inline(h, hit, from, mut w) }
+    }
+}
+/// Everything at a point of the viewport, the topmost last.
+priv fn plain_hits_at(mut h: Host, x: f32, y: f32) -> Vec<Hit> {
+    h.layout_for("hit")
+    if h.view.tree.boxes.is_empty() { return [] }
+    let n = h.view.tree.boxes.len().to_u32()
+    let at: Vec<base.Point> = Vec.filled(n.to_u64(), base.Point { x: 0.0, y: 0.0 })
+    let done: Vec<bool> = Vec.filled(n.to_u64(), false)
+    let chain: Vec<u32> = []
+    for i in 0..n {
+        let b = i
+        while b != NO_BOX && !done[b] { done[b] = true; chain.push(b); b = h.view.tree.boxes[b].origin }
+        while (try chain.pop()).ok() is .Some(c) {
+            let o = h.view.tree.boxes[c].origin
+            let p = base.Point { x: h.view.tree.boxes[c].x, y: h.view.tree.boxes[c].y }
+            if o != NO_BOX { p.x += at[o].x - h.view.tree.boxes[o].scroll_x; p.y += at[o].y - h.view.tree.boxes[o].scroll_y }
+            at[c] = p
+        }
+    }
+    let w = PlainWalk { x, y, at, out: [], inlines: [], within: [] }
+    plain_sort_inlines(h, mut w)
+    plain_walk_layer(h, 0, x, y, mut w, 0)
+    // Match paint's top layer. The most recent modal makes lower
+    // contexts inert; a point on its backdrop targets the dialog.
+    for id in h.doc.top_layer.keys_view() {
+        let node = base.NodeId { ix: id }
+        if node.ix >= h.view.tree.of_node.len() { continue }
+        let b = h.view.tree.of_node[node.ix]
+        if b == NO_BOX || b == 0 { continue }
+        if h.doc.at(node).flags & dom.F_MODAL != 0 {
+            w.out.clear()
+            w.out.push(Hit { box:b,frag:NO_BOX })
+        }
+        plain_walk_layer(h,b,x,y,mut w,0)
+    }
+    std.mem.take(mut w.out)
+}

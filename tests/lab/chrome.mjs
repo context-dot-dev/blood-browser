@@ -7,6 +7,7 @@
 //   node tests/lab/chrome.mjs --url http://... --out dir [--width 1280 --height 800] [--full]
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Browser, load, STOP, RECTS, withTimeout } from './cdp.mjs';
 import { args, at, cores, fontHash, mkdir, pool, sha, writeFile, writeJson, shard } from './util.mjs';
 
@@ -95,7 +96,7 @@ export async function references(pages, base, { jobs = cores, force = false, log
   return { chrome, fonts, made: todo.length - failed.length, cached: pages.length - todo.length, failed };
 }
 
-if (process.argv[1] === new URL(import.meta.url).pathname) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const a = args(undefined, ['force', 'full', 'dark']);
   if (a.url) {
     const b = await Browser.launch({ offline: !a.online });

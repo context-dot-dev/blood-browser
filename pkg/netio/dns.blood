@@ -33,15 +33,25 @@ pub struct Lookup {
     /// FORMERR asks for one plain-DNS retry of the just-sent server.
     priv retry_plain: bool = false
     priv sent_plain: bool = false
+    /// Servers, one bit each, that didn't answer a question with EDNS at all. Some routers drop those.
+    priv silent: u64 = 0
+    priv answered: bool = false
     /// The questions went out over TCP, after an answer too large for UDP.
     priv stream: bool = false
+    priv queued_until: u64 = 0
     pub deadline_ns: u64 = 0
+    pub retry_a_ns: u64 = std.u64.MAX
 }
 
 pub struct Dns {
     pub servers: Vec<std.sys.SocketAddr> = []
+    pub use_system: bool = false
     priv search: Vec<str> = []
     priv ndots: u64 = 1
+    /// Servers, one bit each, that only answer questions without EDNS.
+    priv plain: u64 = 0
+    /// A valid EDNS response outweighs silence, including across concurrent lookups.
+    priv edns: u64 = 0
     priv hosts: Map<str, Vec<std.sys.IpAddr>>
     priv cache: std.SecureMap<str, DnsEntry>
 }
@@ -88,10 +98,17 @@ priv fn dns_read_conf(mut d: Dns, text: str) {
         let w = dns_words(line)
         if w.len() < 2 { continue }
         if w[0] == "nameserver" && d.servers.len() < 3 {
-            // A zone (`fe80::1%eth0`) is dropped: the socket has no interface to give it.
+            // SocketAddr cannot represent an interface. Let the OS handle
+            // the entire ordered list, including failover from a silent router.
             let end = w[1].find("%") ?? w[1].len()
             let a = base.own(w[1][0..end])
-            if (try std.sys.IpAddr.parse_bytes(a)).ok() is .Some(ip) { d.servers.push(std.sys.SocketAddr.from_ip(ip, 53)) }
+            if (try std.sys.IpAddr.parse_bytes(a)).ok() is .Some(ip) {
+                if end < w[1].len() {
+                    if !(ip is .V6(_)) || end + 1 == w[1].len() { continue }
+                    d.use_system = true
+                }
+                d.servers.push(std.sys.SocketAddr.from_ip(ip, 53))
+            }
         } else if w[0] == "search" || w[0] == "domain" {
             d.search.clear()
             for i in 1..w.len() { if d.search.len() < 6 && w[i] != "." { d.search.push(w[i].clone()) } }
@@ -101,6 +118,7 @@ priv fn dns_read_conf(mut d: Dns, text: str) {
             }
         }
     }
+    if std.os.target() is .MacOs && d.servers.is_empty() { d.use_system = true }
     if d.servers.is_empty() { d.servers.push(std.sys.SocketAddr.localhost(53)) }
 }
 
@@ -172,14 +190,18 @@ pub fn Lookup.ask(mut l: Lookup, d: Dns, now_ns: u64) -> Option<(std.sys.SocketA
     let plain = l.retry_plain
     l.retry_plain = false
     l.sent_plain = plain
+    l.answered = false
     l.stream = false
+    l.retry_a_ns = std.u64.MAX
     if l.names.is_empty() || d.servers.is_empty() || (!plain && l.tries >= d.servers.len() * 2) { return .None }
     l.got = [false, false]
     l.missing = false
     l.failed = false
     let index = if plain && l.server > 0 { l.server - 1 } else { l.server }
-    let addr = d.servers[index % d.servers.len()]
+    let at = index % d.servers.len()
+    let addr = d.servers[at]
     if !plain { l.server += 1; l.tries += 1 }
+    if (l.silent | d.plain) >> at & 1 != 0 && d.edns >> at & 1 == 0 { plain = true; l.sent_plain = true }
     l.deadline_ns = now_ns + DNS_TRY_NS
     let name = l.names[l.names.len() - 1].clone()
     let a = dns_query(name, l.ids[0], 1, !plain)
@@ -242,6 +264,8 @@ pub fn Lookup.take(mut l: Lookup, m: [u8], now_ns: u64) -> LookupState {
     let flags = std.bytes.load_u16_be(m, 2)
     if (flags & 0x8000) == 0 { return .Waiting }
     let rcode = flags & 15
+    // A truncated reply counts even if the subsequent TCP exchange times out.
+    if rcode == 0 || rcode == 3 { l.answered = true }
     if rcode == 1 && !l.sent_plain && l.addrs.is_empty() {
         l.retry_plain = true
         return .NextTry
@@ -262,12 +286,51 @@ pub fn Lookup.take(mut l: Lookup, m: [u8], now_ns: u64) -> LookupState {
         if l.failed && l.addrs.is_empty() { return .NextTry }
         return .Done
     }
-    if !l.addrs.is_empty() || l.missing { l.deadline_ns = now_ns + DNS_GRACE_NS }
+    // RFC 8305 §3: give AAAA a short grace after A. In the other order
+    // start dialing IPv6 now, but keep the original deadline for A.
+    if l.waiting_for_a() {
+        if !l.stream && l.tries == 1 { l.retry_a_ns = l.deadline_ns - DNS_TRY_NS / 2 }
+    } else if !l.addrs.is_empty() || l.missing { l.deadline_ns = now_ns + DNS_GRACE_NS }
     .Waiting
 }
 
+priv fn Lookup.only_v6(l: Lookup) -> bool {
+    for i in 0..l.addrs.len() { if l.addrs[i] is .V4(_) { return false } }
+    !l.addrs.is_empty()
+}
+
+/// A usable AAAA answer while the IPv4 question is still outstanding.
+pub fn Lookup.waiting_for_a(l: Lookup) -> bool {
+    !l.got[0] && l.got[1] && l.only_v6()
+}
+
+/// A lost or failed A response cannot establish that a host has only
+/// IPv6. An explicit empty answer, on the other hand, is conclusive.
+pub fn Lookup.cacheable(l: Lookup) -> bool {
+    (l.got[0] && !l.failed) || !l.only_v6()
+}
+
+/// Retry just the missing datagram once within the original time budget.
+pub fn Lookup.retry_a(mut l: Lookup, now_ns: u64) -> Option<Vec<u8>> {
+    if now_ns < l.retry_a_ns || now_ns >= l.deadline_ns || !l.waiting_for_a() { return .None }
+    l.retry_a_ns = std.u64.MAX
+    .Some(dns_query(l.names[l.names.len() - 1], l.ids[0], 1, !l.sent_plain))
+}
+
+/// Ask a server that answered only without EDNS that way from now on, so that one name pays for the silence.
+pub fn Dns.learn(mut d: Dns, l: Lookup) {
+    if d.servers.is_empty() || l.server == 0 || !l.answered { return }
+    let bit = 1u64 << ((l.server - 1) % d.servers.len())
+    if !l.sent_plain { d.edns |= bit }
+    else if l.silent & bit != 0 && d.edns & bit == 0 { d.plain |= bit }
+}
+
 /// The time ran out: whether what has arrived will do.
-pub fn Lookup.expired(l: Lookup) -> LookupState {
+pub fn Lookup.expired(mut l: Lookup, d: Dns) -> LookupState {
+    if !l.answered && !l.got[0] && !l.got[1] && !l.sent_plain && l.server > 0 {
+        let bit = 1u64 << ((l.server - 1) % d.servers.len())
+        if d.edns & bit == 0 { l.silent |= bit }
+    }
     if !l.addrs.is_empty() || (l.missing && (l.got[0] || l.got[1])) { .Done } else { .NextTry }
 }
 
@@ -324,15 +387,27 @@ priv fn dns_answers(mut l: Lookup, m: [u8]) {
     }
 }
 
-/// The order to dial in: families take turns, IPv6 first (RFC 8305 §4).
-pub fn dial_order(addrs: Vec<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> {
+/// Families take turns, IPv6 first (RFC 8305 §4). If we already tried
+/// some IPv6 addresses while waiting for A, the next turn belongs to IPv4.
+pub fn dial_order(addrs: Vec<std.sys.IpAddr>, tried_v6: u64 = 0, public_only: bool = false) -> Vec<std.sys.IpAddr> {
     let v6: Vec<std.sys.IpAddr> = []
     let v4: Vec<std.sys.IpAddr> = []
-    for a in addrs { if a is .V6(_) { v6.push(a) } else { v4.push(a) } }
+    let skip = tried_v6
+    for a in addrs {
+        if public_only && !is_public(a) { continue }
+        if a is .V4(_) { v4.push(a) }
+        else if skip > 0 { skip -= 1 }
+        else { v6.push(a) }
+    }
+    if tried_v6 > 0 { return interleave(v4, v6) }
+    interleave(v6, v4)
+}
+
+priv fn interleave(first: Vec<std.sys.IpAddr>, second: Vec<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> {
     let out: Vec<std.sys.IpAddr> = []
-    for i in 0..std.num.max(v6.len(), v4.len()) {
-        if i < v6.len() { out.push(v6[i]) }
-        if i < v4.len() { out.push(v4[i]) }
+    for i in 0..std.num.max(first.len(), second.len()) {
+        if i < first.len() { out.push(first[i]) }
+        if i < second.len() { out.push(second[i]) }
     }
     out
 }

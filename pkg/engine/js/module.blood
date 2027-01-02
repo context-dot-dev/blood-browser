@@ -7,11 +7,14 @@ namespace js
 @derive(Copy)
 pub struct ModuleLoader {
     pub load: fn(mut web.Host, str, bool) -> Option<str>
-    pub resolve: Option<fn(web.Host, str, str) -> Option<str>> = .None
+    pub resolve: Option<fn(mut web.Host, str, str) -> Option<str>> = .None
     /// Optional nonblocking import() fetch. Return a token (NIL for refusal)
     /// and call finish_imports(token, final_url, ok) when its graph is ready.
     pub request: Option<fn(mut web.Host, str, bool) -> u32> = .None
 }
+
+/// How many modules a runtime takes. Walks through their graph keep their own stack, so a chain can be as long as this.
+pub const MAX_MODULES: u64 = 8192
 
 priv const IMPORT_META: u32 = 96
 priv const IMPORT_CALL: u32 = 97
@@ -23,8 +26,8 @@ priv struct ModuleMap {
     waiting: Map<u32, Vec<ImportWait>> = Map.new()
     entries: Vec<ModuleRecord> = []
     ids: Map<str, u32> = Map.new()
-    referrers: Map<u32, u32> = Map.new()
-    by_unit: Map<u32, u32> = Map.new()
+    referrers: base.IdIndex = base.IdIndex {}
+    by_unit: base.IdIndex = base.IdIndex {}
     source_objects: Map<str, Value> = Map.new()
     binary: Map<str, Vec<u8>> = Map.new()
     sources: Map<str, str> = Map.new()
@@ -44,7 +47,7 @@ priv struct ModuleRecord {
     promise: Value
     json: bool
     deps: Vec<u32> = []
-    explicit: Map<u64, u32> = Map.new()
+    explicit: base.WideIndex = base.WideIndex {}
     stars: Vec<u32> = []
     exports: Map<u64, ExportSlot> = Map.new()
     names: Vec<Key> = []
@@ -73,7 +76,7 @@ pub fn Runtime.add_module_program(mut rt: Runtime, url: str, move program: js.as
 /// The entry source has already been fetched. Pass its final URL (the document
 /// base URL for inline scripts). Returns the evaluation promise; as with
 /// eval_script, the caller runs jobs. Parse and link errors throw synchronously.
-pub fn Runtime.run_module(mut rt: Runtime, source: str, url: str) -> Value fails { Throw } {
+pub fn Runtime.run_module(mut rt: Runtime, source: str, url: str) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     rt.poll()?
     let id = load_graph(mut rt, url, false, .Some(source), false)?
     evaluate_graph(mut rt, id)?
@@ -81,21 +84,21 @@ pub fn Runtime.run_module(mut rt: Runtime, source: str, url: str) -> Value fails
 
 /// Parsed entry point for the HTML loader. Each inline script has a
 /// distinct identity even though several can share a base URL.
-pub fn Runtime.run_module_program(mut rt: Runtime, move tree: js.ast.Program, url: str, inline: bool) -> Value fails { Throw } {
+pub fn Runtime.run_module_program(mut rt: Runtime, move tree: js.ast.Program, url: str, inline: bool) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if !tree.is_module { fail rt.type_error("Not a module") }
     rt.add_module_program(if inline { "" } else { url }, move tree)
     let id = load_graph(mut rt, url, false, .None, inline)?
     evaluate_graph(mut rt, id)?
 }
 
-priv fn resolve_import(rt:Runtime, unit:u32, name:str) -> Option<str> {
-    if rt.units[unit].referrer is .Some(from) { return resolve_url(rt,from,name) }
-    resolve_url(rt,rt.units[unit].name,name)
+priv fn resolve_import(mut rt:Runtime, unit:u32, name:str) -> Option<str> {
+    if rt.units[unit].referrer is .Some(from) { return resolve_url(mut rt,from,name) }
+    resolve_url(mut rt,rt.units[unit].name.clone(),name)
 }
 
-priv fn resolve_url(rt: Runtime, from: str, name: str) -> Option<str> {
+priv fn resolve_url(mut rt: Runtime, from: str, name: str) -> Option<str> {
     if rt.module_loader is .Some(hook) && hook.resolve is .Some(f) {
-        let .Some(s) = f(rt.host, from, name) else { return .None }
+        let .Some(s) = f(mut rt.host, from, name) else { return .None }
         return .Some(base.own(s))
     }
     if !name.starts_with("/") && !name.starts_with("./") && !name.starts_with("../") {
@@ -106,7 +109,7 @@ priv fn resolve_url(rt: Runtime, from: str, name: str) -> Option<str> {
     .Some(u.text.clone())
 }
 
-priv fn module_source(mut rt: Runtime, url: str, json: bool) -> str fails { Throw } {
+priv fn module_source(mut rt: Runtime, url: str, json: bool) -> str needs { jsjit.RunGenerated } fails { Throw } {
     if rt.modules.sources.get_view(url) is .Some(src) { return base.own(src) }
     if rt.module_loader is .Some(hook) {
         let load = hook.load
@@ -115,14 +118,14 @@ priv fn module_source(mut rt: Runtime, url: str, json: bool) -> str fails { Thro
     fail rt.type_error("Failed to fetch dynamically imported module: $url")
 }
 
-priv fn parse_module(mut rt: Runtime, src: str, url: str, json: bool) -> u32 fails { Throw } {
+priv fn parse_module(mut rt: Runtime, src: str, url: str, json: bool) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     let tree = js.parse.parse(if json { "" } else { src }, .Module, js.parse.Options {}) catch {
         js.ast.SyntaxError { message, pos } => fail source_error(mut rt, message, src, url, pos)
     }
     record_module(mut rt, move tree, url, json, src)?
 }
 
-priv fn record_module(mut rt: Runtime, move tree: js.ast.Program, url: str, json: bool, src: str) -> u32 fails { Throw } {
+priv fn record_module(mut rt: Runtime, move tree: js.ast.Program, url: str, json: bool, src: str) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     let unit = rt.units.len().to_u32()
     let program = move tree
     program.funcs[0].is_async = program.has_top_await
@@ -164,16 +167,15 @@ priv fn module_key(realm: u32, url: str, json: bool) -> str {
     if json { "$realm:json:$url" } else { "$realm:js:$url" }
 }
 
-// Publish a record before descending. Cyclic edges then name exactly the
-// same environment, even before a single declaration has executed.
-priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool, depth: u32) -> u32 fails { Throw } {
+/// The record of one module, without its dependencies, and whether it was made just now.
+priv fn open_module(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> (u32, bool) needs { jsjit.RunGenerated } fails { Throw } {
     let key = module_key(rt.realm, url, json)
     if !inline && rt.modules.ids.lookup(key) is .Some(id) {
         let error = rt.modules.entries[id].failure
         if !error.is_empty() { fail Throw { v: error } }
-        return id
+        return (id, false)
     }
-    if depth > 192 || rt.modules.entries.len() >= 8192 { fail rt.range_error("Module graph limit") }
+    if rt.modules.entries.len() >= MAX_MODULES { fail rt.range_error("Module graph limit") }
     rt.poll()?
     let address: view str = if inline { "" } else { url }
     let id = if entry is .Some(src) { parse_module(mut rt, src, url, json)? }
@@ -192,8 +194,26 @@ priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view st
             parse_module(mut rt, text, url, json)?
         }
     if !inline { rt.modules.ids.insert(move key, id) }
-    let unit = rt.modules.entries[id].unit
-    for i in 0..rt.units[unit].tree.requests.len() {
+    (id, true)
+}
+
+// Publish a record before descending. Cyclic edges then name exactly the
+// same environment, even before a single declaration has executed.
+priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
+    let (root, made) = open_module(mut rt, url, json, entry, inline)?
+    if !made { return root }
+    // The importers from the root down to the module at hand. Each takes a dependency only once that is complete, so
+    // `deps` says how far it is, and load_graph sees by it which ones failed.
+    let path: Vec<u32> = [root]
+    while !path.is_empty() {
+        let id = path[path.len() - 1]
+        let unit = rt.modules.entries[id].unit
+        let i = rt.modules.entries[id].deps.len()
+        if i == rt.units[unit].tree.requests.len() {
+            path.truncate(path.len() - 1)
+            if !path.is_empty() { rt.modules.entries[path[path.len() - 1]].deps.push(id) }
+            continue
+        }
         let req = rt.units[unit].tree.requests[i]
         let name = rt.to_utf8(rt.units[unit].names[req.specifier])
         if req.phase == js.ast.F_SOURCE {
@@ -208,7 +228,7 @@ priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view st
             rt.modules.entries[id].deps.push(dep)
             continue
         }
-        let .Some(child) = resolve_import(rt, unit, name) else { fail rt.type_error("Cannot resolve $name") }
+        let .Some(child) = resolve_import(mut rt, unit, name) else { fail rt.type_error("Cannot resolve $name") }
         let attrs = rt.units[unit].tree.list(req.attributes)
         if attrs.len() == 2 && rt.units[unit].tree.str(attrs[0]).eq("type") {
             let kind = rt.units[unit].tree.str(attrs[1])
@@ -223,19 +243,19 @@ priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view st
         if as_json && (attrs.len() != 2 || !rt.units[unit].tree.str(attrs[0]).eq("type") || !rt.units[unit].tree.str(attrs[1]).eq("json")) {
             fail rt.syntax_error("Unsupported import attributes")
         }
-        let dep = fetch_graph(mut rt, child, as_json, .None, false, depth + 1)?
-        rt.modules.entries[id].deps.push(dep)
+        let (dep, fresh) = open_module(mut rt, child, as_json, .None, false)?
+        if fresh { path.push(dep) } else { rt.modules.entries[id].deps.push(dep) }
     }
-    id
+    root
 }
 
-priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> u32 fails { Throw } {
+priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     if rt.modules.dispatcher == NIL {
-        let m = rt.add_mod(NativeMod { f: module_dispatch })
+        let m = rt.add_mod(NativeMod.Module)
         rt.modules.dispatcher = m
     }
     let first = rt.modules.entries.len()
-    let id = fetch_graph(mut rt, url, json, entry, inline, 0) catch {
+    let id = fetch_graph(mut rt, url, json, entry, inline) catch {
         Throw { v } => {
             // Only incomplete records failed to fetch. A valid dependency
             // of a broken importer can still be imported independently.
@@ -252,9 +272,7 @@ priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str
         }
     }
     if rt.modules.entries[id].linked { return id }
-    let order: Vec<u32> = []
-    let seen: Set<u32> = []
-    link_order(mut rt, id, mut seen, mut order, 0)?
+    let order = link_order(rt, id)?
     for i in order {
         make_namespace(mut rt, i)?
     }
@@ -273,16 +291,35 @@ priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str
     id
 }
 
-priv fn link_order(mut rt: Runtime, id: u32, mut seen: Set<u32>, mut order: Vec<u32>, depth: u32) fails { Throw } {
+priv struct LinkFrame { id: u32, next: u64 = 0 }
+
+priv fn start_link(rt: Runtime, id: u32, mut seen: Set<u32>, mut path: Vec<LinkFrame>) fails { Throw } {
     if rt.modules.entries[id].linked || !seen.insert(id) { return }
-    if depth > 192 { fail rt.range_error("Module graph limit") }
     let failure = rt.modules.entries[id].failure
     if !failure.is_empty() { fail Throw { v: failure } }
-    for i in 0..rt.modules.entries[id].deps.len() {
-        let child = rt.modules.entries[id].deps[i]
-        link_order(mut rt, child, mut seen, mut order, depth + 1)?
+    path.push(LinkFrame { id })
+}
+
+/// The modules to link, each after those it imports.
+priv fn link_order(rt: Runtime, root: u32) -> Vec<u32> fails { Throw } {
+    let order: Vec<u32> = []
+    let seen: Set<u32> = []
+    // Keep only the active path, not a pending entry for every shared import.
+    let path: Vec<LinkFrame> = []
+    start_link(rt, root, mut seen, mut path)?
+    while !path.is_empty() {
+        let top = path.len() - 1
+        let id = path[top].id
+        let i = path[top].next
+        if i == rt.modules.entries[id].deps.len() {
+            order.push(id)
+            path.truncate(top)
+        } else {
+            path[top].next += 1
+            start_link(rt, rt.modules.entries[id].deps[i], mut seen, mut path)?
+        }
     }
-    order.push(id)
+    order
 }
 
 @derive(Copy, Eq, Hash)
@@ -351,7 +388,7 @@ priv fn import_source(rt: Runtime, pair: Value) -> (u32, Key) {
     (rt.modules.entries[slot.target].env.ix(), slot.key)
 }
 
-priv fn make_namespace(mut rt: Runtime, id: u32) fails { Throw } {
+priv fn make_namespace(mut rt: Runtime, id: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let seen: Set<u32> = []
     let names: Set<u64> = []
     collect_exports(rt, id, mut seen, mut names, 0)
@@ -374,7 +411,7 @@ priv fn make_namespace(mut rt: Runtime, id: u32) fails { Throw } {
     rt.modules.entries[id].names = move keys
 }
 
-priv fn module_get(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> fails { Throw } {
+priv fn module_get(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> needs { jsjit.RunGenerated } fails { Throw } {
     let id = rt.hidden(Value.object(o), 0).ix()
     if rt.modules.entries[id].deferred == Value.object(o) {
         if key == js.sym.AT_TO_STRING_TAG { return .Some(Desc.data(rt.str("Deferred Module"), 0)) }
@@ -389,14 +426,14 @@ priv fn module_get(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> fails { Th
     .Some(Desc.data(value, ENUMERABLE | WRITABLE))
 }
 
-priv fn module_has(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw } {
+priv fn module_has(mut rt: Runtime, o: u32, key: Key) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if !key.is_symbol() && key != js.sym.THEN { demand_namespace(mut rt, o)? }
     let id = rt.hidden(Value.object(o), 0).ix()
     if key == js.sym.THEN && rt.modules.entries[id].deferred == Value.object(o) { return false }
     key == js.sym.AT_TO_STRING_TAG || rt.modules.entries[id].exports.contains(key.bits)
 }
 
-priv fn instantiate(mut rt: Runtime, id: u32) fails { Throw } {
+priv fn instantiate(mut rt: Runtime, id: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let u = rt.modules.entries[id].unit
     let env = rt.modules.entries[id].env
     let scope = rt.units[u].tree.scopes[0]
@@ -440,7 +477,7 @@ priv fn instantiate(mut rt: Runtime, id: u32) fails { Throw } {
     }
 }
 
-priv fn module_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+priv fn module_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let a = Args { base, argc }
     let f = rt.callee(a)
     let obj = rt.hidden(f, 2)
@@ -475,7 +512,7 @@ priv fn module_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool 
     } else if id == 5 {
         let arg = rt.arg(a, 0)
         let name = rt.to_text(arg) catch { Throw { v } => { return rt.threw(v) } }
-        let .Some(url) = resolve_import(rt, obj.ix(), name) else {
+        let .Some(url) = resolve_import(mut rt, obj.ix(), name) else {
             let error = rt.type_error("Cannot resolve $name")
             return rt.threw(error.v)
         }
@@ -485,7 +522,7 @@ priv fn module_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool 
     true
 }
 
-priv fn execute_module(mut rt: Runtime, id: u32) {
+priv fn execute_module(mut rt: Runtime, id: u32) needs { jsjit.RunGenerated } {
     let p = rt.modules.entries[id].promise
     let unit = rt.modules.entries[id].unit
     if !rt.modules.entries[id].json {
@@ -504,9 +541,8 @@ priv fn execute_module(mut rt: Runtime, id: u32) {
 // One evaluation per record. The DFS stack identifies strongly connected
 // components. Back edges never block, but a later import of any member
 // waits on the component root (including its recorded evaluation error).
-priv fn evaluate_graph(mut rt: Runtime, id: u32) -> Value fails { Throw } {
-    let stack: Vec<u32> = []
-    visit_module(mut rt, id, mut stack, 0)?
+priv fn evaluate_graph(mut rt: Runtime, id: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    visit_modules(mut rt, id)?
     let root = rt.modules.entries[id].cycle_root
     let p = rt.modules.entries[if root == NIL { id } else { root }].promise
     if rt.terminated && rt.hidden(p, 0).bits == 2 {
@@ -516,61 +552,82 @@ priv fn evaluate_graph(mut rt: Runtime, id: u32) -> Value fails { Throw } {
     p
 }
 
-priv fn visit_module(mut rt: Runtime, id: u32, mut stack: Vec<u32>, depth: u32) fails { Throw } {
-    if rt.modules.entries[id].started { return }
-    if depth > 192 { fail rt.range_error("Module graph limit") }
+/// A module whose dependencies are being evaluated, and how many of them are through.
+priv struct Visit { id: u32, index: u32, deps: Vec<u32>, next: u64 = 0 }
+
+priv fn start_visit(mut rt: Runtime, id: u32, mut stack: Vec<u32>) -> Visit needs { jsjit.RunGenerated } fails { Throw } {
     rt.poll()?
     rt.modules.entries[id].started = true
     rt.modules.entries[id].visiting = true
     let index = stack.len().to_u32()
     rt.modules.entries[id].ancestor = index
     stack.push(id)
-    let p = rt.modules.entries[id].promise
     let deps: Vec<u32> = []
     let seen: Set<u32> = []
     let unit = rt.modules.entries[id].unit
     for i in 0..rt.modules.entries[id].deps.len() {
         let dep = rt.modules.entries[id].deps[i]
         if rt.units[unit].tree.requests[i].phase == js.ast.F_DEFER {
-            async_deps(mut rt, dep, mut deps, mut seen, 0)?
+            async_deps(rt, dep, mut deps, mut seen)
         } else { deps.push(dep) }
     }
-    for dep in deps {
-        visit_module(mut rt, dep, mut stack, depth + 1)?
-        let root = rt.modules.entries[dep].cycle_root
-        if root == NIL {
-            let ancestor = std.num.min(rt.modules.entries[id].ancestor, rt.modules.entries[dep].ancestor)
-            rt.modules.entries[id].ancestor = ancestor
-            if rt.modules.entries[dep].visiting { continue }
+    Visit { id, index, deps }
+}
+
+priv fn visit_modules(mut rt: Runtime, first: u32) needs { jsjit.RunGenerated } fails { Throw } {
+    if rt.modules.entries[first].started { return }
+    let stack: Vec<u32> = []
+    let path: Vec<Visit> = []
+    path.push(start_visit(mut rt, first, mut stack)?)
+    while !path.is_empty() {
+        let top = path.len() - 1
+        let id = path[top].id
+        let p = rt.modules.entries[id].promise
+        if path[top].next < path[top].deps.len() {
+            let dep = path[top].deps[path[top].next]
+            if !rt.modules.entries[dep].started {
+                // Once it is through, this one goes on with what became of it.
+                path.push(start_visit(mut rt, dep, mut stack)?)
+                continue
+            }
+            path[top].next += 1
+            let root = rt.modules.entries[dep].cycle_root
+            if root == NIL {
+                let ancestor = std.num.min(rt.modules.entries[id].ancestor, rt.modules.entries[dep].ancestor)
+                rt.modules.entries[id].ancestor = ancestor
+                if rt.modules.entries[dep].visiting { continue }
+            }
+            let q = rt.modules.entries[if root == NIL { dep } else { root }].promise
+            let state = rt.hidden(q, 0).bits
+            if state == 2 {
+                let reason = rt.hidden(q, 1)
+                let handled = rt.new_native_with(rt.modules.dispatcher, 4, "", 1, [UNDEFINED])
+                let _ = rt.then(q, UNDEFINED, handled)
+                rt.reject(p, reason)
+                path[top].next = path[top].deps.len()
+            } else if state == 0 {
+                rt.modules.entries[id].pending += 1
+                let key = Value.raw(id.to_u64())
+                let yes = rt.new_native_with(rt.modules.dispatcher, 1, "", 0, [key])
+                let no = rt.new_native_with(rt.modules.dispatcher, 2, "", 1, [key])
+                let _ = rt.then(q, yes, no)
+            }
+            continue
         }
-        let q = rt.modules.entries[if root == NIL { dep } else { root }].promise
-        let state = rt.hidden(q, 0).bits
-        if state == 2 {
-            let reason = rt.hidden(q, 1)
-            let handled = rt.new_native_with(rt.modules.dispatcher, 4, "", 1, [UNDEFINED])
-            let _ = rt.then(q, UNDEFINED, handled)
-            rt.reject(p, reason)
-            break
+        let index = path[top].index
+        path.truncate(top)
+        if rt.modules.entries[id].pending == 0 && rt.hidden(p, 0).bits == 0 { execute_module(mut rt, id) }
+        rt.modules.entries[id].visiting = false
+        if rt.modules.entries[id].ancestor == index {
+            for i in index.to_u64()..stack.len() {
+                rt.modules.entries[stack[i]].cycle_root = id
+            }
+            stack.truncate(index.to_u64())
         }
-        if state == 0 {
-            rt.modules.entries[id].pending += 1
-            let key = Value.raw(id.to_u64())
-            let yes = rt.new_native_with(rt.modules.dispatcher, 1, "", 0, [key])
-            let no = rt.new_native_with(rt.modules.dispatcher, 2, "", 1, [key])
-            let _ = rt.then(q, yes, no)
-        }
-    }
-    if rt.modules.entries[id].pending == 0 && rt.hidden(p, 0).bits == 0 { execute_module(mut rt, id) }
-    rt.modules.entries[id].visiting = false
-    if rt.modules.entries[id].ancestor == index {
-        for i in index.to_u64()..stack.len() {
-            rt.modules.entries[stack[i]].cycle_root = id
-        }
-        stack.truncate(index.to_u64())
     }
 }
 
-priv fn dynamic_import(mut rt: Runtime, unit: u32, x: Value, options: Value, phase: u32) -> Value {
+priv fn dynamic_import(mut rt: Runtime, unit: u32, x: Value, options: Value, phase: u32) -> Value needs { jsjit.RunGenerated } {
     let p = rt.new_promise()
     rt.no_gc += 1
     defer { rt.no_gc -= 1 }
@@ -578,7 +635,7 @@ priv fn dynamic_import(mut rt: Runtime, unit: u32, x: Value, options: Value, pha
     p
 }
 
-priv fn schedule_import(mut rt: Runtime, unit: u32, x: Value, options: Value, phase: u32, p: Value) fails { Throw } {
+priv fn schedule_import(mut rt: Runtime, unit: u32, x: Value, options: Value, phase: u32, p: Value) needs { jsjit.RunGenerated } fails { Throw } {
     let name = rt.to_text(x)?
     let json = false
     let data: u32 = 0
@@ -608,9 +665,9 @@ priv fn schedule_import(mut rt: Runtime, unit: u32, x: Value, options: Value, ph
         return
     }
     let referrer = rt.modules.referrers.get(unit) ?? unit
-    let .Some(url) = resolve_import(rt, referrer, name) else { fail rt.type_error("Failed to resolve module specifier '$name'") }
+    let .Some(url) = resolve_import(mut rt, referrer, name) else { fail rt.type_error("Failed to resolve module specifier '$name'") }
     if rt.modules.dispatcher == NIL {
-        let m = rt.add_mod(NativeMod { f: module_dispatch })
+        let m = rt.add_mod(NativeMod.Module)
         rt.modules.dispatcher = m
     }
     let address = rt.str(url)
@@ -618,7 +675,7 @@ priv fn schedule_import(mut rt: Runtime, unit: u32, x: Value, options: Value, ph
     rt.enqueue(job)
 }
 
-priv fn import_job(mut rt: Runtime, p: Value, url: str, json: bool, phase: u32) fails { Throw } {
+priv fn import_job(mut rt: Runtime, p: Value, url: str, json: bool, phase: u32) needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.modules.ids.contains(module_key(rt.realm, url, json)) && rt.module_loader is .Some(hook) && hook.request is .Some(request) {
         let token = request(mut rt.host, url, json)
         if token == NIL { fail rt.type_error("Failed to fetch dynamically imported module: $url") }
@@ -629,7 +686,7 @@ priv fn import_job(mut rt: Runtime, p: Value, url: str, json: bool, phase: u32) 
     fulfill_import(mut rt, p, url, json, phase)?
 }
 
-pub fn Runtime.finish_imports(mut rt: Runtime, token: u32, url: str, ok: bool) {
+pub fn Runtime.finish_imports(mut rt: Runtime, token: u32, url: str, ok: bool) needs { jsjit.RunGenerated } {
     let .Some(requests) = rt.modules.waiting.remove(token) else { return }
     for item in requests {
         let previous_realm = rt.realm
@@ -646,13 +703,13 @@ pub fn Runtime.finish_imports(mut rt: Runtime, token: u32, url: str, ok: bool) {
     }
 }
 
-priv fn fulfill_import(mut rt: Runtime, p: Value, url: str, json: bool, phase: u32) fails { Throw } {
+priv fn fulfill_import(mut rt: Runtime, p: Value, url: str, json: bool, phase: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let id = if phase & 3 != 0 { data_module(mut rt, url, phase & 3 == 2)? } else { load_graph(mut rt, url, json, .None, false)? }
     if phase & js.ast.F_DEFER.to_u32() != 0 {
         let ns = deferred_namespace(mut rt, id)
         let deps: Vec<u32> = []
         let seen: Set<u32> = []
-        async_deps(mut rt, id, mut deps, mut seen, 0)?
+        async_deps(rt, id, mut deps, mut seen)
         if deps.is_empty() { rt.resolve(p, ns); return }
         let ok = rt.new_native_with(rt.modules.dispatcher, 6, "", 0, [p, ns, Value.raw(deps.len())])
         let err = rt.new_native_with(rt.modules.dispatcher, 7, "", 1, [p])
@@ -674,10 +731,10 @@ pub fn Runtime.add_module_bytes(mut rt: Runtime, url: str, move data: Vec<u8>) {
     rt.modules.binary.insert(base.own(url), move data)
 }
 
-priv fn data_module(mut rt: Runtime, url: str, binary: bool) -> u32 fails { Throw } {
+priv fn data_module(mut rt: Runtime, url: str, binary: bool) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     let key = if binary { "${rt.realm}:bytes:$url" } else { "${rt.realm}:text:$url" }
     if rt.modules.ids.lookup(key) is .Some(id) { return id }
-    if rt.modules.entries.len() >= 8192 { fail rt.range_error("Module graph limit") }
+    if rt.modules.entries.len() >= MAX_MODULES { fail rt.range_error("Module graph limit") }
     let value = if binary {
         let .Some(data) = rt.modules.binary.get_cloned(url) else { fail rt.type_error("Missing binary module") }
         let array = rt.bytes_object(move data, true)?
@@ -710,34 +767,42 @@ priv fn deferred_namespace(mut rt: Runtime, id: u32) -> Value {
 
 // Flatten only paths through synchronous modules. A TLA node evaluates
 // its own dependencies in the ordinary DFS, preserving source order.
-priv fn async_deps(mut rt: Runtime, id: u32, mut out: Vec<u32>, mut seen: Set<u32>, depth: u32) fails { Throw } {
-    if !seen.insert(id) { return }
-    if depth > 192 { fail rt.range_error("Module graph limit") }
-    let unit = rt.modules.entries[id].unit
-    if rt.units[unit].tree.has_top_await { out.push(id); return }
-    for i in 0..rt.modules.entries[id].deps.len() {
-        let dep = rt.modules.entries[id].deps[i]
-        async_deps(mut rt, dep, mut out, mut seen, depth + 1)?
+priv fn async_deps(rt: Runtime, root: u32, mut out: Vec<u32>, mut seen: Set<u32>) {
+    let todo: Vec<u32> = [root]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? root
+        if !seen.insert(id) { continue }
+        let unit = rt.modules.entries[id].unit
+        if rt.units[unit].tree.has_top_await { out.push(id); continue }
+        let i = rt.modules.entries[id].deps.len()
+        while i > 0 {
+            i -= 1
+            todo.push(rt.modules.entries[id].deps[i])
+        }
     }
 }
 
-priv fn ready_sync(rt: Runtime, id: u32, mut seen: Set<u32>, depth: u32) -> bool {
-    if !seen.insert(id) { return true }
-    if depth > 192 { return false }
-    let rec: view ModuleRecord = rt.modules.entries[id]
-    if rec.started { return rt.hidden(rec.promise, 0).bits != 0 }
-    if rt.units[rec.unit].tree.has_top_await { return false }
-    for child in rec.deps {
-        if !ready_sync(rt, child, mut seen, depth + 1) { return false }
+priv fn ready_sync(rt: Runtime, root: u32) -> bool {
+    let seen: Set<u32> = []
+    let todo: Vec<u32> = [root]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? root
+        if !seen.insert(id) { continue }
+        let rec: view ModuleRecord = rt.modules.entries[id]
+        if rec.started {
+            if rt.hidden(rec.promise, 0).bits == 0 { return false }
+            continue
+        }
+        if rt.units[rec.unit].tree.has_top_await { return false }
+        for child in rec.deps { todo.push(child) }
     }
     true
 }
 
-priv fn demand_namespace(mut rt: Runtime, o: u32) fails { Throw } {
+priv fn demand_namespace(mut rt: Runtime, o: u32) needs { jsjit.RunGenerated } fails { Throw } {
     let id = rt.hidden(Value.object(o), 0).ix()
     if rt.modules.entries[id].deferred != Value.object(o) { return }
-    let seen: Set<u32> = []
-    if !ready_sync(rt, id, mut seen, 0) { fail rt.type_error("Module is not ready for synchronous evaluation") }
+    if !ready_sync(rt, id) { fail rt.type_error("Module is not ready for synchronous evaluation") }
     let p = evaluate_graph(mut rt, id)?
     if rt.hidden(p, 0).bits == 2 { fail Throw { v: rt.hidden(p, 1) } }
 }

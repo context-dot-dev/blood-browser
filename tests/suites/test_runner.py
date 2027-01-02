@@ -212,6 +212,8 @@ if not os.fork():
                 if len(calls) == 1:
                     print('{"id":"a::one","status":"running"}', file=f)
                     print('{"id":"b::two","status":"missing"}', file=f)
+                    # Killed in the middle of appending a result.
+                    f.write('{"id":"a::one","status":')
                     return 124
                 listing = cmd[cmd.index('--test-list') + 1]
                 self.assertEqual(listing.read_text(), 'b › two\n')
@@ -322,6 +324,16 @@ if not os.fork():
         data = combine(paths)
         self.assertEqual(data['areas']['TOTAL']['matched'], 2)
         self.assertEqual(data['blood']['seconds'], 6)
+
+        # A media-enabled shard is not comparable to a run without that tool.
+        data = json.loads(paths[0].read_text())
+        data['ffmpeg'] = '1013'
+        paths[0].write_text(json.dumps(data))
+        self.assertRaises(ValueError, combine, paths)
+        other = json.loads(paths[1].read_text())
+        other['ffmpeg'] = '1013'
+        paths[1].write_text(json.dumps(other))
+        self.assertEqual(combine(paths)['ffmpeg'], '1013')
 
         # Identical version strings do not establish identical reference builds.
         for i, path in enumerate(paths):

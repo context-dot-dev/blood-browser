@@ -43,6 +43,11 @@ priv struct Plan {
     pauses: Vec<Pause>
     /// (feature, its bit).
     bits: Vec<(u32, u32)>
+    halt_bit: u32 = 0
+    frac_bit: u32 = 0
+    numr_bit: u32 = 0
+    dnom_bit: u32 = 0
+    rtlm_bit: u32 = 0
     has_gpos: bool
     kern_table: bool
     /// Marks are placed by GPOS.
@@ -219,16 +224,51 @@ priv const LANGS: [(str, str); 74] = [
     ("ur", "URD"), ("vi", "VIT")
 ]
 
-priv fn lang_tag(lang: str) -> u32 {
-    if lang.is_empty() { return 0 }
-    let l = fold_name(lang)
-    let cut = l.find("-") ?? l.len()
-    let main: view str = l[0..cut]
-    if main == "zh" {
-        if l.contains("hk") || l.contains("mo") { return 0x5A484820 }
-        return if l.contains("hant") || l.contains("tw") { 0x5A485420 } else { 0x5A485320 }
+@inline
+priv fn ascii_low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn contains_ci(b: [u8], needle: [u8]) -> bool {
+    let m = needle.len()
+    if b.len() < m { return false }
+    for i in 0..b.len() - m + 1 {
+        let ok = true
+        for j in 0..m {
+            if ascii_low(b[i + j]) != needle[j] { ok = false; break }
+        }
+        if ok { return true }
     }
-    for p in LANGS { if p.0 == main { return tag4(p.1) } }
+    false
+}
+
+priv fn lang_tag(lang: str) -> u32 {
+    let b: [u8] = lang
+    let n = b.len()
+    if n < 2 { return 0 }
+    let cut: u64 = 0
+    while cut < n && b[cut] != '-' { cut += 1 }
+    if cut < 2 || cut > 3 { return 0 }
+    let c0 = ascii_low(b[0])
+    let c1 = ascii_low(b[1])
+    if cut == 2 {
+        if c0 == 'e' && c1 == 'n' { return 0x454E4720 }
+        if c0 == 'z' && c1 == 'h' {
+            if contains_ci(b, b"hk") || contains_ci(b, b"mo") { return 0x5A484820 }
+            return if contains_ci(b, b"hant") || contains_ci(b, b"tw") { 0x5A485420 } else { 0x5A485320 }
+        }
+    }
+    let c2: u8 = if cut == 3 { ascii_low(b[2]) } else { 0 }
+    let lo: u64 = 0
+    let hi: u64 = LANGS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k: [u8] = LANGS[mid].0
+        let k0 = k[0]
+        let k1 = k[1]
+        let k2: u8 = if k.len() == 3 { k[2] } else { 0 }
+        if c0 < k0 || (c0 == k0 && (c1 < k1 || (c1 == k1 && c2 < k2))) { hi = mid }
+        else if c0 > k0 || c1 > k1 || c2 > k2 { lo = mid + 1 }
+        else { return tag4(LANGS[mid].1) }
+    }
     0
 }
 
@@ -326,6 +366,11 @@ priv fn make_plan(d: [u8], f: Font, script: u32, rtl: bool, lang: u32, o: ShapeO
     for u in o.features { if tag4(u.0) == 0x6B65726E && u.1 == 0 { p.kern_table = false } }
     let Wish { feats: _, pauses } = move w
     p.pauses = move pauses
+    p.halt_bit = plan_bit(p, 0x68616C74)
+    p.frac_bit = plan_bit(p, 0x66726163)
+    p.numr_bit = plan_bit(p, 0x6E756D72)
+    p.dnom_bit = plan_bit(p, 0x646E6F6D)
+    p.rtlm_bit = plan_bit(p, 0x72746C6D)
     p
 }
 
@@ -347,36 +392,42 @@ priv fn has_feature(d: [u8], t: Tab, sys: u64, tag: u32) -> bool {
 
 /// Apply a plan's substitutions.
 priv fn substitute(d: [u8], f: Font, p: Plan, mut b: Buf) {
+    if p.subs.is_empty() && p.pauses.is_empty() { return }
     let at: u64 = 0
     for stage in 0..p.pauses.len() + 1 {
-        let all = Digest {}
-        for g in b.items { digest_add(mut all, g.id) }
-        while at < p.subs.len() && p.subs[at].stage <= stage.to_u32() {
-            let l = p.subs[at]
-            at += 1
-            if !may_meet(l.dig, all) { continue }
-            let cx = Cx {
-                flag: l.look.flag, set_at: l.look.set_at, mask: l.mask, value: l.value, zwnj: l.zwnj, zwj: l.zwj
-                per_syll: l.per_syll, pos: false, depth: 0
-            }
-            run_gsub(d, f, mut b, l.look, cx, l.dig)
-            all = Digest {}
+        if at < p.subs.len() && p.subs[at].stage <= stage.to_u32() {
+            let all = Digest {}
             for g in b.items { digest_add(mut all, g.id) }
+            while at < p.subs.len() && p.subs[at].stage <= stage.to_u32() {
+                let l = p.subs[at]
+                at += 1
+                if !may_meet(l.dig, all) { continue }
+                let cx = Cx {
+                    flag: l.look.flag, set_at: l.look.set_at, mask: l.mask, value: l.value, zwnj: l.zwnj, zwj: l.zwj
+                    per_syll: l.per_syll, pos: false, depth: 0
+                }
+                if run_gsub(d, f, mut b, l.look, cx, l.dig) {
+                    all = Digest {}
+                    for g in b.items { digest_add(mut all, g.id) }
+                }
+            }
         }
         if stage < p.pauses.len() { run_pause(d, f, p, mut b, p.pauses[stage]) }
     }
 }
 
 priv fn position(d: [u8], f: Font, p: Plan, mut b: Buf) {
-    let all = Digest {}
-    for g in b.items { digest_add(mut all, g.id) }
-    for l in p.pos {
-        if !may_meet(l.dig, all) { continue }
-        let cx = Cx {
-            flag: l.look.flag, set_at: l.look.set_at, mask: l.mask, value: l.value, zwnj: l.zwnj, zwj: l.zwj
-            per_syll: l.per_syll, pos: true, depth: 0
+    if !p.pos.is_empty() {
+        let all = Digest {}
+        for g in b.items { digest_add(mut all, g.id) }
+        for l in p.pos {
+            if !may_meet(l.dig, all) { continue }
+            let cx = Cx {
+                flag: l.look.flag, set_at: l.look.set_at, mask: l.mask, value: l.value, zwnj: l.zwnj, zwj: l.zwj
+                per_syll: l.per_syll, pos: true, depth: 0
+            }
+            run_gpos(d, f, mut b, l.look, cx, l.dig)
         }
-        run_gpos(d, f, mut b, l.look, cx, l.dig)
     }
     if p.kern_table { run_kern(d, f, mut b, GLOBAL) }
 }

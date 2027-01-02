@@ -184,11 +184,41 @@ function bench() {
     console.log(label, Math.round(blood / reps), Math.round(ns / reps))
   })
 }
+// A word as a pattern that matches it and nothing else: brackets and backslashes escaped.
+const literal = text => text.replace(/[\\[\]]/g, '\\$&')
+// Literals at every place around the steps of the search for what a match begins with, among
+// characters that are the same but for the bit that case changes.
+function heads() {
+  const words = ['a', '@', 'kS', 'ab', '[z]', 'Harbor', 'abcdefgh', 'ABCDEFGHI', 'é', 'Éa', 'ÿé', 'µx', 'sKip-to`it']
+  const near = [...'aA@`[{ShHkKéÉÿµ b']
+  let at = 0
+  for (const word of words) for (const f of ['', 'i', 'iu', 'gi', 'iy']) for (const size of [0, 1, 7, 8, 9, 15, 16, 24, 31, 32, 33, 40, 63, 64, 65, 100]) for (const room of [0, 1, 5, 8, 31, 32]) {
+    if (room > size) continue
+    let x = ''
+    while (x.length < size) x += near[(at = (at * 31 + 17) % 65521) % near.length]
+    const put = (at & 1) ? word.toUpperCase().length === word.length ? word.toUpperCase() : word : word.toLowerCase()
+    add(literal(word), f, x.slice(0, size - room) + ((at & 6) ? put : put.slice(1)) + x.slice(size - room), at % 5 ? 0 : Math.min(3, size))
+    add('(' + literal(word) + ')\\w*', f, x.slice(0, size - room) + put + x.slice(size - room))
+  }
+}
+
+// Repeats of one class with every kind of bound, in rows that end near the steps of 32 places and near the end
+// of the memory. rxcheck also looks for all matches at once, where one stops in the middle of a row.
+function bounds() {
+  const loops = ['{1}', '{2}', '{3}', '{1,2}', '{2,5}', '{7,}', '{2,}?', '{1,3}?', '{5,9}?', '{31}', '{32}', '{33}', '{30,34}', '{40,70}', '+', '+?']
+  for (const unit of ['[ab]', '[^c]', '\\w', '.']) for (const loop of loops) for (const size of [1, 2, 7, 30, 31, 32, 33, 34, 63, 64, 65, 97, 130]) {
+    const row = 'a'.repeat(size)
+    for (const x of [row, row + 'c', 'c' + row, row.slice(1) + 'c' + row, 'aac'.repeat(size / 3 + 1)]) add(unit + loop, '', x, size % 3 ? 0 : 1)
+  }
+}
+
 if (process.argv[2] === 'bench') bench()
 else if (process.argv[2] === 'fuzz') fuzz(Number(process.argv[4] ?? 50000))
 else {
   difficult()
   const hand = cases.length
+  heads()
+  bounds()
   if (process.argv[2] === 'matrix') matrix()
   else random(Number(process.argv[2] ?? 20000))
   const actual = execute()
@@ -226,6 +256,7 @@ function fuzz(n) {
   add('a'.repeat(1048577), '', 'a')
   add('()'.repeat(65536), 'u', '')
   const results = execute()
-  assert(!results.some(x => x.startsWith('utf16=')), 'input widths differ')
+  const split = results.findIndex(x => /^(utf16|latin1)=/.test(x))
+  assert(split < 0, `matchers or input widths differ: ${results[split]} for ${JSON.stringify(cases[split])}`)
   console.log('fuzz', { seed, total: cases.length, refused: results.filter(x => x === 'E').length, budget: results.filter(x => x === 'B').length })
 }

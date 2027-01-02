@@ -89,6 +89,8 @@ See `tools/idl/test/sample.blood` for more signatures.
   `Interface_named_keys(...) -> Vec<str>`. Use the operation name (e.g.
   `Storage_get_item`) or `_indexed_get`, `_named_set`, `_named_delete` etc.
   Return None / the null sentinel / js.EMPTY for an absent property.
+  `Document` is the exception: its names are in `win_named.blood`, and the
+  engine asks for them only after a miss, so that member reads stay cached.
   Pair iteration, maplike and setlike need `Interface_pair_at(this: Handle,
   i: u32) -> Option<(K, V)>` (repeat the value for sets); implement size,
   has, get, etc. like ordinary members.

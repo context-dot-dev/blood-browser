@@ -9,7 +9,6 @@ priv fn bit(name: str) -> u64 {
 /// disables rejection for the whole list. Never invert an approximate
 /// match for :not(), or assume anything about :has() descendants.
 priv fn subject_mask(c: Compound) -> u64 {
-    for a in c.attrs { return bit(a.name) }
     for t in c.tests {
         if !(t.k is kw.IS | kw.WHERE | kw.MATCHES | kw.WEBKIT_ANY) { continue }
         let mask: u64 = 0
@@ -22,8 +21,12 @@ priv fn subject_mask(c: Compound) -> u64 {
             if m == 0 { mask = 0; break }
             mask |= m
         }
-        if mask != 0 { return mask }
+        // A single required list key tends to be rarer than the
+        // attribute name (e.g. class, id). Keep the attribute filter
+        // over a union of several alternatives.
+        if mask != 0 && (c.attrs.is_empty() || mask & (mask-1) == 0) { return mask }
     }
+    for a in c.attrs { return bit(a.name) }
     0
 }
 
@@ -86,34 +89,46 @@ priv fn required(s: Selector, include_self: bool) -> Needs {
 @derive(Copy)
 priv struct PathFilter { bits: [u64; 16] = [0; 16], ordinal: u32 = 0 }
 
+/// `hash_lower` of an atom's text, kept by atom for the length of a walk: utility classes are long and on every element.
 @inline
-priv fn mark_name(mut path: PathFilter, name: str) -> u64 {
-    let h = hash_lower(name)
+priv fn hash_of(mut known: Vec<u32>, d: dom.Document, a: base.Atom) -> u32 {
+    if a.ix < known.len() && known[a.ix] != 0 { known[a.ix] } else { hash_atom(mut known, d, a) }
+}
+@inline(never)
+priv fn hash_atom(mut known: Vec<u32>, d: dom.Document, a: base.Atom) -> u32 {
+    if known.len() <= a.ix { known = Vec.filled(std.num.max(d.atoms.len(), a.ix.to_u64() + 1), 0) }
+    known[a.ix] = hash_lower(d.atoms.text(a))
+    known[a.ix]
+}
+
+@inline
+priv fn mark_name(mut path: PathFilter, h: u32) -> u64 {
     for ix in [slot(h),slot(h >> 16)] {
         path.bits[ix >> 6] |= 1u64 << (ix & 63)
     }
     1u64 << (h & 63)
 }
-priv fn mark_element(mut path: PathFilter, d: dom.Document, el: dom.Node) -> u64 {
-    let mask = mark_name(mut path, d.atoms.text(el.name))
-    if el.id != base.NO_ATOM { mask |= mark_name(mut path, d.atoms.text(el.id)) }
-    for cl in el.classes { mask |= mark_name(mut path, d.atoms.text(cl)) }
-    for attr in el.attrs { mask |= mark_name(mut path,d.atoms.text(attr.name)) }
+priv fn mark_element(mut path: PathFilter, mut known: Vec<u32>, d: dom.Document, el: dom.Node) -> u64 {
+    let mask = mark_name(mut path, hash_of(mut known, d, el.name))
+    if el.id != base.NO_ATOM { mask |= mark_name(mut path, hash_of(mut known, d, el.id)) }
+    for cl in el.classes { mask |= mark_name(mut path, hash_of(mut known, d, cl)) }
+    for attr in el.attrs { mask |= mark_name(mut path, hash_of(mut known, d, attr.name)) }
     mask
 }
 @inline
-priv fn missing(path: PathFilter, needs: Needs) -> bool {
-    for ix in needs.slots {
+priv fn missing_tail(path: PathFilter, needs: Needs) -> bool {
+    for i in 1..4 {
+        let ix = needs.slots[i]
         if ix == 0 { break }
         if path.bits[ix >> 6] & (1u64 << (ix & 63)) == 0 { return true }
     }
     false
 }
-priv fn own_bits(d: dom.Document, el: dom.Node) -> u64 {
-    let mask = bit(d.atoms.text(el.name))
-    if el.id != base.NO_ATOM { mask |= bit(d.atoms.text(el.id)) }
-    for cl in el.classes { mask |= bit(d.atoms.text(cl)) }
-    for attr in el.attrs { mask |= bit(d.atoms.text(attr.name)) }
+priv fn own_bits(mut known: Vec<u32>, d: dom.Document, el: dom.Node) -> u64 {
+    let mask = 1u64 << (hash_of(mut known, d, el.name) & 63)
+    if el.id != base.NO_ATOM { mask |= 1u64 << (hash_of(mut known, d, el.id) & 63) }
+    for cl in el.classes { mask |= 1u64 << (hash_of(mut known, d, cl) & 63) }
+    for attr in el.attrs { mask |= 1u64 << (hash_of(mut known, d, attr.name) & 63) }
     mask
 }
 
@@ -259,7 +274,7 @@ priv fn unseen_below(st:Styles, old:u32, now:u32) -> bool {
     old != NO_STYLE && now != NO_STYLE && family_of(st,old) == family_of(st,now) && !st.asked.contains(old)
 }
 /// Properties that aren't inherited and that nothing below looks at.
-priv fn own_business(p:u16) -> bool { PROP_FLAGS[p] & 1 == 0 && (preserved(p,true,true) || not_in_layout(p) || moves(p)) }
+priv fn own_business(p:u16) -> bool { PROP_FLAGS[p] & 1 == 0 && (preserved(p,true,true) || not_in_layout(p) || moves(p) || p is prop.OVERFLOW_X | prop.OVERFLOW_Y) }
 
 @inline
 @overflow(wrap)
@@ -354,7 +369,7 @@ priv fn possible_names(d:dom.Document, sel:Selector) -> bool {
     for c in sel.parts {
         if c.id != "" && d.atoms.find(c.id).is_none() { return false }
         for cl in c.classes { if d.atoms.find(cl).is_none() { return false } }
-        for a in c.attrs { if d.atoms.find(a.name).is_none() { return false } }
+        for a in c.attrs { if d.atoms.find(a.name).is_none() && (a.written == "" || d.atoms.find(a.written).is_none()) { return false } }
         for pred in c.tests {
             if !(pred.k is kw.IS | kw.WHERE | kw.MATCHES | kw.WEBKIT_ANY | kw.HAS) { continue }
             let possible = false
@@ -411,6 +426,50 @@ pub struct Still {
 
 priv fn list_container(mut st:Styles, n:base.NodeId) { if !st.containers.contains(n) { st.containers.push(n) } }
 
+priv fn has_sibling_func(style: str) -> bool {
+    style.len() >= 8 && (try std.text.find_fold_from(style, "sibling-", 0)).is_ok()
+}
+
+priv fn has_inline_sibling_func(attrs: [dom.Attr]) -> bool {
+    for a in attrs {
+        if a.name == base.atom.STYLE && a.ns is .None { return has_sibling_func(a.value) }
+    }
+    false
+}
+
+/// A bucket visited for every element is often entirely inapplicable.
+/// Take one necessary condition per rule. Their union can reject the
+/// bucket as a whole; any possible hit still goes through collect.
+priv struct BucketGate {
+    always:bool = false
+    flags:u32 = 0
+    subject:u64 = 0
+    ancestors:Needs = Needs {}
+}
+
+priv fn bucket_gate(refs:[Ref]) -> BucketGate {
+    let gate = BucketGate {}
+    for r in refs {
+        let ix = r.bloom.slots[0]
+        if r.direct || r.projected { gate.always = true; break }
+        if r.state != 0 { gate.flags |= r.state }
+        else if ix != 0 && gate.ancestors.slots[3] == 0 { require_slot(mut gate.ancestors,ix) }
+        else if r.subject != 0 { gate.subject |= r.subject }
+        else { gate.always = true; break }
+    }
+    gate
+}
+
+@inline
+priv fn possible_bucket(g:BucketGate, flags:u32, subject:u64, path:PathFilter) -> bool {
+    if g.always || g.flags & flags != 0 || g.subject & subject != 0 { return true }
+    for ix in g.ancestors.slots {
+        if ix == 0 { break }
+        if path.bits[ix >> 6] & (1u64 << (ix & 63)) != 0 { return true }
+    }
+    false
+}
+
 /// Style `top` and what is below it, as far as `plan` says that something can be different there. `all`:
 /// everything can. `alone`: end at `top` and tell what those below it have to know.
 priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: Plan, top: base.NodeId, depth: u32, all: bool, alone: bool = false) -> u8 {
@@ -449,6 +508,7 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
         }
     }
     let universal:[Ref] = if reduce { filtered.view_of() } else { e.index.other.view_of() }
+    let gate = bucket_gate(universal)
     if top == doc.root {
         let estimate = std.num.min(doc.nodes.len(), std.num.min((e.index.classes.len() + e.index.ids.len()) * 4 + 16, 8192))
         cache.reserve(estimate)
@@ -458,15 +518,16 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
     }
     let a = doc.at(top).parent
     let initial = PathFilter {}
+    let hashes: Vec<u32> = []
     while a.is_some() {
         if doc.at(a).kind is .Element {
-            let _ = mark_element(mut initial, doc, doc.at(a))
+            let _ = mark_element(mut initial, mut hashes, doc, doc.at(a))
         }
         a = doc.at(a).parent
     }
     if depth != 0 {
         let host = doc.at(top).host
-        let _ = mark_element(mut initial,doc,doc.at(host))
+        let _ = mark_element(mut initial, mut hashes, doc,doc.at(host))
     }
     masks.push(initial)
     // Ancestors inside the walk, and by level how many elements of the list came by. A filter is made
@@ -515,7 +576,7 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
                 let up = masks.len() - 1
                 let child = masks[up]
                 child.ordinal = 0
-                let _ = mark_element(mut child,doc,doc.at(path[up]))
+                let _ = mark_element(mut child, mut hashes, doc,doc.at(path[up]))
                 masks.push(child)
             }
             if doc.at(n).first.is_some() && masks.len() == level + 1 {
@@ -523,10 +584,12 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
                 // hashes. Matching still sees only the ancestors at level.
                 let child = masks[level]
                 child.ordinal = 0
-                subject = mark_element(mut child,doc,doc.at(n))
+                subject = mark_element(mut child, mut hashes, doc,doc.at(n))
                 masks.push(child)
-            } else { subject = own_bits(doc,doc.at(n)) }
-            collect(e, doc, n, universal, tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work)
+            } else { subject = own_bits(mut hashes,doc,doc.at(n)) }
+            if possible_bucket(gate,el.flags,subject,masks[level]) {
+                collect(e, doc, n, universal, tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work)
+            }
             if e.index.tags.get_view(doc.atoms.text(el.name)) is .Some(rs) {
                 if rs.len() >= 12 && rs.len() <= remaining && !by_tag.contains(el.name.ix) {
                     remaining -= rs.len()
@@ -550,6 +613,8 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
             }
             // Equal img attributes can have different source hints.
             let share = !(el.name == base.atom.IMG && doc.is_element(el.parent,base.atom.PICTURE))
+            // Attribute text alone cannot distinguish CSP-blocked markup from CSSOM writes.
+            if !doc.unstyled.is_empty() && doc.unstyled.contains(n.ix) { share = false }
             if e.explaining && !quick && !known {
                 let kind:u64 = if all || within.is_some() { 0 } else if heir { 3 } else if plan.forced.contains(n.ix) || alone && n == top || earlier_none(st,n) { 4 }
                     else if plan.lists.contains(doc.at(n).parent.ix) { 2 } else { 1 }
@@ -567,7 +632,7 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
                 hits.retain { h => h.r.phases & START_RULE == 0 }
             }
             if flags & (8 | 16 | START_RULE) != 0 { share = false }
-            if doc.attr(n, base.atom.STYLE) is .Some(style) && to_lower(style).contains("sibling-") { share = false }
+            if share && !el.attrs.is_empty() && has_inline_sibling_func(el.attrs) { share = false }
             // An animated style belongs to one element, and to one frame.
             let steady = share
             if moving { share = false }
@@ -655,7 +720,7 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
                 if !e.registrations.is_empty() && id != still {
                     let t = st.texts[st.pool[id].text]
                     let units = Units { media: e.media, em: t.size.to_f64(), rem: root_size, lh: line_px(t).to_f64() }
-                    finish_registration(mut variables, mut st, id, e.registrations, units)
+                    finish_registration(mut variables, mut st, id, e, units)
                 }
                 st.of_node[n.ix] = id
                 if st.pool[id].container_type != 0 {
@@ -937,7 +1002,7 @@ pub fn Engine.restyle(mut e: Engine, mut doc: dom.Document, mut styles: Styles) 
     if swept { reuse_slots(mut e,mut styles) }
     // The prints don't say in which order the sheets are, and one that comes back can have another place.
     // Rules kept for animations go by the number of their sheet, which may be another one now.
-    if from_sheets { styles.made.clear(); styles.base_prints.clear(); styles.hits_of.clear() }
+    if from_sheets { styles.made.clear(); styles.made_whole.clear(); styles.base_prints.clear(); styles.hits_of.clear() }
     let known = logged || (inline && !from_sheets)
     let plan = if !known {
         // Something changed and nobody wrote down what.
@@ -969,7 +1034,7 @@ pub fn Engine.restyle(mut e: Engine, mut doc: dom.Document, mut styles: Styles) 
         let .Attr { target,name,.. } = doc.changes[i] else { only = base.NO_NODE; break }
         if target != only || (name != base.atom.STYLE && name != base.atom.CLASS) { only = base.NO_NODE; break }
     }
-    if only.is_some() && (swept || e.shadows || !e.anims.is_empty() || styles.local_edits >= 256 || styles.of_node[only.ix] == NO_STYLE) { only = base.NO_NODE }
+    if only.is_some() && (swept || e.shadows || !e.anims.is_empty() || styles.local_edits >= 65536 || styles.of_node[only.ix] == NO_STYLE) { only = base.NO_NODE }
     let had_generated = only.is_some() && generated(styles,only)
     styles.walk += 1
     e.last_why = plan.why
@@ -983,6 +1048,7 @@ pub fn Engine.restyle(mut e: Engine, mut doc: dom.Document, mut styles: Styles) 
         }
     }
     styles.version = doc.version
+    if CHECK_RESTYLE { check_restyle(e,doc,styles) }
     sheets_applied(mut e)
 }
 
@@ -1013,4 +1079,5 @@ pub fn Engine.restyle_sized(mut e:Engine, mut doc:dom.Document, mut styles:Style
     for n in roots { plan.deep.insert(n.ix) }
     plan.roots = move roots
     walk(mut e,mut doc,mut styles,mut plan)
+    if CHECK_RESTYLE { check_restyle(e,doc,styles) }
 }

@@ -1,0 +1,83 @@
+/// The TZ variable as other programs read it. It's set for the whole system, so a value we can't use is no
+/// reason to refuse a page, unlike a time zone asked for by name.
+namespace app
+
+/// The zone named by TZ, without the colon and the directory that POSIX and glibc allow.
+priv fn strip_zone_path(tz: str) -> str {
+    let name = if tz.starts_with(":") { base.own(tz[1..]) } else { tz.clone() }
+    let at = name.find("/zoneinfo/") ?? return name
+    base.own(name[at + 10..])
+}
+
+priv fn host_zone_name(tz: str) -> str {
+    let name = strip_zone_path(tz)
+    // Page.set_zone reads GMT/UTC offsets eastward. Only TZ uses the
+    // opposite sign. Keep named files such as EST5EDT ahead of fallback.
+    if js.zone_offset(name).is_some() && posix_zone(name) is .Some(offset) { return offset }
+    name
+}
+
+/// End of a POSIX abbreviation, optionally quoted to allow signs and digits.
+priv fn zone_abbr_end(b: [u8], start: u64) -> Option<u64> {
+    let quoted = start < b.len() && b[start] == '<'
+    let from = if quoted { start + 1 } else { start }
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if !((c | 32) >= 'a' && (c | 32) <= 'z') &&
+            !(quoted && (c == '+' || c == '-' || (c >= '0' && c <= '9'))) { break }
+        i += 1
+    }
+    if i - from < 3 { return .None }
+    if !quoted { return .Some(i) }
+    if i >= b.len() || b[i] != '>' { return .None }
+    .Some(i + 1)
+}
+
+/// `JST-9` or `<+0330>-3:30` as an offset east of UTC, `+09:00` or `+03:30`. Daylight saving time after the
+/// standard offset is left out. None when it isn't in this form.
+priv fn posix_zone(tz: str) -> Option<str> {
+    let b = octets(tz)
+    let i = zone_abbr_end(b, 0)?
+    if i >= b.len() { return .None }
+    // POSIX counts west of Greenwich.
+    let west = b[i] != '-'
+    if b[i] == '-' || b[i] == '+' { i += 1 }
+    let parts: [u64; 3] = [0, 0, 0]
+    for k in 0..3 {
+        if k > 0 {
+            if i >= b.len() || b[i] != ':' { break }
+            i += 1
+        }
+        let from = i
+        while i < b.len() && i < from + 2 && b[i] >= '0' && b[i] <= '9' {
+            parts[k] = parts[k] * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        if i == from { return .None }
+    }
+    // A standard offset can only be followed by a daylight abbreviation.
+    // Do not silently truncate an extra digit or a malformed offset.
+    if i < b.len() {
+        let end = zone_abbr_end(b, i)?
+        if !js.date.valid_dst_suffix(b[end..]) { return .None }
+    }
+    // Fixed zones have minute precision; validate seconds before truncating.
+    if parts[0] > 23 || parts[1] > 59 || parts[2] > 59 { return .None }
+    if parts[0] + parts[1] == 0 { return .Some("UTC") }
+    .Some("${if west { "-" } else { "+" }}${parts[0] / 10}${parts[0] % 10}:${parts[1] / 10}${parts[1] % 10}")
+}
+
+/// Use TZ for a page that asks for no time zone, or UTC when we can't read it.
+priv fn set_host_zone(mut page: web.Page, tz: str) {
+    let name = host_zone_name(tz)
+    if name.is_empty() || page.set_zone(name) { return }
+    if posix_zone(name) is .Some(offset) {
+        if js.date.Zone.daylight(name) is .Some(zone) {
+            page.set_host_rules(zone)
+            return
+        }
+        if page.set_zone(offset) { return }
+    }
+    let _ = page.set_zone("")
+}

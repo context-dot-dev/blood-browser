@@ -11,11 +11,64 @@ test "page options and parallel URLs" {
     }
 }
 
+test "blocked hosts mean the same as over HTTP" {
+    provide { std.sys.Host } {
+        let b = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--block-hosts", "Ads.example, stats.example,", "--block", "image", "--block-hosts", "*.cdn.example"])?)?
+        assert b.job.block_hosts == ["Ads.example", "stats.example", "*.cdn.example"] && b.job.block == ["image"]
+        let r = read_request(.Markdown, r#"{"url":"example.test","block_hosts":["Ads.example","stats.example","*.cdn.example"]}"#, "")?
+        assert r.job.block_hosts == b.job.block_hosts && net_config(b.job)?.block_hosts == b.job.block_hosts
+        let plain = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--block", "image"])?)?
+        assert plain.job.block_hosts.is_empty()
+    }
+}
+
 test "cookie files" {
     let r = ApiRequest { job: Job {} }
     cookies_from(mut r, "a=b\n#HttpOnly_example.com\tTRUE\t/\tTRUE\t0\tx\ty")?
     cookies_from(mut r, r#"{"c":"d"}"#)?
     assert r.job.cookies.len() == 3 && r.job.cookies[1].value == "x=y; Domain=example.com; Path=/; Secure; HttpOnly"
+}
+
+test "cookie files accept a Windows UTF-8 BOM" {
+    let r = ApiRequest { job: Job {} }
+    cookies_from(mut r, "\u{feff}a=b\r\n")?
+    cookies_from(mut r, "\u{feff}# Netscape HTTP Cookie File\r\n#HttpOnly_example.com\tTRUE\t/\tTRUE\t0\tx\ty\r\n")?
+    cookies_from(mut r, "\u{feff}#HttpOnly_example.test\tFALSE\t/\tFALSE\t0\tk\tv\r\n")?
+    cookies_from(mut r, "\u{feff}{\"c\":\"d\"}\r\n")?
+    cookies_from(mut r, "\u{feff}[{\"name\":\"e\",\"value\":\"f\"}]\r\n")?
+    assert r.job.cookies.len() == 5
+    assert r.job.cookies[0].value == "a=b; Path=/"
+    assert r.job.cookies[1].value == "x=y; Domain=example.com; Path=/; Secure; HttpOnly"
+    assert r.job.cookies[2].name == "http://example.test/" && r.job.cookies[2].value == "k=v; Path=/; HttpOnly"
+    assert r.job.cookies[3].value == "c=d; Path=/"
+    assert r.job.cookies[4].value == "e=f; Path=/"
+}
+
+test "cookie jar accepts a Windows UTF-8 BOM" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-jar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let jar = tmp.join("jar.json")?
+        std.sys.Fs.write(jar, b"\xef\xbb\xbf[]\r\n")?
+        let b = parse_batch(.Text, ["text", "example.test", "--cookie-jar", jar.clone()])?
+        assert b.job.session_jar is .Some(list) && list.is_empty()
+        std.sys.Fs.write(jar, b"\xef\xbb\xbf{bad}")?
+        let bad_jar: Option<Batch> = try parse_batch(.Text, ["text", "example.test", "--cookie-jar", jar])
+        assert bad_jar.is_none()
+    }
+}
+
+test "only results that come from the layout warn about a page that was cut short" {
+    let cut = Output { notes: ["page did not settle", web.CUT_NOTE.clone()] }
+    let whole = Output { notes: ["page did not settle"] }
+    for what in [What.Screenshot, What.Pdf, What.Evaluate, What.Render] {
+        assert cut_short(Job { what }, cut) && !cut_short(Job { what }, whole)
+    }
+    for what in [What.Text, What.Markdown, What.Html, What.Links, What.Metadata, What.Extract, What.Tables] {
+        assert !cut_short(Job { what }, cut)
+    }
+    assert cut_short(Job { what: .Render, outputs: [.Text, .Evaluate] }, cut)
+    assert !cut_short(Job { what: .Render, outputs: [.Text, .Html] }, cut)
 }
 
 test "URL lists skip comments and empty lines and accept Windows text files" {
@@ -50,10 +103,17 @@ test "--urls-file adds to the URLs on the command line" {
         assert b.urls == plain.urls && b.job.encode() == plain.job.encode() && b.json == plain.json
         let script = parse_batch(.Evaluate, ["eval", "a.test", "1+1", "--urls-file", path.clone()])?
         assert script.urls == b.urls && script.job.source == "1+1"
-        // Several addresses need {n} in the output path and can't share a cookie jar.
+        // Several addresses need {n} in the output path.
         let one_output: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", path.clone(), "-o", "page.txt"])
-        let jar: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", path.clone(), "--cookie-jar", "jar.json"])
-        assert one_output.is_none() && jar.is_none()
+        // --cookie-jar with multiple URLs now runs sequentially (concurrency 1), sharing one jar.
+        let parallel: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", path.clone(), "-j2", "--cookie-jar", "jar.json"])
+        let same: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", path.clone(), "-j1", "--cookie-jar", "out2", "-o", "out{n}"])
+        let alias: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", path.clone(), "-j1", "--cookie-jar", "./out2", "-o", "out{n}"])
+        assert parallel.is_none() && same.is_none() && alias.is_none()
+        let jar: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", path.clone(), "-j1", "--cookie-jar", "jar.json"])
+        assert one_output.is_none() && jar.is_some()
+        let j = jar ?? fail bad("jar should parse")
+        assert j.jar == "jar.json"
         std.sys.Fs.write(path, b"only.test\n")?
         let one = parse_batch(.Text, ["text", "--urls-file", path.clone()])?
         assert one.urls == ["https://only.test"] && one.job.url == "https://only.test" && !one.json
@@ -69,7 +129,8 @@ test "CLI publishes whole files in both modes and propagates save errors" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("result-1")?
         let pattern = tmp.join("result-{n}")?
-        let b = batch(.Screenshot, cli.matches(page_spec(), ["localhost", "-o", pattern.clone()])?)?
+        let b = batch(.Screenshot, cli.matches(page_spec(), ["localhost", "localhost:3000", "-o", pattern.clone()])?)?
+        assert b.urls.len() == 2 && !b.json
         assert !b.synced && emit(b, 1, Output { body: b"first" })? == 0
         assert std.sys.Fs.read_text(path)? == "first"
         let synced = batch(.Screenshot, cli.matches(page_spec(), ["localhost", "--sync", "-o", pattern.clone()])?)?
@@ -77,7 +138,112 @@ test "CLI publishes whole files in both modes and propagates save errors" {
         assert std.sys.Fs.read_text(path)? == "next"
         b.output = tmp.path()
         assert (try emit(b, 1, Output { body: b"bad" })).is_err()
+        let missing = emit_batch(b, 1, Output.failed(.NoSuchElement, "missing"))?
+        let write_error = emit_batch(b, 2, Output { body: b"bad" })?
+        assert write_error == 3 && std.num.max(missing, write_error) == 6
+        b.json = true
+        assert emit_batch(b, 2, Output.failed(.NoSuchElement, "missing"))? == 6
+        b.fail_http = true
+        assert emit_batch(b, 2, Output { status: 503 })? == 4
         assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "CLI output goes through links and devices and leaves them in place" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = tmp.join("target")?
+        let link = tmp.join("link")?
+        std.sys.Fs.write(target, b"something longer")?
+        // Relative to the link's own directory.
+        std.sys.Fs.symlink("target", link)?
+        for sync in ["--no-js", "--sync"] {
+            assert emit(batch(.Screenshot, cli.matches(page_spec(), ["localhost", sync.clone(), "-o", link.clone()])?)?, 1, Output { body: b"new" })? == 0
+            assert std.sys.Fs.lstat(link)?.kind is .Symlink && std.sys.Fs.read_text(target)? == "new"
+            std.sys.Fs.write(target, b"something longer")?
+        }
+        // A link may lead to nothing yet, and to a device.
+        let fresh = tmp.join("fresh")?
+        std.sys.Fs.symlink("made", fresh)?
+        let b = batch(.Screenshot, cli.matches(page_spec(), ["localhost", "-o", fresh.clone()])?)?
+        assert emit(b, 1, Output { body: b"one" })? == 0
+        assert std.sys.Fs.lstat(fresh)?.kind is .Symlink && std.sys.Fs.read_text(tmp.join("made")?)? == "one"
+        let null = tmp.join("null")?
+        std.sys.Fs.symlink("/dev/null", null)?
+        b.output = null.clone()
+        assert emit(b, 1, Output { body: b"gone" })? == 0
+        assert std.sys.Fs.lstat(null)?.kind is .Symlink && std.sys.Fs.lstat("/dev/null")?.kind is .Other
+        let astray = tmp.join("astray")?
+        std.sys.Fs.symlink("no/such/file", astray)?
+        b.output = astray.clone()
+        assert (try emit(b, 1, Output { body: b"bad" })).is_err()
+        assert std.sys.Fs.lstat(astray)?.kind is .Symlink
+    }
+}
+
+test "synced link output reports a failed file type check" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.symlink("file", "/link")?
+            // The third metadata operation is stat_fd after writing.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 100000, meta_eio_at: 3 })
+            assert (try write_through("/link", b"test", true)).is_err()
+        }
+    }
+}
+
+test "synced output through a link to nothing yet survives a power loss" {
+    for seed in 0..16 {
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/links")?
+                std.sys.Fs.make_dir_all("/out")?
+                std.sys.Fs.symlink("../out/made", "/links/link")?
+                for dir in ["/", "/links", "/out"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+                write_through("/links/link", b"kept", true)?
+                std.sim.Disk.crash(seed)
+                assert std.sys.Fs.read_text("/out/made")? == "kept"
+            }
+        }
+    }
+}
+
+test "--fail refuses an HTTP error page and leaves its file alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("page-1")?
+        let pattern = tmp.join("page-{n}")?
+        let usual = batch(.Text, cli.matches(page_spec(), ["localhost", "-o", pattern.clone()])?)?
+        assert !usual.fail_http && emit(usual, 1, Output { status: 404, body: b"gone" })? == 0
+        assert std.sys.Fs.read_text(path)? == "gone"
+        let strict = batch(.Text, cli.matches(page_spec(), ["localhost", "--fail", "-o", pattern.clone()])?)?
+        assert strict.fail_http && emit(strict, 1, Output { status: 503, body: b"down" })? == 4
+        assert std.sys.Fs.read_text(path)? == "gone"
+        assert emit(strict, 1, Output { status: 399, body: b"fine" })? == 0
+        assert std.sys.Fs.read_text(path)? == "fine"
+        // Literal HTML has no status.
+        assert emit(strict, 1, Output { body: b"local" })? == 0
+        assert std.sys.Fs.read_text(path)? == "local"
+        let json = batch(.Text, cli.matches(page_spec(), ["localhost", "--fail", "--json", "-o", pattern.clone()])?)?
+        assert emit(json, 1, Output { status: 400, body: b"bad" })? == 4
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("\"code\":\"http_status\"") && text.contains("the site answered 400") && !text.contains("\"content\"")
+    }
+}
+
+test "--fail keeps the reason of a page that failed anyway" {
+    provide { std.sys.Host, std.os.Libc } {
+        let b = parse_batch(.Text, ["text", "--fail", "localhost"])?
+        let o = Output.failed(.NoSuchElement, "nothing matches main")
+        o.status = 404
+        assert !refused_page(b, o)
+        assert emit(b, 1, move o)? == 6
+        assert refused_page(b, Output { status: 400 }) && !refused_page(b, Output { status: 200 })
+        let usual = parse_batch(.Text, ["text", "localhost"])?
+        assert !refused_page(usual, Output { status: 500 })
     }
 }
 
@@ -132,6 +298,35 @@ test "CLI passes timezone to the job" {
     }
 }
 
+test "pdf text tagging is opt-in on the command line" {
+    provide { std.sys.Host } {
+        let plain = batch(.Pdf, cli.matches(page_spec(), ["example.com"])?)?
+        let tagged = batch(.Pdf, cli.matches(page_spec(), ["--tagged-pdf", "example.com"])?)?
+        assert !plain.job.tagged_pdf && tagged.job.tagged_pdf
+    }
+}
+
+test "network limits reach the job and refuse local files" {
+    provide { std.sys.Host } {
+        let open = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--dark"])?)?
+        assert open.job.allow_private && open.job.allow_file && open.job.allow_origins.is_empty()
+        let public = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--block-private-networks"])?)?
+        assert !public.job.allow_private && !public.job.allow_file && public.job.allow_origins.is_empty()
+        let listed = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--allow-origin", "https://EXAMPLE.test:443", "--allow-origin=http://127.0.0.1:5000/"])?)?
+        assert listed.job.allow_private && !listed.job.allow_file
+        assert listed.job.allow_origins == ["https://example.test", "http://127.0.0.1:5000"]
+        // Pages of a batch get their job over a pipe.
+        let c = net_config(Job.decode(listed.job.encode())?)?
+        assert c.allow_origins == listed.job.allow_origins && !c.allow_file
+        assert !net_config(Job.decode(public.job.encode())?)?.allow_private
+        for origin in ["example.test", "https://example.test/shop", "https://example.test/?q", "https://user@example.test", "ftp://example.test", "https://a.test,https://b.test"] {
+            let m = cli.matches(page_spec(), ["example.test", "--allow-origin", origin.clone()])?
+            let parsed: Option<Batch> = try batch(.Markdown, m)
+            assert parsed.is_none()
+        }
+    }
+}
+
 test "Chrome print-to-pdf flags translate to native PDF defaults" {
     let .Some(translated) = chrome_pdf_args(["--headless", "--no-sandbox", "--no-pdf-header-footer", "--print-to-pdf=invoice.pdf", "file:///tmp/invoice.html"])? else { assert false; return }
     assert translated == ["pdf", "-o", "invoice.pdf", "file:///tmp/invoice.html", "--print-background"]
@@ -151,14 +346,14 @@ test "Chrome print-to-pdf flags translate to native PDF defaults" {
 
 test "Chrome PDF launches keep the network flags" {
     let job = Job {}
-    set_network(mut job, chrome_network(["--headless", "--proxy-server=http://p.test:80", "--proxy-bypass-list=a.test;b.test", "--user-agent", "X/1", "--lang=id", "--host-resolver-rules=MAP a.test 127.0.0.1", "--ignore-certificate-errors", "--print-to-pdf", "about:blank"])?)
+    set_network(mut job, chrome_network(["--headless", "--proxy-server=http://p.test:80", "--proxy-bypass-list=a.test;b.test", "--user-agent", "X/1", "--lang=id", "--host-resolver-rules=MAP a.test 127.0.0.1", "--ignore-certificate-errors", "--print-to-pdf", "about:blank"])?.0)
     assert job.proxy == "http://p.test:80" && job.no_proxy == ["a.test", "b.test"] && job.user_agent == "X/1"
     assert job.accept_language == "" && job.host_rules == "MAP a.test 127.0.0.1" && job.insecure
     assert net_config(job)?.browser_proxy && !net_config(Job {})?.browser_proxy
     assert (try chrome_network(["--proxy-server=bogus://x", "--print-to-pdf"])).is_err()
-    assert chrome_network(["--no-proxy-server", "--proxy-server=bogus://x", "--print-to-pdf"])?.proxy == ""
-    assert chrome_network(["--window-size", "--proxy-server=bogus://x", "--print-to-pdf", "--", "--proxy-server=bogus://x"])?.proxy == ""
-    assert chrome_network(["--remote-debugging-address=0.0.0.0", "--print-to-pdf"])?.proxy == ""
+    assert chrome_network(["--no-proxy-server", "--proxy-server=bogus://x", "--print-to-pdf"])?.0.proxy == ""
+    assert chrome_network(["--window-size", "--proxy-server=bogus://x", "--print-to-pdf", "--", "--proxy-server=bogus://x"])?.0.proxy == ""
+    assert chrome_network(["--remote-debugging-address=0.0.0.0", "--print-to-pdf"])?.0.proxy == ""
 }
 
 test "Chrome PDF launches take a time budget and a file's path" {
@@ -195,4 +390,64 @@ test "root help decorates only color terminals" {
     assert decorated.contains("\u{1b}[1;38;5;160mSTART HERE\u{1b}[0m")
     assert decorated.contains("\n\u{1b}[38;5;160m    ▀███▀\u{1b}[0m\n\n\u{1b}[1mBLOOD BROWSER\u{1b}[0m\nCapture, inspect and automate web pages.\n")
     assert root_help(true, false) == INTRO && root_help(false, true) == INTRO
+}
+
+test "CLI proxy defaults survive a worker round trip and follow the request scheme" {
+    provide { std.sys.Host } {
+        let b = parse_batch(.Markdown, ["markdown", "http://a.test", "https://b.test"])?
+        page_proxies(mut b, "127.0.0.1:8080", "", "socks5h://localhost:9000", "local.test, .skip.test")
+        let c = net_config(Job.decode(b.job.encode())?)?
+        assert proxy_name(c,false) == "http://127.0.0.1" && proxy_name(c,true) == "socks5h://localhost"
+        assert c.no_proxy == ["local.test", ".skip.test"] && !c.browser_proxy
+        let single = parse_batch(.Screenshot, ["screenshot", "a.test"])?
+        page_proxies(mut single, "", "http://localhost:8080", "", "")
+        let route = net_config(single.job)?
+        assert route.proxy_to(false).is_none() && proxy_name(route,true) == "http://localhost"
+    }
+}
+
+test "explicit CLI routes and bypass lists take priority over environment defaults" {
+    provide { std.sys.Host } {
+        let b = parse_batch(.Text, ["text", "--proxy", "http://localhost:3128", "a.test"])?
+        page_proxies(mut b, "bad://invalid", "", "", "*")
+        assert b.job.proxy == "http://localhost:3128" && b.job.no_proxy.is_empty()
+        let limited = parse_batch(.Text, ["text", "--block-private-networks", "--no-proxy", "b.test", "a.test"])?
+        page_proxies(mut limited, "", "", "http://localhost:8080", "*")
+        let c = net_config(limited.job)?
+        assert c.no_proxy == ["b.test"] && !c.allow_private && !c.allow_file
+    }
+}
+
+test "CLI environment errors stay on their own route and out of diagnostics" {
+    provide { std.sys.Host } {
+        let b = parse_batch(.Text, ["text", "http://a.test"])?
+        page_proxies(mut b, "localhost:3128", "invalid://private-marker", "", "")
+        let c = net_config(Job.decode(b.job.encode())?)?
+        assert c.proxy_to(false).get()?.port == 3128
+        let failed = c.proxy_to(true).get()?
+        assert failed.invalid && failed.host.is_empty() && failed.user.is_empty() && failed.password.is_empty()
+    }
+}
+
+test "Chrome PDF proxy switches distinguish direct from absent" {
+    let (_, specified_by_agent, _) = chrome_network(["--user-agent", "--no-proxy-server", "--print-to-pdf"])?
+    assert !specified_by_agent
+    for option in ["--no-proxy-server", "--proxy-server=direct://", "--proxy-server=localhost:8080"] {
+        let (_, specified, bypass) = chrome_network([option.clone(), "--proxy-bypass-list=*", "--print-to-pdf"])?
+        assert specified && bypass
+    }
+}
+
+test "Chrome PDF remembers the source of its bypass rules across the worker pipe" {
+    provide { std.sys.Host } {
+        for explicit in [false, true] {
+            let b = parse_batch(.Pdf, ["pdf", "https://sub.example.test"])?
+            b.bypass_set = explicit
+            set_network(mut b.job, CdpPageConfig { no_proxy: if explicit { "*.example.test" } else { "" } })
+            page_proxies(mut b, "", "", "socks5://localhost:1080", "example.test:443")
+            let c = net_config(Job.decode(b.job.encode())?)?
+            assert !c.browser_proxy && c.browser_patterns_only == explicit && c.implicit_loopback == !explicit
+            if explicit { assert c.no_proxy == ["*.example.test"] } else { assert c.no_proxy == ["example.test:443"] }
+        }
+    }
 }

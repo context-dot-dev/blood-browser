@@ -99,3 +99,30 @@ test('the page can carry all of it: nothing in it is undefined', () => {
   assert.deepEqual(b.groups.map((g) => g.id), ['demo', 'pages', 'speed', 'full']);
   assert.deepStrictEqual(JSON.parse(JSON.stringify(b)), b);
 });
+
+test('a missing sample cannot be hidden by the other rounds in a median', () => {
+  const missingCpu = full(dir(), { row: (r) => r.cell === 'cold small' && r.name === 'blood' && r.i === 0 ? { ...r, perPageCpuSec: undefined } : r });
+  assert.throws(() => bench(missingCpu), /missing measurement/);
+  const missingTime = demo(dir(), { row: (r) => r.kind === 'crawl' && r.name === 'shell' && r.round === 0 ? { ...r, ms: null } : r });
+  assert.throws(() => bench(missingTime), /missing measurement/);
+});
+
+for (const [fixture, file, select, field] of [
+  [demo, 'demo/raw.jsonl', (r) => r.kind === 'crawl', 'cpuSec'],
+  [demo, 'demo/raw.jsonl', (r) => r.kind === 'automation' && r.count === 100, 'duration'],
+  [pages, 'pages/scripts.jsonl', (r) => r.browser === 'blood-browser', 'cpuPerPage'],
+  [full, 'full/raw.jsonl', (r) => r.cell === 'cold small', 'perPageCpuSec'],
+]) {
+  test(`${file} rejects invalid ${field} before conversion`, () => {
+    const d = fixture(dir()), raw = path.join(d, file);
+    const rows = readFileSync(raw, 'utf8').trim().split('\n');
+    const index = rows.findIndex((line) => select(JSON.parse(line)));
+    const sample = JSON.parse(rows[index]);
+    // Use a literal exponent because JSON.stringify would turn Infinity into null.
+    for (const token of ['null', '"1"', '1e999']) {
+      rows[index] = JSON.stringify({ ...sample, [field]: 'INVALID' }).replace('"INVALID"', token);
+      writeFileSync(raw, rows.join('\n') + '\n');
+      assert.throws(() => bench(d), /missing measurement/, `${field} accepted ${token}`);
+    }
+  });
+}

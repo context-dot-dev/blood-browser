@@ -38,7 +38,7 @@ pub struct Dialog {
 }
 
 /// A client session as far as code inside a script must know: who hears of dialogs.
-pub struct ToolSession { pub window: u32 = 0, pub ix: u32, pub sid: str, pub page: bool = false }
+pub struct ToolSession { pub window: u32 = 0, pub ix: u32, pub sid: str, pub page: bool = false, pub keep_visible: bool = false, pub force_focus: bool = false }
 
 /// Empty origin denotes a context-wide rule. Empty name sets the fallback
 /// for an origin's allow-list. These are policy values, not OS permissions.
@@ -60,7 +60,6 @@ pub linear struct Tools {
     pub window_x: i32 = 0
     pub window_y: i32 = 0
     pub minimized: bool = false
-    pub force_focus: bool = false
     /// Emulated delay in ms and bytes per second down, for `navigator.connection`. 0 is no limit.
     pub net_delay: f64 = 0.0
     pub net_down: f64 = 0.0
@@ -77,9 +76,25 @@ pub linear struct Tools {
     pub events: Vec<ToolEvent> = []
     pub sessions: Vec<ToolSession> = []
     /// A script set `document.cookie`.
+    /// Accepted local mutations awaiting FIFO acknowledgement, including deletions.
+    pub pending_cookie_batches: Vec<str> = []
     pub cookies_dirty: bool = false
-    /// Origins whose `localStorage` a script changed.
-    pub storage_dirty: Vec<str> = []
+    /// Local storage mutations awaiting publication to the browser context.
+    pub storage_echo_sent: u64 = 0
+    pub storage_echo_received: u64 = 0
+    pub storage_echo_keys: Map<(str,str),u64> = Map.new()
+    pub storage_echo_clears: Map<str,u64> = Map.new()
+    pub storage_echo_latest: Map<str,u64> = Map.new()
+    pub storage_changes: Vec<StorageMutation> = []
+    pub storage_change_bytes: u64 = 0
+    pub storage_overflow: Vec<StorageMutation> = []
+    pub storage_index: Map<(str,str),u64> = Map.new()
+    pub storage_sequence: u64 = 0
+    /// `BroadcastChannel` messages awaiting the other tabs of the browser context.
+    /// Flat (origin, name, body) triples: adding Vec<BroadcastNote> to the
+    /// Page type graph trips Blood 0.0.21's closure check on unrelated callbacks.
+    priv broadcast_fields: Vec<str> = []
+    pub broadcast_bytes: u64 = 0
     pub databases: Vec<DatabaseImage> = []
     /// Stays with the live page across restores, including database deletions.
     pub database_revision: u64 = 0
@@ -96,11 +111,12 @@ pub linear struct Tools {
     /// What `navigator` says instead of the truth, "" for that.
     pub agent: str = ""
     pub language: str = ""
+    /// All that `navigator.languages` lists, `language` first.
+    pub languages: Vec<str> = []
     pub platform: str = ""
     pub client_hints: std.json.Value = .Null
     pub offline: bool = false
     pub zone: Option<js.date.Zone> = .None
-    pub zone_name: str = ""
     pub touch: bool = false
     pub orientation: str = ""
     pub orientation_angle: u16 = 0
@@ -143,11 +159,46 @@ pub linear struct Tools {
     pub downloads: Vec<(str, str, Option<Vec<u8>>)> = []
     /// What came from the front process and hasn't been handled.
     pub wire: Vec<Vec<u8>> = []
+    /// The pending suffix is shared with modal waits. Nothing before
+    /// this cursor is a control (not even the moved-out empty slots).
+    pub wire_head:u64 = 0
     /// The controller waits, not the engine (`Page.pump_ready`), and until when it may.
     priv outside: bool = false
     priv wake: u64 = 0
     /// Out to the front process, from inside a dialog.
     pub out: Option<ToolSink> = .None
+}
+
+/// Whether the page is in a tab or window that nobody sees. As in Chrome, emulated focus keeps it visible.
+pub fn Host.out_of_sight(h: Host) -> bool { h.window_out_of_sight(h.window_of(h.at)) }
+pub fn Host.window_out_of_sight(h: Host, window: u32) -> bool {
+    h.tools.minimized && !h.tools.sessions.any({ s => s.window == window && s.keep_visible })
+}
+/// What `document.hidden` answers in document `doc`.
+pub fn Host.doc_hidden(h: Host, doc: u32) -> bool { frame_view(h, doc).hidden || h.window_out_of_sight(h.window_of(doc)) }
+
+/// Visibility is held by every requesting session. Focus follows the
+/// last command, even when it repeats an earlier enable.
+pub fn Tools.emulate_focus(mut t: Tools, window: u32, session: u32, enabled: bool) {
+    // Worker and child-frame sessions do not own page focus.
+    if !t.sessions.any({ s => s.window == window && s.ix == session }) { return }
+    for s in mut t.sessions {
+        if s.window != window { continue }
+        if s.ix == session { s.keep_visible = enabled }
+        s.force_focus = s.ix == session && enabled
+    }
+}
+
+pub fn Host.out_of_focus(h: Host) -> bool { h.window_out_of_focus(h.window_of(h.at)) }
+pub fn Host.window_out_of_focus(h: Host, window: u32) -> bool {
+    h.tools.minimized && !h.tools.sessions.any({ s => s.window == window && s.force_focus })
+}
+
+/// Only live documents in this tab, never workers, sibling popups or parked pages.
+pub fn Page.visibility_target(p: Page, doc: u32) -> bool {
+    if !p.has_heap(doc) || frame_top(p.host, doc) != p.top { return false }
+    let v: view View = frame_view(p.host, doc)
+    !v.retired && !v.gone && !v.hidden
 }
 
 /// Shares the channel to the writer thread. `Host.close` releases it.
@@ -222,7 +273,7 @@ pub struct Heap { pub ix: u32, pub doc: u32, priv back: u32, priv realm: u32 }
 
 /// Open the heap of document `doc`, making it when no script has run there yet. `None` when scripts
 /// are off or the heap can't be made. Each needs its `close_heap`; they don't nest.
-pub fn Page.open_heap(mut p: Page, doc: u32) -> Option<Heap> {
+pub fn Page.open_heap(mut p: Page, doc: u32) -> Option<Heap> needs { jsjit.RunGenerated } {
     if doc >= p.host.documents() { return .None }
     let back = p.host.at
     p.host.enter(doc)
@@ -248,7 +299,7 @@ pub fn Page.open_heap(mut p: Page, doc: u32) -> Option<Heap> {
 
 /// Open the heap of document `doc` in the world with this key, which is made when it's new. What runs
 /// until `close_heap` sees that world's globals. The key "" is the page itself.
-pub fn Page.open_world(mut p: Page, doc: u32, key: str) -> Option<Heap> {
+pub fn Page.open_world(mut p: Page, doc: u32, key: str) -> Option<Heap> needs { jsjit.RunGenerated } {
     let h = p.open_heap(doc)?
     if key.is_empty() { return .Some(h) }
     match open_world(mut p.runtimes[h.ix], key) {
@@ -258,7 +309,7 @@ pub fn Page.open_world(mut p: Page, doc: u32, key: str) -> Option<Heap> {
 }
 
 /// Run the promise jobs that came up, and give the page its state back.
-pub fn Page.close_heap(mut p: Page, h: Heap) {
+pub fn Page.close_heap(mut p: Page, h: Heap) needs { jsjit.RunGenerated } {
     p.runtimes[h.ix].no_gc -= 1
     p.runtimes[h.ix].tidy()
     p.runtimes[h.ix].realm = 0
@@ -273,17 +324,20 @@ pub fn Page.close_heap(mut p: Page, h: Heap) {
 }
 
 /// Where a script asked the document `doc` to go, and forget it. A `<meta>` refresh waits its time.
-pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str)> {
+pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str, NavigationSource)> {
+    // Named GETs must be taken as requests, never as URL-only refreshes.
+    if frame_view(p.host, doc).refresh is .Some(q) && q.2.form.is_some() { return .None }
     let back = p.host.at
     p.host.enter(doc)
-    let r = std.mem.replace(mut p.host.view.refresh, Option<(f64, str)>.None)
+    let r = std.mem.take(mut p.host.view.refresh)
+    if r is .Some(queued) { p.host.view.initiator = queued.2.doc }
     p.host.enter(back)
     r
 }
 
 /// A child-frame navigation has committed. Keep the existing request id:
 /// an attachment or failed request must not destroy the previous document.
-pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, move head: net.Head, start_ns: u64) -> u32 {
+pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, move head: net.Head, start_ns: u64) -> u32 needs { jsjit.RunGenerated } {
     if doc == 0 || doc >= p.host.documents() { return doc }
     let back = p.host.at
     let gone: Vec<u64> = []
@@ -311,21 +365,63 @@ pub fn Page.commit_frame(mut p: Page, doc: u32, id: net.ReqId, referrer: str, mo
 
 /// Do what became possible without waiting for an event: scripts whose documents are ready, the load
 /// event. True when something was done.
-pub fn Page.catch_up(mut p: Page) -> bool { script_tasks(mut p) }
+pub fn Page.catch_up(mut p: Page) -> bool needs { jsjit.RunGenerated } { script_tasks(mut p) }
+
+/// The zoneinfo roots a named time zone is looked up in, most specific first: the
+/// operator's `TZDIR`, then the standard tree, then the common `/etc` one for systems
+/// that relocate it there (NixOS and the like).
+pub fn zone_roots(zoneinfo_dir: str) -> Vec<str> {
+    let roots: Vec<str> = Vec.with_capacity<str>(3)
+    if zoneinfo_dir.starts_with("/") { roots.push(zoneinfo_dir.clone()) }
+    roots.push("/usr/share/zoneinfo")
+    roots.push("/etc/zoneinfo")
+    roots
+}
+
+/// Check both the requested path and any target read from tzdata.zi.
+priv fn zone_leaf(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.ends_with("/") || name.starts_with("/") { return false }
+    for c in name.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-' || c == '+' || c == '/') { return false } }
+    true
+}
 
 /// Minimal installations may ship IANA links only in the source index.
-/// Resolve a single link, never a path supplied by a remote client.
-priv fn zone_file(mut p: Page, name: str) -> Option<Vec<u8>> {
-    if p.read_file("/usr/share/zoneinfo/$name") is .Some(data) { return .Some(data.clone()) }
-    let index = p.read_file("/usr/share/zoneinfo/tzdata.zi") ?? return .None
-    if index.len() > 1048576 { return .None }
-    let text = std.text.from_utf8_lossy(index)
+/// One root answers the whole question, the name, its link, then its alternate
+/// names, before the next root is tried: a relocated tree keeps ruling a zone it
+/// spells differently, instead of the standard tree winning by spelling.
+priv fn zone_file(mut p: Page, name: str) -> Option<(Vec<u8>, bool)> {
+    let roots = zone_roots(p.host.o.zoneinfo_dir)
+    let spellings = js.zone_spellings(name)
+    for r in roots {
+        let configured = r == p.host.o.zoneinfo_dir
+        if p.read_file("$r/$name") is .Some(data) { return .Some((data.clone(), configured)) }
+        let index = zone_index(mut p, r)
+        if zone_link(mut p, r, index, name) is .Some(data) { return .Some((data.clone(), configured)) }
+        for other in spellings {
+            if p.read_file("$r/$other") is .Some(data) { return .Some((data.clone(), configured)) }
+            if zone_link(mut p, r, index, other) is .Some(data) { return .Some((data.clone(), configured)) }
+        }
+    }
+    .None
+}
+
+priv fn zone_index(mut p: Page, root: str) -> str {
+    let index = p.read_file("$root/tzdata.zi") ?? return ""
+    if index.len() > 1048576 { return "" }
+    std.text.from_utf8_lossy(index)
+}
+
+/// Resolve a single IANA link in this root, including for alternate spellings.
+priv fn zone_link(mut p: Page, root: str, text: str, name: str) -> Option<Vec<u8>> {
+    if text.is_empty() { return .None }
     let suffix = " $name"
     for line in text.split("\n") {
         if line.starts_with("L ") && line.ends_with(suffix) {
             let fields = line.split(" ")
-            if fields.len() != 3 || fields[1].contains(".") || fields[1].starts_with("/") { return .None }
-            return p.read_file("/usr/share/zoneinfo/${fields[1]}")
+            if fields.len() != 3 || !zone_leaf(fields[1]) { return .None }
+            let target = fields[1].clone()
+            if p.read_file("$root/$target") is .Some(data) { return .Some(data.clone()) }
+            return .None
         }
     }
     .None
@@ -334,27 +430,36 @@ priv fn zone_file(mut p: Page, name: str) -> Option<Vec<u8>> {
 /// Use the time zone `name` from now on, "" for UTC. Named zones need a readable Unix zoneinfo tree; fixed UTC and numeric offsets do not. False when unavailable.
 pub fn Page.set_zone(mut p: Page, name: str) -> bool {
     let zone = js.date.Zone.utc()
-    let label = base.own(name)
     if name != "" && name != "UTC" {
-        if name.len() > 255 || name.starts_with("/") { return false }
-        for c in name.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-' || c == '+' || c == '/') { return false } }
+        if !zone_leaf(name) { return false }
         if js.zone_offset(name) is .Some(m) {
             // `GMT+5:30` and the like go by the offset alone: +05:30.
             let far = if m < 0 { -m } else { m }
-            label = "${if m < 0 { "-" } else { "+" }}${far / 600}${far / 60 % 10}:${far % 60 / 10}${far % 10}"
+            let label = "${if m < 0 { "-" } else { "+" }}${far / 600}${far / 60 % 10}:${far % 60 / 10}${far % 10}"
             zone = js.date.Zone.fixed(label, m)
         } else {
-            let found = zone_file(mut p, name)
-            if found is .None { for other in js.zone_spellings(name) { if found is .None { found = p.read_file("/usr/share/zoneinfo/$other") } } }
-            let bytes = found ?? return false
+            let (bytes, configured) = zone_file(mut p, name) ?? return false
             let .Some(z) = js.date.Zone.parse(name, bytes) else { return false }
             zone = z.clone()
+            zone.configured = configured
         }
     }
-    p.host.tools.zone_name = label
     p.host.tools.zone = .Some(zone.clone())
-    for i in 0..p.runtimes.len_linear() { p.runtimes[i].date_zone = zone.clone() }
+    p.update_runtime_zones(zone)
     true
+}
+
+priv fn Page.update_runtime_zones(mut p: Page, zone: js.date.Zone) {
+    for i in 0..p.runtimes.len_linear() { p.runtimes[i].date_zone = zone.clone() }
+}
+
+/// Like operator-supplied zone files, host rules must be saved by Intl
+/// formatters even if the page later changes zones.
+pub fn Page.set_host_rules(mut p: Page, rules: js.date.Zone) {
+    let zone = rules.clone()
+    zone.configured = true
+    p.host.tools.zone = .Some(zone.clone())
+    p.update_runtime_zones(zone)
 }
 
 /// A local file or folder for an `<input>`. Waits for it.
@@ -394,22 +499,52 @@ pub fn Host.blob_bytes(h: Host, url: str) -> Option<Vec<u8>> {
 
 
 /// Ask the document whether it may go: false when a `beforeunload` handler objects.
-priv fn user_unload(mut rt: js.Runtime) -> bool {
+priv fn user_unload(mut rt: js.Runtime) -> bool needs { jsjit.RunGenerated } {
     let h = new_event(mut rt, CLS_BEFORE_UNLOAD_EVENT, "beforeunload", EventInit { cancelable: true })
     let free = dispatch_event(mut rt, WINDOW, h, true)
     let asked = BeforeUnloadEvent_return_value(mut rt, h)
     free && !rt.truthy(asked)
 }
 
+/// A full batch can arrive during a script, before buffered replies go out.
+/// Put both full batches and the remaining changes on the same writer in order.
+pub fn Tools.send_cookie_changes(mut t: Tools, win: u32, changes: Vec<net.Cookie>) {
+    if !t.on || t.out.is_none() || changes.is_empty() { return }
+    let batch = std.json.encode(changes)
+    t.tell_front(win,"{\"op\":\"cookie_changes\",\"list\":$batch}")
+    t.pending_cookie_batches.push(move batch)
+}
+
+pub fn Host.publish_cookie_batch(mut h: Host, cookies: Vec<net.Cookie>) {
+    let win = if top_index(h,h.window_of(h.at)) is .Some(i) { h.tops[i].number } else { 0 }
+    h.tools.send_cookie_changes(win,cookies)
+}
+
+/// A synchronous wait can defer HTTP batches with unrelated responses. Drain
+/// those batches before newer ones or the remaining network journal tail.
+pub fn Host.drain_cookie_batches(mut h: Host) {
+    if !h.backlog.any({ ev => ev is .CookieBatch(_) }) { return }
+    let deferred = std.mem.take(mut h.backlog)
+    for event in move deferred {
+        if event is .CookieBatch(batch) { h.publish_cookie_batch(batch) }
+        else { h.backlog.push(move event) }
+    }
+}
+
 /// Every cookie the page's jar holds. Other events that come first wait in the backlog.
-pub fn Page.all_cookies(mut p: Page) -> Vec<net.Cookie> {
+pub fn Page.all_cookies(mut p: Page) -> Vec<net.Cookie> { page_cookies(mut p,false) }
+/// Drain only local script and HTTP mutations. Replicated cookies never enter this journal.
+pub fn Page.cookie_changes(mut p: Page) -> Vec<net.Cookie> { page_cookies(mut p,true) }
+priv fn page_cookies(mut p: Page, changes: bool) -> Vec<net.Cookie> {
+    p.host.drain_cookie_batches()
     let id = p.host.io.fresh_id()
-    p.host.io.send(.AllCookies(id))
+    p.host.io.send(if changes { .CookieChanges(id) } else { .AllCookies(id) })
     let until = now() + 2_000_000_000
     while now() < until {
         let t = now()
         if p.host.io.next(if until > t { until - t } else { 0 }) is .Some(ev) {
             match ev {
+                .CookieBatch(cookies) => { p.host.drain_cookie_batches(); p.host.publish_cookie_batch(cookies) }
                 .CookieList { id: x, cookies } if x == id => return cookies.clone()
                 _ => p.host.backlog.push(ev.clone())
             }
@@ -429,13 +564,13 @@ pub fn Page.unroot(mut p: Page, doc: u32, r: js.Root) {
 }
 
 /// Run promise jobs, and report what nobody caught.
-priv fn tools_jobs(mut rt: js.Runtime) {
-    rt.run_jobs() catch { js.Throw { v } => report_event_error(mut rt, v) }
+priv fn tools_jobs(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
+    every_job(mut rt) catch { js.Throw { v } => report_event_error(mut rt, v) }
     event_rejections(mut rt)
 }
 
 /// Tell clients of an exception that nobody caught and no script prevented.
-pub fn tools_exception(mut rt: js.Runtime, v: js.Value, promise: bool) {
+pub fn tools_exception(mut rt: js.Runtime, v: js.Value, promise: bool) needs { jsjit.RunGenerated } {
     if !rt.host.tools.on { return }
     let text = rt.format_uncaught(v)
     let value = rt.root(v)
@@ -446,7 +581,7 @@ pub fn tools_exception(mut rt: js.Runtime, v: js.Value, promise: bool) {
 }
 
 /// The calls that led here, as an error made now would have them.
-priv fn stack_here(mut rt: js.Runtime) -> str {
+priv fn stack_here(mut rt: js.Runtime) -> str needs { jsjit.RunGenerated } {
     let e = rt.new_error(js.P_ERROR, "")
     rt.format_uncaught(e)
 }
@@ -461,7 +596,7 @@ const TOOL_AVAILABILITY: u32 = 201
 const TOOL_REQUEST_DEVICE: u32 = 202
 
 /// A heap was just set up: the console, dialogs, bindings, then the preload scripts.
-priv fn tools_fresh(mut rt: js.Runtime) {
+priv fn tools_fresh(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !rt.host.tools.on { return }
     if rt.host.tools.zone is .Some(z) { rt.date_zone = z.clone() }
     tools_world(mut rt)
@@ -498,11 +633,25 @@ priv fn inert_world(script: ToolScript) -> bool {
     true
 }
 
+priv fn tool_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.platform.realm.tool_mod == NO_SLOT {
+        rt.host.platform.realm.tool_mod = rt.add_mod(js.NativeMod.ToolCall)
+    }
+    rt.host.platform.realm.tool_mod
+}
+
+priv fn auth_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.platform.realm.auth_mod == NO_SLOT {
+        rt.host.platform.realm.auth_mod = rt.add_mod(js.NativeMod.VirtualAuthCall)
+    }
+    rt.host.platform.realm.auth_mod
+}
+
 /// The same for the world that runs, without the scripts.
-priv fn tools_world(mut rt: js.Runtime) {
+priv fn tools_world(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !rt.host.tools.on { return }
     let window = rt.host.platform.realm.worker_cls == 0
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     let g = rt.global()
     let c = rt.new_object()
     for i in 0..CONSOLE_CALLS.len() {
@@ -529,32 +678,32 @@ priv fn tools_world(mut rt: js.Runtime) {
 
 /// Make `globalThis[name]` report its calls. The heap must have been made with tools on.
 pub fn tools_bind(mut rt: js.Runtime, name: str) {
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     let n = rt.str(name)
     let f = rt.new_native_with(m, TOOL_BINDING, name, 1, [n])
     rt.define_global(name, f)
 }
 
 /// Also run for fresh documents while an adapter override is active.
-pub fn expose_adapter(mut rt: js.Runtime) {
+pub fn expose_adapter(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) { return }
     let nav = Window_navigator(mut rt)
     let key = rt.key("bluetooth")
     if (rt.get_own(nav.ix(),key) ?? return).is_some() { return }
     let radio = rt.new_object()
     rt.set_tag(radio,"Bluetooth")
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     rt.install(radio,m,[js.Def { name: "getAvailability", id: TOOL_AVAILABILITY }, js.Def { name: "requestDevice", id: TOOL_REQUEST_DEVICE, len: 0 }])
     rt.define(nav,key,radio)
 }
 
-priv fn tool_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+pub fn tool_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let a = js.Args { base, argc }
     rt.ret = tool_native(mut rt, id, a) catch { js.Throw { v } => return rt.threw(v) }
     true
 }
 
-priv fn tool_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.Throw } {
+priv fn tool_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let doc = rt.host.at
     if id == TOOL_AVAILABILITY {
         let win = rt.host.window_of(doc)
@@ -578,8 +727,11 @@ priv fn tool_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails {
         let kind: str = match id - TOOL_DIALOGS { 0 => "alert", 1 => "confirm", _ => "prompt" }
         let message = if a.argc == 0 { "" } else { rt.to_text(rt.arg(a, 0))? }
         let fallback = if kind != "prompt" || a.argc < 2 { "" } else { rt.to_text(rt.arg(a, 1))? }
-        // A page on its way out gets no answer, as in Chrome.
-        let d = if rt.host.view.leaving { Dialog { kind: base.own(kind), message, fallback } } else { ask_dialog(mut rt.host, kind, message, fallback) }
+        // These bindings replace the window methods. Don't notify the client
+        // for sandboxed dialogs or a page on its way out.
+        let d = if rt.host.view.no_modals || rt.host.view.leaving {
+            Dialog { kind: base.own(kind), message, fallback }
+        } else { ask_dialog(mut rt.host, kind, message, fallback) }
         return match id - TOOL_DIALOGS {
             0 => js.UNDEFINED
             1 => js.Value.bool(d.accepted)
@@ -672,23 +824,106 @@ pub fn Page.name_frame(mut p: Page, doc: u32, id: str) {
     if context != NO_SLOT { p.host.tools.frame_names.insert(context, base.own(id)) }
 }
 
+pub const FRAME_RETIRE:u8 = 0xF1
+
+priv fn wire_end(f:[u8]) -> bool { f.is_empty() || f[0] == FRAME_RETIRE }
+
+/// The controller must not start a callback ahead of *any* window
+/// close. A modal wait, on the other hand, is for one specific window.
+pub fn wire_barrier(f:[u8]) -> bool {
+    if wire_end(f) { return true }
+    if f.len() < 5 || f[0] != FRAME_FRONT { return false }
+    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return false }
+    json_text(v, "op") is "unload" | "close_window"
+}
+
+priv fn closes_dialog_window(h: Host, window: u32, f: [u8]) -> bool {
+    if wire_end(f) { return true }
+    if !wire_barrier(f) { return false }
+    let number = if top_index(h, window) is .Some(i) { h.tops[i].number }
+        else if window == 0 && h.tops.is_empty() { 0u32 } else { return false }
+    std.bytes.load_u32_le(f, 1) == number
+}
+
+/// Synchronous resource reads can park relay frames on the I/O
+/// backlog. Return those frames to the same FIFO before a modal wait
+/// or a burst decision. Do not deliver or reorder network callbacks.
+pub fn Host.collect_controls(mut h:Host) {
+    if !h.backlog.any({ ev => event_id(ev) == net.WIRE.raw }) { return }
+    for ev in move std.mem.take(mut h.backlog) {
+        if event_id(ev) == net.WIRE.raw { h.on_event(move ev) }
+        else { h.backlog.push(move ev) }
+    }
+}
+
+priv fn trim_wire(mut t:Tools) {
+    if t.wire_head == t.wire.len() || t.wire_head >= 64 && t.wire_head >= t.wire.len()/2 {
+        t.wire.drop_front(t.wire_head)
+        t.wire_head = 0
+    }
+}
+
+pub fn Tools.take_command(mut t:Tools) -> Vec<u8> {
+    let frame = std.mem.take(mut t.wire[t.wire_head])
+    t.wire_head += 1
+    trim_wire(mut t)
+    move frame
+}
+
+/// Take the pending suffix only once the wait can acknowledge commands.
+/// The ordinary handler writes deferred frames to the now-empty FIFO.
+/// Pop in arrival order, then put any unexamined tail after those frames.
+pub fn modal_pending(mut t:Tools) -> Vec<Vec<u8>> {
+    let frames = std.mem.take(mut t.wire)
+    frames.drop_front(t.wire_head)
+    t.wire_head = 0
+    frames.reverse()
+    move frames
+}
+
+/// A synchronous network wait must also stop at tap notes, so
+/// preserve its single receive and original timeout.
+pub fn modal_next(mut h:Host, mut pending:Vec<Vec<u8>>, timeout:Option<u64> = .None) -> Option<net.Event> {
+    if move pending.try_pop() is .Some(bytes) {
+        return .Some(.WsMessage { id:net.WIRE, text:false, bytes:move bytes })
+    }
+    if timeout is .Some(ns) { return h.io.next(ns) }
+    h.io.next_until(now() + 3_600_000_000_000)
+}
+
+pub fn modal_done(mut t:Tools, move pending:Vec<Vec<u8>>) {
+    while move pending.try_pop() is .Some(bytes) { t.wire.push(move bytes) }
+}
+
 pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog {
     let d = Dialog { kind: base.own(kind), message: base.own(message), fallback: base.own(fallback) }
     let window = h.window_of(h.at)
+    h.collect_controls()
+    // Only a subscribed window can decide without running the guest
+    // handshake. The first applicable frame wins; leave the answer in
+    // place for the ordinary handler, including its acknowledgement.
+    let early = !h.tools.sessions.any({ s => s.page && s.window == window })
+    if !early {
+        for i in h.tools.wire_head..h.tools.wire.len() {
+            let f = h.tools.wire[i]
+            if closes_dialog_window(h, window, f) { return d }
+            if dialog_command(h, f).is_some() { break }
+        }
+    }
     let name = if h.view.context == NO_SLOT { "" } else { h.tools.frame_names.lookup(h.view.context) ?? "" }
     let opening = "{\"url\":${quoted(h.doc.url)},\"frameId\":${quoted(name)},\"message\":${quoted(message)},\"type\":\"$kind\",\"hasBrowserHandler\":false,\"defaultPrompt\":${quoted(fallback)}}"
     // The script that opened a popup can call it before any client has heard of the window.
-    let early = !h.tools.sessions.any({ s => s.page && s.window == window })
     if early && !announce_window(mut h, window) { return d }
     if !early { tell_all(h.tools, window, "Page.javascriptDialogOpening", opening) }
     let answered = false
+    let pending = modal_pending(mut h.tools)
     let preloads: u64 = 0
     while !answered {
-        let ev = match move h.io.next_until(now() + 3_600_000_000_000) { .Some(e) => move e, .None => break }
+        let ev = match move modal_next(mut h, mut pending) { .Some(e) => move e, .None => break }
         match move ev {
             .WsMessage { id, text, bytes } => {
                 if id != net.WIRE { h.backlog.push(.WsMessage { id, text, bytes: move bytes }); continue }
-                if bytes.is_empty() { h.tools.wire.push(move bytes); break }
+                if wire_end(bytes) { h.tools.wire.push(move bytes); break }
                 if early {
                     match move guest_frame(mut h, window, bytes, .Some(opening.clone()), mut preloads) {
                         .Nobody => { h.tools.wire.push(move bytes); break }
@@ -698,25 +933,39 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
                         .Waiting => {}
                     }
                 }
+                // A close for this window must end its modal wait. Keep the control
+                // frame for the normal loop to perform departure and cleanup.
+                if closes_dialog_window(h, window, bytes) {
+                    h.tools.wire.push(move bytes)
+                    break
+                }
                 answered = dialog_answer(mut h, mut d, bytes)
                 if !answered { h.tools.wire.push(move bytes) }
             }
             other => h.backlog.push(move other)
         }
     }
+    modal_done(mut h.tools, move pending)
     tell_all(h.tools, window, "Page.javascriptDialogClosed", "{\"frameId\":\"\",\"result\":${d.accepted},\"userInput\":${quoted(d.text)}}")
     d
 }
 
-/// Whether the frame `f` answers the open dialog. Its command gets its reply here.
-priv fn dialog_answer(mut h: Host, mut d: Dialog, f: [u8]) -> bool {
-    if f.len() < 5 || f[0] != 1 { return false }
-    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return false }
+/// Shared, read-only recognition for both the close lookahead and delivery.
+priv fn dialog_command(h: Host, f: [u8]) -> Option<std.json.Value> {
+    if f.len() < 5 || f[0] != 1 { return .None }
+    let v = std.json.decode_value_bytes(f[5..], 64) catch { std.json.Bad { .. } => return .None }
     let method = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
-    if method != "Page.handleJavaScriptDialog" { return false }
+    if method != "Page.handleJavaScriptDialog" { return .None }
     let window = h.window_of(h.at)
     let session = std.bytes.load_u32_le(f, 1)
-    if !h.tools.sessions.any({ s => s.window == window && s.ix == session }) { return false }
+    if !h.tools.sessions.any({ s => s.window == window && s.ix == session }) { return .None }
+    .Some(move v)
+}
+
+/// Whether the frame `f` answers the open dialog. Its command gets its reply here.
+priv fn dialog_answer(mut h: Host, mut d: Dialog, f: [u8]) -> bool {
+    let .Some(v) = move dialog_command(h, f) else { return false }
+    let session = std.bytes.load_u32_le(f, 1)
     let id = if v.get_view("id") is .Some(m) { m.as_i64() ?? 0 } else { 0 }
     d.text = ""
     if v.get_view("params") is .Some(p) {
@@ -748,12 +997,27 @@ pub fn Host.load_times(h: Host) -> (u64, u64) {
 }
 
 /// Collect the heap of document `doc` now, if it has one.
-pub fn Page.collect_garbage(mut p: Page, doc: u32) {
+pub fn Page.collect_garbage(mut p: Page, doc: u32) needs { jsjit.RunGenerated } {
     if doc >= p.host.documents() || frame_view(p.host, doc).scripts.realm == NO_SLOT { return }
     let .Some(h) = p.open_heap(doc) else { return }
     p.runtimes[h.ix].kept_clear()
     p.runtimes[h.ix].collect()
     p.close_heap(h)
+}
+
+/// Bring the compiled tier's counters of every document's heap into the page's `jit_stats`. They are counted
+/// where the code runs, and nothing has to end for a client to read them. No script runs for this.
+pub fn Page.flush_tiers(mut p: Page) {
+    for ix in 0..p.runtimes.len_linear() {
+        flush_heap_tier(mut p, ix)
+    }
+}
+
+priv fn flush_heap_tier(mut p: Page, ix: u64) {
+    if p.runtimes[ix].tier.is_empty() { return }
+    std.mem.swap(mut p.runtimes[ix].host.jit_stats, mut p.host.jit_stats)
+    js.flush_tier(mut p.runtimes[ix])
+    std.mem.swap(mut p.runtimes[ix].host.jit_stats, mut p.host.jit_stats)
 }
 
 /// Internal only: a command accepted while its popup is blocked. Apply it in
@@ -801,14 +1065,18 @@ priv fn announce_window(mut h: Host, window: u32) -> bool {
 /// opened it stands still until then, and finds init scripts and bindings there on its next line. Where nobody
 /// asked to hold it the front process says so at once.
 priv fn hold_window(mut h: Host, window: u32) {
+    h.collect_controls()
+    // A pending release or setup command must not be skipped just
+    // because a retirement marker follows it. Consume in wire order.
     if !announce_window(mut h, window) { return }
+    let pending = modal_pending(mut h.tools)
     let preloads: u64 = 0
     loop {
-        let ev = match move h.io.next_until(now() + 3_600_000_000_000) { .Some(e) => move e, .None => break }
+        let ev = match move modal_next(mut h, mut pending) { .Some(e) => move e, .None => break }
         match move ev {
             .WsMessage { id, text, bytes } => {
                 if id != net.WIRE { h.backlog.push(.WsMessage { id, text, bytes: move bytes }); continue }
-                if bytes.is_empty() { h.tools.wire.push(move bytes); break }
+                if wire_end(bytes) { h.tools.wire.push(move bytes); break }
                 match move guest_frame(mut h, window, bytes, .None, mut preloads) {
                     .Nobody => { h.tools.wire.push(move bytes); break }
                     .Go => { h.tools.wire.push(move bytes); land_window(mut h, window); break }
@@ -821,6 +1089,7 @@ priv fn hold_window(mut h: Host, window: u32) {
             other => h.backlog.push(move other)
         }
     }
+    modal_done(mut h.tools, move pending)
 }
 
 /// A window that was opened without an address commits its blank document before the script goes on: what that
@@ -916,7 +1185,7 @@ priv fn guest_frame(mut h: Host, window: u32, f: [u8], opening: Option<str>, mut
 priv fn json_text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
 /// A frame handle supplied as a script argument must have WindowProxy
 /// identity and the same origin checks as a window.frames entry.
-pub fn tool_window(mut rt: js.Runtime, doc: u32) -> js.Value fails { js.Throw } {
+pub fn tool_window(mut rt: js.Runtime, doc: u32) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     peer_window(mut rt,doc)?
 }
 
@@ -953,13 +1222,13 @@ pub struct TestRegistration {
     pub backup: bool = false, pub eligible: bool = false, pub blob: str = ""
 }
 
-pub fn expose_test_credentials(mut rt: js.Runtime) {
+pub fn expose_test_credentials(mut rt: js.Runtime) needs { jsjit.RunGenerated } {
     if !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) { return }
     let win = rt.host.window_of(rt.host.at)
     let u = std.url.parse(rt.host.doc.url) ?? return
     if !(u.host is "localhost" | "127.0.0.1" | "[::1]" || u.host.ends_with(".localhost")) { return }
     if !rt.host.tools.local_identity && !rt.host.tools.test_devices.any({ d => d.window == win }) { return }
-    let m = rt.add_mod(js.NativeMod { f: virtual_auth_call })
+    let m = auth_module(mut rt)
     let nav = Window_navigator(mut rt)
     let key = rt.key("credentials")
     if (rt.get_own(nav.ix(),key) ?? return).is_some() { return }

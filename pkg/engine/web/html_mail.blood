@@ -11,7 +11,7 @@ pub struct FrameMail {
 }
 
 priv fn frame_sender(mut rt: js.Runtime, target: u32) -> js.Value {
-    let key = (rt.host.at, target)
+    let key = (rt.host.at.to_u64() << 32) | target.to_u64()
     if rt.host.html_api.bridge.senders.lookup(key) is .Some(f) { return f }
     let m = peer_module(mut rt)
     let f = rt.new_native_with(m, 31, "postMessage", 1, [js.Value.raw(target.to_u64())])
@@ -20,7 +20,7 @@ priv fn frame_sender(mut rt: js.Runtime, target: u32) -> js.Value {
     f
 }
 
-priv fn frame_post(mut rt: js.Runtime, receiver: u32, a: js.Args) fails { js.Throw } {
+priv fn frame_post(mut rt: js.Runtime, receiver: u32, a: js.Args) needs { jsjit.RunGenerated } fails { js.Throw } {
     if a.argc == 0 { fail rt.type_error("postMessage needs a message") }
     let message = rt.arg(a, 0)
     let arg = rt.arg(a, 1)
@@ -42,12 +42,24 @@ priv fn frame_post(mut rt: js.Runtime, receiver: u32, a: js.Args) fails { js.Thr
     if receiver >= rt.host.documents() { fail clone_error(mut rt) }
     let graph = prepare_graph(mut rt, message, transfer)?
     let cost = graph.bytes + graph.nodes.len() * 128 + graph.ports.len() * 16
-    if rt.host.html_api.bridge.mail.len() >= 4096 || rt.host.html_api.bridge.bytes + cost > 67108864 {
+    if rt.host.html_api.bridge.mail.len() >= 4096 || rt.host.html_api.bridge.bytes + cost > mail_limit(rt.host) {
         fail html_error(mut rt, "QuotaExceededError")
     }
     let to = frame_current(rt.host, receiver)
     commit_graph(mut rt, to, transfer, mut graph)?
-    if frame_view(rt.host, to).sandbox_scripts || frame_view(rt.host, to).phase is .Empty { return }
+    // The window of a removed frame hears nothing any more.
+    if frame_view(rt.host, to).retired || frame_view(rt.host, to).sandbox_scripts || frame_view(rt.host, to).phase is .Empty {
+        // Transfer still consumes the sources, but no receiver can ever
+        // use the sender-side reader and writer roots for these tickets.
+        for item in transfer {
+            if item.is_object() && graph.transfers.lookup(item.ix()) is .Some(ticket) {
+                for id in [ticket.read, ticket.write] {
+                    if id != NO_SLOT && rt.host.network.links.remove(id) is .Some(link) { rt.unroot(link.root) }
+                }
+            }
+        }
+        return
+    }
     let from = rt.host.at
     let origin = frame_origin(rt.host, from)
     let id = rt.host.html_api.bridge.next_mail
@@ -59,7 +71,7 @@ priv fn frame_post(mut rt: js.Runtime, receiver: u32, a: js.Args) fails { js.Thr
     rt.host.scheduler.alarms[last].doc = to
 }
 
-priv fn receive_frame_message(mut rt: js.Runtime, id: u32) fails { js.Throw } {
+priv fn receive_frame_message(mut rt: js.Runtime, id: u32) needs { jsjit.RunGenerated } fails { js.Throw } {
     let .Some(mail) = rt.host.html_api.bridge.mail.remove(id) else { return }
     rt.host.html_api.bridge.bytes -= mail.cost
     if frame_current(rt.host, rt.host.at) != rt.host.at || rt.host.view.phase is .Empty { return }
