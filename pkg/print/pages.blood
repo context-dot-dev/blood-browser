@@ -8,10 +8,19 @@ priv struct Band { top: f32, bottom: f32 }
 @derive(Copy)
 priv struct Header { area: base.Rect, end: f32 }
 @derive(Copy)
-priv struct Page { top: f32, end: f32, header: base.Rect, id: u64 = 0 }
+priv struct Page {
+    top: f32
+    end: f32
+    header: base.Rect
+    id: u64 = 0
+    /// How far down what starts above `end` may reach, when that isn't `end` itself.
+    low: f32 = 0.0
+}
 priv struct Cuts {
     keeps: Vec<Band> = []
     atomic: Vec<Band> = []
+    /// Lines, pictures and the lines that stay together at a break. These can go on below a cut.
+    loose: Vec<Band> = []
     forced: Vec<f32> = []
     headers: Vec<Header> = []
     first: f32 = 1.0e9
@@ -34,6 +43,7 @@ priv fn cuts(t: layout.Tree, st: css.Styles, repeated: [bool], sheet: f32) -> Cu
         let band = Band { top:r.y,bottom:r.bottom() }
         if b.kind is .Replaced | .TableRow {
             out.atomic.push(band)
+            if b.kind is .Replaced { out.loose.push(band) }
             out.first = std.num.min(out.first,r.y)
         }
         // The root/body may be stretched to the viewport in quirks mode.
@@ -75,12 +85,17 @@ priv fn cuts(t: layout.Tree, st: css.Styles, repeated: [bool], sheet: f32) -> Cu
             out.first = std.num.min(out.first,a)
             out.last = std.num.max(out.last,a+line.h)
             out.atomic.push(Band { top:a,bottom:a+line.h })
+            out.loose.push(Band { top:a,bottom:a+line.h })
             if j-b.lines_from+1 == std.num.min(orphans,b.lines_to-b.lines_from) {
-                out.keeps.push(Band { top:r.y+t.lines[b.lines_from].y,bottom:a+line.h })
+                let together = Band { top:r.y+t.lines[b.lines_from].y,bottom:a+line.h }
+                out.keeps.push(together)
+                out.loose.push(together)
             }
             if b.lines_to-j == std.num.min(widows,b.lines_to-b.lines_from) {
                 let last = t.lines[b.lines_to-1]
-                out.keeps.push(Band { top:a,bottom:r.y+last.y+last.h })
+                let together = Band { top:a,bottom:r.y+last.y+last.h }
+                out.keeps.push(together)
+                out.loose.push(together)
             }
         }
     }
@@ -94,6 +109,36 @@ priv fn back(bands: [Band], top: f32, end: f32, room: f32) -> f32 {
         }
     }
     at
+}
+/// Where things side by side end when none of them makes room for the others: the top of the highest one
+/// that doesn't fit above `end`. The rest may reach below that, down to `end`.
+priv fn aside(c: Cuts, top: f32, end: f32, room: f32) -> Option<f32> {
+    let at = std.num.min(once(c.keeps,top,end,room),once(c.atomic,top,end,room))
+    // A keep is owned as a group, not as individual loose lines.
+    // Back up over any group that the provisional cut would split.
+    for _ in 0..64 {
+        let earlier = back(c.keeps,top,at,room)
+        if earlier == at { break }
+        at = earlier
+    }
+    if crossing(c.keeps,top,at,room) != 0 { return .None }
+    // A row or a box that avoids breaks would lose its lower lines to the next page.
+    if crossing(c.keeps,top,at,room)+crossing(c.atomic,top,at,room) != crossing(c.loose,top,at,room) { return .None }
+    .Some(at)
+}
+priv fn once(bands: [Band], top: f32, end: f32, room: f32) -> f32 {
+    let at = end
+    for b in bands {
+        if b.top > top+0.01 && b.top < at && b.top < end-0.01 && b.bottom > end+0.01 && b.bottom-b.top <= room+0.01 { at = b.top }
+    }
+    at
+}
+priv fn crossing(bands: [Band], top: f32, at: f32, room: f32) -> u64 {
+    let n: u64 = 0
+    for b in bands {
+        if b.top > top+0.01 && b.top < at-0.01 && b.bottom > at+0.01 && b.bottom-b.top <= room+0.01 { n += 1 }
+    }
+    n
 }
 priv fn paginate(t: layout.Tree, st: css.Styles, h: f32, repeated: [bool]) -> Vec<Page> {
     let c = cuts(t,st,repeated,h)
@@ -129,16 +174,24 @@ priv fn paginate(t: layout.Tree, st: css.Styles, h: f32, repeated: [bool]) -> Ve
                 forced = true
             }
         }
+        let low: f32 = 0.0
         if end < bottom-0.01 {
+            let full = end
             for _ in 0..64 {
                 let old = end
                 if !forced { end = back(c.keeps,top,end,room) }
                 end = back(c.atomic,top,end,room)
                 if old == end { break }
             }
+            // Columns whose lines stand at different heights have no cut that suits them all. Backing up from
+            // one to the next would leave most of the sheet empty.
+            if !forced && full-end > room*0.1 && aside(c,top,full,room) is .Some(at) && at > end+0.01 {
+                end = at
+                low = full
+            }
         }
         if !(end > top) { return [] }
-        pages.push(Page { top,end,header:head })
+        pages.push(Page { top,end,header:head,low })
         if end >= bottom-0.01 { break }
         top = end
     }

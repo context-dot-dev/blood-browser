@@ -52,7 +52,8 @@ not just the pages selected by the user.
   then printed darker, by Chrome's rule.
 * Fragment the continuous layout at vertical cuts, prioritizing forced
   breaks, lines, replaced elements and table rows. Repeat a table's header by
-  replaying its clipped band. This isn't full CSS fragmentation: no reflow
+  replaying its clipped band. Where columns side by side have no cut in common,
+  what started above the cut is drawn whole beside it. This isn't full CSS fragmentation: no reflow
   per fragment or recto/verso blank pages. Simple block columns are repacked
   per sheet. Root-level viewport-fixed overlays with nonnegative stacking
   order and their links repeat on each selected sheet. They paint above
