@@ -238,7 +238,7 @@ animation-range-start || normal | [ {SPAN} ]#
 animation-timeline || auto | [ auto | none | <dashed> | scroll( <any>* ) | view( <any>* ) ]#
 animation-timing-function || ease | [ {EASE} ]#
 animation-trigger || none | none | <any>+
-app-region || none | none | drag | no-drag
+app-region | i | none | none | drag | no-drag
 backface-visibility || visible | visible | hidden
 background-blend-mode || normal | [ {BLEND} ]#
 baseline-shift || 0px | baseline | sub | super | <lpn>
