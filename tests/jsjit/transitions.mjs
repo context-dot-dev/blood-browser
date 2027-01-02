@@ -61,6 +61,21 @@ function keys() {
   }
   return [total,writes,reads,d.fixed];
 }
+function capturedIndex() {
+  let obj={a:1,b:2}, key='a', reads=0, sum=0;
+  const get=()=>obj[key];
+  const wrapper={};
+  Object.defineProperty(wrapper,'value',{get});
+  for (let i=0;i<800;i++) {
+    key=i%2?'a':'b';
+    if (i===250) Object.defineProperty(obj,'b',{get(){ reads++; return 3; }});
+    if (i===500) obj=new Proxy({a:5,b:6},{get(t,k){reads++;return t[k];}});
+    sum+=wrapper.value;
+  }
+  key={toString(){ reads++; return 'a'; }};
+  sum+=wrapper.value;
+  return [sum,reads];
+}
 function dom() {
   const parent = document.createElement('main');
   const el = parent.appendChild(document.createElement('section'));
@@ -131,6 +146,7 @@ for (const mode of ['0','baseline','profile']) {
     assert.equal(await page.evaluate(mappedArguments),mappedArguments());
     assert.deepEqual(await page.evaluate(conversions),conversions());
     assert.deepEqual(await page.evaluate(keys),keys());
+    assert.deepEqual(await page.evaluate(capturedIndex),capturedIndex());
     const sum=await page.evaluate(deletions);
     if (mode==='0') removed=sum;
     assert.equal(sum,removed);
