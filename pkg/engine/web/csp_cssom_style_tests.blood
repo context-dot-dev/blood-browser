@@ -1,0 +1,105 @@
+namespace web
+
+test "CSP without unsafe-inline preserves element.style across insert, move, and img discovery" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'self'\"><body><p id=\"attached\">a</p><div id=\"slot\"></div></body>", "https://a.test/csp")
+    assert p.evaluate("const a = document.getElementById('attached'); a.style.display = 'flex'; const p = document.createElement('p'); p.style.display = 'none'; document.body.append(p); const c = document.createElement('p'); c.style.cssText = 'display: none'; document.body.append(c); const img = document.createElement('img'); img.style.display = 'none'; document.body.append(img); const before = [a, p, c, img].map(e => getComputedStyle(e).display); document.getElementById('slot').append(a); before.concat(getComputedStyle(a).display).join(',')")? == "\"flex,none,none,none,flex\""
+    }
+}
+
+test "CSP still blocks setAttribute style even after element.style was set" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'self'\"><body><p id=\"m\" style=\"display: none\">m</p></body>", "https://a.test/csp2")
+    assert p.evaluate("const m = document.getElementById('m'); const markup = getComputedStyle(m).display; const x = document.createElement('p'); x.style.display = 'none'; x.setAttribute('style', 'display: flex'); document.body.append(x); markup + ',' + getComputedStyle(x).display")? == "\"block,none\""
+    }
+}
+
+test "CSP added later blocks replacement setAttribute style after detached element.style" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><head></head><body></body>", "https://a.test/csp3")
+    assert p.evaluate("const kept = document.createElement('p'); kept.style.display = 'none'; const replaced = document.createElement('p'); replaced.style.display = 'flex'; replaced.setAttribute('style', 'display: none'); const meta = document.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy'; meta.content = \"style-src 'self'\"; document.head.append(meta); document.body.append(kept, replaced); getComputedStyle(kept).display + ',' + getComputedStyle(replaced).display")? == "\"none,block\""
+    }
+}
+
+test "CSP blocked siblings do not share a CSSOM style with identical text" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'self'\"><body></body>", "https://a.test/siblings")
+    assert p.evaluate("const x=document.createElement('p'); x.style.display='none'; const c=x.cloneNode(true), y=document.createElement('p'); y.setAttribute('style',x.getAttribute('style')); document.body.append(x,c,y); [x,c,y].map(e=>getComputedStyle(e).display).join(',')")? == "\"none,none,block\""
+    }
+}
+
+test "CSP preserves CSSOM styles on adoption and import into a frame" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'self'\"><body><iframe></iframe></body>", "https://a.test/adopt")
+    assert p.evaluate("const f=document.querySelector('iframe').contentDocument, x=document.createElement('p'); x.style.display='none'; const c=f.importNode(x,true), z=f.adoptNode(x); f.body.append(z,c); [z,c].map(e=>f.defaultView.getComputedStyle(e).display).join(',')")? == "\"none,none\""
+    }
+}
+
+test "CSP clones and ranges preserve CSSOM declarations, not rejected attribute text" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'self'\"><body><p id=m style='display:none'></p><iframe></iframe>", "https://a.test/clone")
+    p.execute("""
+        const d=document, b=d.body, x=d.createElement('p'), f=d.querySelector('iframe').contentDocument;
+        function read(e,parent=b) {
+            parent.append(e);
+            return e.getAttribute('style')+'|'+e.ownerDocument.defaultView.getComputedStyle(e).display;
+        }
+        x.style.display='none';
+        const w=d.createElement('div'); w.append(x); b.append(w);
+        """)?
+    // Chrome 151: "display: none;|none" for shallow, deep, descendant, both imports and second generation.
+    let applied = "\"display: none;|none\""
+    assert p.evaluate("read(x.cloneNode(false))")? == applied
+    assert p.evaluate("read(x.cloneNode(true))")? == applied
+    assert p.evaluate("const wc=w.cloneNode(true); b.append(wc); read(wc.firstChild,wc)")? == applied
+    assert p.evaluate("read(d.importNode(x,true))")? == applied
+    assert p.evaluate("read(f.importNode(x,true),f.body)")? == applied
+    assert p.evaluate("read(x.cloneNode(true).cloneNode(true))")? == applied
+    // Chrome 151: same attribute and display for Range.cloneContents and extractContents.
+    assert p.evaluate("const r=d.createRange(); r.selectNode(x); read(r.cloneContents().firstChild)")? == applied
+    assert p.evaluate("read(r.extractContents().firstChild)")? == applied
+    // Chrome 151: old clone unchanged; new clone has "display:flex" but still displays none.
+    assert p.evaluate("const before=x.cloneNode(true); x.setAttribute('style','display:flex'); read(before)")? == applied
+    assert p.evaluate("read(x.cloneNode(true))")? == "\"display:flex|none\""
+    // Chrome 151: "display:none|none" for markup, setAttribute and template clones.
+    // Deliberately keep rejected declarations blocked, even on a new node.
+    let blocked = "\"display:none|block\""
+    assert p.evaluate("read(d.getElementById('m').cloneNode(true))")? == blocked
+    assert p.evaluate("const s=d.createElement('p'); s.setAttribute('style','display:none'); b.append(s); read(s.cloneNode(true))")? == blocked
+    assert p.evaluate("const t=d.createElement('template'); t.innerHTML='<p style=display:none></p>'; read(t.content.cloneNode(true).firstChild)")? == blocked
+    // Chrome 151: "display:none|block" after parsing into another document.
+    assert p.evaluate("read(new DOMParser().parseFromString('<p style=display:none></p>','text/html').body.firstChild)")? == blocked
+    assert p.evaluate("s.style.color='red'; const sc=s.cloneNode(true); b.append(sc); getComputedStyle(sc).display === 'none'")? == "false"
+    }
+}
+
+test "CSP frame import preserves CSSOM inside nested templates but blocks markup" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'self'\"><body><iframe></iframe>", "https://a.test/templates")
+        assert p.evaluate("""
+            const f = document.querySelector('iframe').contentDocument;
+            const t = document.createElement('template');
+            t.innerHTML = '<p></p><p style="display:none"></p><template><p></p></template>';
+            t.content.firstChild.style.display = 'none';
+            t.content.lastChild.content.firstChild.style.display = 'none';
+            const c = f.importNode(t, true).content;
+            const a = c.firstChild, b = a.nextSibling, nested = c.lastChild.content.firstChild;
+            f.body.append(c, nested);
+            [a, b, nested].map(e => f.defaultView.getComputedStyle(e).display).join(',')
+            """)? == "\"none,block,none\""
+    }
+}

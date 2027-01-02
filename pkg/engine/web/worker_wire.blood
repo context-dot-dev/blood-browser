@@ -21,7 +21,7 @@ priv struct WireNode {
 }
 priv struct WireGraph {
     media: Vec<WireMedia> = []
-    canvases: Set<u32> = Set.new()
+    canvases: base.IdSet = base.IdSet {}
     geometry: Vec<WireGeometry> = []
     transfers: Map<u32, StreamTicket> = Map.new()
     nodes: Vec<WireNode> = []
@@ -31,10 +31,32 @@ priv struct WireGraph {
     bytes: u64 = 0
     /// Holds what only the sender's own agent cluster may read.
     close: bool = false
+    /// How large a message may get, as `wire_size` counts. 0 for what isn't one: history entries, streams and
+    /// broadcasts keep to 65,536 nodes and 16 MB.
+    room: u64 = 0
 }
 
-priv fn wire_encode(mut rt: js.Runtime, mut graph: WireGraph, v: js.Value, depth: u32) -> u32 fails { js.Throw } {
-    if depth > 128 || graph.nodes.len() >= 65536 || graph.bytes > 16777216 { fail clone_error(mut rt) }
+/// About what a graph takes in memory.
+priv fn wire_size(graph: WireGraph) -> u64 { graph.bytes + graph.nodes.len() * 160 }
+priv fn wire_full(graph: WireGraph) -> bool {
+    if graph.room != 0 { return wire_size(graph) > graph.room }
+    graph.nodes.len() >= 65536 || graph.bytes > 16777216
+}
+/// Count all payload bytes, but only copies need room for another allocation.
+priv fn wire_add(mut rt: js.Runtime, mut graph: WireGraph, bytes: u64, copying: bool = true) needs { jsjit.RunGenerated } fails { js.Throw } {
+    graph.bytes += bytes
+    // The node was already inserted. Legacy graphs check the node limit
+    // before insertion, so the final node may still contribute bytes.
+    if graph.room == 0 {
+        if graph.bytes > 16777216 { fail clone_error(mut rt) }
+    } else if wire_full(graph) { fail clone_error(mut rt) }
+    if copying { rt.room(bytes)? }
+}
+
+priv fn wire_encode(mut rt: js.Runtime, mut graph: WireGraph, v: js.Value, depth: u32) -> u32 needs { jsjit.RunGenerated } fails { js.Throw } {
+    if depth > 128 || wire_full(graph) { fail clone_error(mut rt) }
+    // The nodes aren't in the heap of the scripts. Look at the size of the process and the clock too.
+    if graph.nodes.len() >= 65536 { rt.tick()? }
     if v.is_object() && graph.seen.lookup(v.ix()) is .Some(i) { return i }
     if far_object(rt, v) is .Some(r) {
         // Encode an object where it lives. What this heap has seen already means nothing there.
@@ -74,16 +96,14 @@ priv fn wire_encode(mut rt: js.Runtime, mut graph: WireGraph, v: js.Value, depth
     } else if v.is_string() {
         let s = rt.chars(v)
         node.kind = 1
-        graph.bytes += s.len.to_u64() * 2
-        if graph.bytes > 16777216 { fail clone_error(mut rt) }
+        wire_add(mut rt, mut graph, s.len.to_u64() * 2)?
         for j in 0u32..s.len { node.text.push(rt.unit(s, j).to_u16()) }
     } else if v.is_bigint() {
         node.kind = 2
         node.scalar = js.Value.bool(rt.bigint_negative(v))
-        let words = rt.bigint_digits(v)
-        graph.bytes += words.len() * 8
-        if graph.bytes > 16777216 { fail clone_error(mut rt) }
-        node.big = std.slice.to_vec(words)
+        let size = rt.bigint_digits(v).len() * 8
+        wire_add(mut rt, mut graph, size)?
+        node.big = std.slice.to_vec(rt.bigint_digits(v))
     } else if v.is_number() || v.is_bool() || v.is_nullish() { node.scalar = v }
     else if !v.is_object() { fail clone_error(mut rt) }
     else {
@@ -105,8 +125,7 @@ priv fn wire_encode(mut rt: js.Runtime, mut graph: WireGraph, v: js.Value, depth
             }
             js.CLASS_ARRAY_BUFFER => {
                 let .Some(s) = js.platform_span(rt, v) else { fail clone_error(mut rt) }
-                graph.bytes += s.2
-                if graph.bytes > 16777216 { fail clone_error(mut rt) }
+                wire_add(mut rt, mut graph, s.2)?
                 node.scalar = rt.hidden(v,1)
                 node.data = rt.buffers[s.0].clone()
             }
@@ -159,9 +178,9 @@ priv fn wire_encode(mut rt: js.Runtime, mut graph: WireGraph, v: js.Value, depth
                     let .Some(index) = graph.ports.lookup(v.ix()) else { fail clone_error(mut rt) }
                     node.length = index
                 } else if r.cls == CLS_BLOB || r.cls == CLS_FILE {
+                    let size = rt.host.slots.blob.at[r.ix].data.len() + rt.host.slots.blob.at[r.ix].name.len() + rt.host.slots.blob.at[r.ix].mime.len()
+                    wire_add(mut rt, mut graph, size)?
                     let b: view Blob = rt.host.slots.blob.at[r.ix]
-                    graph.bytes += b.data.len() + b.name.len() + b.mime.len()
-                    if graph.bytes > 16777216 { fail clone_error(mut rt) }
                     node.data = b.data.clone()
                     node.info = b.name.clone()
                     node.meta = b.mime.clone()
@@ -193,12 +212,13 @@ priv fn far_object(rt: js.Runtime, v: js.Value) -> Option<PeerRef> {
     if r.ix == 0 || r.ix == FAR_LOCATION || r.callable { .None } else { .Some(r) }
 }
 
-priv fn wire_decode(mut rt: js.Runtime, mut graph: WireGraph) -> js.Value fails { js.Throw } {
+priv fn wire_decode(mut rt: js.Runtime, mut graph: WireGraph) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     wire_decode_ports(mut rt, mut graph, [])?
 }
-priv fn wire_decode_ports(mut rt: js.Runtime, mut graph: WireGraph, ports: Vec<js.Value>) -> js.Value fails { js.Throw } {
+priv fn wire_decode_ports(mut rt: js.Runtime, mut graph: WireGraph, ports: Vec<js.Value>) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let values: Vec<js.Value> = []
     for node in mut graph.nodes {
+        rt.tick()?
         let v = match node.kind {
             0 => node.scalar
             1 => rt.str_utf16(node.text)
@@ -263,6 +283,7 @@ priv fn wire_decode_ports(mut rt: js.Runtime, mut graph: WireGraph, ports: Vec<j
         values.push(v)
     }
     for i in 0..graph.nodes.len() {
+        rt.tick()?
         let n: view WireNode = graph.nodes[i]
         if n.kind == js.CLASS_HOST && n.tag == CLS_DOM_QUAD {
             let h = unwrap(rt,values[i]).ix
@@ -279,6 +300,7 @@ priv fn wire_decode_ports(mut rt: js.Runtime, mut graph: WireGraph, ports: Vec<j
         }
     }
     for i in 0..graph.nodes.len() {
+        rt.tick()?
         if graph.nodes[i].kind == js.CLASS_HOST && media_class(graph.nodes[i].tag.to_u16()) {
             let id = graph.nodes[i].length
             let v = unpack_media(mut rt,mut graph.media[id],values)
@@ -286,19 +308,23 @@ priv fn wire_decode_ports(mut rt: js.Runtime, mut graph: WireGraph, ports: Vec<j
         }
     }
     for i in 0..graph.nodes.len() {
+        rt.tick()?
         for pair in graph.nodes[i].pairs {
+            rt.tick()?
             js.clone_insert(mut rt, values[i], values[pair.0], values[pair.1])?
         }
         for edge in graph.nodes[i].edges {
+            rt.tick()?
             let k = rt.key(edge.0)
             rt.create(values[i], k, values[edge.1])?
         }
     }
+    rt.poll(true)?
     if values.is_empty() { js.UNDEFINED } else { values[0] }
 }
 namespace js
 
-pub fn worker_view(mut rt: Runtime, buf: Value, offset: u64, size: Value, tag: u32, data: bool) -> Value fails { Throw } {
+pub fn worker_view(mut rt: Runtime, buf: Value, offset: u64, size: Value, tag: u32, data: bool) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let p = rt.proto(if data { P_DATA_VIEW } else { P_INT8_ARRAY + tag })
     new_view(mut rt, p, buf, offset, size, tag, data)?
 }

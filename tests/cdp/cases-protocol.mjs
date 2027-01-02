@@ -39,8 +39,43 @@ t('unknown methods get the standard error', async ({ cdp, eq }) => { const p = a
 t('an unknown session gets an error', async ({ cdp, eq }) => { const e = await cdp.send('Page.enable', {}, 'ABCDEF').catch(e => e); eq([e.code, e.message], [-32001, 'Session with given id not found.']); });
 t('text that is not JSON', async ({ cdp, eq }) => { cdp.raw('{oops'); const m = await cdp.waitAny(m => m.error); eq(m.error.code, -32700); eq((await cdp.send('Browser.getVersion')).protocolVersion, '1.3'); });
 t('a command without an id', async ({ cdp, eq }) => { cdp.raw('{"method":"Browser.getVersion"}'); const m = await cdp.waitAny(m => m.error); eq(m.error.code, -32600); });
+t('pending evaluations can settle out of order while the page stays responsive', async ({ cdp, eq, ok }) => {
+  const { send } = await cdp.page();
+  const evaluate = expression => send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  const first = evaluate('new Promise(resolve => { window.finishFirst = resolve })');
+  const second = evaluate('new Promise((resolve, reject) => { window.failSecond = reject })');
+  for (let i = 0; i < 12; i++) eq((await evaluate(i + ' + 1')).result.value, i + 1);
+  await evaluate("failSecond(new Error('second'))");
+  ok((await second).exceptionDetails);
+  await evaluate('finishFirst(17)');
+  eq((await first).result.value, 17);
+  eq((await evaluate('Promise.resolve(22)')).result.value, 22);
+  eq((await evaluate('new Promise(resolve => setTimeout(() => resolve(31), 0))')).result.value, 31);
+});
+
 t('missing parameters are errors', async ({ cdp, ok }) => { const p = await cdp.page(); for (const [m, a] of [['Runtime.getProperties', {}], ['DOM.describeNode', {}], ['Fetch.continueRequest', { requestId: 'x' }], ['Runtime.callFunctionOn', { functionDeclaration: '()=>1' }]]) { const e = await p.send(m, a).catch(e => e); ok(e instanceof Error, m); } });
 t('sessions attach and detach', async ({ cdp, eq, ok }) => { const p = await cdp.page(); const b = (await cdp.send('Target.attachToTarget', { targetId: p.targetId, flatten: true })).sessionId; ok(b !== p.sessionId); eq((await cdp.send('Runtime.evaluate', { expression: '1+1' }, b)).result.value, 2); await cdp.send('Target.detachFromTarget', { sessionId: b }); const e = await cdp.send('Page.enable', {}, b).catch(e => e); eq(e.code, -32001); eq((await p.send('Runtime.evaluate', { expression: '3' })).result.value, 3); });
+t('a screencast shows what is drawn on a canvas', async ({ cdp, ok }) => {
+  const p = await cdp.page(), pictures = [];
+  await p.send('Page.enable');
+  await p.send('Runtime.evaluate', { expression: `document.body.innerHTML = '<canvas id=c width=400 height=300></canvas>'; window.g = c.getContext('2d'); 1` });
+  await p.send('Page.startScreencast', { format: 'png' });
+  // A picture of one color compresses to far less than one of noise.
+  const next = async test => {
+    const end = Date.now() + 5000;
+    while (Date.now() < end) {
+      for (const e of cdp.events.splice(0)) if (e.method === 'Page.screencastFrame') { pictures.push(e.params.data.length); await p.send('Page.screencastFrameAck', { sessionId: e.params.sessionId }); }
+      if (pictures.length && test(pictures.at(-1))) return true;
+      await sleep(50);
+    }
+    return false;
+  };
+  ok(await next(n => n < 20000), 'an empty canvas');
+  await p.send('Runtime.evaluate', { expression: `{ const d = g.createImageData(400, 300); for (let i = 0; i < d.data.length; i++) d.data[i] = i % 4 === 3 ? 255 : Math.random() * 256; g.putImageData(d, 0, 0) } 1` });
+  ok(await next(n => n > 200000), 'noise drawn later: ' + pictures);
+  await p.send('Runtime.evaluate', { expression: `g.fillRect(0, 0, 400, 300); 1` });
+  ok(await next(n => n < 20000), 'and painted over: ' + pictures);
+});
 t('file chooser observation and interception are independent per session', async ({ cdp, eq }) => {
   const page = await cdp.page();
   const attach = async () => (await cdp.send('Target.attachToTarget',
@@ -77,6 +112,51 @@ t('events go only to sessions that asked', async ({ cdp, eq }) => { const p = aw
 t('discovery tells of targets', async ({ cdp, eq, ok }) => { await cdp.send('Target.setDiscoverTargets', { discover: true }); const p = await cdp.page(); ok(cdp.events.some(e => e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === p.targetId)); await cdp.send('Target.closeTarget', { targetId: p.targetId }); const d = await cdp.wait('Target.targetDestroyed'); eq(d.params.targetId, p.targetId); });
 t('auto-attach holds a page until it is let go', async ({ cdp, base, eq }) => { await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }); cdp.events.length = 0; const { targetId } = await cdp.send('Target.createTarget', { url: base + '/?held' }); const a = await cdp.waitAny(m => m.method === 'Target.attachedToTarget' && m.params.targetInfo.targetId === targetId); eq(a.params.waitingForDebugger, true); const s = a.params.sessionId; await sleep(100); await cdp.send('Runtime.runIfWaitingForDebugger', {}, s); let title; for (let i = 0; i < 100 && title !== 'Home'; i++) { await sleep(20); title = (await cdp.send('Runtime.evaluate', { expression: 'document.title' }, s).catch(() => ({ result: {} }))).result.value; } eq(title, 'Home'); });
 t('a context closes its pages', async ({ cdp, eq }) => { const { browserContextId } = await cdp.send('Target.createBrowserContext'); const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId }); await cdp.send('Target.disposeBrowserContext', { browserContextId }); eq((await cdp.send('Target.getTargets')).targetInfos.some(x => x.targetId === targetId), false); const e = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId }).catch(e => e); eq(e instanceof Error, true); });
+for (const [method, how] of [['Target.closeTarget', 'closed by the client'], ['Page.close', 'closed through its session']]) t(`a page ${how} keeps what pagehide saves and sends`, async ({ cdp, eq }) => {
+  const beacons = [];
+  const site = http.createServer((req, res) => { if (req.method === 'POST') beacons.push(req.url); res.setHeader('content-type', 'text/html'); res.end('<title>x</title>'); });
+  await new Promise(r => site.listen(0, '127.0.0.1', r));
+  try {
+    const url = `http://127.0.0.1:${site.address().port}/`;
+    const open = async () => { const p = await cdp.page(); await p.send('Page.enable'); await p.send('Page.navigate', { url }); await p.wait('Page.loadEventFired'); return p; };
+    const other = await open(), p = await open();
+    await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { localStorage.setItem('left', 'saved'); navigator.sendBeacon('/beacon'); }); 0" });
+    if (method === 'Page.close') await p.send(method); else await cdp.send(method, { targetId: p.targetId });
+    let left; for (let i = 0; i < 100 && !(left && beacons.length); i++) { await sleep(20); left = (await other.send('Runtime.evaluate', { expression: "localStorage.getItem('left')" })).result.value; }
+    eq([left, beacons], ['saved', ['/beacon']]);
+  } finally { site.closeAllConnections(); site.close(); }
+});
+t('Page.close publishes a cookie set in pagehide without a beacon', async ({ cdp, base, eq }) => {
+  const open = async () => {
+    const p = await cdp.page();
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url: base + '/' });
+    await p.wait('Page.loadEventFired');
+    return p;
+  };
+  const peer = await open(), p = await open();
+  await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { document.cookie = 'onclose=yes; Path=/'; })" });
+  await p.send('Page.close');
+  let saved = false;
+  for (let i = 0; i < 50 && !saved; i++) {
+    await sleep(20);
+    saved = (await peer.send('Runtime.evaluate', { expression: "document.cookie.includes('onclose=yes')" })).result.value;
+  }
+  eq(saved, true);
+});
+t('Page.close bounds a slow pagehide handler', async ({ cdp, base, ok }) => {
+  await cdp.send('Target.setDiscoverTargets', { discover: true });
+  const p = await cdp.page();
+  await p.send('Page.enable');
+  await p.send('Page.navigate', { url: base + '/' });
+  await p.wait('Page.loadEventFired');
+  await p.send('Runtime.evaluate', { expression: "addEventListener('pagehide', () => { const end = Date.now() + 2000; while (Date.now() < end) {} })" });
+  const start = Date.now();
+  await p.send('Page.close');
+  const gone = () => cdp.events.some(e => e.method === 'Target.targetDestroyed' && e.params.targetId === p.targetId);
+  while (!gone() && Date.now() - start < 1500) await sleep(20);
+  ok(gone() && Date.now() - start < 1500);
+});
 t('a page stuck in a loop can be closed', async ({ cdp, eq }) => { const p = await cdp.page(); p.send('Runtime.evaluate', { expression: 'for(;;);' }).catch(() => {}); await sleep(50); eq((await cdp.send('Target.closeTarget', { targetId: p.targetId })).success, true); });
 t('evaluate with a timeout stops a loop', async ({ cdp, ok, eq }) => { const p = await cdp.page(); const r = await p.send('Runtime.evaluate', { expression: 'for(;;);', timeout: 100 }).catch(e => e); ok(r instanceof Error || r.exceptionDetails); eq((await p.send('Runtime.evaluate', { expression: '7' })).result.value, 7); });
 t('a crashed page says so', async ({ cdp, ok, eq }) => { const p = await cdp.page(); await p.send('Inspector.enable'); p.send('Page.crash').catch(() => {}); ok(await p.wait('Inspector.targetCrashed')); eq((await cdp.send('Browser.getVersion')).protocolVersion, '1.3'); });
@@ -184,6 +264,64 @@ t('buttonless mouse release leaves explicit touches alone', async ({ cdp, eq }) 
   await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   eq((await send('Runtime.evaluate', { expression: 'touches.join()' })).result.value, 'touchstart,touchend');
 });
+
+// Headers and body completion are gated by the test, never by a server timer.
+for (const committed of [false, true]) {
+  t(`Page.stopLoading cancels a document ${committed ? 'after' : 'before'} response headers`, async ({ cdp, eq, ok }) => {
+    const deferred = () => { let resolve; const promise = new Promise(r => resolve = r); return { promise, resolve }; };
+    const requested = deferred(), closed = deferred();
+    const targets = [];
+    let documentResponse, finished = false;
+    const site = http.createServer((req, res) => {
+      if (req.url !== '/document') { res.end('<!doctype html><p>sibling</p>'); return; }
+      documentResponse = res;
+      req.socket.once('close', () => closed.resolve());
+      res.once('finish', () => finished = true);
+      if (committed) {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.flushHeaders();
+        res.write('<!doctype html><body><p>streaming</p>');
+      }
+      requested.resolve();
+    });
+    const within = async promise => {
+      let timer;
+      try { return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('document socket was not cancelled')), 2000);
+      })]); } finally { clearTimeout(timer); }
+    };
+    try {
+      await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+      const base = `http://127.0.0.1:${site.address().port}`;
+      const sibling = await cdp.page(); targets.push(sibling.targetId);
+      await sibling.send('Runtime.evaluate', { expression: 'window.counter = 41; window.saved = { value: 17 }' });
+      const page = await cdp.page(); targets.push(page.targetId);
+      await page.send('Network.enable');
+      await page.send('Page.enable');
+      const url = base + '/document';
+      const navigation = page.send('Page.navigate', { url });
+      await requested.promise;
+      const response = m => m.sessionId === page.sessionId && m.method === 'Network.responseReceived' && m.params.response.url === url;
+      if (committed) {
+        await cdp.waitAny(response);
+        await navigation;
+        await cdp.waitAny(m => m.sessionId === page.sessionId && m.method === 'Page.frameNavigated' && m.params.frame.url === url);
+      } else {
+        ok(!cdp.events.some(response), 'no response headers have arrived');
+      }
+      await page.send('Page.stopLoading');
+      await within(closed.promise);
+      eq(finished, false);
+      if (!committed) eq((await navigation).errorText, 'net::ERR_ABORTED');
+      eq((await sibling.send('Runtime.evaluate', { expression: '[++counter, saved.value]', returnByValue: true })).result.value, [42, 17]);
+    } finally {
+      documentResponse?.end('<p>body finished</p>');
+      site.closeAllConnections();
+      await new Promise(resolve => site.close(resolve));
+      for (const targetId of targets) await cdp.send('Target.closeTarget', { targetId });
+    }
+  });
+}
 
 t('navigation tells its story in order', async ({ cdp, base, eq }) => { const p = await cdp.page(); await p.send('Page.enable'); await p.send('Page.setLifecycleEventsEnabled', { enabled: true }); await p.send('Runtime.enable'); await p.send('Network.enable'); await sleep(50); cdp.events.length = 0; const r = await p.send('Page.navigate', { url: base + '/' }); await cdp.waitAny(m => m.method === 'Page.lifecycleEvent' && m.params.name === 'load' && m.params.loaderId === r.loaderId); const want = ['Network.requestWillBeSent', 'Network.responseReceived', 'Runtime.executionContextsCleared', 'Page.frameNavigated', 'Runtime.executionContextCreated', 'Page.domContentEventFired', 'Page.loadEventFired']; const seen = []; for (const e of cdp.events) if (want.includes(e.method) && !seen.includes(e.method)) seen.push(e.method); eq(seen, want); const q = cdp.events.find(e => e.method === 'Network.requestWillBeSent').params; eq([q.requestId, q.type, q.frameId], [r.loaderId, 'Document', p.targetId]); });
 t('navigation timing is present over CDP after initial, repeat URL, and redirect navigations', async ({ cdp, base, eq, ok }) => {
@@ -384,6 +522,24 @@ t('Enter with a separate char event inserts one newline', async ({ cdp, eq }) =>
   eq(await evaluate('box.value'), '\n\n');
 });
 
+t('Input.dispatchKeyEvent types its text when there is no key', async ({ cdp, eq }) => {
+  const { send } = await cdp.page();
+  const evaluate = async expression => (await send('Runtime.evaluate', { expression })).result.value;
+  for (const html of ['<input>', '<textarea></textarea>', '<div contenteditable></div>']) {
+    await evaluate(`document.body.innerHTML = '${html}'; var box = document.body.firstChild; box.focus();
+      var events = [];
+      for (const name of ['keydown', 'keypress', 'beforeinput', 'input'])
+        box.addEventListener(name, () => events.push(name)); 0`);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', text: '外' });
+    eq(await evaluate('events.join()'), 'keydown,keypress,beforeinput,input');
+    await send('Input.dispatchKeyEvent', { type: 'char', text: 'a' });
+    eq(await evaluate('box.value ?? box.textContent'), '外a');
+    await send('Input.dispatchKeyEvent', { type: 'char', text: 'Tab' });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', text: 'End' });
+    eq(await evaluate('box.value ?? box.textContent'), '外aTabEnd');
+  }
+});
+
 t('Security.enable explicitly reports that page security state is unsupported', async ({ cdp, eq }) => {
   const page = await cdp.page();
   const error = await page.send('Security.enable').catch(error => error);
@@ -393,6 +549,21 @@ t('Security.enable explicitly reports that page security state is unsupported', 
 
 
 t('a synchronous request waits out emulated latency without Network.enable', async ({ cdp, base, eq }) => { const p = await cdp.page(base + '/'); await p.send('Page.enable'); await sleep(300); await p.send('Network.emulateNetworkConditions', { offline: false, latency: 100, downloadThroughput: -1, uploadThroughput: -1 }); const r = await p.send('Runtime.evaluate', { returnByValue: true, expression: `(() => { const x = new XMLHttpRequest(); x.open('GET', '/api/echo', false); try { x.send(); return x.status; } catch (e) { return e.name; } })()` }); eq(r.result.value, 200); });
+t('a preload with nothing to run still makes its named world at once', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  await p.send('Page.enable');
+  await p.send('Runtime.enable');
+  const named = name => cdp.events.filter(e => e.sessionId === p.sessionId && e.method === 'Runtime.executionContextCreated' && e.params.context.name === name).map(e => e.params.context);
+  const add = (worldName, runImmediately) => p.send('Page.addScriptToEvaluateOnNewDocument', { source: '', worldName, runImmediately });
+  await add('later', false);
+  await add('now', true);
+  await add('now', true);
+  eq([named('later').length, named('now').length], [0, 1]);
+  const { frameTree } = await p.send('Page.getFrameTree');
+  const { executionContextId } = await p.send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'now' });
+  eq(executionContextId, named('now')[0].id);
+  eq((await p.send('Runtime.evaluate', { expression: '6*7', contextId: executionContextId })).result.value, 42);
+});
 t('an isolated world can navigate a fragment without a page-world navigation object', async ({ cdp, base, eq, ok }) => {
   const p = await cdp.page();
   await p.send('Page.enable');
@@ -430,4 +601,272 @@ t('an isolated world can navigate a fragment without a page-world navigation obj
     ok(value.result.value !== 'timeout');
     eq((await p.send('Runtime.evaluate', { expression: 'pageNavigations' })).result.value, method === 'back' ? 1 : method === 'forward' ? 2 : 3);
   }
+});
+
+t('Page.stopLoading ends nested document loads once and keeps API calls alive', async ({ cdp, eq, ok }) => {
+  let release, api, closed = false;
+  const site = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    if (req.url === '/outer') return res.end('<iframe src="/middle"></iframe>');
+    if (req.url === '/middle') return res.end('<iframe src="/inner"></iframe>');
+    if (req.url === '/inner') {
+      res.on('close', () => { closed = true; });
+      release = res;
+      return res.write('<title>First</title><p>early</p>' + ' '.repeat(2048));
+    }
+    if (req.url === '/api') { api = res; return; }
+    res.end('ok');
+  });
+  const p = await cdp.page();
+  try {
+    await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+    await p.send('Page.enable');
+    const js = async expression => (await p.send('Runtime.evaluate', {expression, returnByValue:true})).result.value;
+    await p.send('Page.navigate', {url:'http://127.0.0.1:' + site.address().port + '/outer'});
+    for (let i=0; i<100 && await js('frames[0]?.frames[0]?.document.title') !== 'First'; i++) await sleep(20);
+    eq(await js('frames[0].frames[0].document.title'), 'First');
+    await js("fetch('/api').then(r=>r.text()).then(t=>window.answer=t);1");
+    for (let i=0; i<100 && !api; i++) await sleep(20);
+    ok(api);
+    const at = cdp.events.length;
+    await p.send('Page.stopLoading');
+    await p.send('Page.stopLoading');
+    for (let i=0; i<100 && !closed; i++) await sleep(20);
+    ok(closed);
+    api.end('done');
+    for (let i=0; i<100 && await js('window.answer') !== 'done'; i++) await sleep(20);
+    eq(await js('window.answer'), 'done');
+    const events = cdp.events.slice(at).filter(e=>e.sessionId===p.sessionId);
+    const stops = events.filter(e=>e.method==='Page.frameStoppedLoading');
+    eq(stops.length, 3);
+    eq(new Set(stops.map(e=>e.params.frameId)).size, 3);
+    eq(events.some(e=>e.method==='Page.loadEventFired'), false);
+    const next = cdp.events.length;
+    await p.send("Page.navigate", {url:"http://127.0.0.1:" + site.address().port + "/next"});
+    await cdp.waitAny(e => e.sessionId === p.sessionId && e.method === "Page.loadEventFired" && cdp.events.indexOf(e) >= next);
+    await cdp.waitAny(e => e.sessionId === p.sessionId && e.method === "Page.frameStoppedLoading" && cdp.events.indexOf(e) >= next);
+    const later = cdp.events.slice(next).filter(e => e.sessionId === p.sessionId);
+    eq(later.filter(e => e.method === "Page.frameStoppedLoading").length, 1);
+  } finally {
+    release?.end(); api?.end(); site.closeAllConnections(); site.close();
+    await cdp.send('Target.closeTarget', {targetId:p.targetId});
+  }
+});
+
+t('focus emulation updates the frame tree and ends with its session', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  const run = async expression => (await p.send('Runtime.evaluate', {expression, returnByValue:true})).result.value;
+  await run("document.body.innerHTML='<iframe></iframe>';true");
+  await run("frames[0].document.body.innerHTML='<iframe></iframe>';true");
+  await run("window.docs=[document,frames[0].document,frames[0].frames[0].document];window.log=['','',''];docs.forEach((d,i)=>d.addEventListener('visibilitychange',()=>log[i]+=d.hidden?'h':'v'));true");
+  const other = await cdp.page();
+  const state = () => run("docs.map((d,i)=>[d.hidden,log[i]])");
+  const force = enabled => p.send('Emulation.setFocusEmulationEnabled', {enabled});
+  await force(false);
+  await force(true);
+  await force(true);
+  eq(await state(), Array(3).fill([false,'hv']));
+  await force(false);
+  eq(await state(), Array(3).fill([true,'hvh']));
+  await force(true);
+  const {sessionId} = await cdp.send('Target.attachToTarget', {targetId:p.targetId,flatten:true});
+  await cdp.send('Target.detachFromTarget', {sessionId:p.sessionId});
+  eq((await cdp.send('Runtime.evaluate', {expression:'docs.map((d,i)=>[d.hidden,log[i]])',returnByValue:true}, sessionId)).result.value, Array(3).fill([true,'hvhvh']));
+  await cdp.send('Target.closeTarget', {targetId:other.targetId});
+});
+
+t('window.stop cancels an outstanding location navigation after a redirect', async ({ cdp, eq, ok }) => {
+  let requested;
+  const held = new Promise(resolve => { requested = resolve; });
+  const site = http.createServer((req, res) => {
+    if (req.url === '/via') return res.writeHead(302, { location: '/next' }).end();
+    if (req.url === '/next') return requested(res);
+    res.setHeader('content-type', 'text/html');
+    res.end('<title>First</title>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const p = await cdp.page();
+    const url = 'http://127.0.0.1:' + site.address().port + '/';
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url });
+    await p.wait('Page.loadEventFired');
+    const evaluate = async expression => (await p.send('Runtime.evaluate', { expression })).result.value;
+    await evaluate("location.href='/via';1");
+    const response = await held;
+    await evaluate('window.stop();1');
+    for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
+    ok(response.destroyed);
+    eq(await evaluate('location.href'), url);
+    await evaluate("location.href='/later';1");
+    for (let i = 0; i < 50 && await evaluate('location.pathname') !== '/later'; i++) await sleep(20);
+    eq(await evaluate('location.pathname'), '/later');
+  } finally { site.closeAllConnections(); site.close(); }
+});
+
+for (const caller of ['f.contentWindow', 'window']) t(`${caller}.stop cancels the child navigation but a sibling cannot`, async ({ cdp, eq, ok }) => {
+  let requested;
+  const held = new Promise(resolve => { requested = resolve; });
+  const site = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    if (req.url === '/held') return requested(res);
+    res.end(req.url === '/' ? '<iframe id=f src="/first"></iframe><iframe id=g src="/other"></iframe>' : '<title>Loaded</title>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const p = await cdp.page();
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url: 'http://127.0.0.1:' + site.address().port + '/' });
+    await p.wait('Page.loadEventFired');
+    const evaluate = async expression => (await p.send('Runtime.evaluate', { expression })).result.value;
+    await evaluate("f.contentWindow.location.href='/held';1");
+    const response = await held;
+    await evaluate('g.contentWindow.stop();1');
+    await sleep(50);
+    eq(response.destroyed, false);
+    await evaluate(`${caller}.stop();1`);
+    for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
+    ok(response.destroyed);
+    eq(await evaluate('f.contentWindow.location.pathname'), '/first');
+  } finally { site.closeAllConnections(); site.close(); }
+});
+
+for (const action of ['stop', 'submit', 'client']) t(`pending frame form: ${action}`, async ({ cdp, eq }) => {
+  let requested;
+  const held = new Promise(resolve => { requested = resolve; });
+  const site = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    if (req.url === '/held') return requested(res);
+    res.end(req.url === '/' ? '<iframe id=f src="/first"></iframe>' : '<form method=post action=/held><input name=q value=1></form>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const p = await cdp.page();
+    const url = 'http://127.0.0.1:' + site.address().port;
+    const evaluate = async expression => (await p.send('Runtime.evaluate', { expression })).result.value;
+    await p.send('Page.enable');
+    await p.send('Page.navigate', { url: url + '/' });
+    await p.wait('Page.loadEventFired');
+    if (action === 'client') {
+      const frameId = (await p.send('Page.getFrameTree')).frameTree.childFrames[0].frame.id;
+      await evaluate('f.contentWindow.stop();1');
+      await p.send('Page.navigate', { frameId, url: url + '/held' });
+    } else {
+      await evaluate('f.contentDocument.forms[0].submit();1');
+    }
+    const response = await held;
+    eq(response.req.method, action === 'client' ? 'GET' : 'POST');
+    if (action === 'stop') {
+      await evaluate('f.contentWindow.stop();1');
+      for (let i = 0; i < 50 && !response.destroyed; i++) await sleep(20);
+    }
+    const canceled = response.destroyed;
+    response.end('<title>Replacement</title>');
+    const path = () => evaluate('f.contentWindow.location.pathname');
+    for (let i = 0; i < 50 && !canceled && await path() !== '/held'; i++) await sleep(20);
+    eq(await path(), action === 'stop' ? '/first' : '/held');
+    eq(canceled, action === 'stop');
+  } finally { site.closeAllConnections(); site.close(); }
+});
+
+t('opener and popup have separate focus emulation', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  await p.send('Runtime.evaluate', {expression:"window.pop=open('about:blank','sample');true",userGesture:true});
+  const popup = (await cdp.send('Target.getTargets')).targetInfos.find(t=>t.openerId===p.targetId);
+  const {sessionId} = await cdp.send('Target.attachToTarget', {targetId:popup.targetId,flatten:true});
+  const other = await cdp.page();
+  await cdp.send('Target.activateTarget', {targetId:other.targetId});
+  const state = async () => (await p.send('Runtime.evaluate', {expression:'[document.hidden,pop.document.hidden]',returnByValue:true})).result.value;
+  await cdp.send('Emulation.setFocusEmulationEnabled', {enabled:true}, sessionId);
+  eq(await state(), [true,false]);
+  await p.send('Emulation.setFocusEmulationEnabled', {enabled:true});
+  await cdp.send('Emulation.setFocusEmulationEnabled', {enabled:false}, sessionId);
+  eq(await state(), [false,true]);
+});
+
+t('two sessions hold visibility independently but the last command sets focus', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  const other = await cdp.page();
+  const attach = async () => (await cdp.send('Target.attachToTarget', {targetId:p.targetId, flatten:true})).sessionId;
+  const a = p.sessionId, b = await attach();
+  const set = (id, enabled) => cdp.send('Emulation.setFocusEmulationEnabled', {enabled}, id);
+  const detach = sessionId => cdp.send('Target.detachFromTarget', {sessionId});
+  const read = async expression => (await p.send('Runtime.evaluate', {expression, returnByValue:true})).result.value;
+  await read("window.changes=[];document.addEventListener('visibilitychange',()=>changes.push(document.visibilityState));true");
+  const check = async (hidden, focus, events = []) =>
+    eq(await read('[document.hidden,document.hasFocus(),changes.splice(0)]'), [hidden, focus, events]);
+  await set(a, true); await set(b, true); await check(false, true, ['visible']);
+  await set(a, false); await check(false, false);
+  await set(b, true); await check(false, true);
+  await set(a, true); await set(b, false); await check(false, false);
+  await set(a, true); await check(false, true);
+  await set(b, true); await detach(b); await check(false, false);
+  await set(a, true); await detach(await attach()); await check(false, true);
+  await set(a, false); await check(true, false, ['hidden']);
+  await cdp.send('Target.closeTarget', {targetId:other.targetId});
+});
+
+t('a worker session cannot clear the focus of its page', async ({ cdp, eq }) => {
+  const p = await cdp.page();
+  const read = async expression => (await p.send('Runtime.evaluate', {expression, returnByValue:true})).result.value;
+  await p.send('Target.setAutoAttach', {autoAttach:true, waitForDebuggerOnStart:false, flatten:true});
+  await read("window.worker=new Worker(URL.createObjectURL(new Blob(['onmessage=e=>postMessage(1)'],{type:'text/javascript'})));true");
+  const {sessionId, targetInfo} = (await p.wait('Target.attachedToTarget')).params;
+  eq(targetInfo.type, 'worker');
+  const other = await cdp.page();
+  const state = () => read('[document.hidden,document.hasFocus()]');
+  eq(await state(), [true,false]);
+  await p.send('Emulation.setFocusEmulationEnabled', {enabled:true});
+  eq(await state(), [false,true]);
+  for (const enabled of [false,true]) {
+    await cdp.send('Emulation.setFocusEmulationEnabled', {enabled}, sessionId);
+    eq(await state(), [false,true]);
+  }
+  await p.send('Target.detachFromTarget', {sessionId});
+  eq(await state(), [false,true]);
+  await p.send('Emulation.setFocusEmulationEnabled', {enabled:false});
+  eq(await state(), [true,false]);
+  await cdp.send('Target.closeTarget', {targetId:other.targetId});
+});
+
+t('closing either window during a dialog leaves its peer responsive', async ({ cdp, eq }) => {
+  for (const closeOpener of [true, false]) for (const count of [1, 4]) {
+    const opener = await cdp.page();
+    await opener.send('Runtime.evaluate', { expression: "window.open('about:blank');0", userGesture: true });
+    const popup = (await cdp.send('Target.getTargets')).targetInfos.find(t => t.openerId === opener.targetId);
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: popup.targetId, flatten: true });
+    const owner = closeOpener ? opener.sessionId : sessionId;
+    const peer = closeOpener ? sessionId : opener.sessionId;
+    await cdp.send('Page.enable', {}, owner);
+    cdp.send('Runtime.evaluate', { expression: "alert('hi');".repeat(count) }, owner).catch(() => {});
+    await cdp.wait('Page.javascriptDialogOpening', owner);
+    await cdp.send('Target.closeTarget', { targetId: closeOpener ? opener.targetId : popup.targetId });
+    eq((await cdp.send('Runtime.evaluate', { expression: '6 * 7' }, peer)).result.value, 42);
+    await cdp.send('Target.closeTarget', { targetId: closeOpener ? popup.targetId : opener.targetId });
+  }
+});
+
+t('closing a standalone page during an alert still runs pagehide', async ({ cdp, eq }) => {
+  const site = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    res.end('<title>Ready</title>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  try {
+    const owner = await cdp.page(), peer = await cdp.page();
+    for (const p of [owner, peer]) {
+      await p.send('Page.enable');
+      await p.send('Page.navigate', { url: 'http://127.0.0.1:' + site.address().port + '/' });
+      await p.wait('Page.loadEventFired');
+    }
+    owner.send('Runtime.evaluate', { expression: "addEventListener('pagehide',()=>localStorage.left='yes');alert('hi')" }).catch(() => {});
+    await owner.wait('Page.javascriptDialogOpening');
+    await cdp.send('Target.closeTarget', { targetId: owner.targetId });
+    let saved;
+    for (let i = 0; i < 50 && !saved; i++) {
+      await sleep(20);
+      saved = (await peer.send('Runtime.evaluate', { expression: 'localStorage.left' })).result.value;
+    }
+    eq(saved, 'yes');
+  } finally { site.closeAllConnections(); site.close(); }
 });

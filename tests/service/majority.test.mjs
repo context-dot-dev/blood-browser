@@ -37,3 +37,14 @@ test('the first loss stays visible even when five replays recover',async()=>{
   const retry=rounds(['1','0','1','0','1']);
   assert.equal(classify(retry,retry,0,'visual'),'candidateRecovers');
 });
+
+test('missing or non-boolean votes cannot decide a majority or a replay',()=>{
+  for(const value of [undefined,null,'false']){
+    const a=rounds(['1','1','1']),b=rounds(['1','1','1']);
+    b[0][0].pass.visual=value;
+    assert.throws(()=>compare(a,b),/visual vote/);
+    const replay=rounds(['1','1','1','1','1']);
+    replay[2][0].pass.content=value;
+    assert.throws(()=>classify(replay,replay,0,'content'),/content vote/);
+  }
+});

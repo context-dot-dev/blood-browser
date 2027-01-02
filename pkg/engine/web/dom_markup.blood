@@ -17,11 +17,10 @@ pub fn Element_outer_html(rt: js.Runtime, this: base.NodeId) -> str { markup_of(
 pub fn ShadowRoot_inner_html(rt: js.Runtime, this: base.NodeId) -> str { markup_of(rt.host.doc, this, false, markup_scripting(rt)) }
 
 /// Fails when there is no memory for the nodes `text` may make: a tag can make an element and a text.
-pub fn markup_room(mut rt: js.Runtime, text: str) fails { js.Throw } {
+pub fn markup_room(mut rt: js.Runtime, text: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     if text.len() < 65_536 { return }
-    let tags: u64 = 0
     let bytes: [u8] = text
-    for i in 0..bytes.len() { if bytes[i] == '<' { tags += 1 } }
+    let tags = std.bytes.count_byte(bytes, '<')
     rt.room(tags * 2 * NODE_BYTES + text.len())?
 }
 
@@ -29,7 +28,7 @@ pub fn markup_room(mut rt: js.Runtime, text: str) fails { js.Throw } {
 pub const NODE_BYTES: u64 = 192
 
 /// Fails when there is no memory for a copy of the tree at `n`.
-pub fn copy_room(mut rt: js.Runtime, n: base.NodeId) fails { js.Throw } {
+pub fn copy_room(mut rt: js.Runtime, n: base.NodeId) needs { jsjit.RunGenerated } fails { js.Throw } {
     let count: u64 = 1
     let at = n
     loop {
@@ -45,11 +44,14 @@ pub fn copy_room(mut rt: js.Runtime, n: base.NodeId) fails { js.Throw } {
 }
 
 /// "Fragment parsing": `text` as it would be inside `context`, in a fragment of the same document.
-pub fn parse_markup(mut rt: js.Runtime, context: base.NodeId, text: str, shadows: bool, detached: bool = false) -> base.NodeId fails { js.Throw } {
+/// With `quiet` its drawings and details tell nobody: it still has to be cleaned.
+pub fn parse_markup(mut rt: js.Runtime, context: base.NodeId, text: str, shadows: bool, detached: bool = false, quiet: bool = false, replacing: bool = false) -> base.NodeId needs { jsjit.RunGenerated } fails { js.Throw } {
     let doc = doc_of(rt.host.doc, context)
+    let made = rt.host.doc.nodes.len()
     markup_room(mut rt, text)?
     if rt.host.doc.is_html(doc) {
         let f = html.parse_fragment_with(mut rt.host.doc, context, text, html.Options { scripting: markup_scripting(rt), shadow_roots: shadows })
+        if replacing && fold_markup(mut rt.host, context, f, made) { return base.NO_NODE }
         let registry = if rt.host.doc.is_element(context, base.atom.TEMPLATE) { NO_SLOT } else { registry_of(rt.host, context) }
         if registry != 0 { scope_fragment(mut rt.host, f, registry) }
         // Connected insertions enqueue upgrades after the outgoing children's
@@ -61,6 +63,9 @@ pub fn parse_markup(mut rt: js.Runtime, context: base.NodeId, text: str, shadows
             let owner = Node_owner_document(mut rt, context)
             images_made(mut rt, f, owner)
         }
+        if !quiet {
+            if rt.host.doc.is_element(context, base.atom.TEMPLATE) || !in_window(rt.host, context) { let _ = markup_made(mut rt.host, made) } else { fragment_made(mut rt, made) }
+        }
         return f
     }
     let f = parse_xml_fragment(mut rt, context, text)?
@@ -70,7 +75,7 @@ pub fn parse_markup(mut rt: js.Runtime, context: base.NodeId, text: str, shadows
 }
 
 /// Parsed inside an element that declares every prefix `context` knows.
-priv fn parse_xml_fragment(mut rt: js.Runtime, context: base.NodeId, text: str) -> base.NodeId fails { js.Throw } {
+priv fn parse_xml_fragment(mut rt: js.Runtime, context: base.NodeId, text: str) -> base.NodeId needs { jsjit.RunGenerated } fails { js.Throw } {
     let source = "<r"
     let known: Vec<str> = []
     let at = context
@@ -110,16 +115,94 @@ priv fn content_target(d: dom.Document, n: base.NodeId) -> base.NodeId {
     if c.is_some() { c } else { n }
 }
 
-pub fn set_inner_html(mut rt: js.Runtime, n: base.NodeId, text: str, shadows: bool) fails { js.Throw } {
-    let target = content_target(rt.host.doc, n)
-    let f = if text.is_empty() { base.NO_NODE } else { parse_markup(mut rt, n, text, shadows)? }
-    replace_all(mut rt, target, f)
+/// A repeated render may write another copy of a plain tree before anything
+/// has seen the first one's identities. Keep that tree and take only the new
+/// text. Never recycle an ID that has been in the document.
+priv fn plain_markup(d: dom.Document, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let n: view dom.Node = d.nodes[i]
+        if n.kind is .Text { continue }
+        if !(n.kind is .Element && n.ns is .Html) || !n.attrs.is_empty() { return false }
+        let t = n.name
+        if t != base.atom.DIV && t != base.atom.P && t != base.atom.SPAN && t != base.atom.B &&
+            t != base.atom.I && t != base.atom.EM && t != base.atom.STRONG && t != base.atom.BR &&
+            t != base.atom.UL && t != base.atom.OL && t != base.atom.LI { return false }
+    }
+    true
 }
 
-pub fn Element_set_inner_html(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } { set_inner_html(mut rt, this, v, false)? }
-pub fn ShadowRoot_set_inner_html(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } { set_inner_html(mut rt, this, v, false)? }
-pub fn Element_set_html_unsafe(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } { set_inner_html(mut rt, this, v, true)? }
-pub fn ShadowRoot_set_html_unsafe(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } { set_inner_html(mut rt, this, v, true)? }
+priv fn can_fold(h: Host, start: u64) -> bool {
+    // Wrapper tables grow even if the wrappers themselves have since been
+    // collected. Snapshots and cursors can retain nodes without wrapping them.
+    let s: view Slots = h.slots
+    // A debugger can create an isolated world without ever reading this
+    // subtree. Check every world's wrapper high-water mark, not its existence.
+    for world in h.bindings.parked {
+        if world.nodes.len() > start { return false }
+    }
+    h.documents() == 1 && h.bindings.nodes.len() <= start &&
+        !h.observe && h.dom.watched.is_empty() && !h.dom.custom.active() && h.doc.shadows == 0 &&
+        h.view.styles.of_node.len() <= start && h.view.tree.of_node.len() <= start &&
+        s.node_list.at.len() == 0 && s.x_path_result.at.len() == 0 && s.abstract_range.at.len() == 0 &&
+        s.node_iterator.at.len() == 0 && s.tree_walker.at.len() == 0 && s.mutation_observer.at.len() == 0
+}
+
+/// Compare both trees in preorder. Requiring every slot to be visited in
+/// order excludes foster parenting, parser leftovers and hidden subtrees.
+priv fn fold_markup(mut h: Host, parent: base.NodeId, f: base.NodeId, made: u64) -> bool {
+    let start = h.view.markup_start
+    if h.view.markup_target != parent || h.view.markup_version != h.doc.version || !can_fold(h, start) ||
+        made <= start + 2 || h.doc.nodes.len() - made != made - start { return false }
+    let count = made - start - 2
+    if !h.doc.nodes[made].attrs.is_empty() || !plain_markup(h.doc, made + 1, made + 1 + count) { return false }
+    let old = h.doc.at(parent).first
+    let fresh = h.doc.at(f).first
+    for i in 1..count + 1 {
+        if old.ix.to_u64() != start + i || fresh.ix.to_u64() != made + i { return false }
+        let a: view dom.Node = h.doc.at(old)
+        let b: view dom.Node = h.doc.at(fresh)
+        if a.kind != b.kind || a.name != b.name || a.kids != b.kids { return false }
+        old = h.doc.next_in(old, parent)
+        fresh = h.doc.next_in(fresh, f)
+    }
+    if old.is_some() || fresh.is_some() { return false }
+    for i in 1..count + 1 {
+        if h.doc.nodes[start+i].text != h.doc.nodes[made+i].text {
+            let text = std.mem.take(mut h.doc.nodes[made+i].text)
+            h.doc.set_text(base.NodeId { ix: (start+i).to_u32() }, text)
+            // The original insertion hasn't been styled yet. Force a full
+            // restyle rather than journaling each intermediate text buffer.
+            if h.doc.log_mutations { h.doc.log_restyle() }
+        }
+    }
+    // Only the just-parsed scratch root, its contents and its fragment.
+    // None have been connected, wrapped or sent to the loader.
+    h.doc.nodes.truncate(made)
+    h.view.markup_version = h.doc.version
+    true
+}
+
+pub fn set_inner_html(mut rt: js.Runtime, n: base.NodeId, text: str, shadows: bool) needs { jsjit.RunGenerated } fails { js.Throw } {
+    let target = content_target(rt.host.doc, n)
+    let made = rt.host.doc.nodes.len()
+    let plain = !shadows && rt.host.doc.is_element(n, base.atom.DIV) && rt.host.doc.at(n).ns is .Html &&
+        rt.host.doc.root_of(n) == rt.host.doc.root && rt.host.doc.is_html(rt.host.doc.root)
+    let f = if text.is_empty() { base.NO_NODE } else { parse_markup(mut rt, n, text, shadows, false, false, plain)? }
+    if f.is_none() && !text.is_empty() { return }
+    rt.host.view.markup_target = base.NO_NODE
+    replace_all(mut rt, target, f)
+    if plain && f.is_some() && f.ix.to_u64() + 1 == rt.host.doc.nodes.len() &&
+        can_fold(rt.host, made) && plain_markup(rt.host.doc, made + 1, f.ix.to_u64()) {
+        rt.host.view.markup_target = n
+        rt.host.view.markup_start = made
+        rt.host.view.markup_version = rt.host.doc.version
+    }
+}
+
+pub fn Element_set_inner_html(mut rt: js.Runtime, this: base.NodeId, v: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_inner_html(mut rt, this, v, false)? }
+pub fn ShadowRoot_set_inner_html(mut rt: js.Runtime, this: base.NodeId, v: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_inner_html(mut rt, this, v, false)? }
+pub fn Element_set_html_unsafe(mut rt: js.Runtime, this: base.NodeId, v: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_inner_html(mut rt, this, v, true)? }
+pub fn ShadowRoot_set_html_unsafe(mut rt: js.Runtime, this: base.NodeId, v: str) needs { jsjit.RunGenerated } fails { js.Throw } { set_inner_html(mut rt, this, v, true)? }
 
 priv fn get_html(rt: js.Runtime, n: base.NodeId, o: GetHTMLOptions) -> str {
     html.serialize_with(rt.host.doc, n, false, html.Serialization {
@@ -134,7 +217,7 @@ priv fn body_context(mut rt: js.Runtime, owner: base.NodeId) -> base.NodeId {
     make_element(mut rt, owner, base.atom.BODY, dom.Namespace { ns: .Html }, base.NO_ATOM)
 }
 
-pub fn Element_set_outer_html(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } {
+pub fn Element_set_outer_html(mut rt: js.Runtime, this: base.NodeId, v: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     let parent = rt.host.doc.nodes[this.ix].parent
     if parent.is_none() { return }
     if rt.host.doc.nodes[parent.ix].kind is .Document { fail dom_error(mut rt, "NoModificationAllowedError", "This element's parent is a Document, which may not be modified.") }
@@ -143,7 +226,7 @@ pub fn Element_set_outer_html(mut rt: js.Runtime, this: base.NodeId, v: str) fai
     replace_node(mut rt, parent, f, this)?
 }
 
-pub fn Element_insert_adjacent_html(mut rt: js.Runtime, this: base.NodeId, position: str, text: str) fails { js.Throw } {
+pub fn Element_insert_adjacent_html(mut rt: js.Runtime, this: base.NodeId, position: str, text: str) needs { jsjit.RunGenerated } fails { js.Throw } {
     let p = adjacent(mut rt, this, position)?
     let context = this
     if p.parent != this {
@@ -175,17 +258,33 @@ pub fn parse_html_document(mut rt: js.Runtime, text: str, options: html.Options)
 
 /// Parse a whole text as the contents of `doc`, a document without a window.
 pub fn parse_into(mut rt: js.Runtime, doc: base.NodeId, text: str, options: html.Options) {
+    let parser = html.Parser.new(options)
+    parse_chunk(mut rt, doc, mut parser, text, true, false)
+}
+
+/// Pump only the inert parser for this document. Restore the page's state
+/// before returning to script, including between consecutive writes.
+priv fn parse_chunk(mut rt: js.Runtime, doc: base.NodeId, mut parser: html.Parser, text: str, finish: bool, stream: bool) {
     let root = rt.host.doc.root
     let quirks = rt.host.doc.quirks
     let logging = rt.host.doc.log_mutations
     let version = rt.host.doc.version
     rt.host.doc.root = doc
     rt.host.doc.quirks = .No
-    rt.host.doc.log_mutations = false
-    let p = html.Parser.new(options)
-    p.feed_text(mut rt.host.doc, text)
-    p.finish()
-    while !(p.run(mut rt.host.doc) is .Done) {}
+    // Only an open stream can have observers on existing insertion parents.
+    let watch = stream && rt.host.view.scripts.watch_parser
+    let first = rt.host.doc.changes.len()
+    rt.host.doc.log_mutations = watch
+    let made = rt.host.doc.nodes.len()
+    if rt.host.doc.more.get_view(doc.ix) is .Some(info) { rt.host.doc.quirks = info.quirks }
+    parser.feed_text(mut rt.host.doc, text)
+    if finish { parser.finish() }
+    loop {
+        let step = parser.run(mut rt.host.doc)
+        if step is .Done || step is .NeedInput { break }
+    }
+    // Its handlers never run, but a script can listen.
+    let _ = markup_made(mut rt.host, made)
     if rt.host.doc.more.get_cloned(doc.ix) is .Some(i) {
         let info = i.clone()
         info.quirks = rt.host.doc.quirks
@@ -196,12 +295,23 @@ pub fn parse_into(mut rt: js.Runtime, doc: base.NodeId, text: str, options: html
     rt.host.doc.log_mutations = logging
     // All of it is one change, of a document that nobody shows.
     rt.host.doc.version = version
-    rt.host.doc.note_state(doc)
-    let c = rt.host.doc.nodes[doc.ix].first
-    while c.is_some() {
-        rt.host.doc.adopt(c, doc)
-        c = rt.host.doc.nodes[c.ix].next
+    // Later chunks can add descendants under an already adopted root.
+    for i in made..rt.host.doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        let parent = rt.host.doc.at(n).parent
+        // The open parent may have moved, or be an exposed template fragment.
+        let owner = if parent.is_some() { doc_of(rt.host.doc, parent) } else { doc }
+        rt.host.doc.adopt(n, owner)
     }
+    if watch {
+        // Publish this chunk only, leaving pending page-parser edits alone.
+        let pending = std.mem.take(mut rt.host.view.scripts.parser_edits)
+        parser_edits(mut rt.host, first)
+        rt.host.doc.changes.truncate(first)
+        publish_parser_edits(mut rt)
+        rt.host.view.scripts.parser_edits = move pending
+    }
+    rt.host.doc.note_state(doc)
 }
 
 pub fn DOMParser_parse_from_string(mut rt: js.Runtime, this: Handle, text: str, kind: DOMParserSupportedType) -> base.NodeId {

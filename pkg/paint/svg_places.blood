@@ -13,6 +13,12 @@ pub struct SvgPlace {
 }
 
 pub fn svg_places(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, root: base.NodeId, area: base.Rect) -> Vec<SvgPlace> {
+    svg_places_in(d, styles, mut db, root, root, area)
+}
+
+/// Only the shapes of `n`, which is `root` or in it. What is beside the way to it isn't looked at: a
+/// page that asks for the rectangle of every shape in turn would otherwise place them all each time.
+pub fn svg_places_in(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, root: base.NodeId, n: base.NodeId, area: base.Rect) -> Vec<SvgPlace> {
     let out: Vec<SvgPlace> = []
     if area.is_empty() { return out }
     let images = Images { by_url: Map.new(), items: [] }
@@ -20,12 +26,23 @@ pub fn svg_places(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, roo
     let src = view_box(d,root) ?? rect(0.0,0.0,area.w,area.h)
     if src.is_empty() { return out }
     let budget: u32 = 20_000
-    place_node(g,mut db,root,Pen { size: base.Size { w: src.w, h: src.h } },aspect(src,area,attr(d,root,"preserveAspectRatio")),0,base.NO_NODE,mut budget,mut out)
+    // From `root` down to `n`.
+    let way: Vec<base.NodeId> = []
+    let up = n
+    while up != root {
+        if up.is_none() { return out }
+        way.push(up)
+        up = d.at(up).parent
+    }
+    way.push(root)
+    way.reverse()
+    place_node(g,mut db,root,way,Pen { size: base.Size { w: src.w, h: src.h } },aspect(src,area,attr(d,root,"preserveAspectRatio")),0,base.NO_NODE,mut budget,mut out)
     out
 }
 
-/// `as_node` is the `<use>` that what is inside belongs to.
-priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, at: base.Affine, depth: u32, as_node: base.NodeId, mut budget: u32, mut out: Vec<SvgPlace>) {
+/// `way` leads to the only node wanted, one node per `depth`; all that is in it is placed. `as_node` is
+/// the `<use>` that what is inside belongs to.
+priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, way: Vec<base.NodeId>, old: Pen, at: base.Affine, depth: u32, as_node: base.NodeId, mut budget: u32, mut out: Vec<SvgPlace>) {
     if depth >= 64 || budget == 0 || !(g.d.nodes[n.ix].kind is .Element) { return }
     budget -= 1
     let d = g.d
@@ -50,14 +67,19 @@ priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, at: b
         t = t.mul(aspect(src,dest,attr(d,n,"preserveAspectRatio")))
         a.size = base.Size { w: src.w,h: src.h }
     }
+    let next = (depth+1).to_u64()
+    let one = as_node.is_none() && next < way.len()
     if tag == "svg" || tag == "g" || tag == "a" || tag == "symbol" {
-        let child = d.at(n).first
+        let child = if one { way[next] } else { d.at(n).first }
         while child.is_some() && budget > 0 {
-            if d.atoms.text(d.at(child).name) != "symbol" { place_node(g,mut db,child,a,t,depth+1,as_node,mut budget,mut out) }
+            if d.atoms.text(d.at(child).name) != "symbol" { place_node(g,mut db,child,way,a,t,depth+1,as_node,mut budget,mut out) }
+            if one { break }
             child = d.at(child).next
         }
         return
     }
+    // Text descendants share their enclosing text layout.
+    if one && tag != "text" { return }
     if tag == "use" {
         let link = attr(d,n,"href")
         if !link.starts_with("#") { return }
@@ -69,12 +91,34 @@ priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, at: b
             t = t.mul(aspect(src,r,attr(d,ref,"preserveAspectRatio")))
             a.size = base.Size { w: src.w,h: src.h }
         }
-        place_node(g,mut db,ref,a,t,depth+1,own,mut budget,mut out)
+        place_node(g,mut db,ref,way,a,t,depth+1,own,mut budget,mut out)
         return
     }
     let solid = false
     if tag == "text" {
         if !(a.em > 0.0 && a.em < 20000.0) { return }
+        // Hit testing needs the same positioned runs as bounds and paint.
+        // CSS x/y do not override the character lists on text and tspan.
+        if as_node.is_none() {
+            let measure = if one { way[way.len()-1] } else { n }
+            let first = out.len()
+            let w = TextWalk {}
+            let runs: Vec<TextRun> = []
+            place_text_runs(mut db,g,n,a,mut w,mut runs)
+            let curve = false
+            for r in runs {
+                let part = w.parts[r.part]
+                if one && !d.is_inclusive_ancestor(measure,part.node) { continue }
+                if part.path.is_some() { curve = true; break }
+                let metrics = db.metrics(r.run.face,r.run.size)
+                let box = raster.Path.new()
+                box.rect(rect(r.x,r.y-metrics.ascent,r.run.width,metrics.ascent+metrics.descent))
+                out.push(SvgPlace { node: part.node, path: box.transformed(t), filled: !part.hidden, stroke: 0.0, rule: a.rule })
+            }
+            if !curve { return }
+            // Fall back to the enclosing text once, not also its earlier runs.
+            out.truncate(first)
+        }
         let x = length(svg_property(g,n,css.prop.X,"x"),a.size.w,0.0)+length(attr(d,n,"dx"),a.size.w,0.0)
         let y = length(svg_property(g,n,css.prop.Y,"y"),a.size.h,0.0)+length(attr(d,n,"dy"),a.size.h,0.0)
         let family = prop(d,n,"font-family")

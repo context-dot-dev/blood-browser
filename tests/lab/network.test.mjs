@@ -2,6 +2,7 @@ import test from 'node:test';
 import { Server } from 'node:net';
 import assert from 'node:assert/strict';
 import { proxies } from './proxy.mjs';
+import { localize } from './replay.mjs';
 import { serve } from './server.mjs';
 import { run } from './util.mjs';
 import { corpus } from '../corpus/corpus.mjs';
@@ -65,4 +66,12 @@ test('Chrome captures the requested CSS viewport and rejects missing documents',
   assert.equal(page.text,'failure modes');
   assert.equal(page.meta.rects[0][0],'body');
   await assert.rejects(capture(browser,server.origin+'/missing',p),/HTTP 404/);
+});
+
+test('replay replaces explicit ports on protocol-relative resources', () => {
+  const markup = '<img src="//cdn.example.org:8443/a?q=1" srcset="//a.example.org/a 1x, //b.example.org:443/b 2x">';
+  assert.equal(localize(markup, 8123),
+    '<img src="http://cdn.example.org.localhost:8123/a?q=1" srcset="http://a.example.org.localhost:8123/a 1x, http://b.example.org.localhost:8123/b 2x">');
+  assert.equal(localize('url(//cdn.example.org:8080)', 8123), 'url(http://cdn.example.org.localhost:8123)');
+  assert.equal(localize('url(//a.example.org.localhost:8123/x)', 8123), 'url(//a.example.org.localhost:8123/x)');
 });

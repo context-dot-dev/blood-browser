@@ -1,0 +1,175 @@
+namespace print
+
+priv fn empty_pdf() -> Pdf {
+    Pdf { w:writer(),by_face:Map.new(),images:Map.new(),states:Map.new(),until:std.u64.MAX }
+}
+
+priv fn empty_tree() -> layout.Tree {
+    let size = base.Size { w:0.0,h:0.0 }
+    layout.Tree { boxes:[],lines:[],frags:[],runs:[],text:std.bytes.Bytes.new(),of_node:[],viewport:size,page:size,version:0 }
+}
+
+priv fn pdf_text(p: Pdf) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(p.w.data.view_of())
+    out.into_str_lossy()
+}
+
+priv fn extract_bboxes(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tag = "/BBox ["
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let rest: view str = raw[pos..]
+        let i = rest.find(tag) ?? break
+        let start = pos + i + tag.len()
+        let tail: view str = raw[start..]
+        let j = tail.find("]") ?? break
+        out.push(base.own(raw[start..start + j]))
+        pos = start + j + 1
+    }
+    out
+}
+
+test "rotated sentinel clip rects are clamped to the page clip in local space" {
+    let p = empty_pdf()
+    let s = ""
+    let db = fonts.FontDb.new()
+    let tree = empty_tree()
+    let images = paint.Images.new()
+    let page = base.Rect { x:0.0,y:0.0,w:1080.0,h:1920.0 }
+    let rot = base.Affine { a:0.9703,b:-0.2419,c:0.2419,d:0.9703,e:-167.5251,f:239.6169 }
+    let ops = [
+        paint.Draw.Save
+        paint.Draw.Concat(rot)
+        paint.Draw.Clip(base.Rect { x:-4_000_000.0,y:690.0,w:8_000_000.0,h:224.0 })
+        paint.Draw.Clip(base.Rect { x:780.0,y:690.0,w:224.0,h:224.0 })
+        paint.Draw.Restore
+    ]
+    replay(mut p,mut s,mut db,tree,dom.Document.new(),images,ops,page)
+    assert !s.contains("4000000") && !s.contains("8000000")
+    assert s.contains("780 690 224 224 re\nW n\n")
+    let bounds = local_bounds(pdf_matrix(rot), page) ?? base.Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+    assert bounds.x > -1000.0 && bounds.right() < 2000.0
+    assert bounds.y > -1000.0 && bounds.bottom() < 3000.0
+    // Every page corner maps inside the clamped bounds.
+    for px in [0.0f32, 1080.0f32] {
+        for py in [0.0f32, 1920.0f32] {
+            let det = rot.a * rot.d - rot.b * rot.c
+            let dx = px - rot.e
+            let dy = py - rot.f
+            let lx = (rot.d * dx - rot.c * dy) / det
+            let ly = (rot.a * dy - rot.b * dx) / det
+            assert lx >= bounds.x && lx <= bounds.right()
+            assert ly >= bounds.y && ly <= bounds.bottom()
+        }
+    }
+}
+
+test "form XObject BBox uses enclosing matrix for DstIn mask when transform intervenes" {
+    let p = empty_pdf()
+    let s = ""
+    let db = fonts.FontDb.new()
+    let tree = empty_tree()
+    let images = paint.Images.new()
+    let page = base.Rect { x:0.0,y:0.0,w:1080.0,h:1920.0 }
+    let ops = [
+        paint.Draw.Save
+        paint.Draw.Concat(base.Affine { a:2.0,b:0.0,c:0.0,d:2.0,e:0.0,f:0.0 })
+        paint.Draw.Layer(0.5,.SrcOver,[])
+        paint.Draw.Rect(base.Rect { x:10.0,y:20.0,w:30.0,h:40.0 },base.BLACK)
+        paint.Draw.Save
+        paint.Draw.Concat(base.Affine { a:3.0,b:0.0,c:0.0,d:3.0,e:0.0,f:0.0 })
+        paint.Draw.Layer(1.0,.DstIn,[])
+        paint.Draw.Rect(base.Rect { x:10.0,y:20.0,w:30.0,h:40.0 },base.BLACK)
+        paint.Draw.EndLayer
+        paint.Draw.Restore
+        paint.Draw.EndLayer
+        paint.Draw.Restore
+    ]
+    replay(mut p,mut s,mut db,tree,dom.Document.new(),images,ops,page)
+    let raw = pdf_text(p)
+    assert !raw.contains("10000000")
+    let boxes = extract_bboxes(raw)
+    assert boxes.len() == 2
+    // Both the inner DstIn mask (emitted first) and outer layer must use the outer 2x scale,
+    // not the inner 6x transform active when the mask layer opened.
+    assert boxes[0] == "-1 -1 541 961"
+    assert boxes[1] == "-1 -1 541 961"
+}
+
+test "deep band BBox tracks rounded PDF matrix values instead of unrounded f32" {
+    let p = empty_pdf()
+    let s = ""
+    let db = fonts.FontDb.new()
+    let tree = empty_tree()
+    let images = paint.Images.new()
+    let page = base.Rect { x:0.0,y:20000.0,w:1000.0,h:1920.0 }
+    let ops = [
+        paint.Draw.Save
+        paint.Draw.Concat(base.Affine { a:1.0,b:0.0,c:0.0,d:0.333333,e:0.0,f:0.0 })
+        paint.Draw.Layer(0.5,.SrcOver,[])
+        paint.Draw.Rect(base.Rect { x:0.0,y:0.0,w:100.0,h:70000.0 },base.BLACK)
+        paint.Draw.EndLayer
+        paint.Draw.Restore
+    ]
+    replay(mut p,mut s,mut db,tree,dom.Document.new(),images,ops,page)
+    let boxes = extract_bboxes(pdf_text(p))
+    assert boxes.len() == 1
+    let ctm = pdf_matrix(base.Affine { a:1.0,b:0.0,c:0.0,d:0.333333,e:0.0,f:0.0 })
+    let want = local_bounds(ctm, page) ?? base.Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+    // Under the written 0.3333 scale, the bottom edge of the band must reach >= 21920.0 in PDF space.
+    assert want.bottom().to_f64() * 0.3333 >= 21920.0
+    assert boxes[0] == "${num(want.x)} ${num(want.y)} ${num(want.right())} ${num(want.bottom())}"
+}
+
+test "nested tiny scales keep the far edge of a Form XObject BBox" {
+    let p = empty_pdf()
+    let s = ""
+    let db = fonts.FontDb.new()
+    let tree = empty_tree()
+    let images = paint.Images.new()
+    let page = base.Rect { x:0.0,y:0.0,w:1080.0,h:1920.0 }
+    let tiny = base.Affine { a:0.001,b:0.0,c:0.0,d:1.0,e:0.0,f:0.0 }
+    let ops = [
+        paint.Draw.Save
+        paint.Draw.Concat(tiny)
+        paint.Draw.Concat(tiny)
+        paint.Draw.Layer(0.5,.SrcOver,[])
+        // Between 1 and 2 on the page.
+        paint.Draw.Rect(base.Rect { x:1_000_000.0,y:10.0,w:1_000_000.0,h:20.0 },base.BLACK)
+        paint.Draw.EndLayer
+        paint.Draw.Restore
+    ]
+    replay(mut p,mut s,mut db,tree,dom.Document.new(),images,ops,page)
+    let boxes = extract_bboxes(pdf_text(p))
+    assert boxes.len() == 1
+    let edges = boxes[0].split(" ")
+    assert edges.len() == 4
+    let right = std.num.parse_f64(edges[2]) ?? 0.0
+    assert right >= 1_079_000_000.0 && right <= 1_081_000_000.0
+    assert bound(5.5) == "5.5" && bound(-7.0) == "-7"
+    assert bound(1_080_000_000.0) == "1080000000.0" && bound(-1_080_000_000.0) == "-1080000000.0"
+}
+
+test "singular transform keeps Form XObject BBox finite and skips clamping" {
+    let p = empty_pdf()
+    let s = ""
+    let db = fonts.FontDb.new()
+    let tree = empty_tree()
+    let images = paint.Images.new()
+    let page = base.Rect { x:0.0,y:0.0,w:400.0,h:300.0 }
+    let singular = base.Affine { a:0.0,b:0.0,c:0.0,d:1.0,e:0.0,f:0.0 }
+    let ops = [
+        paint.Draw.Save
+        paint.Draw.Concat(singular)
+        paint.Draw.Layer(0.5,.SrcOver,[])
+        paint.Draw.Rect(base.Rect { x:0.0,y:0.0,w:10.0,h:10.0 },base.BLACK)
+        paint.Draw.EndLayer
+        paint.Draw.Restore
+    ]
+    replay(mut p,mut s,mut db,tree,dom.Document.new(),images,ops,page)
+    let raw = pdf_text(p)
+    assert !raw.contains("10000000")
+    assert raw.contains("/BBox [-1 -1 401 301]")
+}

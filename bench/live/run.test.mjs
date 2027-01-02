@@ -1,3 +1,4 @@
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp, writeFile, rm, readFile} from 'node:fs/promises';
 import os from 'node:os';
@@ -71,10 +72,11 @@ result = spawnSync('node', [script, '--limit=1', `--out=${path.join(dir, 'zip.js
 assert.notEqual(result.status, 0);
 assert.match(result.stderr, /unzip:/);
 
-await writeFile(out, `${JSON.stringify({schema: 'live-v2', domain: 'old.test'})}\n`);
-result = run(unicodeBlood, chrome);
-assert.notEqual(result.status, 0);
-assert.match(result.stderr, /resume file uses live-v2; choose a new --out path/);
-
-await rm(dir, {recursive: true, force: true});
-console.log('live runner tests passed');
+await test('bench/live/run.test.mjs', async () => {
+  await writeFile(out, `${JSON.stringify({schema: 'live-v2', domain: 'old.test'})}\n`);
+  result = run(unicodeBlood, chrome);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /resume file uses live-v2; choose a new --out path/);
+  await rm(dir, {recursive: true, force: true});
+  console.log('live runner tests passed');
+});

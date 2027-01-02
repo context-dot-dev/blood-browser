@@ -1,0 +1,97 @@
+/// getaddrinfo has no portable cancellation API. As for Windows root
+/// checks, isolate it in a killable child. Allow the usual five seconds
+/// for a silent first server, but bound the whole lookup including queueing.
+namespace net
+
+priv const SYSTEM_DNS_NS: u64 = 7_000_000_000
+
+priv linear struct SystemQuery {
+    slot: u64
+    gen: u32
+    until_ns: u64
+    child: std.sys.IoChild
+}
+
+priv fn system_dns_args(args: Vec<str>) -> bool {
+    args.len() == 2 && args[0] == "__system_dns"
+}
+
+/// Capture on the owning thread: Env cannot cross a fork. Required by
+/// run and run_cycle so no caller relies on Config defaults or host paths.
+pub fn in_dns_child() -> bool needs { std.sys.Env } {
+    system_dns_args(std.os.args())
+}
+
+/// Every executable using live I/O dispatches this before parsing its own arguments.
+pub fn system_dns_command(args: Vec<str>) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } {
+    if !system_dns_args(args) { return .None }
+    let code = provide { std.sys.Dns.Live } { system_dns_child(args[1]) }
+    .Some(code)
+}
+
+/// Keep the entire reply smaller than a pipe buffer: the parent reads
+/// after exit. Never truncate the set used for private-address checks.
+priv fn system_dns_child(host: str) -> u8 needs { std.sys.Dns, std.sys.Stdio } {
+    let addresses = std.sys.Dns.resolve(host) ?? return 1
+    let reply = std.text.join(addresses, "\n")
+    if reply.len() > 4096 { return 1 }
+    if (try std.sys.Stdio.write_out(reply)) is .Err(_) { return 1 }
+    0
+}
+
+priv fn system_addresses(reply: str) -> Vec<std.sys.IpAddr> {
+    let addrs: Vec<std.sys.IpAddr> = []
+    for line in reply.lines() {
+        let ip = std.sys.IpAddr.parse_bytes(line) ?? return []
+        addrs.push(ip)
+    }
+    addrs
+}
+
+priv fn close_resolvers(move queries: Vec<SystemQuery>) needs { std.sys.Process } {
+    Vec.drain_with(move queries, { move q => { let SystemQuery { child, .. } = move q; child.abort() } })
+}
+
+priv fn Io.start_resolver(mut io: Io, i: u64, until_ns: u64) -> bool needs { std.sys.Process } {
+    // A harness that did not dispatch the helper must never spawn a grandchild.
+    if io.dns_child { return false }
+    let exe = std.sys.Process.self_path() ?? return false
+    let cmd = std.sys.argv_command([move exe, "__system_dns", io.lookups[i].look.host.clone()])
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false }
+    let child = std.sys.spawn_io(cmd, opts) ?? return false
+    io.resolvers.push_linear(SystemQuery { slot: i, gen: io.lookups[i].look.gen, until_ns, child: move child })
+    true
+}
+
+pub fn Io.poll_resolvers(mut io: Io) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let pending = std.mem.replace(mut io.resolvers, Vec.new_linear<SystemQuery>())
+    while move (try pending.pop_linear()) is .Ok(q) {
+        let i = q.slot
+        // Parking a page invalidates all its slots; a new request can
+        // already have reused one before the next iteration.
+        let active = io.lookups[i].live && io.lookups[i].look.gen == q.gen
+        let success = false
+        if active && io.now < q.until_ns {
+            match try q.child.try_wait() {
+                .Ok(.None) => { io.resolvers.push_linear(move q); continue }
+                .Ok(.Some(status)) => success = status is .Code { code: 0 }
+                .Err(_) => {}
+            }
+        }
+        let SystemQuery { child, .. } = move q
+        let addrs: Vec<std.sys.IpAddr> = []
+        if success {
+            if (try child.close()) is .Ok(out) { addrs = system_addresses(out.stdout) }
+        } else { child.abort() }
+        if active { io.dns_done(i, addrs) }
+    }
+    close_resolvers(move pending)
+    for i in 0..io.lookups.len_linear() {
+        let until = io.lookups[i].look.queued_until
+        if !io.lookups[i].live || until == 0 { continue }
+        if io.now < until && io.resolvers.len_linear() >= 8 { continue }
+        io.lookups[i].look.queued_until = 0
+        if io.now >= until || !io.start_resolver(i, until) { io.dns_done(i, []) }
+    }
+    if !io.resolvers.is_empty_linear() { io.soon(io.now + 10_000_000) }
+}

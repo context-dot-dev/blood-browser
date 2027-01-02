@@ -1,16 +1,89 @@
 namespace app
 
+test "Network.setUserAgentOverride applies userAgentMetadata to Sec-CH-UA headers and navigator.userAgentData" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>ok</p>", "https://example.test/")
+
+    let params = std.json.Value.parse(r#"{"userAgent":"Mozilla/5.0 Chrome/123.0.0.0","acceptLanguage":"pt-BR","platform":"Win32","userAgentMetadata":{"brands":[{"brand":"Chromium","version":"123"}],"fullVersionList":[{"brand":"Chromium","version":"123.0.0.0"}],"fullVersion":"123.0.0.0","platform":"Windows","platformVersion":"10.0.0","architecture":"x86","model":"","mobile":false}}"#)?
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", params)?
+    assert p.evaluate("navigator.userAgentData.platform + '|' + navigator.userAgentData.brands[0].brand + '|' + navigator.userAgentData.brands[0].version + '|' + navigator.userAgentData.mobile")? == "\"Windows|Chromium|123|false\""
+    assert p.evaluate("navigator.userAgentData.getHighEntropyValues(['uaFullVersion','platformVersion','fullVersionList']).then(v => v.uaFullVersion + '|' + v.platformVersion + '|' + v.fullVersionList[0].version)")? == "\"123.0.0.0|10.0.0|123.0.0.0\""
+
+    // The command's own platform goes to `navigator.platform`, and the one in the metadata never does.
+    assert p.evaluate("navigator.platform")? == "\"Win32\""
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", std.json.Value.parse(r#"{"userAgent":"Other/1","userAgentMetadata":{"platform":"Windows"}}"#)?)?
+    assert p.evaluate("navigator.platform + '|' + navigator.userAgentData.platform")? == "\"${net.DEFAULT_PLATFORM}|Windows\""
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", params)?
+
+    // What a plain CDP client's requests carry: c.driver.session is 0 here.
+    assert c.driver.session == 0
+    let headers = request_headers(c, p)
+    assert headers.any({ h => h.name == "User-Agent" && h.value == "Mozilla/5.0 Chrome/123.0.0.0" })
+    assert headers.any({ h => h.name == "Sec-CH-UA" && h.value == "\"Chromium\";v=\"123\"" })
+    assert headers.any({ h => h.name == "Sec-CH-UA-Platform" && h.value == "\"Windows\"" })
+    assert headers.any({ h => h.name == "Sec-CH-UA-Mobile" && h.value == "?0" })
+
+    // Clients read the same in the event, and a header they set by name wins in both.
+    let asked = net.Request { url: "https://example.test/next" }
+    assert request_json(c, p, asked).contains(r#""Sec-CH-UA-Platform":"\"Windows\""#)
+    let _ = network_command(mut c, mut p, 1, "Network.setExtraHTTPHeaders", std.json.Value.parse(r#"{"headers":{"sec-ch-ua-platform":"\"Mine\""}}"#)?)?
+    assert request_headers(c, p).any({ h => std.text.eq_ignore_ascii_case(h.name, "sec-ch-ua-platform") && h.value == "\"Mine\"" })
+    assert request_json(c, p, asked).contains(r#":"\"Mine\""#) && !request_json(c, p, asked).contains(r#":"\"Windows\""#)
+    let _ = network_command(mut c, mut p, 1, "Network.setExtraHTTPHeaders", std.json.Value.parse(r#"{"headers":{}}"#)?)?
+
+    // A later BiDi override must replace CDP hints in events and pauses as well as on the wire.
+    let op = "userAgentClientHints.setClientHintsOverride"
+    let bidi = std.json.Value.parse(r#"{"clientHints":{"platform":"TestOS","mobile":true}}"#)?
+    let _ = page_emulate(mut c, mut p, op, bidi)?
+    assert p.evaluate("navigator.platform + '|' + navigator.userAgentData.platform")? == "\"Win32|TestOS\""
+    assert request_headers(c, p).any({ h => h.name == "Sec-CH-UA-Platform" && h.value == "\"TestOS\"" })
+    for whole in [false, true] {
+        let shown = request_json(c, p, asked, std.u64.MAX, whole)
+        assert shown.contains(r#""Sec-CH-UA-Platform":"\"TestOS\""#) && !shown.contains("Windows")
+        assert shown.contains(r#""Sec-CH-UA-Mobile":"?1""#) && !shown.contains("Chromium")
+    }
+    let _ = page_emulate(mut c, mut p, op, std.json.Value.parse(r#"{"clientHints":null}"#)?)?
+    assert !request_json(c, p, asked).contains("Sec-CH-UA")
+
+    // Without brands the browser's own are sent. An agent that BiDi sets leaves the hints alone.
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", std.json.Value.parse(r#"{"userAgent":"Other/1","userAgentMetadata":{"platform":"Windows","mobile":false}}"#)?)?
+    assert request_headers(c, p).any({ h => h.name == "Sec-CH-UA" && h.value == "\"blood-browser\";v=\"0\"" })
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", std.json.Value.parse(r#"{"userAgent":"Bidi/1"}"#)?)?
+    assert p.evaluate("navigator.userAgent + '|' + navigator.userAgentData.platform")? == "\"Bidi/1|Windows\""
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", params)?
+
+    // A refused command changes nothing: not the agent, the language or the hints.
+    let bad = std.json.Value.parse(r#"{"userAgent":"Refused/1","acceptLanguage":"fr","userAgentMetadata":{"mobile":"false"}}"#)?
+    assert (try network_command(mut c, mut p, 1, "Network.setUserAgentOverride", bad)).is_err()
+    assert c.net.user_agent == "Mozilla/5.0 Chrome/123.0.0.0" && c.net.language == "pt-BR"
+    let kept = request_headers(c, p)
+    assert kept.any({ h => h.name == "User-Agent" && h.value == "Mozilla/5.0 Chrome/123.0.0.0" })
+    assert kept.any({ h => h.name == "Sec-CH-UA-Platform" && h.value == "\"Windows\"" })
+
+    // Calling setUserAgentOverride from CDP without userAgentMetadata resets overrides to defaults.
+    let _ = network_command(mut c, mut p, 1, "Network.setUserAgentOverride", std.json.Value.parse("{\"userAgent\":\"Plain/1\"}")?)?
+    assert p.evaluate("navigator.userAgentData.platform + '|' + navigator.userAgentData.brands[0].brand")? == "\"Linux|blood-browser\""
+    let cleared = request_headers(c, p)
+    assert cleared.any({ h => h.name == "User-Agent" && h.value == "Plain/1" })
+    assert !cleared.any({ h => h.name == "Sec-CH-UA" || h.name == "Sec-CH-UA-Platform" || h.name == "Sec-CH-UA-Mobile" })
+    }
+}
+
 test "Chrome's command line is understood, and unknown flags are let through" {
     let c = cdp_config(["--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--window-size=640,480", "--user-agent=X/1", "--ignore-certificate-errors", "--some-new-flag=1", "about:blank"], "")?
     assert c.port == 0 && c.page.width == 640 && c.page.height == 480 && c.page.user_agent == "X/1" && c.page.insecure && c.first_page
     let p = cdp_config(["--remote-debugging-pipe", "--no-startup-window"], "")?
-    assert p.pipe && !p.first_page
+    assert p.pipe && !p.first_page && page_options_of(p.page).frame_ns > 16_000_000
+    assert page_options_of(cdp_config(["serve", "--cdp", "--disable-frame-rate-limit"], "")?.page).frame_ns == FAST_FRAME_NS
     assert cdp_config(["serve", "--cdp", "--port", "9333"], "")?.port == 9333
-    assert cdp_config(["serve", "--cdp", "--page-memory-mb", "1024"], "")?.page.memory_limit == 1024 * 1_048_576
-    assert (try cdp_config(["serve", "--cdp", "--page-memory-mb=767"], "")).is_err()
-    assert (try cdp_config(["serve", "--webdriver", "--page-memory-mb=1024"], "")).is_err()
-    assert (try cdp_config(["serve", "--cdp", "--page-memory-mb=1537"], "")).is_err()
-    assert (try cdp_config(["--remote-debugging-port=0", "--page-memory-mb=1024"], "")).is_err()
     // Chrome's flags start one browser, which speaks BiDi as well. A pipe is for DevTools only.
     assert c.bidi && !p.bidi && !cdp_config(["serve", "--cdp", "--port", "9333"], "")?.bidi
     assert (try cdp_config(["--remote-debugging-port=70000"], "")).is_err()
@@ -27,6 +100,330 @@ test "Chrome's command line is understood, and unknown flags are let through" {
     assert cdp_config(["--no-proxy-server", "--proxy-server=bogus://x"], "")?.page.proxy == ""
     assert (try cdp_config(["--proxy-server=bogus://x"], "")).is_err()
     assert wants_cdp(["serve", "--cdp"]) && wants_cdp(["--remote-debugging-pipe"]) && !wants_cdp(["serve"]) && !wants_cdp(["screenshot", "http://x/"])
+}
+
+test "strict request interception is opt-in for the CDP server and launchers" {
+    assert !cdp_config(["serve", "--cdp"], "")?.page.strict_interception
+    assert cdp_config(["serve", "--cdp", "--strict-request-interception"], "")?.page.strict_interception
+    let pipe = cdp_config(["--remote-debugging-pipe", "--strict-request-interception"], "")?
+    assert std.json.decode<CdpPageConfig>(std.json.encode(pipe.page))?.strict_interception
+    assert (try cdp_config(["serve", "--webdriver", "--strict-request-interception"], "")).is_err()
+}
+
+test "strict interception skips pauses that expire while preparing a Fetch event" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    c.sess.push(PageSess { ix: 1, sid: "" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { visuals: false })
+    defer p.close()
+    let events = p.host.io.rx.sink()
+    defer events.release()
+    p.host.io.tap.strict_interception = true
+    let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", std.json.Value.parse("{}")?)?
+
+    // With only Fetch listening, the first cookie lookup happens while building
+    // the pause itself. No cookie reply arrives, so both drained starts expire.
+    let a = p.host.io.start(net.Request { url: "https://example.test/a" })
+    let b = p.host.io.start(net.Request { url: "https://example.test/b", credentials: .Omit })
+    net_notes(mut c, mut p)
+    for expected in [a, b] {
+        assert p.host.backlog.any({ e => e is .Failed { id, kind: .Timeout, .. } && id == expected })
+        assert c.net.reqs.get_view(expected.raw) is .Some(r) && r.paused == ""
+    }
+    assert !std.text.from_utf8_lossy(c.tx).contains("Fetch.requestPaused")
+
+    let _ = p.host.io.start(net.Request { url: "https://example.test/live", credentials: .Omit })
+    net_notes(mut c, mut p)
+    let text = std.text.from_utf8_lossy(c.tx)
+    assert text.contains("Fetch.requestPaused") && text.contains("https://example.test/live")
+    }
+}
+
+priv fn fetch_test_page(move sink: std.sync.Sink<net.Cmd>) -> web.Page {
+    let io = net.Handle.make(move sink, std.sync.Channel.unbounded<net.Event>(), net.Boot.disabled(0.0, [0u8; 32]))
+    web.Page.open(move io, web.PageOptions { visuals: false })
+}
+
+test "a Fetch URL edit drops inherited origin fields before applying destination headers" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let p = fetch_test_page(commands.sink())
+    defer p.close()
+    let c = runtime_test_cdp()
+    c.net.synchronous = true
+    c.sess.push(PageSess { ix: 1, sid: "" })
+    let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", .Null)?
+    for replace in [false, true] {
+        let fields: Vec<net.Header> = [net.Header { name: "Authorization", value: "fixture" }, net.Header { name: "X-Color", value: "blue" }]
+        let id = p.host.io.start(net.Request { url: "http://127.0.0.1:8001/shape", cookies: .Some("shape=oval"),
+            headers: fields.clone(), byte_fields: fields.clone(), credentials: .Include })
+        net_notes(mut c, mut p)
+        let .Some(r) = c.net.reqs.get_view(id.raw) else { assert false; return }
+        let extra = if replace { ",\"headers\":[{\"name\":\"Cookie\",\"value\":\"shape=star\"}]" } else { "" }
+        let change = std.json.Value.parse("{\"requestId\":${q(r.paused)},\"url\":\"http://127.0.0.1:8002/color\"$extra}")?
+        let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.continueRequest", change)?
+        let .Ok(.Start { req, .. }) = move commands.try_recv() else { assert false; return }
+        assert req.credentials == .Include && req.url == "http://127.0.0.1:8002/color"
+        if replace { assert req.cookies is .Some(v) && v == "shape=star" }
+        else { assert req.cookies.is_none() && req.headers.len() == 1 && req.headers[0].name == "X-Color" }
+        assert !req.byte_fields.any({ h => h.name == "Authorization" })
+    }
+    }
+}
+
+test "settling a redirect on Fetch disable leaves its new hop for network policy" {
+    provide { jsjit.RunGenerated.Off } {
+    for strict in [false, true] {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let events = p.host.io.rx.sink()
+        defer events.release()
+        let c = runtime_test_cdp()
+        c.sess.push(PageSess { ix: 1, sid: "" })
+        c.net.blocked.push("*/next")
+        p.host.io.tap.strict_interception = strict
+        let pattern = std.json.Value.parse("{\"patterns\":[{\"requestStage\":\"Response\"}]}")?
+        let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", pattern)?
+        let id = p.host.io.start(net.Request { url: "http://127.0.0.1/start", credentials: .Omit })
+        net_notes(mut c, mut p)
+        assert commands.try_recv() is .Ok(.Start { .. })
+        let head = net.Head { status: 302, status_text: "Found", url: "http://127.0.0.1/start", headers: [],
+            redirected: false, protocol: "http/1.1", hop: [net.Request { url: "http://127.0.0.1/next", credentials: .Omit }] }
+        let _ = events.send(.Head { id, head: move head })
+        assert p.host.io.next(0).is_none()
+        net_notes(mut c, mut p)
+        let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.disable", .Null)?
+        net_notes(mut c, mut p)
+        assert commands.try_recv().is_err()
+        assert p.host.backlog.any({ e => e is .Failed { id: key, message, .. } && key == id && message == "net::ERR_BLOCKED_BY_CLIENT" })
+    }
+    }
+}
+
+test "a synchronous wait during Fetch handoff uses the accepted edit or fails in strict mode" {
+    provide { jsjit.RunGenerated.Off } {
+    for strict in [false, true] {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let events = p.host.io.rx.sink()
+        defer events.release()
+        let c = runtime_test_cdp()
+        p.host.io.tap.strict_interception = strict
+        for ix in [1u32, 2u32] {
+            c.sess.push(PageSess { ix, sid: "" })
+            let _ = fetch_command(mut c, mut p, ix, 1, "Fetch.enable", .Null)?
+        }
+        let id = p.host.io.start(net.Request { url: "http://127.0.0.1/first", credentials: .Omit })
+        net_notes(mut c, mut p)
+        let .Some(r) = c.net.reqs.get_view(id.raw) else { assert false; return }
+        let owner = r.owner
+        let change = std.json.Value.parse("{\"requestId\":${q(r.paused)},\"url\":\"http://127.0.0.1/revised\"}")?
+        let _ = fetch_command(mut c, mut p, owner, 2, "Fetch.continueRequest", change)?
+        let .Some(next) = c.net.reqs.get_view(id.raw) else { assert false; return }
+        let second = next.owner
+        assert second != owner && !next.paused.is_empty()
+        let late = std.json.Value.parse("{\"requestId\":${q(next.paused)}}")?
+        assert commands.try_recv().is_err()
+        assert p.host.io.next(1_000_000_000).is_none()
+        if strict {
+            assert p.host.io.next(0) is .Some(.Failed { id: key, kind: .Timeout, .. }) && key == id
+            assert commands.try_recv().is_err()
+        } else {
+            assert commands.try_recv() is .Ok(.Start { id: key, req }) && key == id && req.url == "http://127.0.0.1/revised"
+            assert (try fetch_command(mut c, mut p, second, 3, "Fetch.fulfillRequest", late)).is_err()
+            let _ = events.send(.Done { id, bytes: [] })
+            assert p.host.io.next(0) is .Some(.Done { .. })
+            net_notes(mut c, mut p)
+            assert c.net.reqs.get_view(id.raw) is .Some(done) && done.done && done.paused.is_empty()
+            assert (try fetch_command(mut c, mut p, second, 4, "Fetch.continueRequest", late)).is_err()
+            assert commands.try_recv().is_err() && p.host.backlog.is_empty()
+        }
+    }
+    }
+}
+
+test "retiring a frame settles only its own pending Fetch turn" {
+    provide { jsjit.RunGenerated.Off } {
+    for swap in [false, true] {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        c.frames.push(FrameRec { doc: 0, id: "child", loader: "child", parent: 0, remote: true })
+        c.sess.push(PageSess { ix: 1, sid: "child", worker: 1 })
+        let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", .Null)?
+        let id = p.host.io.start(net.Request { url: "http://127.0.0.1/held", dest: .Frame, credentials: .Omit })
+        c.frames[1].pending_request = id.raw
+        net_notes(mut c, mut p)
+        assert c.net.reqs.get_view(id.raw) is .Some(r) && r.owner == 1
+        let later = p.host.io.start(net.Request { url: "http://127.0.0.1/later", credentials: .Omit })
+        if swap { swap_frame(mut c, mut p, 1) } else { drop_frame(mut c, mut p, 1) }
+        if swap { assert commands.try_recv() is .Ok(.Start { id: sent, .. }) && sent == id }
+        else { assert commands.try_recv() is .Ok(.Cancel(key)) && key == id }
+        assert commands.try_recv().is_err()
+        net_notes(mut c, mut p)
+        assert commands.try_recv() is .Ok(.Start { id: sent, .. }) && sent == later
+    }
+    }
+}
+
+test "only removal cancels a frame's paused load while keepalive and page requests continue" {
+    provide { jsjit.RunGenerated.Off } {
+    for swap in [false, true] {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        c.frames.push(FrameRec { doc: 1, id: "tile", loader: "tile", parent: 0, remote: true })
+        c.sess.push(PageSess { ix: 1, sid: "page", whole: true })
+        c.sess.push(PageSess { ix: 2, sid: "tile", worker: 1 })
+        for ix in [1u32, 2u32] { let _ = fetch_command(mut c, mut p, ix, 1, "Fetch.enable", .Null)? }
+        let child = p.host.io.start(net.Request { url: "http://127.0.0.1/tile", credentials: .Omit })
+        let keep = p.host.io.start(net.Request { url: "http://127.0.0.1/keep", credentials: .Omit })
+        let page = p.host.io.start(net.Request { url: "http://127.0.0.1/page", credentials: .Omit })
+        for id in [child, keep, page] {
+            p.host.loads.insert(id.raw, web.Pending { doc: if id == page { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+        }
+        let _ = p.host.network.persistent.insert(keep.raw)
+        net_notes(mut c, mut p)
+        assert c.net.reqs.get_view(child.raw) is .Some(r) && r.owner == 2
+        if swap { swap_frame(mut c, mut p, 1) } else { drop_frame(mut c, mut p, 1) }
+        if !swap { assert p.host.io.next(0) is .Some(.Failed { id, kind: .Aborted, .. }) && id == child }
+        assert p.host.io.next(0).is_none() && commands.try_recv().is_err()
+        let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.disable", .Null)?
+        let sent: Vec<net.ReqId> = []
+        while move commands.try_recv() is .Ok(.Start { id, .. }) { sent.push(id) }
+        assert sent.contains(keep) && sent.contains(page) && sent.contains(child) == swap
+    }
+    }
+}
+
+test "a paused preflight follows the original load's document and keepalive policy" {
+    provide { jsjit.RunGenerated.Off } {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let p = fetch_test_page(commands.sink())
+    defer p.close()
+    let c = runtime_test_cdp()
+    c.frames.push(FrameRec { doc: 1, id: "panel", loader: "panel", parent: 0 })
+    c.sess.push(PageSess { ix: 1, sid: "page" })
+    let events = p.host.io.rx.sink()
+    defer events.release()
+    let pattern = std.json.Value.parse("{\"patterns\":[{\"urlPattern\":\"*/check\"},{\"urlPattern\":\"*/next\"},{\"urlPattern\":\"*/reply\",\"requestStage\":\"Response\"}]}")?
+    let _ = fetch_command(mut c, mut p, 1, 1, "Fetch.enable", pattern)?
+    let parent = p.host.io.fresh_id()
+    let keep = p.host.io.fresh_id()
+    let other = p.host.io.fresh_id()
+    let waiting = p.host.io.fresh_id()
+    let saved = p.host.io.fresh_id()
+    for id in [parent, keep, other, waiting, saved] {
+        p.host.loads.insert(id.raw, web.Pending { doc: if id == other { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+    }
+    let _ = p.host.network.persistent.insert(keep.raw)
+    let child = p.host.io.start(net.Request { url: "http://127.0.0.1/check", probe: .Some(parent), credentials: .Omit })
+    for id in [keep, other] {
+        let _ = p.host.io.start(net.Request { url: "http://127.0.0.1/next", probe: .Some(id), credentials: .Omit })
+    }
+    let _ = p.host.network.persistent.insert(saved.raw)
+    let reply = p.host.io.start(net.Request { url: "http://127.0.0.1/reply", probe: .Some(waiting), credentials: .Omit })
+    let survivor = p.host.io.start(net.Request { url: "http://127.0.0.1/reply", probe: .Some(saved), credentials: .Omit })
+    net_notes(mut c, mut p)
+    for id in [reply, survivor] {
+        assert commands.try_recv() is .Ok(.Start { id: sent, .. }) && sent == id
+        let head = net.Head { status: 204, status_text: "No Content", url: "http://127.0.0.1/reply", headers: [], redirected: false, protocol: "http/1.1" }
+        let _ = events.send(.Head { id, head: move head })
+        let _ = events.send(.Done { id, bytes: [] })
+        assert p.host.io.next(0).is_none() && p.host.io.next(0).is_none()
+    }
+    net_notes(mut c, mut p)
+    drop_frame(mut c, mut p, 1)
+    let aborted: Vec<net.ReqId> = []
+    while move p.host.io.next(0) is .Some(.Failed { id, kind: .Aborted, .. }) { aborted.push(id) }
+    assert aborted.len() == 2 && aborted.contains(child) && aborted.contains(reply)
+    net_notes(mut c, mut p)
+    let refused: Vec<net.ReqId> = []
+    while move commands.try_recv() is .Ok(.PreflightAnswer { parent: key, status: 0, .. }) { refused.push(key) }
+    assert refused.len() == 2 && refused.contains(parent) && refused.contains(waiting)
+    let _ = fetch_command(mut c, mut p, 1, 2, "Fetch.disable", .Null)?
+    let sent: Vec<net.ReqId> = []
+    while move commands.try_recv() is .Ok(.Start { req, .. }) {
+        if req.probe is .Some(key) { sent.push(key) }
+    }
+    assert sent.len() == 2 && sent.contains(keep) && sent.contains(other)
+    assert p.host.io.next(0) is .Some(.Head { id, head }) && id == survivor && head.status == 204
+    assert p.host.io.next(0) is .Some(.Done { id, .. }) && id == survivor
+    net_notes(mut c, mut p)
+    assert commands.try_recv() is .Ok(.PreflightAnswer { parent: key, status: 204, .. }) && key == saved
+    assert commands.try_recv().is_err() && p.host.io.next(0).is_none()
+    }
+}
+
+test "CDP page memory defaults to 768 MiB and accepts explicit budgets from 256 to 1536 MiB" {
+    assert cdp_config(["serve", "--cdp"], "")?.page.memory_limit == 768 * 1_048_576
+    for mb in [256u64, 767, 768, 1024, 1536] {
+        let c = cdp_config(["serve", "--cdp", "--page-memory-mb=$mb"], "")?
+        assert c.page.memory_limit == mb * 1_048_576
+        assert page_options_of(c.page).memory_limit == mb * 1_048_576
+    }
+    assert cdp_config(["serve", "--cdp", "--page-memory-mb", "256"], "")?.page.memory_limit == 256 * 1_048_576
+}
+
+priv fn cdp_memory_error(args: [str]) -> str {
+    cdp_config(args, "") catch { ApiError { message, .. } => return message.clone() }
+    ""
+}
+
+test "CDP page memory rejects out of range and malformed budgets cleanly" {
+    for mb in ["0", "255"] {
+        assert cdp_memory_error(["serve", "--cdp", "--page-memory-mb=$mb"]) == "--page-memory-mb must be at least 256"
+    }
+    assert cdp_memory_error(["serve", "--cdp", "--page-memory-mb=1537"]) == "--page-memory-mb can be at most 1536"
+    for value in ["", "-1", "256.5", "abc"] {
+        assert (try cdp_config(["serve", "--cdp", "--page-memory-mb=$value"], "")).is_err()
+    }
+    for mode in ["--webdriver", "--cdp"] {
+        assert (try cdp_config(["serve", "--webdriver", mode.clone(), "--page-memory-mb=256"], "")).is_err()
+    }
+    assert (try cdp_config(["serve", "--page-memory-mb=256"], "")).is_err()
+}
+
+test "CDP page memory accepts port and pipe launcher budgets" {
+    assert CDP_HELP.contains("256 to 1536, default 768")
+    assert (try driver_config(["--port=0", "--page-memory-mb=256"], "")).is_err()
+    for mode in ["--remote-debugging-port=0", "--remote-debugging-pipe"] {
+        assert wants_cdp([mode.clone(), "--page-memory-mb=256"])
+        assert cdp_config([mode.clone()], "")?.page.memory_limit == 768 * 1_048_576
+        assert cdp_config([mode.clone(), "--page-memory-mb=256"], "")?.page.memory_limit == 256 * 1_048_576
+        let c = cdp_config([mode.clone(), "--page-memory-mb", "256", "about:blank"], "")?
+        assert c.page.memory_limit == 256 * 1_048_576 && c.first_url == "about:blank"
+        assert page_options_of(c.page).memory_limit == 256 * 1_048_576
+        assert cdp_memory_error([mode.clone(), "--page-memory-mb=255"]) == "--page-memory-mb must be at least 256"
+    }
+}
+
+test "CDP launch and serve accept only exact network origins" {
+    let pipe = cdp_config(["--remote-debugging-pipe", "--allow-origin", "https://EXAMPLE.test:443/", "--allow-origin=wss://feed.test", "about:blank"], "")?
+    assert pipe.page.allow_origins == ["https://example.test", "wss://feed.test"]
+    assert pipe.first_url == "about:blank"
+    let remote = cdp_config(["serve", "--cdp", "--allow-origin=http://127.0.0.1:8080"], "token")?
+    assert remote.page.allow_origins == ["http://127.0.0.1:8080"] && !remote.page.private_networks
+    assert cdp_config(["serve", "--cdp"], "")?.page.allow_origins.is_empty()
+    assert (try cdp_config(["--remote-debugging-pipe", "--allow-origin"], "")).is_err()
+    for invalid in ["", "file:///tmp", "https://user@a.test", "https://a.test/p", "https://a.test/?q", "https://a.test/#f"] {
+        assert (try cdp_config(["serve", "--cdp", "--allow-origin=$invalid"], "")).is_err()
+    }
+    let args: Vec<str> = ["serve", "--cdp"]
+    for _ in 0..128 { args.push("--allow-origin=https://a.test") }
+    assert cdp_config(args, "")?.page.allow_origins.len() == 128
+    args.push("--allow-origin=https://b.test")
+    assert (try cdp_config(args, "")).is_err()
 }
 
 test "proxy auth uses the route selected for the challenged request" {
@@ -58,6 +455,19 @@ test "interception patterns match as Chrome's do" {
     assert glob("", "") && !glob("", "a") && glob("**", "")
 }
 
+test "a client's cookie has to be one that a page can send" {
+    let u = "\"url\":\"http://a.test/\""
+    for bad in ["{\"name\":\"a=b\",$u}", "{\"name\":\"a;b\",$u}", "{\"name\":\"a\",\"value\":\"1;2\",$u}", "{\"name\":\"a\",\"value\":\"1\\n2\",$u}", "{\"name\":\"\",$u}"
+        "{\"name\":\"a\",\"path\":\"b\",$u}", "{\"name\":\"__Host-a\",$u}", "{\"name\":\"__Secure-a\",$u}", "{\"name\":\"a\",\"domain\":\"..a.test\"}"
+        "{\"name\":\"__Host-a\",\"domain\":\".a.test\",\"secure\":true}", "{\"name\":\"\",\"value\":\"__Host-a\",$u}"] {
+        assert !net.cookie_well_formed(cookie_of(std.json.Value.parse(bad)?)?)
+    }
+    for good in ["{\"name\":\"a\",\"value\":\"b=c\",$u}", "{\"name\":\"\",\"value\":\"v\",$u}", "{\"name\":\"a\",\"domain\":\"com\"}", "{\"name\":\"a\",\"domain\":\".127.0.0.1\"}"
+        "{\"name\":\"__Host-a\",\"url\":\"https://a.test/x/y\"}", "{\"name\":\"__Secure-a\",\"url\":\"https://a.test/\",\"secure\":false}"] {
+        assert net.cookie_well_formed(cookie_of(std.json.Value.parse(good)?)?)
+    }
+}
+
 test "cookies keep their meaning through DevTools JSON" {
     let c = cookie_of(std.json.Value.parse("{\"name\":\"a\",\"value\":\"1\",\"url\":\"https://shop.test/cart/x\"}")?)?
     assert c.domain == "shop.test" && c.host_only && c.secure && c.path == "/cart"
@@ -70,6 +480,24 @@ test "cookies keep their meaning through DevTools JSON" {
     put_cookie(mut all, net.Cookie { expires: .Some(1), ..d.clone() }, 100)
     assert all.len() == 1 && all[0].name == "a"
     assert (try cookie_of(std.json.Value.parse("{\"name\":\"a\",\"value\":\"1\"}")?)).is_err()
+}
+
+test "CDP identical recreation does not inherit an expired cookie's age" {
+    let all: Vec<net.Cookie> = []
+    put_cookie(mut all, net.Cookie { name:"a",value:"1",domain:"site.test",expires:.Some(200) },100)
+    put_cookie(mut all, net.Cookie { name:"a",value:"1",domain:"site.test" },300)
+    assert all.len() == 1 && all[0].created == 300
+}
+
+test "a context remembers when its cookies got their value, and DevTools isn't told" {
+    let all: Vec<net.Cookie> = []
+    put_cookie(mut all, net.Cookie { name: "a", value: "1", domain: "shop.test" }, 100)
+    let kept = cookies_of(std.json.Value.parse(kept_cookies(all))?)
+    assert kept.len() == 1 && kept[0].created == 100 && !cookies_json(all).contains("created")
+    put_cookie(mut kept, net.Cookie { name: "a", value: "1", domain: "shop.test" }, 200)
+    assert kept[0].created == 100
+    put_cookie(mut kept, net.Cookie { name: "a", value: "2", domain: "shop.test" }, 300)
+    assert kept.len() == 1 && kept[0].created == 300
 }
 
 test "stack lines become call frames" {
@@ -106,4 +534,575 @@ test "CDP request rules are explicit, bounded and survive page dispatch" {
     assert cdp_config(args, "")?.page.block_requests.len() == 128
     args.push("--block-request=*,POST,fetch")
     assert (try cdp_config(args, "")).is_err()
+}
+
+test "Emulation.setEmulatedMedia resets omitted media features" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "about:blank" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>ok</p>", "about:blank")
+
+    let all = std.json.Value.parse(r#"{"media":"print","features":[{"name":"prefers-color-scheme","value":"dark"},{"name":"prefers-reduced-motion","value":"reduce"},{"name":"prefers-contrast","value":"more"},{"name":"prefers-reduced-transparency","value":"reduce"},{"name":"prefers-reduced-data","value":"reduce"},{"name":"color-gamut","value":"rec2020"},{"name":"forced-colors","value":"active"}]}"#)?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setEmulatedMedia", all)?
+    assert p.host.o.print && p.host.o.dark && p.host.o.reduced_motion && p.host.o.more_contrast
+    assert p.host.o.less_transparency && p.host.o.less_data && p.host.o.gamut == 2 && p.host.o.forced_colors
+    assert p.evaluate("matchMedia('print').matches && matchMedia('(prefers-color-scheme: dark)').matches && matchMedia('(prefers-reduced-motion: reduce)').matches && matchMedia('(forced-colors: active)').matches")? == "true"
+
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setEmulatedMedia", std.json.Value.parse(r#"{"features":[]}"#)?)?
+    assert !p.host.o.print && !p.host.o.dark && !p.host.o.reduced_motion && !p.host.o.more_contrast
+    assert !p.host.o.less_transparency && !p.host.o.less_data && p.host.o.gamut == 0 && !p.host.o.forced_colors
+    assert p.evaluate("matchMedia('print').matches || matchMedia('(prefers-color-scheme: dark)').matches || matchMedia('(prefers-reduced-motion: reduce)').matches || matchMedia('(forced-colors: active)').matches")? == "false"
+
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setEmulatedMedia", all)?
+    let subset = std.json.Value.parse(r#"{"media":"print","features":[{"name":"prefers-color-scheme","value":"dark"},{"name":"color-gamut","value":"p3"}]}"#)?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setEmulatedMedia", subset)?
+    assert p.host.o.print && p.host.o.dark && p.host.o.gamut == 1
+    assert !p.host.o.reduced_motion && !p.host.o.more_contrast && !p.host.o.less_transparency && !p.host.o.less_data && !p.host.o.forced_colors
+
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setEmulatedMedia", std.json.Value.parse("{}")?)?
+    assert !p.host.o.print && !p.host.o.dark && p.host.o.gamut == 0
+    assert !p.host.o.reduced_motion && !p.host.o.more_contrast && !p.host.o.less_transparency && !p.host.o.less_data && !p.host.o.forced_colors
+    }
+}
+
+test "the languages of a list, the most wanted first" {
+    for t in [("", ""), ("fr_FR", "fr-FR"), ("fr-FR,fr;q=0.9", "fr-FR fr"), (" de;q=0.8, en", "en de"), ("fr;q=0,de;q=1", "de")
+        ("fr;q=0.1,de;q=0.8,fr;q=1", "fr de"), ("fr;q=1,de;q=0.8,FR;q=0.1", "fr de")
+        ("*", ""), ("fr_FR.UTF-8", ""), ("é,fr,fr;q=0.5", "fr"), ("a1,en;q=0.5,it; q=0.5,*;q=0.1", "en it")] {
+        std.test.assert_eq(t.0, std.text.join(listed_languages(t.0), " "), t.1)
+    }
+}
+
+test "navigator has the agent and language of the flags until a client overrides them" {
+    provide { jsjit.RunGenerated.Off } {
+    let config = cdp_config(["--user-agent=Flag/1", "--lang=fr-FR"], "")?.page
+    let c = Cdp {
+        id: "target", config: config.clone(), objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    set_identity(mut p, config)
+    let _ = p.set_content("<p>one", "https://example.test/")
+    let seen = "[navigator.userAgent,navigator.language]"
+    assert p.evaluate(seen)? == "[\"Flag/1\",\"fr-FR\"]"
+    let set = std.json.Value.parse("{\"userAgent\":\"Client/2\",\"acceptLanguage\":\"de-DE,de\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", set)?
+    assert p.evaluate(seen)? == "[\"Client/2\",\"de-DE\"]"
+    let unset = std.json.Value.parse("{\"userAgent\":\"\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", unset)?
+    assert p.evaluate(seen)? == "[\"Flag/1\",\"fr-FR\"]"
+    let locale = std.json.Value.parse("{\"locale\":\"es_ES\"}")?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", locale)?
+    assert p.evaluate(seen)? == "[\"Flag/1\",\"es-ES\"]"
+    let none = std.json.Value.parse("{}")?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", none)?
+    assert p.evaluate(seen)? == "[\"Flag/1\",\"fr-FR\"]"
+    }
+}
+
+test "navigator keeps to the language that servers are sent when overrides follow each other" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    c.config.language = "fr-FR"
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    set_identity(mut p, c.config)
+    let _ = p.set_content("<p>one", "https://example.test/")
+    let seen = "[navigator.userAgent,navigator.language]"
+    let both = std.json.Value.parse("{\"userAgent\":\"Client/2\",\"acceptLanguage\":\"de-DE,de\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", both.clone())?
+    let none = std.json.Value.parse("{}")?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", none.clone())?
+    assert c.net.language == "de-DE,de" && p.evaluate(seen)? == "[\"Client/2\",\"de-DE\"]"
+    // The next override has no language, so the one from the start is back.
+    let agent = std.json.Value.parse("{\"userAgent\":\"Client/3\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", agent.clone())?
+    assert c.net.language == "" && p.evaluate(seen)? == "[\"Client/3\",\"fr-FR\"]"
+    // But a locale that was set apart holds, whatever becomes of the agent.
+    let apart = std.json.Value.parse("{\"locale\":\"it-IT\"}")?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", both)?
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", apart)?
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", agent.clone())?
+    assert p.evaluate(seen)? == "[\"Client/3\",\"it-IT\"]"
+    let _ = network_command(mut c, mut p, 0, "Network.setUserAgentOverride", none)?
+    assert p.evaluate("navigator.language")? == "\"it-IT\""
+    let _ = emulation_command(mut c, mut p, 0, "Emulation.setLocaleOverride", none)?
+    assert p.evaluate("navigator.language")? == "\"fr-FR\""
+    // BiDi has a command for each of the two, and neither undoes the other.
+    let locale = std.json.Value.parse("{\"locale\":\"es-ES\"}")?
+    let _ = page_emulate(mut c, mut p, "emulation.setLocaleOverride", locale)?
+    let _ = page_emulate(mut c, mut p, "emulation.setUserAgentOverride", agent)?
+    assert c.net.language == "es-ES" && p.evaluate(seen)? == "[\"Client/3\",\"es-ES\"]"
+    }
+}
+
+test "Network.setCookie returns success:false for SameSite=None without Secure" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    // Rejected: SameSite=None without Secure (http URL)
+    {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+        let bad = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"bad\",\"value\":\"1\",\"url\":\"http://example.com/\",\"sameSite\":\"None\",\"secure\":false}")?)?;
+        assert bad == "{\"success\":false}";
+    }
+    // Accepted: SameSite=None with Secure (https URL)
+    {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+        let ok = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"good\",\"value\":\"1\",\"url\":\"https://example.com/\",\"sameSite\":\"None\",\"secure\":true}")?)?;
+        assert ok == "{\"success\":true}";
+    }
+    // Accepted: SameSite=Lax without Secure
+    {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+        let lax = storage_command(mut f, 0, "Network.setCookie", std.json.Value.parse("{\"name\":\"lax\",\"value\":\"1\",\"url\":\"https://example.com/\",\"sameSite\":\"Lax\",\"secure\":false}")?)?;
+        assert lax == "{\"success\":true}";
+    }
+    // Batch setCookies still returns {}
+    {
+        let poller = std.sys.Poll.open() ?? fail CdpError { code: 0, message: "poller open failed" };
+        let cfg = CdpConfig { page: CdpPageConfig {} };
+        let f = Front {
+            cfg: move cfg,
+            poller: move poller,
+            port: 0,
+            browser_id: "test".clone(),
+            by_sid: Map.new(),
+            env: [],
+            scratch: std.bytes.Bytes.zeroed(262144)
+        };
+        defer { std.sys.Poll.close(mut f.poller) ?? () }
+        f.contexts.push(Context { id: "ctx-1".clone(), cookies: "[]".clone(), storage: Map.new() });
+        f.targets.push(Target { id: "t1".clone(), tab: "t1".clone(), ctx: "ctx-1".clone(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() });
+        f.sessions.push(Sess { sid: "s1".clone(), kind: .Tab, peer: 0, target: 0 });
+        let batch = storage_command(mut f, 0, "Network.setCookies", std.json.Value.parse("{\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"url\":\"https://example.com/\",\"sameSite\":\"None\",\"secure\":false},{\"name\":\"b\",\"value\":\"2\",\"url\":\"https://example.com/\",\"sameSite\":\"None\",\"secure\":true}]}")?)?;
+        assert batch == "{}";
+    }
+    }
+}
+
+priv fn runtime_test_cdp() -> Cdp {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "about:blank" })
+    c.worlds.push(World { id: 1, frame: 0, name: "", main: true })
+    c
+}
+
+test "Runtime.callFunctionOn uses fresh function instances and releaseObjectGroup scopes by session and inherited children" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<p>ok</p>", "about:blank")
+
+    // Repeated callFunctionOn must not leak state on the function object across calls.
+    let .Some(eval_r) = runtime_command(mut c, mut p, 1, 1, "Runtime.evaluate", std.json.Value.parse("{\"expression\":\"({})\"}")?)? else { assert false; return }
+    let oid = j_str(j_at(std.json.Value.parse(eval_r)?, "result"), "objectId")
+    let call_params = std.json.Value.parse("{\"objectId\":${q(oid)},\"functionDeclaration\":\"function count(){return count.n=(count.n||0)+1}\",\"returnByValue\":true}")?
+    let .Some(first) = runtime_command(mut c, mut p, 1, 2, "Runtime.callFunctionOn", call_params.clone())? else { assert false; return }
+    let .Some(second) = runtime_command(mut c, mut p, 1, 3, "Runtime.callFunctionOn", call_params)? else { assert false; return }
+    assert j_num(j_at(std.json.Value.parse(first)?, "result"), "value", 0.0) == 1.0
+    assert j_num(j_at(std.json.Value.parse(second)?, "result"), "value", 0.0) == 1.0
+
+    // Two sessions share the same objectGroup name; releasing in session 1 releases session 1's root and derived child handles without invalidating session 2.
+    let eval_group = std.json.Value.parse("{\"expression\":\"({child:{key:42}})\",\"objectGroup\":\"test\"}")?
+    let .Some(a_res) = runtime_command(mut c, mut p, 1, 4, "Runtime.evaluate", eval_group.clone())? else { assert false; return }
+    let .Some(b_res) = runtime_command(mut c, mut p, 2, 5, "Runtime.evaluate", eval_group)? else { assert false; return }
+    let root_a = j_str(j_at(std.json.Value.parse(a_res)?, "result"), "objectId")
+    let root_b = j_str(j_at(std.json.Value.parse(b_res)?, "result"), "objectId")
+    let .Some(props_res) = runtime_command(mut c, mut p, 1, 6, "Runtime.getProperties", std.json.Value.parse("{\"objectId\":${q(root_a)},\"ownProperties\":true}")?)? else { assert false; return }
+    let props_arr = j_at(std.json.Value.parse(props_res)?, "result")
+    let prop_child = if props_arr.at_view(0) is .Some(entry) { j_str(j_at(entry.to_owned(), "value"), "objectId") } else { "" }
+    let .Some(call_res) = runtime_command(mut c, mut p, 1, 7, "Runtime.callFunctionOn", std.json.Value.parse("{\"objectId\":${q(root_a)},\"functionDeclaration\":\"function(){return this.child}\"}")?)? else { assert false; return }
+    let call_child = j_str(j_at(std.json.Value.parse(call_res)?, "result"), "objectId")
+    let _ = runtime_command(mut c, mut p, 1, 8, "Runtime.releaseObjectGroup", std.json.Value.parse("{\"objectGroup\":\"test\"}")?)?
+    assert (try runtime_command(mut c, mut p, 1, 9, "Runtime.getProperties", std.json.Value.parse("{\"objectId\":${q(root_a)},\"ownProperties\":true}")?)).is_err()
+    assert (try runtime_command(mut c, mut p, 1, 10, "Runtime.getProperties", std.json.Value.parse("{\"objectId\":${q(prop_child)},\"ownProperties\":true}")?)).is_err()
+    assert (try runtime_command(mut c, mut p, 1, 11, "Runtime.getProperties", std.json.Value.parse("{\"objectId\":${q(call_child)},\"ownProperties\":true}")?)).is_err()
+    assert (try runtime_command(mut c, mut p, 2, 12, "Runtime.getProperties", std.json.Value.parse("{\"objectId\":${q(root_b)},\"ownProperties\":true}")?)).is_ok()
+    }
+}
+
+/// The answer to `expression` by value, or why there is none.
+priv fn value_reply(mut c: Cdp, mut p: web.Page, expression: str) -> str needs { jsjit.RunGenerated } {
+    let params = std.json.Value.parse("{\"expression\":${q(expression)},\"returnByValue\":true}") ?? .Null
+    match try runtime_command(mut c, mut p, 1, 1, "Runtime.evaluate", params) { .Ok(r) => r ?? "", .Err(e) => e.message.clone() }
+}
+
+test "returnByValue reads objects of a same-origin frame" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<body></body>", "https://example.test/")
+
+    assert value_reply(mut c, mut p, "var w=document.body.appendChild(document.createElement('iframe')).contentWindow; w.eval('var a=[\"one\",2,true,null]'); w.a") == r#"{"result":{"type":"object","value":["one",2,true,null]}}"#
+    assert value_reply(mut c, mut p, "({items:w.a,after:1})") == r#"{"result":{"type":"object","value":{"items":["one",2,true,null],"after":1}}}"#
+    assert value_reply(mut c, mut p, "w.eval('var o={list:[{x:1},[2]],s:\"é\"}'); w.o.back={top:[3]}; w.o") == r#"{"result":{"type":"object","value":{"list":[{"x":1},[2]],"s":"é","back":{"top":[3]}}}}"#
+    // The same object twice is no cycle.
+    assert value_reply(mut c, mut p, "w.eval('var one=[1]'); [w.one,w.one,{again:w.one}]") == r#"{"result":{"type":"object","value":[[1],[1],{"again":[1]}]}}"#
+    // What it holds now, not at the last call.
+    assert value_reply(mut c, mut p, "w.a[0]='new'; w.eval('a.length=2;a.push({n:5})'); w.a") == r#"{"result":{"type":"object","value":["new",2,{"n":5}]}}"#
+
+    let by_context = std.json.Value.parse(r#"{"functionDeclaration":"function(){return {a:w.a}}","executionContextId":1,"returnByValue":true}"#)?
+    assert runtime_command(mut c, mut p, 1, 2, "Runtime.callFunctionOn", by_context)? == .Some(r#"{"result":{"type":"object","value":{"a":["new",2,{"n":5}]}}}"#)
+    let .Some(held) = runtime_command(mut c, mut p, 1, 3, "Runtime.evaluate", std.json.Value.parse(r#"{"expression":"w.a"}"#)?)? else { assert false; return }
+    let oid = j_str(j_at(std.json.Value.parse(held)?, "result"), "objectId")
+    let on_object = std.json.Value.parse("{\"objectId\":${q(oid)},\"functionDeclaration\":\"function(){return this}\",\"returnByValue\":true}")?
+    assert runtime_command(mut c, mut p, 1, 4, "Runtime.callFunctionOn", on_object)? == .Some(r#"{"result":{"type":"object","value":["new",2,{"n":5}]}}"#)
+
+    // Nesting counts there as it does here.
+    let deep = "w.eval('var deep=[];for(var i=0;i<297;i++)deep=[deep]'); w.deep"
+    assert value_reply(mut c, mut p, deep).starts_with(r#"{"result":{"type":"object","value":[[[["#)
+    assert value_reply(mut c, mut p, "[w.deep]") == "Failed to convert response to JSON: CBOR: stack limit exceeded"
+    }
+}
+
+test "returnByValue tells of a getter in a frame that runs out of time" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<body></body>", "https://example.test/")
+    let _ = p.evaluate("var w=document.body.appendChild(document.createElement('iframe')).contentWindow; w.eval('var slow={get x(){for(;;){}}}'); w.eval('var box={}'); w.box.back={n:1}; var here={get x(){for(;;){}}}; true")?
+    for held in ["here", "w.slow", "[w.slow]", "[here,w.box]"] {
+        let params = std.json.Value.parse("{\"expression\":${q(held)},\"returnByValue\":true,\"timeout\":50}")?
+        let r = try runtime_command(mut c, mut p, 1, 1, "Runtime.evaluate", params)
+        assert r is .Err(e) && e.message == "Execution was terminated"
+    }
+    assert value_reply(mut c, mut p, "[1]") == r#"{"result":{"type":"object","value":[1]}}"#
+    }
+}
+
+test "returnByValue refuses cycles through a frame, windows and other origins" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<iframe sandbox='allow-scripts' srcdoc='<script>window.secret=[1]</script>'></iframe>", "https://example.test/")
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("var w=document.body.appendChild(document.createElement('iframe')).contentWindow, foreign=document.querySelector('iframe').contentWindow; true")?
+
+    let refused = "Object reference chain is too long"
+    assert value_reply(mut c, mut p, "var own={}; own.self=own; own") == refused
+    assert value_reply(mut c, mut p, "w.eval('var there={};there.self=there'); w.there") == refused
+    assert value_reply(mut c, mut p, "w.eval('var child={}'); var ring={child:w.child}; w.child.ring=ring; ring") == refused
+    assert value_reply(mut c, mut p, "w") == refused
+    for other in ["foreign", "({f:foreign})", "foreign.location", "w.eval('var box={}'); w.box.f=foreign; w.box"] {
+        assert value_reply(mut c, mut p, other) == refused
+    }
+    // The page is in its own heap again after each of them.
+    assert value_reply(mut c, mut p, "({here:window===w.parent})") == r#"{"result":{"type":"object","value":{"here":true}}}"#
+    }
+}
+
+test "CDP detach releases worker and remote iframe handles outside the current target" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<p>ok</p>", "about:blank")
+
+    // Use the page heap for both kinds of target; only the frame records affect routing.
+    for remote in [false, true] {
+        let c = runtime_test_cdp()
+        c.frames.push(FrameRec { doc: 0, id: "child", loader: "child", parent: 0, remote, worker: if remote { 0 } else { 1 } })
+        c.worlds.push(World { id: 2, frame: 1, name: "", main: true })
+        c.sess.push(PageSess { ix: 1, sid: "one", worker: 1 })
+        c.sess.push(PageSess { ix: 2, sid: "two", worker: 1 })
+        c.home = 1
+        let params = std.json.Value.parse(r#"{"expression":"({})","objectGroup":"shared"}"#)?
+        let _ = runtime_command(mut c, mut p, 1, 1, "Runtime.evaluate", params.clone())?
+        let .Some(handle) = c.objects.get_view(c.next_object) else { assert false; return }
+        let root = handle.root
+        assert p.runtimes[0].rooted(root).is_object()
+        let _ = runtime_command(mut c, mut p, 2, 2, "Runtime.evaluate", params)?
+        c.home = 0
+        assert !in_target(c, 2)
+        let _ = runtime_command(mut c, mut p, 1, 3, "Runtime.releaseObjectGroup", std.json.Value.parse(r#"{"objectGroup":"shared"}"#)?)?
+        assert c.objects.len() == 2
+        front_says(mut c, mut p, 1, std.json.Value.parse(r#"{"op":"detach"}"#)?)
+        assert c.objects.len() == 1 && c.objects.get_view(c.next_object) is .Some(r) && r.session == 2
+        assert p.runtimes[0].rooted(root).is_undefined()
+    }
+    }
+}
+
+test "CDP detach drops only its own wait before a shared promise resolves" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    c.sess.push(PageSess { ix: 1, sid: "one" })
+    c.sess.push(PageSess { ix: 2, sid: "two" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<p>ok</p>", "about:blank")
+    let _ = p.evaluate("window.pending = new Promise(resolve => window.finish = resolve); true")?
+    let params = std.json.Value.parse(r#"{"expression":"pending","awaitPromise":true}"#)?
+    let _ = runtime_command(mut c, mut p, 1, 1, "Runtime.evaluate", params.clone())?
+    let _ = runtime_command(mut c, mut p, 2, 2, "Runtime.evaluate", params)?
+    assert c.waits.len() == 2
+    let root = c.waits[0].promise
+    assert p.runtimes[0].rooted(root).is_object()
+    front_says(mut c, mut p, 1, std.json.Value.parse(r#"{"op":"detach"}"#)?)
+    assert c.waits.len() == 1 && c.waits[0].session == 2
+    assert p.runtimes[0].rooted(root).is_undefined()
+    let _ = p.evaluate("finish({}); true")?
+    check_waits(mut c, mut p)
+    assert c.waits.is_empty() && c.objects.len() == 1
+    assert c.objects.get_view(c.next_object) is .Some(r) && r.session == 2
+    }
+}
+
+test "CDP: the page settling budget comes from the launch command" {
+    let defaults = cdp_config(["serve", "--cdp"], "")?
+    assert page_options_of(defaults.page).settle_ms == 5000
+    let c = cdp_config(["serve", "--cdp", "--settle-ms", "12000"], "")?
+    let restored = std.json.decode<CdpPageConfig>(std.json.encode(c.page))?
+    assert page_options_of(restored).settle_ms == 12000
+    let pipe = cdp_config(["--remote-debugging-pipe", "--settle-ms=9000"], "")?
+    assert page_options_of(pipe.page).settle_ms == 9000
+    assert (try cdp_config(["serve", "--cdp", "--settle-ms=0"], "")).is_err()
+    assert (try cdp_config(["serve", "--cdp", "--settle-ms=3600001"], "")).is_err()
+    assert (try cdp_config(["serve", "--cdp", "--settle-ms=no"], "")).is_err()
+    assert (try cdp_config(["serve", "--cdp", "--webdriver", "--settle-ms=9000"], "")).is_err()
+}
+
+test "callFunctionOn collects evaluated code without losing the receiver or arguments" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    // As in open_heap, the host holds the heap, but no older script is suspended.
+    rt.no_gc = 1
+    rt.gc_stress = true
+    let made: Option<js.Root> = .None
+    let args: Vec<Arg> = [.Plain(std.json.Value.parse("{\"x\":3}")?)]
+    let call = Code.Call {
+        text: "function(a){let z=1;for(let i=0;i<64;i++)eval('z');return a.x+this.y}"
+        on: .Plain(std.json.Value.parse("{\"y\":4}")?), known: .None, args: move args
+    }
+    assert run_code(mut rt, call, mut made)? == js.Value.int(7)
+    assert rt.no_gc == 1 && rt.frames.is_empty() && !rt.open
+    assert rt.units.len() < 10 && rt.gc_due
+    rt.no_gc = 0
+    rt.tidy()
+    assert !rt.gc_due
+    }
+}
+
+test "restoring a checkpoint discards script IDs and coverage hits for recycled eval slots" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<p>ok</p>", "about:blank")
+    let _ = p.evaluate("globalThis.saved=eval('(()=>41)\\n//# sourceURL=saved.js');0")?
+    let _ = checkpoint_command(mut c, mut p, 1, "Blood.checkpoint")?
+    let _ = p.evaluate("saved=null;0")?
+    p.runtimes[0].gc_stress = true
+    p.collect_garbage(0)
+    p.runtimes[0].gc_stress = false
+    let _ = p.evaluate("globalThis.branch=eval('(()=>42)\\n//# sourceURL=branch.js');0")?
+    // No debugger was watching when the slot was reused.
+    sync_coverage(mut c, mut p, true)
+    let .Some(ix) = c.cover.scripts.find_index({ s => s.url == "branch.js" }) else { assert false; return }
+    let unit = c.cover.scripts[ix].unit
+    let id = c.cover.scripts[ix].id
+    let first = p.runtimes[0].units[unit].first
+    p.host.tools.coverage_epoch = 1
+    p.host.tools.recording_coverage = true
+    assert p.evaluate("branch()")? == "42"
+    assert p.runtimes[0].coverage_hits[first + 1] == 1
+    let _ = checkpoint_command(mut c, mut p, 1, "Blood.restore")?
+    sync_coverage(mut c, mut p, true)
+    assert !c.cover.scripts.any({ s => s.id == id || s.url == "branch.js" })
+    assert c.cover.scripts.any({ s => s.unit == unit && s.url == "saved.js" })
+    assert p.runtimes[0].coverage_hits[first + 1] == 0
+    assert p.evaluate("saved()")? == "41"
+    }
+}
+
+test "Fetch retirement settles a terminal proxy wait once in its owning window" {
+    provide { jsjit.RunGenerated.Off } {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        let other = runtime_test_cdp()
+        other.window = 2
+        for raw in [1u64, 2u64, 3u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 2 { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+            let head = net.Head { status: 407, status_text: "", url: "", headers: [], redirected: false, protocol: "proxy" }
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 0, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new(), head: .Some(move head),
+                owner: 1, paused: "job-$raw", auth_wait: true })
+        }
+        let _ = p.host.network.persistent.insert(3)
+        cancel_frame_pauses(mut other, mut p, 1)
+        assert p.host.backlog.is_empty()
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert c.net.reqs.get_view(1) is .Some(r) && !r.auth_wait && r.owner == NONE_IX && r.paused == ""
+        assert c.net.reqs.get_view(2) is .Some(r) && r.auth_wait
+        assert c.net.reqs.get_view(3) is .Some(r) && r.auth_wait
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert p.host.backlog.len() == 1 && p.host.backlog.any({ e => e is .Failed { id, kind: .Aborted, .. } && id.raw == 1 })
+        assert commands.try_recv().is_err()
+        net_notes(mut c, mut p)
+        assert c.net.reqs.get_view(1) is .Some(r) && r.failed
+    }
+}
+
+test "Fetch retirement consumes queued terminal notices only for the departing document" {
+    provide { jsjit.RunGenerated.Off } {
+        let commands = std.sync.Channel.unbounded<net.Cmd>()
+        defer commands.release()
+        let p = fetch_test_page(commands.sink())
+        defer p.close()
+        let c = runtime_test_cdp()
+        let other = runtime_test_cdp()
+        other.window = 2
+        for raw in [1u64, 2u64, 3u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 2 { 0 } else { 1 }, what: .Bound { api: 0, token: 0 } })
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 0, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new() })
+            p.host.io.tap.notes.push(.ProxyPrompt { id: net.ReqId { raw }, challenge: "" })
+        }
+        let _ = p.host.network.persistent.insert(3)
+        cancel_frame_pauses(mut other, mut p, 1)
+        assert p.host.backlog.is_empty() && p.host.io.tap.notes.len() == 3
+        cancel_frame_pauses(mut c, mut p, 1)
+        cancel_frame_pauses(mut c, mut p, 1)
+        assert p.host.backlog.len() == 1 && p.host.backlog[0] is .Failed { id, kind: .Aborted, .. } && id.raw == 1
+        assert p.host.io.tap.notes.len() == 3
+        assert p.host.io.tap.notes[0] is .ProxyPrompt { id, .. } && id.raw == 2
+        assert p.host.io.tap.notes[1] is .ProxyPrompt { id, .. } && id.raw == 3
+        assert p.host.io.tap.notes[2] is .Failed { id, kind: .Aborted, .. } && id.raw == 1
+        assert commands.try_recv().is_err()
+    }
+}
+
+test "Fetch retirement on slot replacement releases the old document only" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<iframe id=f srcdoc='old'></iframe>", "https://example.test/")
+        p.wait(.Load, 2000)?
+        let c = runtime_test_cdp()
+        sync_frames(mut c, mut p)
+        assert c.frames.len() == 2
+        let old = c.frames[1].doc
+        let _ = p.evaluate("document.querySelector('iframe').srcdoc='new';1")?
+        let child = p.host.view.frames.lookup(c.frames[1].owner.ix) ?? web.NO_SLOT
+        assert child != old && child != web.NO_SLOT
+        for raw in [11u64, 12u64, 13u64] {
+            p.host.loads.insert(raw, web.Pending { doc: if raw == 12 { child } else { old }, what: .Bound { api: 0, token: 0 } })
+            let head = net.Head { status: 407, status_text: "", url: "", headers: [], redirected: false, protocol: "proxy" }
+            c.net.reqs.insert(raw, ReqRec { id: "$raw", frame: 1, loader: "first", url: "", kind: "Fetch",
+                req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new(), head: .Some(move head),
+                owner: 1, paused: "job-$raw", auth_wait: true })
+        }
+        let _ = p.host.network.persistent.insert(13)
+        sync_frames(mut c, mut p)
+        assert c.frames[1].live && c.frames[1].doc == child
+        assert c.net.reqs.get_view(11) is .Some(r) && !r.auth_wait && r.owner == NONE_IX && r.paused == ""
+        assert c.net.reqs.get_view(12) is .Some(r) && r.auth_wait && r.owner == 1
+        assert c.net.reqs.get_view(13) is .Some(r) && r.auth_wait && r.owner == 1
+        assert p.host.backlog.any({ e => e is .Failed { id, kind: .Aborted, .. } && id.raw == 11 })
+
+        // The terminal note may also arrive after the frame record has moved.
+        let late = net.ReqId { raw: 14 }
+        p.host.loads.insert(late.raw, web.Pending { doc: old, what: .Bound { api: 0, token: 0 } })
+        c.net.reqs.insert(late.raw, ReqRec { id: "14", frame: 1, loader: "first", url: "", kind: "Fetch",
+            req: net.Request { url: "http://127.0.0.1/" }, body: std.bytes.Bytes.new() })
+        proxy_prompt(mut c, mut p, late, "")
+        assert p.host.backlog.any({ e => e is .Failed { id, message, .. } && id == late && message == "net::ERR_ABORTED" })
+    }
+}
+test "a page begins in the default time zone, and clearing an override goes back to it" {
+    provide { jsjit.RunGenerated.Off } {
+    // Offsets, because an offline page has nobody to read zoneinfo for it.
+    let zone = "[Intl.DateTimeFormat().resolvedOptions().timeZone,new Date(0).getHours()]"
+    for (given, began) in [("+09:00", "[\"+09:00\",9]"), ("", "[\"UTC\",0]"), ("Not a zone", "[\"UTC\",0]")] {
+        let c = Cdp {
+            id: "target", config: CdpPageConfig { timezone: given.clone() }, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        start_timezone(mut c, mut p)
+        assert p.evaluate(zone)? == began
+
+        let set = std.json.decode_value_bytes("{\"timezoneId\":\"-05:00\"}", 8)?
+        let _ = emulation_command(mut c, mut p, 0, "Emulation.setTimezoneOverride", set)?
+        assert p.evaluate(zone)? == "[\"-05:00\",19]"
+
+        let bad = std.json.decode_value_bytes("{\"timezoneId\":\"Not a zone\"}", 8)?
+        assert (try emulation_command(mut c, mut p, 0, "Emulation.setTimezoneOverride", bad)).is_err()
+        assert p.evaluate(zone)? == "[\"-05:00\",19]"
+
+        let clear = std.json.decode_value_bytes("{\"timezoneId\":\"\"}", 8)?
+        let _ = emulation_command(mut c, mut p, 0, "Emulation.setTimezoneOverride", clear)?
+        assert p.evaluate(zone)? == began
+    }
+    }
 }

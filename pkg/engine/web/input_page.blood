@@ -10,6 +10,8 @@ priv struct InputState {
     styles: Vec<base.NodeId> = []
     /// The keys held down, by `code`, and how the pointer got where it is.
     keys: Vec<str> = []
+    /// A Space release activates only the recipient of an uncancelled press.
+    space_target: base.NodeId = base.NO_NODE
     moved: bool = false
     step: base.Point = base.Point { x: 0.0, y: 0.0 }
     /// A press on text: the place, and what a word or paragraph press selected.
@@ -42,9 +44,12 @@ priv struct InputState {
     compat: bool = false
     /// A press may become a drag: where it was, what would be dragged, and the drag's state.
     from: base.Point = base.Point { x: 0.0, y: 0.0 }
+    /// What would be dragged is still to be decided, by the first move after the press.
+    may_drag: bool = false
     grabbed: base.NodeId = base.NO_NODE
     dragging: bool = false
-    accepts: bool = false
+    /// What a drop would do now, as in `DataTransfer.dropEffect`. "none" refuses it.
+    operation: str = "none"
     /// A client carries on with it: see `Tools.hold_drags`.
     caught: bool = false
     point: base.Point = base.Point { x: 0.0, y: 0.0 }
@@ -62,7 +67,7 @@ pub struct Upload {
 }
 
 @derive(Copy, Eq)
-pub enum InputKind { Move, Click, Double, Drag, Wheel, Key, Text, Select, Upload }
+pub enum InputKind { Move, Click, Double, Drag, Wheel, Key, Text, Fill, Select, Upload }
 
 pub struct InputAction {
     pub kind: InputKind
@@ -73,12 +78,13 @@ pub struct InputAction {
     pub uploads: Vec<Upload> = []
 }
 
-priv fn perform_input(mut rt: js.Runtime, move a: InputAction) -> bool {
+priv fn perform_input(mut rt: js.Runtime, move a: InputAction) -> bool needs { jsjit.RunGenerated } {
     rt.host.events.input.silent = !rt.host.o.scripts
     // Whole gestures use the primary button, independent of the last individual release.
     if a.kind is .Click | .Double | .Drag { rt.host.events.input.button = 0 }
     match a.kind {
         .Key | .Text => return input_key(mut rt, a.node, a.text)
+        .Fill => return input_fill(mut rt, a.node, a.text)
         .Move => input_move(mut rt, a.node, a.at)
         .Click | .Double => {
             input_move(mut rt, a.node, a.at)
@@ -99,8 +105,8 @@ priv fn perform_input(mut rt: js.Runtime, move a: InputAction) -> bool {
     true
 }
 
-priv fn send_input(mut p: Page, move a: InputAction) fails { LoadError } {
-    p.host.deadline = std.num.min(p.action_deadline, deadline_in(INPUT_TIMEOUT))
+priv fn send_input(mut p: Page, move a: InputAction) needs { jsjit.RunGenerated } fails { LoadError } {
+    p.host.deadline = std.num.min(p.action_deadline, deadline_in(input_time(p)))
     if p.host.deadline <= now() { fail late("input") }
     if !dispatch(mut p, .Input(move a)) {
         fail LoadError { kind: .Unsupported, message: "Input could not be delivered" }
@@ -122,68 +128,85 @@ priv fn input_coordinate(mut p: Page, x: f32, y: f32) -> base.NodeId fails { Loa
     n
 }
 
-pub fn Page.click_timed(mut p: Page, selector: str, timeout_ms: u64) fails { LoadError } {
+pub fn Page.click_timed(mut p: Page, selector: str, timeout_ms: u64) needs { jsjit.RunGenerated } fails { LoadError } {
     let (node, at) = input_ready(mut p, selector, timeout_ms)?
     send_input(mut p, InputAction { kind: .Click, node, at })?
 }
-pub fn Page.click(mut p: Page, selector: str) fails { LoadError } { p.click_timed(selector, INPUT_TIMEOUT)? }
-pub fn Page.double_click(mut p: Page, selector: str) fails { LoadError } {
-    let (node, at) = input_ready(mut p, selector, INPUT_TIMEOUT)?
+pub fn Page.click(mut p: Page, selector: str) needs { jsjit.RunGenerated } fails { LoadError } {
+    let (node, at) = input_target(mut p, selector)?
+    send_input(mut p, InputAction { kind: .Click, node, at })?
+}
+pub fn Page.double_click(mut p: Page, selector: str) needs { jsjit.RunGenerated } fails { LoadError } {
+    let (node, at) = input_target(mut p, selector)?
     send_input(mut p, InputAction { kind: .Double, node, at })?
 }
-pub fn Page.hover(mut p: Page, selector: str) fails { LoadError } {
-    let (node, at) = input_ready(mut p, selector, INPUT_TIMEOUT)?
+pub fn Page.hover(mut p: Page, selector: str) needs { jsjit.RunGenerated } fails { LoadError } {
+    let (node, at) = input_target(mut p, selector)?
     send_input(mut p, InputAction { kind: .Move, node, at })?
 }
-pub fn Page.click_at(mut p: Page, x: f32, y: f32) fails { LoadError } {
+pub fn Page.click_at(mut p: Page, x: f32, y: f32) needs { jsjit.RunGenerated } fails { LoadError } {
     let node = input_coordinate(mut p, x, y)?
     send_input(mut p, InputAction { kind: .Click, node, at: base.Point { x, y } })?
 }
-pub fn Page.double_click_at(mut p: Page, x: f32, y: f32) fails { LoadError } {
+pub fn Page.double_click_at(mut p: Page, x: f32, y: f32) needs { jsjit.RunGenerated } fails { LoadError } {
     let node = input_coordinate(mut p, x, y)?
     send_input(mut p, InputAction { kind: .Double, node, at: base.Point { x, y } })?
 }
-pub fn Page.hover_at(mut p: Page, x: f32, y: f32) fails { LoadError } {
+pub fn Page.hover_at(mut p: Page, x: f32, y: f32) needs { jsjit.RunGenerated } fails { LoadError } {
     let node = input_coordinate(mut p, x, y)?
     send_input(mut p, InputAction { kind: .Move, node, at: base.Point { x, y } })?
 }
-pub fn Page.drag(mut p: Page, from: str, dest: str) fails { LoadError } {
-    let (node, at) = input_ready(mut p, from, INPUT_TIMEOUT)?
-    let (_, to) = input_ready(mut p, dest, INPUT_TIMEOUT)?
+pub fn Page.drag(mut p: Page, from: str, dest: str) needs { jsjit.RunGenerated } fails { LoadError } {
+    let (node, at) = input_target(mut p, from)?
+    let (_, to) = input_target(mut p, dest)?
     send_input(mut p, InputAction { kind: .Drag, node, at, to })?
 }
-pub fn Page.drag_at(mut p: Page, x: f32, y: f32, end_x: f32, end_y: f32) fails { LoadError } {
+pub fn Page.drag_at(mut p: Page, x: f32, y: f32, end_x: f32, end_y: f32) needs { jsjit.RunGenerated } fails { LoadError } {
     let node = input_coordinate(mut p, x, y)?
     let _ = input_coordinate(mut p, end_x, end_y)?
     send_input(mut p, InputAction { kind: .Drag, node, at: base.Point { x, y }, to: base.Point { x: end_x, y: end_y } })?
 }
-pub fn Page.scroll(mut p: Page, dx: f32, dy: f32) fails { LoadError } {
+pub fn Page.scroll(mut p: Page, dx: f32, dy: f32) needs { jsjit.RunGenerated } fails { LoadError } {
     let size = p.host.view.size
     p.scroll_at(size.w * 0.5, size.h * 0.5, dx, dy)?
 }
-pub fn Page.scroll_at(mut p: Page, x: f32, y: f32, dx: f32, dy: f32) fails { LoadError } {
+pub fn Page.scroll_at(mut p: Page, x: f32, y: f32, dx: f32, dy: f32) needs { jsjit.RunGenerated } fails { LoadError } {
     let node = hit_test(mut p.host, x, y)
     let target = if node.is_some() { node } else { p.host.doc.root }
     send_input(mut p, InputAction { kind: .Wheel, node: target, at: base.Point { x, y }, to: base.Point { x: dx, y: dy } })?
 }
-pub fn Page.scroll_on(mut p: Page, selector: str, dx: f32, dy: f32) fails { LoadError } {
-    let (node, at) = input_ready(mut p, selector, INPUT_TIMEOUT)?
+pub fn Page.scroll_on(mut p: Page, selector: str, dx: f32, dy: f32) needs { jsjit.RunGenerated } fails { LoadError } {
+    let (node, at) = input_target(mut p, selector)?
     send_input(mut p, InputAction { kind: .Wheel, node, at, to: base.Point { x: dx, y: dy } })?
 }
-pub fn Page.set_checked(mut p: Page, selector: str, checked: bool) fails { LoadError } {
-    let (node, at) = input_ready(mut p, selector, INPUT_TIMEOUT)?
+pub fn Page.set_checked(mut p: Page, selector: str, checked: bool) needs { jsjit.RunGenerated } fails { LoadError } {
+    // What holds already, or never can, needs no wait until the control can be clicked.
+    let there = input_present(mut p, selector)?
+    if there.is_some() && input_checked(p.host.doc, there, checked)? { return }
+    let (node, at) = input_target(mut p, selector)?
     input_check(mut p, node, at, checked)?
 }
-pub fn Page.check_at(mut p: Page, x: f32, y: f32, checked: bool) fails { LoadError } {
+pub fn Page.check_at(mut p: Page, x: f32, y: f32, checked: bool) needs { jsjit.RunGenerated } fails { LoadError } {
     let node = input_coordinate(mut p, x, y)?
     input_check(mut p, node, base.Point { x, y }, checked)?
 }
-priv fn input_check(mut p: Page, node: base.NodeId, at: base.Point, checked: bool) fails { LoadError } {
-    if !p.host.doc.is_element(node, base.atom.INPUT) || !(input_type(p.host.doc, node) is "checkbox" | "radio") {
+/// Whether the control is in that state already. Fails for what a click can't bring there.
+priv fn input_checked(d: dom.Document, node: base.NodeId, checked: bool) -> bool fails { LoadError } {
+    if !d.is_element(node, base.atom.INPUT) || !(input_type(d, node) is "checkbox" | "radio") {
         fail LoadError { kind: .Unsupported, message: "Expected a checkbox or radio button" }
     }
-    if HTMLInputElement_checked(p.host.doc, node) == checked { return }
+    if HTMLInputElement_checked(d, node) == checked { return true }
+    if !checked && input_type(d, node) == "radio" {
+        fail LoadError { kind: .Unsupported, message: "A radio button can't be unchecked. Check another one in its group" }
+    }
+    false
+}
+priv fn input_check(mut p: Page, node: base.NodeId, at: base.Point, checked: bool) needs { jsjit.RunGenerated } fails { LoadError } {
+    if input_checked(p.host.doc, node, checked)? { return }
+    let hops = p.hops
     send_input(mut p, InputAction { kind: .Click, node, at })?
+    // The click led to another document, as with a filter that submits its form. The control is gone.
+    if p.hops != hops { return }
     if node.ix >= p.host.doc.nodes.len() || HTMLInputElement_checked(p.host.doc, node) != checked {
         fail LoadError { kind: .Unsupported, message: "The control did not change state" }
     }

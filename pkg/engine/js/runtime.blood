@@ -12,7 +12,7 @@
 ///     ]
 ///
 ///     priv fn install_point(mut rt: Runtime) {
-///         let m = rt.add_mod(NativeMod { f: point_mod })
+///         let m = rt.add_mod(.Custom(point_mod))
 ///         let proto = rt.new_object()
 ///         rt.install(proto, m, POINT)
 ///         rt.set_tag(proto, "Point")
@@ -98,11 +98,6 @@
 /// (`rt.new_list`, `heap.blood`), or in `rt.buffers`.
 namespace js
 
-/// A module's dispatcher: runs native `id` with its arguments at `stack[base..base + argc]`. It puts
-/// the result in `rt.ret` and answers true, or a thrown value in `rt.exc` and answers false.
-@derive(Copy)
-pub struct NativeMod { pub f: fn(mut Runtime, u32, u32, u32) -> bool }
-
 @derive(Copy, Eq)
 pub enum DefKind { Method, Getter, Setter }
 
@@ -122,9 +117,9 @@ pub struct Def {
 
 /// Something to do when the script that is running has finished.
 @derive(Copy)
-pub struct Job { pub cause: web.Cause = web.Cause {}, pub kind: u8, pub a: Value, pub b: Value, pub c: Value, pub d: Value, pub realm: u32 }
+pub struct Job { pub client: bool = false, pub cause: web.Cause = web.Cause {}, pub kind: u8, pub a: Value, pub b: Value, pub c: Value, pub d: Value, pub realm: u32 }
 
-@derive(Copy)
+@repr(C) @derive(Copy)
 pub struct Frame {
     /// First register owned by this frame before tail argument shuffling.
     pub window: u32 = NIL
@@ -143,6 +138,9 @@ pub struct Frame {
     pub first_site: u32
 }
 
+/// A cached getter or setter entered without a native frame. Pay the return tick
+/// before resuming the interrupted property instruction's caller.
+pub const FRAME_ACCESSOR: u32 = 8
 pub const FRAME_ENTRY: u32 = 1
 pub const FRAME_CONSTRUCT: u32 = 2
 /// Nesting that `JSON` and `structuredClone` follow.
@@ -170,22 +168,35 @@ pub linear struct Runtime {
     pub stack: Vec<Value>
     /// First free place of `stack` while a native runs.
     pub top: u32
-    pub base: u32
-    pub pc: u32
+    pub tier: Vec<Vec<u64>> = []
     pub frames: Vec<Frame>
+    // Packed fixed-stride kernel plans (`KERNEL_WORDS` u32s per entry, including
+    // generation owner and slot). Keeping `Kernel`'s scalar fields out of `Runtime`'s
+    // type graph keeps `Runtime` within Blood's `[access]` analysis budget.
+    priv kernels: Vec<u32> = []
+    priv packet: Vec<u64> = []
     pub code: Vec<u32>
-    pub call_positions: Vec<(u32, u32)> = []
     pub sites: Vec<Site> = []
     pub handlers: Vec<Handler> = []
     pub consts: Vec<Value>
     pub funcs: Vec<Func>
+    /// Two words by function number, 0 until they are known: see `closure` and `push_new`.
+    priv births: Vec<u64> = []
+    /// Shape of functions that have their `prototype`, and where it is beside the cell, + 1.
+    priv maker_shape: u32 = 0
+    priv maker_slot: u32 = 0
+    /// Shape of an array without properties, and the realm it is for, + 1.
+    priv array_shape: u32 = 0
+    priv array_realm: u32 = 0
     /// Last precise coverage epoch by function number. Empty until recorded.
     pub coverage_hits: Vec<u64> = []
     pub units: Vec<Unit>
-    pub sync_hook: Option<web.SyncHook> = .None
+    pub sync_hook: bool = false
     pub module_loader: Option<ModuleLoader> = .None
     priv modules: ModuleMap = ModuleMap {}
-    pub scope_infos: Vec<ScopeInfo>
+    /// Lists about units that come and go, by `SPARE_*` (evaluated.blood). One field, and plain numbers: each
+    /// type in `Runtime` counts towards what Blood's `[access]` analysis can follow.
+    priv spare: Vec<Vec<u64>> = []
     /// Counts changes that inline caches on prototype chains must notice: see `shape.blood`.
     pub epoch: u32
     /// Address of a cell that always holds undefined: what caches of absent properties point at.
@@ -194,8 +205,8 @@ pub linear struct Runtime {
     /// Page realms raise a catchable RangeError before the VM runs
     /// out of stack. Reserve headroom for handlers.
     pub recursion_guard: bool = false
-    /// Then `depth` ends here. An unoptimized build has room for little more than this; an optimized one takes up
-    /// to 5.5 kB of the stack a level (tests/robust/README.md), so the program raises it: `web.PageOptions.native_depth`.
+    /// Then `depth` ends here. The program raises it via `web.PageOptions.native_depth`.
+    /// The baseline tier also checks remaining native stack space at each interpreter entry.
     pub native_limit: u32 = 92
     /// Runs of scripts inside natives inside scripts. The worst kind takes 6 kB of an 8 MB stack a level,
     /// and what the deepest one calls (layout, parsers) up to 1.2 MB: tests/robust/README.md.
@@ -237,13 +248,14 @@ pub linear struct Runtime {
     /// handed out since. See `Runtime.collect_young`.
     priv entry: Entry = Entry {}
     priv young: Vec<u64> = []
-    /// Words that `young` has got so far.
+    /// Words allocated while a native waits, less those already swept on return.
     priv handed: u64 = 0
     /// What part of that the last collection could free.
     priv sifted_from: u64 = 0
     priv sifted_to: u64 = 0
     pub free_lists: Vec<u32>
     pub runs: Vec<u64>
+    pub max_run: u32 = 0
     pub latin: Vec<u8>
     pub wide: Vec<u16>
     /// Contents of array buffers.
@@ -280,10 +292,12 @@ pub linear struct Runtime {
     /// Collect at every eligible call, back edge and job. See tests/test262/stress.sh.
     pub gc_stress: bool = false
     pub gc_due: bool
-    /// A young collection under pressure retained the suspended native's
-    /// older garbage. Revisit it at the next unrestricted safepoint.
+    /// The next unrestricted safepoint needs a full collection, for example
+    /// to reclaim garbage left by earlier callbacks.
     priv full_due: bool = false
     pub debt: u64
+    /// Last full collection's live size floored at gc_min, without growth headroom.
+    priv gc_baseline: u64
     pub gc_at: u64
     pub gc_min: u64
     /// Allocations outside cell storage that live as long as their compilation unit.
@@ -330,10 +344,19 @@ pub linear struct Runtime {
     /// What was thrown last without a stack to tell where, and where that was: file, line and column from 1.
     pub thrown: Value = UNDEFINED
     pub thrown_at: Option<(str, u32, u32)> = .None
+    /// Only for the host evaluation that failed to parse. Keep Throw one word:
+    /// widening it costs native stack at every level of recursive JS calls.
+    pub unparsed: bool = false
     pub made_at: u64 = 0
     pub random: u64
     /// Set from supplied TZif bytes before running scripts. UTC unless configured.
     pub date_zone: js.date.Zone = js.date.Zone.utc()
+    /// Zones an `Intl.DateTimeFormat` was made for while the page read them from the configured
+    /// zoneinfo tree, by resolved name, with the rules in force then: the formatter keeps its
+    /// answers when the page's zone changes later. Empty unless `zoneinfo_dir` is set.
+    pub intl_zones: Vec<js.date.Zone> = []
+    /// First word of the table that compiled code looks properties up in (lookup.blood), or 0.
+    pub lookup: u32 = 0
 }
 
 // -- Arguments ------------------------------------------------------------------------------------
@@ -448,10 +471,18 @@ pub const F_STRING_VALUES: u32 = 72
 pub const F_STRING_ITERATOR_NEXT: u32 = 73
 pub const F_MAP_ITERATOR_NEXT: u32 = 74
 pub const F_SET_ITERATOR_NEXT: u32 = 75
+pub const F_REGEXP_ITERATOR_NEXT: u32 = 76
 pub const F_REGEXP: u32 = 120
 pub const REGEXP_STATICS: u32 = 121
 /// Free for `web`: prototypes of platform objects.
 pub const P_HOST: u32 = 128
+pub const I_RX_RESULT_SHAPE: u32 = 505
+pub const I_RX_LITERAL_SHAPE: u32 = 506
+pub const I_JSON_ARR_SHAPE: u32 = 507
+pub const I_JSON_PARSE_SHAPE: u32 = 508
+pub const I_JSON_STR_SHAPE: u32 = 509
+pub const I_JSON_STR_ASHAPE: u32 = 510
+pub const I_JSON_STR_EPOCH: u32 = 511
 pub const INTRINSICS: u32 = 512
 
 /// An intrinsic of the current realm, usually a prototype.
@@ -491,13 +522,14 @@ pub fn Runtime.new_array(mut rt: Runtime, items: [Value]) -> Value {
 
 /// An array of length `n`, all holes, with room for them.
 pub fn Runtime.new_array_sized(mut rt: Runtime, n: u32) -> Value {
-    let shape = rt.root_shape(rt.proto(P_ARRAY).ix(), CLASS_ARRAY, 1, 0)
+    let shape = plain_array(mut rt)
     let o = rt.new_cell(shape)
-    rt.set_array_len(o, n)
-    if n > 0 && n <= 0x0010_0000 {
-        let list = rt.new_list(n)
-        rt.heap[o + 1] = list.to_u64()
-    }
+    let list = if n > 0 && n <= 0x0010_0000 { rt.new_list(n) } else { 0 }
+    // A list allocation can grow the heap. Borrow the fresh array
+    // header only afterwards, and initialize both fields together.
+    let cell = rt.heap.items.slice_mut(o.to_u64(), o.to_u64() + 3)
+    cell[1] = list.to_u64()
+    cell[2] = Value.uint(n.to_u64()).bits
     Value.object(o)
 }
 
@@ -510,10 +542,11 @@ pub fn Runtime.array_push(mut rt: Runtime, o: Value, v: Value) {
 }
 
 /// Whether `v` is an ordinary array whose elements `0..length` can be read and written straight from
-/// its list, except for holes.
+/// its list, except for holes. Accessors and elements with other attributes are kept as properties.
 @inline
 pub fn Runtime.is_dense(rt: Runtime, v: Value) -> bool {
-    v.is_object() && rt.kind_of(v.ix()) == CLASS_ARRAY && rt.array_len(v.ix()) <= rt.list_cap(rt.elems(v.ix()))
+    v.is_object() && rt.kind_of(v.ix()) == CLASS_ARRAY && rt.array_len(v.ix()) <= rt.list_cap(rt.elems(v.ix())) &&
+        rt.shapes[rt.shape_of(v.ix())].flags & SF_INDEXES == 0
 }
 
 @inline
@@ -524,7 +557,7 @@ pub fn Runtime.class_of(rt: Runtime, v: Value) -> u8 { if v.is_object() { rt.kin
 pub fn Runtime.hidden(rt: Runtime, o: Value, i: u32) -> Value { rt.val(o.ix() + 2 + i) }
 
 @inline
-pub fn Runtime.set_hidden(mut rt: Runtime, o: Value, i: u32, v: Value) { rt.set_val(o.ix() + 2 + i, v) }
+pub fn Runtime.set_hidden(mut rt: Runtime, o: Value, i: u32, v: Value) { rt.heap[o.ix() + 2 + i] = v.bits }
 
 /// An object of `CLASS_STATE` with `kind` in hidden slot 0 and `state` after it: built-in iterators
 /// and the like. Check one with `rt.is_state(v, kind)`.
@@ -557,13 +590,13 @@ pub const STATE_INTL: u32 = 100
 
 /// `v[key]`. `v` may be a primitive; undefined and null throw.
 @inline
-pub fn Runtime.get(mut rt: Runtime, v: Value, key: Key) -> Value fails { Throw } {
+pub fn Runtime.get(mut rt: Runtime, v: Value, key: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if v.is_object() { return rt.get_prop(v.ix(), key, v)? }
     get_of_primitive(mut rt, v, key)?
 }
 
 @inline(never)
-priv fn get_of_primitive(mut rt: Runtime, v: Value, key: Key) -> Value fails { Throw } {
+priv fn get_of_primitive(mut rt: Runtime, v: Value, key: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if v.is_string() {
         if key.bits == js.sym.LENGTH.bits { return Value.uint(rt.str_len(v).to_u64()) }
         if key.is_index() && key.ix() < rt.str_len(v) {
@@ -590,7 +623,7 @@ pub fn Runtime.proto_of_primitive(rt: Runtime, v: Value) -> Value {
 }
 
 /// `v[key] = x` in strict code: throws a TypeError when it doesn't work.
-pub fn Runtime.set(mut rt: Runtime, v: Value, key: Key, x: Value) fails { Throw } {
+pub fn Runtime.set(mut rt: Runtime, v: Value, key: Key, x: Value) needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.try_set(v, key, x)? {
         let name = rt.key_text(key)
         fail rt.type_error("Cannot assign to read only property '$name' of object")
@@ -598,7 +631,7 @@ pub fn Runtime.set(mut rt: Runtime, v: Value, key: Key, x: Value) fails { Throw 
 }
 
 /// `v[key] = x`; false when it doesn't work.
-pub fn Runtime.try_set(mut rt: Runtime, v: Value, key: Key, x: Value) -> bool fails { Throw } {
+pub fn Runtime.try_set(mut rt: Runtime, v: Value, key: Key, x: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     if v.is_object() { return rt.set_prop(v.ix(), key, x, v)? }
     let p = rt.proto_of_primitive(v)
     if p.is_undefined() {
@@ -610,24 +643,24 @@ pub fn Runtime.try_set(mut rt: Runtime, v: Value, key: Key, x: Value) -> bool fa
 }
 
 /// `v.name`, for names that aren't hot enough for `js.sym`.
-pub fn Runtime.get_str(mut rt: Runtime, v: Value, name: str) -> Value fails { Throw } {
+pub fn Runtime.get_str(mut rt: Runtime, v: Value, name: str) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let k = rt.key(name)
     rt.get(v, k)?
 }
 
-pub fn Runtime.set_str(mut rt: Runtime, v: Value, name: str, x: Value) fails { Throw } {
+pub fn Runtime.set_str(mut rt: Runtime, v: Value, name: str, x: Value) needs { jsjit.RunGenerated } fails { Throw } {
     let k = rt.key(name)
     rt.set(v, k, x)?
 }
 
 /// `key in o`.
-pub fn Runtime.has(mut rt: Runtime, o: Value, key: Key) -> bool fails { Throw } { rt.has_prop(o.ix(), key)? }
+pub fn Runtime.has(mut rt: Runtime, o: Value, key: Key) -> bool needs { jsjit.RunGenerated } fails { Throw } { rt.has_prop(o.ix(), key)? }
 
-pub fn Runtime.delete(mut rt: Runtime, o: Value, key: Key) -> bool fails { Throw } { rt.delete_own(o.ix(), key)? }
+pub fn Runtime.delete(mut rt: Runtime, o: Value, key: Key) -> bool needs { jsjit.RunGenerated } fails { Throw } { rt.delete_own(o.ix(), key)? }
 
 /// `v[key]` as a function: undefined if it is undefined or null, a TypeError if it is something else
 /// that can't be called.
-pub fn Runtime.get_method(mut rt: Runtime, v: Value, key: Key) -> Value fails { Throw } {
+pub fn Runtime.get_method(mut rt: Runtime, v: Value, key: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.get(v, key)?
     if f.is_nullish() { return UNDEFINED }
     if !rt.is_callable(f) {
@@ -638,7 +671,7 @@ pub fn Runtime.get_method(mut rt: Runtime, v: Value, key: Key) -> Value fails { 
 }
 
 /// Call method `key` of `v`.
-pub fn Runtime.invoke(mut rt: Runtime, v: Value, key: Key, args: [Value]) -> Value fails { Throw } {
+pub fn Runtime.invoke(mut rt: Runtime, v: Value, key: Key, args: [Value]) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let f = rt.get(v, key)?
     if !rt.is_callable(f) {
         let t = rt.key_text(key)
@@ -658,7 +691,7 @@ pub fn Runtime.define_flags(mut rt: Runtime, o: Value, key: Key, x: Value, flags
 }
 
 /// CreateDataPropertyOrThrow.
-pub fn Runtime.create(mut rt: Runtime, o: Value, key: Key, x: Value) fails { Throw } {
+pub fn Runtime.create(mut rt: Runtime, o: Value, key: Key, x: Value) needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.define_own(o.ix(), key, Desc.data(x, PLAIN))? {
         let t = rt.key_text(key)
         fail rt.type_error("Cannot define property $t, object is not extensible")
@@ -684,7 +717,8 @@ pub fn Runtime.add_mod(mut rt: Runtime, m: NativeMod) -> u32 {
 
 const NATIVE_CTOR: u32 = 1
 const NATIVE_SAFE: u32 = 2
-priv const NATIVE_NODE_GETTER: u32 = 4
+pub const NATIVE_NODE_GETTER: u32 = 4
+pub const NATIVE_NODE_METHOD: u32 = 8
 
 priv fn native_cell(mut rt: Runtime, m: u32, id: u32, len: u32, flags: u32, name: Value, state: [Value]) -> Value {
     let shape = rt.root_shape(rt.proto(P_FUNCTION).ix(), CLASS_NATIVE, 2 + state.len().to_u32(), 0)
@@ -707,6 +741,12 @@ pub fn Runtime.new_native(mut rt: Runtime, m: u32, id: u32, name: str, len: u32)
 pub fn Runtime.node_getter(mut rt: Runtime, m: u32, id: u32, name: str, op: u32) -> Value {
     let n = rt.str(name)
     native_cell(mut rt, m, id, 0, NATIVE_NODE_GETTER, n, [Value.raw(op.to_u64())])
+}
+
+/// Hot DOM method with a zero-copy fast path; falls back to the usual WebIDL callback on any guard miss.
+pub fn Runtime.node_method(mut rt: Runtime, m: u32, id: u32, name: str, len: u32, op: u32) -> Value {
+    let n = rt.str(name)
+    native_cell(mut rt, m, id, len, NATIVE_NODE_METHOD, n, [Value.raw(op.to_u64())])
 }
 
 /// The same, carrying values the native finds in `rt.hidden(rt.callee(a), 2 + i)`.
@@ -792,7 +832,7 @@ pub fn Runtime.unlazy(mut rt: Runtime, o: u32) {
 // -- Errors ---------------------------------------------------------------------------------------
 
 /// An error object of the kind whose prototype is intrinsic `which`, with `message` and `stack`.
-pub fn Runtime.new_error(mut rt: Runtime, which: u32, message: str) -> Value {
+pub fn Runtime.new_error(mut rt: Runtime, which: u32, message: str) -> Value needs { jsjit.RunGenerated } {
     let e = rt.new_object_with(rt.proto(which), CLASS_ERROR, 1)
     let m = rt.str(message)
     rt.define_flags(e, js.sym.MESSAGE, m, HIDDEN)
@@ -802,10 +842,10 @@ pub fn Runtime.new_error(mut rt: Runtime, which: u32, message: str) -> Value {
     e
 }
 
-pub fn Runtime.type_error(mut rt: Runtime, message: str) -> Throw { Throw { v: rt.new_error(P_TYPE_ERROR, message) } }
-pub fn Runtime.range_error(mut rt: Runtime, message: str) -> Throw { Throw { v: rt.new_error(P_RANGE_ERROR, message) } }
-pub fn Runtime.syntax_error(mut rt: Runtime, message: str) -> Throw { Throw { v: rt.new_error(P_SYNTAX_ERROR, message) } }
-pub fn Runtime.reference_error(mut rt: Runtime, message: str) -> Throw { Throw { v: rt.new_error(P_REFERENCE_ERROR, message) } }
+pub fn Runtime.type_error(mut rt: Runtime, message: str) -> Throw needs { jsjit.RunGenerated } { Throw { v: rt.new_error(P_TYPE_ERROR, message) } }
+pub fn Runtime.range_error(mut rt: Runtime, message: str) -> Throw needs { jsjit.RunGenerated } { Throw { v: rt.new_error(P_RANGE_ERROR, message) } }
+pub fn Runtime.syntax_error(mut rt: Runtime, message: str) -> Throw needs { jsjit.RunGenerated } { Throw { v: rt.new_error(P_SYNTAX_ERROR, message) } }
+pub fn Runtime.reference_error(mut rt: Runtime, message: str) -> Throw needs { jsjit.RunGenerated } { Throw { v: rt.new_error(P_REFERENCE_ERROR, message) } }
 
 /// A key as text for messages.
 pub fn Runtime.key_text(mut rt: Runtime, key: Key) -> str {
@@ -844,7 +884,7 @@ pub fn Runtime.new_private_name(mut rt: Runtime, description: Value) -> Key {
 ///   EXOTIC_KEYS    push the names to `rt.keys`
 /// To throw, set `rt.exc`; it is EMPTY otherwise.
 @derive(Copy)
-pub struct ExoticMod { pub f: fn(mut Runtime, u32, u32, Key, Value) -> bool }
+pub enum ExoticMod { None, Web }
 
 pub const EXOTIC_GET: u32 = 0
 pub const EXOTIC_DEFINE: u32 = 1
@@ -853,13 +893,10 @@ pub const EXOTIC_KEYS: u32 = 3
 /// A legacy named setter can handle an own assignment before prototype lookup.
 pub const EXOTIC_SET: u32 = 4
 
-priv fn no_exotic(mut _rt: Runtime, _op: u32, _o: u32, _key: Key, _v: Value) -> bool { false }
-
-pub fn Runtime.exotic(mut rt: Runtime, op: u32, o: u32, key: Key, v: Value) -> bool fails { Throw } {
+pub fn Runtime.exotic(mut rt: Runtime, op: u32, o: u32, key: Key, v: Value) -> bool needs { jsjit.RunGenerated } fails { Throw } {
     rt.exc = EMPTY
     rt.ret = TRUE
-    let f = rt.exotic_mod.f
-    let done = f(mut rt, op, o, key, v)
+    let done = jsjit.RunGenerated.exotic(mut rt, op, o, key, v)
     if !rt.exc.is_empty() { fail Throw { v: rt.exc } }
     done
 }

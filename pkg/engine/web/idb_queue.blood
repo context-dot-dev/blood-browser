@@ -6,6 +6,7 @@ namespace web
 priv enum IdbWork {
     Put { data:js.Value, key:js.Value, add:bool }
     Read { range:IDBKeyRange, kind:IdbRead, count:Option<u32>, direction:str }
+    Advance { count:u32, key:Vec<u8>, primary:Vec<u8> }
     Erase(IDBKeyRange)
     Clear
 }
@@ -40,12 +41,11 @@ priv fn unlock_idb(mut rt:js.Runtime, db:u32, tx:js.Value) {
         for r in requests { win_job(mut rt,7,[r],0) }
     }
     if rt.host.slots.idb_database.at[db].transactions.is_empty() {
-        let opens = std.mem.take(mut rt.host.slots.idb_database.at[db].opens)
-        for v in opens { win_job(mut rt,6,[v],0) }
+        idb_wake_opens(mut rt, db)
     }
 }
 
-priv fn enqueue_idb(mut rt:js.Runtime, h:Handle, source:js.Value, move action:IdbWork) -> Handle {
+priv fn enqueue_idb(mut rt:js.Runtime, h:Handle, source:js.Value, move action:IdbWork) -> Handle needs { jsjit.RunGenerated } {
     let tx = IDBObjectStore_transaction(rt,h)
     let t = unwrap(rt,tx).ix
     let store = rt.host.slots.idb_object_store.at[h.ix].store
@@ -57,22 +57,27 @@ priv fn enqueue_idb(mut rt:js.Runtime, h:Handle, source:js.Value, move action:Id
     req
 }
 
-priv fn execute_idb(mut rt:js.Runtime, t:u32, req:js.Value, move action:IdbWork) -> js.Value fails { js.Throw } {
+priv fn execute_idb(mut rt:js.Runtime, t:u32, req:js.Value, move action:IdbWork) -> js.Value needs { jsjit.RunGenerated } fails { js.Throw } {
     let i = unwrap(rt,req).ix
     let db = rt.host.slots.idb_transaction.at[t].db
     let s = rt.host.slots.idb_request.at[i].store
     if s >= rt.host.slots.idb_database.at[db].stores.len() { fail win_error(mut rt,"InvalidStateError","Deleted store") }
     // A readwrite abort restores only the stores it touched. In particular
     // it cannot rewind a concurrent transaction on a disjoint scope.
-    if !(action is .Read { .. }) && rt.host.slots.idb_transaction.at[t].mode == "readwrite" && !rt.host.slots.idb_transaction.at[t].undo.contains(s) {
+    let write = !(action is .Read { .. } | .Advance { .. })
+    if write && rt.host.slots.idb_transaction.at[t].mode == "readwrite" && !rt.host.slots.idb_transaction.at[t].undo.contains(s) {
         let copy = rt.host.slots.idb_database.at[db].stores[s].clone()
         rt.host.slots.idb_transaction.at[t].undo.insert(s,move copy)
     }
-    match move action {
+    let result = match move action {
         .Put { data,key,add } => apply_put(mut rt,db,s,data,key,add)?
         .Read { range,kind,count,direction } => {
             let source = rt.host.slots.idb_request.at[i].source
             apply_read(mut rt,db,s,req,source,range,kind,count,direction)?
+        }
+        .Advance { count,key,primary } => {
+            let cursor = rt.host.slots.idb_request.at[i].result
+            apply_advance(mut rt,db,s,cursor,count,key,primary)?
         }
         .Erase(range) => {
             rt.host.slots.idb_database.at[db].stores[s].rows.retain { row => !idb_contains(range,row.bytes) }
@@ -80,4 +85,9 @@ priv fn execute_idb(mut rt:js.Runtime, t:u32, req:js.Value, move action:IdbWork)
         }
         .Clear => { rt.host.slots.idb_database.at[db].stores[s].rows.clear(); js.UNDEFINED }
     }
+    if write {
+        rt.host.slots.idb_database.at[db].stores[s].revision += 1
+        rt.host.slots.idb_transaction.at[t].changed = true
+    }
+    result
 }

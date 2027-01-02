@@ -1,0 +1,186 @@
+namespace js
+
+/// A full collection that looks for evaluated code, which one does by itself only once there is much of it.
+priv fn release(mut rt: Runtime) needs { jsjit.RunGenerated } {
+    rt.gc_stress = true
+    rt.collect()
+    rt.gc_stress = false
+}
+
+/// Evaluate `code` 40 times a round. What the first rounds took has to do for all later ones: a
+/// few are needed until the free places have some to spare.
+priv fn stays_small(code: str) needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let text = try {
+        let f = rt.eval_script("let z=1;(function(){let s=0;for(let i=0;i<40;i++)s+=$code;return s})", "round")?
+        let round = rt.root(f)
+        let sizes: [u64; 6] = [0; 6]
+        for i in 0..10 {
+            assert rt.call(rt.rooted(round), UNDEFINED, [])? == Value.int(80)
+            release(mut rt)
+            let now = [rt.units.len(), rt.funcs.len(), rt.code.len(), rt.sites.len(), rt.consts.len(), rt.metadata_bytes]
+            if i == 5 { sizes = now }
+            if i > 5 { for k in 0u64..6 { assert now[k] <= sizes[k] } }
+        }
+        ""
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert text == ""
+}
+
+test "repeated eval, indirect eval and new Function take no more room than one round of them" {
+    provide { jsjit.RunGenerated.Off } {
+        stays_small("eval('z+1')")?
+        stays_small("(0,eval)('z+1')")?
+        stays_small("new Function('a','return [a].concat(z).length')(1)")?
+    }
+}
+
+/// A loop that does nothing but evaluate `code` gets to the collection that releases it, and then to the next.
+priv fn asks_in_time(code: str) needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let text = try {
+        let _ = rt.eval_script("let z=1;for(let i=0;i<20;i++)$code", "few")?
+        rt.collect()
+        assert rt.units.len() == 21
+        for _i in 0..2 {
+            // As if other scripts had filled it.
+            rt.metadata_bytes += SYNTAX_KEPT
+            rt.live_bytes += SYNTAX_KEPT
+            let before = rt.gc_count
+            let _ = rt.eval_script("for(let i=0;i<20;i++)$code", "many")?
+            assert rt.gc_count > before
+        }
+        // Three scripts, and the places of the first 20 evaluations.
+        assert rt.units.len() < 30
+        ""
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert text == ""
+}
+
+test "much evaluated code asks for the collection that releases it" {
+    provide { jsjit.RunGenerated.Off } {
+        asks_in_time("eval('z')")?
+        asks_in_time("(0,eval)('z')")?
+        asks_in_time("new Function('return z')()")?
+        asks_in_time("try{eval('throw z')}catch(e){}")?
+    }
+}
+
+test "what eval and new Function return still works when its neighbours went and their places are used again" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let text = try {
+        let _ = rt.eval_script("""
+            let z=1,kept=[],log=[],made=0;
+            function round(){
+                for(let i=0;i<6;i++){
+                    let n=made++;
+                    eval('z+'+n);
+                    if(i==0)kept.push([n,eval('()=>[n].concat(z)[0]')]);
+                    new Function('return '+n)();
+                    if(i==1){let g=eval('(function*(){let x=yield n;yield [x,n].join()})()');g.next();kept.push([n,()=>g.return?g.next(n).value.split(',')[1]*1:0])}
+                    if(i==2)kept.push([n,new Function('return (()=>'+n+')()')]);
+                    if(i==3){let C=eval('(class{v=n})');kept.push([n,()=>String(C)==='class{v=n}'?new C().v:-1])}
+                    if(i==4)kept.push([n,(0,eval)('(function outer(){return (()=>(()=>'+n+')())()})')]);
+                    if(i==5)eval('(async()=>{await null;await null;log.push(n)})()')
+                }
+            }
+            """, "setup")?
+        for _i in 0..6 {
+            let _ = rt.eval_script("round()", "round")?
+            release(mut rt)
+            rt.run_jobs()?
+            release(mut rt)
+        }
+        // Seven scripts, 30 kept and what one round drops, not the 78 that all rounds drop.
+        assert rt.units.len() < 60
+        let v = rt.eval_script("kept.length+' '+kept.filter(([n,f])=>f()!==n).length+' '+log.join()", "check")?
+        rt.to_text(v)?
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert text == "30 0 5,11,17,23,29,35"
+    }
+}
+
+test "code that runs is not released, and neither is the code around it" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.gc_stress = true
+    let v = rt.eval_script("function f(a){return eval('let s=0;for(let i=0;i<4;i++)s+=eval(\"(x=>x+a+i)(1)\");s')} f(2)+f(3)+(0,eval)('[1,2].map(x=>new Function(\"y\",\"return y*2\")(x)).join()')", "nested")?
+    assert rt.to_text(v)? == "402,4"
+    }
+}
+
+test "an error in reused places says where it was thrown" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("function at(pad){try{eval(pad+'[1].map(String);null.x')}catch(e){return /<anonymous>:(\\d+:\\d+)/.exec(e.stack.split('\\n')[1])[1]}}", "setup")?
+    let first = rt.eval_script("at('')+' '+at('\\n\\n ')", "one")?
+    let expected = rt.to_text(first)?
+    release(mut rt)
+    let units = rt.units.len()
+    let again = rt.eval_script("at('')+' '+at('\\n\\n ')", "two")?
+    assert rt.to_text(again)? == expected
+    // Only the script itself is new.
+    assert rt.units.len() == units + 1
+    }
+}
+
+test "a reused evaluated function number does not inherit a closure name" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let old = rt.eval_script("(0,eval)('(function oldName(){})')","one")?
+    let n = rt.hidden(old, 0).ix()
+    assert rt.births[n.to_u64() * 2] != 0
+    release(mut rt)
+    assert rt.births[n.to_u64() * 2] == 0
+    let fresh = rt.eval_script("(0,eval)('(function newName(){})')","two")?
+    assert rt.hidden(fresh, 0).ix() == n
+    assert rt.to_text(rt.get(fresh, rt.key("name"))?)? == "newName"
+    }
+}
+
+test "releasing an evaluated unit erases targets and learning before its numbers are reused" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("(0,eval)('(function old(x){return x+1})')", "caller")?
+    let kept = rt.root(f)
+    assert rt.call(f, UNDEFINED, [Value.int(8)])? == Value.int(9)
+    let n = rt.hidden(f, 0).ix()
+    let info = rt.funcs[n]
+    let pc = info.start.to_u64()
+    // Put recognizable values in the actual tables without publishing executable memory.
+    init_tier(mut rt)
+    make_lookup(mut rt)
+    tier_room(mut rt, n)
+    let counter = TW_FUNCTIONS + n.to_u64() * TF_WORDS
+    let desc = rt.tier[ROW_CONTROL][TW_FUNCS_AT] + n.to_u64() * TD_WORDS
+    let targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
+    rt.funcs[n].heat = 23
+    rt.tier[ROW_CONTROL][counter + TF_TRIALS] = TF_SETTLED
+    rt.tier[ROW_CONTROL][desc + TD_START_REGS] = 123
+    rt.tier[ROW_CONTROL][targets + pc] = 456
+    rt.tier[ROW_CONTROL][TW_TARGET] = 456
+    rt.tier[ROW_CONTROL][TW_LAUNCHER] = 1
+    rt.tier[ROW_DECODED][pc * 3] = 789
+    while rt.tier[ROW_TRIAL_NS].len() <= n { rt.tier[ROW_TRIAL_NS].push(7) }
+    look_put(mut rt, info.unit | LOOK_NAME, 1, LOOK_VALUE, 0)
+    release(mut rt)
+    assert !rt.released(info.unit) && tier_target(rt, info.start) == 456
+    assert look_known(rt, info.unit | LOOK_NAME, 1)
+    rt.unroot(kept)
+    release(mut rt)
+    assert rt.released(info.unit) && rt.funcs[n].heat == 0
+    assert rt.tier[ROW_CONTROL][counter + TF_TRIALS] == 0 && rt.tier[ROW_TRIAL_NS][n] == 0
+    assert rt.tier[ROW_CONTROL][TW_TARGET] == 0 && rt.tier[ROW_CONTROL][TW_LAUNCHER] == 0
+    assert rt.tier[ROW_CONTROL][desc + TD_START_REGS] == 0 && tier_target(rt, info.start) == 0
+    assert rt.tier[ROW_DECODED][pc * 3] == 0 && !look_known(rt, info.unit | LOOK_NAME, 1)
+    assert rt.births[n.to_u64() * 2] == 0
+    }
+}

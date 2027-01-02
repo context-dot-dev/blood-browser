@@ -165,6 +165,12 @@ test('archive requires complete verdicts, nonempty content and CPU steal account
   assert.deepEqual(gateCounts(gates,lab),{screenshot:31,markdown:26});
   assert.throws(()=>gateCounts(gates.slice(1),lab));
   const page=gates.find(g=>g.pass&&!g.noMarkdown);
+  const pairs=page.audit.pairs;
+  const [key]=Object.keys(pairs);
+  page.audit.pairs={...pairs,unknown:pairs[key]};
+  delete page.audit.pairs[key];
+  assert.throws(()=>gateCounts(gates,lab),/Markdown pairs/);
+  page.audit.pairs=pairs;
   page.audit.checks.chrome.visible=.6;
   assert.throws(()=>gateCounts(gates,lab));
   cleanEnd({end:1,steal:0});

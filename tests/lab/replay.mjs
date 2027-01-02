@@ -28,7 +28,7 @@ const HOSTS = /\b(https?|wss?):(\\?\/\\?\/)((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.
 export function localize(text, port) {
   return text.replace(HOSTS, (m, sch, sl, host) => /\.localhost$/i.test(host) || /^(www\.)?w3\.org$/i.test(host) ? m : `${sch[0].toLowerCase() === 'w' ? 'ws' : 'http'}:${sl}${host}.localhost:${port}`)
     // Protocol-relative addresses in markup and CSS.
-    .replace(/((?:src|href|srcset|content|data-src|action|poster)\s*=\s*["']?|url\(\s*["']?|,\s*)\/\/((?:[a-z0-9-]+\.)+[a-z]{2,})(?=[/"'?])/gi, (m, a, host) => /\.localhost$/i.test(host) ? m : `${a}http://${host}.localhost:${port}`);
+    .replace(/((?:src|href|srcset|content|data-src|action|poster)\s*=\s*["']?|url\(\s*["']?|,\s*)\/\/((?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?=[/"'?#)\s]|$)/gi, (m, a, host) => /\.localhost$/i.test(host) ? m : `${a}http://${host}.localhost:${port}`);
 }
 const globalize = (s) => s.replace(/http(:|%3A)(\/\/|%2F%2F)([a-z0-9.-]+)\.localhost(:|%3A)\d+/gi, 'https$1$2$3');
 

@@ -43,10 +43,20 @@ test('partition mismatches, including overlapping labels and pixels outside boxe
 });
 
 import {gaps} from './impact.mjs';
-import {textSimilarity} from '../lab/score.mjs';
+import {textSimilarity,visual} from '../lab/score.mjs';
 test('trigram gaps preserve multiplicity and distinguish missing from added text',()=>{
   const delta=(x,y)=>gaps({ref:x.length,got:y.length,dice:textSimilarity(x,y)});
   assert.deepEqual(delta('abcabc','abc'),{lost:3,added:0});
   assert.deepEqual(delta('abcd','abce'),{lost:1,added:1});
   assert.deepEqual(delta('','abcd'),{lost:0,added:2});
+});
+
+import {summary} from './compare.mjs';
+test('a small viewport mismatch keeps its score but cannot pass the visual gate',()=>{
+  const white=w=>encode({w,h:1,data:Buffer.alloc(w*4,255)});
+  const resized=visual(white(200),white(199));
+  assert.ok(resized.visual>=.99);
+  const report=summary([resized,visual(white(200),white(200))]);
+  assert.equal(report.images,2);
+  assert.equal(report.visual,1);
 });

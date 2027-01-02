@@ -108,7 +108,7 @@ priv fn kids(doc: dom.Document, n: base.NodeId, styled: bool) -> Kids {
     }
     if doc.nodes[n.ix].name == base.atom.SLOT && doc.nodes[n.ix].ns is .Html {
         let host = shadow_host(doc, n)
-        if host.is_some() && first_slot(doc, host, n) {
+        if host.is_some() && first_slot(doc, host, attr_or(doc, n, base.atom.NAME)) == n {
             let c = assigned(doc, n, doc.nodes[host.ix].first)
             if c.is_some() { return Kids { first: c, slot: n } }
         }
@@ -160,15 +160,19 @@ priv const CF_HIDDEN: u8 = 1
 priv const CF_ICON: u8 = 2
 priv const CF_MATH_IMG: u8 = 4
 priv const CF_MATH_DISPLAY: u8 = 8
+priv const CF_READER: u8 = 16
 
 @derive(Copy)
 priv struct ClassFlag { atom: base.Atom, flag: u8 }
 
 priv fn class_flags(doc: dom.Document) -> Vec<ClassFlag> {
     let out: Vec<ClassFlag> = []
-    // Text meant only for screen readers, and MathJax output that repeats its source.
+    // Text meant only for screen readers.
+    for n in ["sr-only", "visually-hidden", "visuallyhidden", "screen-reader-text", "screen-reader-only", "a11y-hidden"] {
+        if doc.atoms.find(n) is .Some(a) { out.push(ClassFlag { atom: a, flag: CF_READER }) }
+    }
+    // MathJax output that repeats its source.
     for n in [
-        "sr-only", "visually-hidden", "visuallyhidden", "screen-reader-text", "screen-reader-only", "a11y-hidden"
         "katex-html", "MathJax_Preview", "MathJax", "MathJax_Display", "MathJax_SVG", "MathJax_CHTML", "MathJax_SVG_Display",
     ] {
         if doc.atoms.find(n) is .Some(a) { out.push(ClassFlag { atom: a, flag: CF_HIDDEN }) }
@@ -255,14 +259,23 @@ priv fn wraps_block(doc: dom.Document, styles: Option<view css.Styles>, n: base.
     false
 }
 
-/// Whether what stands right before or after `n` has the same text, `own`.
-priv fn said_next_to(doc: dom.Document, n: base.NodeId, own: str) -> bool {
-    let s = own.trim()
-    if s.is_empty() || s.len() > 400 { return false }
+/// Only a copy that is actually written can replace `n`. An aria-hidden sibling
+/// is not evidence of a repeat: adjacent painted digits can all be aria-hidden.
+priv fn said_next_to(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, own: str, tags: [Tag], known: [ClassFlag]) -> bool {
+    if own.trim().len() > 400 { return false }
+    // Compare both rendered labels without recursively checking their neighbours.
+    let rendered = visible_text(doc, styles, n, tags, known, false, false, false)
+    let s = rendered.trim()
+    if s.is_empty() { return false }
     for side in [doc.at(n).prev, doc.at(n).next] {
         let at = side
         while at.is_some() && doc.at(at).kind is .Text && doc.at(at).text.trim().is_empty() { at = if side == doc.at(n).prev { doc.at(at).prev } else { doc.at(at).next } }
-        if at.is_some() && doc.text_content(at).trim() == s { return true }
+        if at.is_none() || attr_or(doc, at, base.atom.ARIA_HIDDEN) == "true" { continue }
+        if doc.at(at).kind is .Text | .CData {
+            let parent = doc.at(at).parent
+            if parent.is_some() && !(shows(doc, styles, parent, tag_of(tags, doc.at(parent)), tags, known, false) is .Yes) { continue }
+        }
+        if visible_text(doc, styles, at, tags, known, false, false, false).trim() == s { return true }
     }
     false
 }
@@ -270,7 +283,7 @@ priv fn said_next_to(doc: dom.Document, n: base.NodeId, own: str) -> bool {
 /// Something `aria-hidden` inside a line that says nothing: a sign, an icon drawn for a word, or what stands beside it
 /// once more. The rest does show, and is often the only visible form of a price or a label whose full text is for
 /// screen readers.
-priv fn decorative(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, known: [ClassFlag]) -> bool {
+priv fn decorative(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, tags: [Tag], known: [ClassFlag], deduplicate: bool) -> bool {
     if flags_of(doc, n, known) & CF_ICON != 0 { return true }
     let own = doc.text_content(n)
     if own.len() > 400 { return false }
@@ -280,7 +293,7 @@ priv fn decorative(doc: dom.Document, styles: Option<view css.Styles>, n: base.N
         // Letters and digits, not signs, arrows, emoji or the private areas that icon fonts use.
         if (x >= '0' && x <= '9') || (x >= 'A' && x <= 'Z') || (x >= 'a' && x <= 'z') || (x >= 0xC0 && x != 0xD7 && x != 0xF7 && !(x >= 0x2000 && x < 0x2C00) && !(x >= 0x3000 && x < 0x3005) && !(x >= 0xE000 && x < 0xF900) && x < 0x1F000) { words = true; break }
     }
-    if !words || said_next_to(doc, n, own) { return true }
+    if !words || deduplicate && said_next_to(doc, styles, n, own, tags, known) { return true }
     if styles is .Some(st) && n.ix.to_u64() < st.of_node.len() {
         let inner = n
         while doc.at(inner).first.is_some() && doc.at(doc.at(inner).first).kind is .Element { inner = doc.at(inner).first }
@@ -298,7 +311,7 @@ priv fn decorative(doc: dom.Document, styles: Option<view css.Styles>, n: base.N
 }
 
 /// Whether `n` is rendered. With styles they decide; without, the attributes that usually hide do.
-priv fn shows(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, tag: Tag, known: [ClassFlag]) -> Vis {
+priv fn shows(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, tag: Tag, tags: [Tag], known: [ClassFlag], deduplicate: bool = true) -> Vis {
     let attrs: [dom.Attr] = doc.nodes[n.ix].attrs
     let hidden = false
     let aria = false
@@ -316,15 +329,16 @@ priv fn shows(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId
     }
     if aria && !(tag is .Block | .P | .Table | .Ul | .Ol | .Pre | .Quote | .Heading) {
         if !(tag is .Inline) || !wraps_block(doc,styles,n) {
-            if styles.is_none() || decorative(doc, styles, n, known) { return .Mark }
-        } else if said_next_to(doc, n, doc.text_content(n)) {
+            if styles.is_none() || decorative(doc, styles, n, tags, known, deduplicate) { return .Mark }
+        } else if deduplicate && said_next_to(doc, styles, n, doc.text_content(n), tags, known) {
             // The second of two equal labels, for the effect under the pointer.
             return .Mark
         }
     }
     // MathJax 3 has this class on the container that holds the formula itself.
     // Ignore only that token there; other hidden/icon tokens still hide the container.
-    if flags_of(doc, n, known, tag is .Mjx) & (CF_ICON | CF_HIDDEN) != 0 { return .No }
+    let flags = flags_of(doc, n, known, tag is .Mjx)
+    if flags & (CF_ICON | CF_HIDDEN) != 0 || flags & CF_READER != 0 && !reader_label_shown(styles, n) { return .No }
     if styles is .Some(st) && n.ix.to_u64() < st.of_node.len() {
         let ix = st.of_node[n.ix]
         if ix == css.NO_STYLE {
@@ -340,11 +354,52 @@ priv fn shows(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId
         let c: view css.ComputedStyle = st.pool[ix]
         if c.display is .None || c.content_visibility_hidden { return .No }
         // The usual ways to keep text for screen readers only.
-        if c.position is .Absolute && !(c.overflow_x is .Visible) && ((tiny(c.width) || tiny(c.max_width)) && !padded(c,1) || (tiny(c.height) || tiny(c.max_height)) && !padded(c,0)) { return .No }
+        let reader = flags & CF_READER != 0
+        let sized = tag is .Img || !(c.display is .Inline | .Contents)
+        if (c.position is .Absolute || reader && sized) && !(c.overflow_x is .Visible) {
+            let w = axis_bound(c.width, c.max_width, c.min_width)
+            let h = axis_bound(c.height, c.max_height, c.min_height)
+            let narrow = w <= 1.0 && !padded(c, 1)
+            let short_box = h <= 1.0 && !padded(c, 0)
+            // A one-pixel strip can still show an image, but not a line of text.
+            if reader && tag is .Img {
+                if narrow && short_box || w == 0.0 || h == 0.0 { return .No }
+            } else if narrow || short_box { return .No }
+        }
         if !(st.texts[c.text].visibility is .Visible) { return .Invisible }
         return .Yes
     }
     unstyled(doc, n, aria, sty)
+}
+
+/// Without computed styles, fall back to the class convention.
+/// Being in flow alone does not rule out common visually-hidden techniques.
+priv fn reader_label_shown(styles: Option<view css.Styles>, n: base.NodeId) -> bool {
+    let .Some(st) = styles else { return false }
+    if n.ix.to_u64() >= st.of_node.len() || st.of_node[n.ix] == css.NO_STYLE { return false }
+    let c: view css.ComputedStyle = st.pool[st.of_node[n.ix]]
+    if c.opacity == 0.0 { return false }
+    // No layout here: leave auto edges unbounded so only an explicitly empty rect hides a label.
+    if st.position_clip(st.of_node[n.ix], std.f32.INFINITY, std.f32.INFINITY) is .Some(r) && r.is_empty() { return false }
+    if c.clip_path is "inset(50%)" | "inset(100%)" | "inset(50% 0px)" | "inset(0px 50%)" { return false }
+    // Read the computed radius independently of the optional center.
+    if c.clip_path.starts_with("circle(") {
+        let end: u64 = 7
+        while end < c.clip_path.len() && c.clip_path.byte(end) != ')' && c.clip_path.byte(end) != ' ' { end += 1 }
+        if c.clip_path[7..end] is "0px" | "0%" { return false }
+    }
+    if c.position is .Relative | .Absolute | .Fixed {
+        for side in 0..4 {
+            // Insets run clockwise from top. Only shifts up or left suggest a
+            // hidden label; content farther down or right may be scrollable.
+            if c.inset[side] is .Len(l) && l is .Px(x) {
+                let shift = if side == 0 || side == 3 { x } else { -x }
+                if shift <= -999.0 { return false }
+            }
+        }
+    }
+    if st.texts[c.text].indent is .Px(x) && x <= -999.0 { return false }
+    true
 }
 
 priv fn unstyled(doc: dom.Document, n: base.NodeId, aria: bool, sty: Option<u64>) -> Vis {
@@ -369,9 +424,20 @@ priv fn padded(c: css.ComputedStyle, side: u64) -> bool {
     }
     sum > 1.0
 }
+
 priv fn tiny(d: css.Dim) -> bool {
     if d is .Len(l) { if l is .Px(p) { return p <= 1.0 } }
     false
+}
+
+/// Bound a box before layout using only definite sizes. CSS minima win over maxima.
+priv fn axis_bound(size: css.Dim, maximum: css.Dim, minimum: css.Dim) -> f32 {
+    let bound = std.f32.INFINITY
+    if size is .Len(l) && l is .Px(p) { bound = p }
+    if maximum is .Len(l) && l is .Px(p) { bound = std.f32.min(bound, p) }
+    if minimum is .Len(l) && l is .Px(p) { bound = std.f32.max(bound, p) }
+    else if !(minimum is .Auto) { return std.f32.INFINITY }
+    bound
 }
 
 /// How styles place an element, when there are styles.
@@ -412,28 +478,33 @@ priv fn keeps_lines(styles: Option<view css.Styles>, n: base.NodeId) -> bool {
 }
 
 /// Only the first slot of a name receives assigned nodes. Later slots show fallback.
-priv fn first_slot(d: dom.Document, host: base.NodeId, n: base.NodeId) -> bool {
+priv fn first_slot(d: dom.Document, host: base.NodeId, name: str) -> base.NodeId {
     let root = d.nodes[host.ix].shadow
-    if root.is_none() { return false }
+    if root.is_none() { return base.NO_NODE }
     let at = d.nodes[root.ix].first
-    let name: view str = attr_or(d, n, base.atom.NAME)
-    while at.is_some() && at != n {
-        if d.is_element(at, base.atom.SLOT) && attr_or(d, at, base.atom.NAME) == name { return false }
+    while at.is_some() {
+        if d.is_element(at, base.atom.SLOT) && attr_or(d, at, base.atom.NAME) == name { return at }
         at = d.next_in(at, root)
     }
-    true
+    base.NO_NODE
 }
 
 /// A CSS selector may start us deep inside an excluded subtree. A descendant
 /// can override visibility, but not a display:none ancestor.
 priv fn excluded(d: dom.Document, styles: Option<view css.Styles>, root: base.NodeId, tags: [Tag], known: [ClassFlag]) -> bool {
     if styles.is_some() && d.disclosure_hidden(root) { return true }
+    let child = root
     let n = d.nodes[root.ix].parent
     while n.is_some() {
+        // Starting below a host bypasses the slot assignment in kids().
+        if d.nodes[n.ix].shadow.is_some() && d.nodes[n.ix].kind is .Element {
+            if first_slot(d, n, attr_or(d, child, base.atom.SLOT)).is_none() { return true }
+        }
+        child = n
         if styles.is_some() && d.disclosure_hidden(n) { return true }
         if d.nodes[n.ix].kind is .Element {
             let tag = tag_of(tags, d.nodes[n.ix])
-            if tag is .Skip | .Script || shows(d, styles, n, tag, known) is .No | .Mark { return true }
+            if tag is .Skip | .Script || shows(d, styles, n, tag, tags, known) is .No | .Mark { return true }
         }
         n = d.nodes[n.ix].parent
     }

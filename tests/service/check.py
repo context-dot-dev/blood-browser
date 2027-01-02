@@ -40,7 +40,24 @@ def cli(*cmd, expect=0, stdin=None):
     return p.stdout
 
 
+def check_option_limit():
+    # Keep a reader on the same Linux pipe to count bytes left after
+    # the one-byte overflow probe, through both CLI input paths.
+    for source in ("@-", "@/dev/stdin"):
+        with subprocess.Popen([binary, "eval", "--html", "x", "--script", source],
+                              stdin=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:
+            with open(f"/proc/self/fd/{proc.stdin.fileno()}", "rb") as remaining:
+                try:
+                    _, err = proc.communicate(b"x" * (1 << 20) + b"!tail", timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise
+                assert proc.returncode == 2 and b"is over 1 MiB" in err, (source, err)
+                assert remaining.read() == b"tail", source
+
+
 def check_cli(tmp):
+    check_option_limit()
     assert cli("version") == cli("--version")
     assert b"memory" in cli("doctor")
     assert b"--viewport" in cli("help") == cli("--help")
@@ -49,7 +66,8 @@ def check_cli(tmp):
         cli(cmd, expect=2)
     for k, v in [("viewport", "a"), ("scale", "0"), ("width", "0"), ("height", "-1"),
                  ("header", "Host: bad"), ("cookie", "x"), ("format", "gif"), ("block", "oops"),
-                 ("wait-until", "never"), ("timeout", "0"), ("concurrency", "0"), ("proxy", "abc://x")]:
+                 ("wait-until", "never"), ("timeout", "0"), ("concurrency", "0"), ("proxy", "abc://x"),
+                 ("allow-origin", "example.org")]:
         cli("text", "about:blank", "--" + k, v, expect=2)
     cli("text", "about:blank", "--viewport", "800x600", "--width", "10", expect=2)
     cli("text", "about:blank", "--cookie-file", tmp/"missing", expect=3)
@@ -75,6 +93,11 @@ def check_cli(tmp):
         listed = cli("text", "data:text/plain,1", "--urls-file", "-", stdin=b"\xef\xbb\xbfdata:text/plain,2\r\n# no\r\n\r\n data:text/plain,3 \r\n")
         assert [json.loads(row)["content"] for row in listed.splitlines()] == ["1", "2", "3"]
         assert urllib.parse.urlsplit(rows[1]["url"])._replace(path="", query="", fragment="").geturl() == "https://example.test" and "Batch" in rows[1]["content"]
+        # A passive snapshot at the script cutoff still reaches the parent.
+        pages = cli("text", "-j1", "--timeout", "300", "data:text/html,<p>A<script>for(;;);</script>", "data:text/html,<p>B")
+        first, second = map(json.loads, pages.splitlines())
+        assert first["request_id"] == "1" and first["content"] == "A" and "page did not settle" in first["notes"]
+        assert second["request_id"] == "2" and second["content"] == "B"
         return
     jar = tmp/"jar"
     jar.write_text('{"saved":"1"}')
@@ -84,13 +107,15 @@ def check_cli(tmp):
         "--delay-ms", "1", "--timeout", "2000", "-H", "A: x", "--header", "B: y", "-b", "id=2",
         "--cookie-file", jar, "--user-agent", "Example", "--proxy", "localhost:3128", "--no-proxy", "a,b",
         "--insecure", "--no-javascript", "--block", "image,font", "--block", "style", "--dark",
+        "--block-hosts", "ads.example,stats.example", "--block-hosts", "cdn.example",
         "--language", "fr", "--format", "jpeg", "--quality", "40", "--transparent", "--main-only",
         "--timings", "--json", "-o", path)
     data = json.loads(path.read_bytes())["data"]
     expected = dict(width=640, height=400, scale=1.5, full_page=True, selector="h2", until="NetworkIdle",
                     wait_selector="p", wait_function="true", delay_ms=1, timeout_ms=2000, scripts=False,
                     dark=True, insecure=True, user_agent="Example", proxy="http://localhost:3128",
-                    no_proxy=["a", "b"], block=["image", "font", "style"], accept_language="fr",
+                    no_proxy=["a", "b"], block=["image", "font", "style"],
+                    block_hosts=["ads.example", "stats.example", "cdn.example"], accept_language="fr",
                     format="Jpeg", quality=40, transparent=True, main_only=True, timings=True,
                     url="http://localhost:3000", headers=[dict(name="A", value="x"), dict(name="B", value="y")])
     for key, value in expected.items():
@@ -102,6 +127,16 @@ def check_cli(tmp):
     assert json.loads(cli("extract", "a", "--spec", "{}"))["spec"] == "{}"
     assert json.loads(cli("eval", "a", "--script", "42"))["source"] == "42"
     assert json.loads(cli("eval", "a", "42"))["source"] == "42"
+    script = b"\xef\xbb\xbf6 *\r\n7\r\n"
+    (tmp/"six.js").write_bytes(script)
+    for cmd, stdin in [(("--script", f"@{tmp/'six.js'}"), None), ((f"@{tmp/'six.js'}",), None),
+                       (("--script", "@-"), script), (("@-",), script)]:
+        assert json.loads(cli("eval", "a", *cmd, stdin=stdin))["source"] == "6 *\r\n7\r\n"
+    assert json.loads(cli("extract", "a", "--spec", "@-", stdin=b"{}"))["spec"] == "{}"
+    assert len(json.loads(cli("metadata", "a", "--actions", "@-", stdin=b'[{"click":"p"}]'))["actions"]) == 1
+    cli("eval", "a", "--script", "@-", "--actions", "@-", stdin=b"[]", expect=2)
+    cli("extract", "a", "--spec", "@-", stdin=b"\n", expect=2)
+    cli("extract", "a", "--spec", f"@{tmp/'missing'}", expect=3)
     for cmd in ("text", "markdown", "links", "screenshot", "pdf"):
         assert cli(cmd, "--html", "hello")
     start = time.monotonic()
@@ -291,6 +326,13 @@ def rules(tmp):
         if args.fixture:
             job = json.loads(s.call("/v1/metadata?url=localhost"))
             assert not job["allow_file"] and job["allow_private"]
+    with serve("--block-private-networks") as s:
+        s.call("/v1/html", {"url":"http://localhost"}, 403)
+        s.call("/v1/html", {"html":"hi","proxy":"localhost:1234"}, 403)
+        if args.fixture:
+            job = json.loads(s.call("/v1/metadata", {"html":secret}))
+            assert not job["allow_file"] and not job["allow_private"]
+    cli("serve", "--allow-private-networks", "--block-private-networks", expect=2)
 
 
 def limits():
@@ -356,21 +398,31 @@ def limits():
 
 def isolation():
     """Only our local origin can serve these styles, redirects and Set-Cookie lines."""
-    seen = []
+    seen, cli_seen = [], []
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
-            seen.append(self.path)
+            if self.path.startswith("/cli/"):
+                self.path = self.path[4:]
+                cli_seen.append(self.path)
+            else:
+                seen.append(self.path)
             self.send_response(302 if self.path == "/redirect" else 200)
             self.send_header("Content-Type", "text/css" if self.path == "/style" else "text/html")
             if self.path == "/set":
                 self.send_header("Set-Cookie", "marker=yes; Path=/; HttpOnly")
+            if self.path == "/delete":
+                self.send_header("Set-Cookie", "marker=; Max-Age=0; Path=/")
             if self.path == "/redirect":
                 self.send_header("Location", "file:///etc/hosts")
             self.end_headers()
-            if self.path == "/style":
+            if self.path == "/stall":
+                self.wfile.write(b"<p>partial</p>")
+                self.wfile.flush()
+                time.sleep(0.7)
+            elif self.path == "/style":
                 self.wfile.write(b".private { display:none }")
             else:
                 self.wfile.write(b"<p>" + self.headers.get("Cookie", "empty").encode() + b"</p>")
@@ -380,6 +432,32 @@ def isolation():
         thread.start()
         try:
             url = "http://%s:%d" % origin.server_address
+            with tempfile.TemporaryDirectory() as work:
+                jar = Path(work)/"cookies.json"
+                local = url + "/cli"
+                # Headers and an open parser are not a completed load.
+                pages = cli("text", "-j1", "--timeout", "300", local+"/stall", "data:text/html,<p>B", expect=5)
+                first, second = map(json.loads, pages.splitlines())
+                assert first["request_id"] == "1" and first["error"]["code"] == "timeout" and "content" not in first
+                assert second["request_id"] == "2" and second["content"] == "B"
+                urls = f"{local}/set\n{local}/read\n".encode()
+                cli("text", "-j", "1", "--cookie-jar", jar, "--urls-file", "-", "-o", Path(work)/"page-{n}", stdin=urls)
+                assert (Path(work)/"page-2").read_text().strip() == "marker=yes"
+                assert cli("text", "--cookie-jar", jar, local+"/read").strip() == b"marker=yes"
+                rows = cli("text", "-j", "1", "--cookie-jar", jar, "--timings", "--urls-file", "-", stdin=urls)
+                first, second = map(json.loads, rows.splitlines())
+                assert first["timings"]["cli setup"] == second["timings"]["cli setup"]
+                seed = Path(work)/"seed"
+                seed.write_text("marker=initial\n")
+                for action, expected in [("set", "marker=yes"), ("delete", "empty")]:
+                    cli("text", "-j1", "--cookie-jar", jar, "--cookie-file", seed,
+                        local+"/"+action, local+"/read", "-o", Path(work)/"page-{n}")
+                    assert (Path(work)/"page-2").read_text().strip() == expected
+                before = cli_seen.copy()
+                (Path(work)/"alias-2").symlink_to(jar)
+                cli("text", "-j1", "--cookie-jar", jar, local+"/set", local+"/read",
+                    "-o", Path(work)/"alias-{n}", expect=2)
+                assert cli_seen == before
             html = f'<link rel="stylesheet" href="{url}/style"><p class="private">visible</p><p>end</p>'
             with serve("--token", secret, auth=secret) as s:
                 assert b"visible" in s.call("/v1/markdown", {"html":html, "url": "https://example.test/"})

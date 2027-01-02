@@ -26,7 +26,8 @@ export function gateCounts(gates,lab){
     for(const n of names) assert.ok(g.checks[n].visual>=.99);
     if(!g.noMarkdown){
       assert.ok(g.audit.referenceChars>0 && !g.audit.reason);
-      assert.equal(Object.keys(g.audit.pairs).length,3);
+      const pairs=names.flatMap((n,i)=>names.slice(i+1).map(other=>n+'/'+other));
+      assert.deepEqual(Object.keys(g.audit.pairs).sort(),pairs.sort(),'wrong Markdown pairs for '+g.id);
       assert.ok(Object.values(g.audit.pairs).every(t=>t>=.95));
       for(const n of names) assert.ok(g.audit.checks[n].visible>=.95 && g.audit.checks[n].chars>0);
     }

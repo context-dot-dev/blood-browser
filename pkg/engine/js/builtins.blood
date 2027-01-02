@@ -5,8 +5,8 @@ pub const F_OBJECT_VALUE_OF: u32 = 123
 priv const F_FUNCTION_CALL: u32 = 126
 priv const F_FUNCTION_APPLY: u32 = 127
 
-priv fn install_fundamentals(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: builtin_dispatch })
+priv fn install_fundamentals(mut rt: Runtime) needs { jsjit.RunGenerated } {
+    let m = rt.add_mod(NativeMod.Builtin)
     let obj = rt.proto(P_OBJECT)
     let ctor = rt.new_ctor(m, 0, "Object", 1, obj)
     rt.define_global("Object", ctor)
@@ -66,13 +66,13 @@ priv fn install_fundamentals(mut rt: Runtime) {
     rt.define_global("eval", eval)
 }
 
-priv fn builtin_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+priv fn builtin_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool needs { jsjit.RunGenerated } {
     let result = builtin(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
     rt.ret = result
     true
 }
 
-priv fn builtin(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+priv fn builtin(mut rt: Runtime, id: u32, a: Args) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let this = rt.this(a)
     let x = rt.arg(a, 0)
     let y = rt.arg(a, 1)
@@ -155,16 +155,55 @@ priv fn builtin(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
         }
         16 => { define_properties(mut rt, o, y)?; o }
         19 => {
+            let plain_target = plain_assign_target(rt, o)
             for i in 1u32..a.argc {
                 let v = rt.arg(a, i)
                 if v.is_nullish() { continue }
                 let source = rt.to_object(v)?
+                if plain_target && source != o {
+                    let at = source.ix()
+                    let shape = rt.shape_of(at)
+                    let s = rt.shapes[shape]
+                    if s.class == CLASS_OBJECT && rt.heap[at] & HF_LAZY == 0 && s.flags & SF_INDEXES == 0 && rt.elems(at) == 0 {
+                        let slow = false
+                        let has_symbols = false
+                        for j in 0u32..s.count {
+                            let p = rt.tables[s.table].props[j]
+                            if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+                            if p.flags & ACCESSOR != 0 || p.key == js.sym.PROTO.bits { slow = true; break }
+                            let k = Key { bits: p.key }
+                            if k.is_symbol() && rt.heap[k.ix()] & HF_PRIVATE == 0 { has_symbols = true }
+                        }
+                        if !slow {
+                            for j in 0u32..s.count {
+                                let p = rt.tables[s.table].props[j]
+                                if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+                                let k = Key { bits: p.key }
+                                if !k.is_string() { continue }
+                                let item = rt.val(rt.slot_at(at, shape, p.slot))
+                                assign_plain(mut rt, o.ix(), k, item)
+                            }
+                            if has_symbols {
+                                for j in 0u32..s.count {
+                                    let p = rt.tables[s.table].props[j]
+                                    if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+                                    let k = Key { bits: p.key }
+                                    if !k.is_symbol() || rt.heap[k.ix()] & HF_PRIVATE != 0 { continue }
+                                    let item = rt.val(rt.slot_at(at, shape, p.slot))
+                                    assign_plain(mut rt, o.ix(), k, item)
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
                 for k in rt.own_keys(source.ix())? {
                     if rt.get_own(source.ix(), k)? is .Some(d) && d.flags & ENUMERABLE != 0 {
                         let item = rt.get(source, k)?
                         rt.set(o, k, item)?
                     }
                 }
+                if plain_target { plain_target = plain_assign_target(rt, o) }
             }
             o
         }
@@ -172,7 +211,37 @@ priv fn builtin(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
     }
 }
 
-priv fn object_string(mut rt: Runtime, this: Value) -> Value fails { Throw } {
+/// The target is extensible and its chain has only writable data for
+/// these names. An own property keeps its flags; inherited ones are shadowed.
+priv fn assign_plain(mut rt: Runtime, o: u32, key: Key, value: Value) {
+    let shape = rt.shape_of(o)
+    let i = rt.find_prop(shape, key)
+    if i == NIL { rt.add_prop(o, key, PLAIN, value) }
+    else { rt.set_val(rt.slot_at(o, shape, rt.prop_at(shape, i).slot), value) }
+}
+
+/// Validate once for a run of sources that can't call script. Recheck
+/// after a general copy. The source check excludes `__proto__`.
+priv fn plain_assign_target(rt: Runtime, o: Value) -> bool {
+    let at = o.ix()
+    if rt.shapes[rt.shape_of(at)].flags & SF_NO_EXTEND != 0 { return false }
+    let obj_proto = rt.proto(P_OBJECT).ix()
+    for _ in 0..8 {
+        if at == 0 { return true }
+        if rt.kind_of(at) != CLASS_OBJECT || rt.heap[at] & HF_LAZY != 0 { return false }
+        let s = rt.shapes[rt.shape_of(at)]
+        for i in 0u32..s.count {
+            let p = rt.tables[s.table].props[i]
+            if p.key != 0 && p.flags & (ACCESSOR | WRITABLE) != WRITABLE {
+                if !(at == obj_proto && p.key == js.sym.PROTO.bits) { return false }
+            }
+        }
+        at = s.proto
+    }
+    false
+}
+
+priv fn object_string(mut rt: Runtime, this: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if this.is_null() { return rt.str("[object Null]") }
     if this.is_undefined() { return rt.str("[object Undefined]") }
     let o = rt.to_object(this)?
@@ -196,7 +265,61 @@ priv fn object_string(mut rt: Runtime, this: Value) -> Value fails { Throw } {
     rt.str("[object $name]")
 }
 
-priv fn object_list(mut rt: Runtime, o: Value, id: u32) -> Value fails { Throw } {
+priv fn object_list(mut rt: Runtime, o: Value, id: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    // Ordinary elements are indexes, never symbols. Visit only this
+    // shape's prefix, in insertion order, including non-enumerable keys.
+    if id == 24 && rt.kind_of(o.ix()) == CLASS_OBJECT && rt.heap[o.ix()] & HF_LAZY == 0 {
+        let s = rt.shapes[rt.shape_of(o.ix())]
+        let result = rt.new_array([])
+        for i in 0u32..s.count {
+            let k = Key { bits: rt.tables[s.table].props[i].key }
+            if k.is_symbol() && rt.heap[k.ix()] & HF_PRIVATE == 0 { rt.array_push(result, rt.key_value(k)) }
+        }
+        return result
+    }
+    if id == 20 || id == 21 || id == 22 {
+        let at = o.ix()
+        let shape = rt.shape_of(at)
+        let s = rt.shapes[shape]
+        if s.class == CLASS_OBJECT && rt.heap[at] & HF_LAZY == 0 && s.flags & SF_INDEXES == 0 && rt.elems(at) == 0 {
+            let count: u32 = 0
+            let has_accessor = false
+            for i in 0u32..s.count {
+                let p = rt.tables[s.table].props[i]
+                let k = Key { bits: p.key }
+                if k.is_string() && p.flags & ENUMERABLE != 0 {
+                    if id != 20 && p.flags & ACCESSOR != 0 { has_accessor = true; break }
+                    count += 1
+                }
+            }
+            if !has_accessor {
+                let result = rt.new_array_sized(count)
+                if count > 0 {
+                    let list = rt.elems(result.ix())
+                    if list == 0 {
+                        list = rt.new_list(count)
+                        rt.heap[result.ix() + 1] = list.to_u64()
+                    }
+                    let out_i: u32 = 0
+                    for i in 0u32..s.count {
+                        let p = rt.tables[s.table].props[i]
+                        let k = Key { bits: p.key }
+                        if !k.is_string() || p.flags & ENUMERABLE == 0 { continue }
+                        let v = if id == 20 {
+                            Value { bits: p.key }
+                        } else if id == 21 {
+                            rt.val(rt.slot_at(at, shape, p.slot))
+                        } else {
+                            rt.new_array([Value { bits: p.key }, rt.val(rt.slot_at(at, shape, p.slot))])
+                        }
+                        rt.list_set(list, out_i, v)
+                        out_i += 1
+                    }
+                }
+                return result
+            }
+        }
+    }
     let result = if id == 18 { rt.new_object() } else { rt.new_array([]) }
     for k in rt.own_keys(o.ix())? {
         if id != 18 && k.is_symbol() != (id == 24) { continue }
@@ -216,22 +339,43 @@ priv fn object_list(mut rt: Runtime, o: Value, id: u32) -> Value fails { Throw }
 }
 
 pub fn Runtime.from_descriptor(mut rt: Runtime, d: Desc) -> Value {
+    // The result is fresh, and each field is added once. No own
+    // property can be replaced, even if a prototype has that name.
     let o = rt.new_object()
-    if d.flags & HAS_VALUE != 0 { rt.define(o, js.sym.VALUE, d.value) }
-    if d.flags & HAS_WRITABLE != 0 { rt.define(o, js.sym.WRITABLE, Value.bool(d.flags & WRITABLE != 0)) }
-    if d.flags & HAS_GET != 0 { rt.define(o, js.sym.GET, d.get) }
-    if d.flags & HAS_SET != 0 { rt.define(o, js.sym.SET, d.set) }
-    if d.flags & HAS_ENUMERABLE != 0 { rt.define(o, js.sym.ENUMERABLE, Value.bool(d.flags & ENUMERABLE != 0)) }
-    if d.flags & HAS_CONFIGURABLE != 0 { rt.define(o, js.sym.CONFIGURABLE, Value.bool(d.flags & CONFIGURABLE != 0)) }
+    if d.flags & HAS_VALUE != 0 { rt.add_prop(o.ix(), js.sym.VALUE, PLAIN, d.value) }
+    if d.flags & HAS_WRITABLE != 0 { rt.add_prop(o.ix(), js.sym.WRITABLE, PLAIN, Value.bool(d.flags & WRITABLE != 0)) }
+    if d.flags & HAS_GET != 0 { rt.add_prop(o.ix(), js.sym.GET, PLAIN, d.get) }
+    if d.flags & HAS_SET != 0 { rt.add_prop(o.ix(), js.sym.SET, PLAIN, d.set) }
+    if d.flags & HAS_ENUMERABLE != 0 { rt.add_prop(o.ix(), js.sym.ENUMERABLE, PLAIN, Value.bool(d.flags & ENUMERABLE != 0)) }
+    if d.flags & HAS_CONFIGURABLE != 0 { rt.add_prop(o.ix(), js.sym.CONFIGURABLE, PLAIN, Value.bool(d.flags & CONFIGURABLE != 0)) }
     o
 }
 
-pub fn Runtime.to_descriptor(mut rt: Runtime, o: Value) -> Desc fails { Throw } {
+/// HasProperty followed by Get for one descriptor field. Walk ordinary
+/// data properties once. Restart with both operations before any hook
+/// can run; the next field must see any changes made by this one.
+priv fn descriptor_field(mut rt: Runtime, o: Value, k: Key) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let at = o.ix()
+    while rt.kind_of(at) == CLASS_OBJECT && rt.heap[at] & HF_LAZY == 0 {
+        let shape = rt.shape_of(at)
+        let i = rt.find_prop(shape, k)
+        if i != NIL {
+            let p = rt.prop_at(shape, i)
+            if p.flags & ACCESSOR != 0 { break }
+            return rt.val(rt.slot_at(at, shape, p.slot))
+        }
+        at = rt.shapes[shape].proto
+        if at == 0 { return EMPTY }
+    }
+    if rt.has(o, k)? { rt.get(o, k)? } else { EMPTY }
+}
+
+pub fn Runtime.to_descriptor(mut rt: Runtime, o: Value) -> Desc needs { jsjit.RunGenerated } fails { Throw } {
     if !o.is_object() { fail rt.type_error("Property description must be an object") }
     let d = Desc { value: UNDEFINED, get: UNDEFINED, set: UNDEFINED, flags: 0 }
     for k in [js.sym.ENUMERABLE, js.sym.CONFIGURABLE, js.sym.VALUE, js.sym.WRITABLE, js.sym.GET, js.sym.SET] {
-        if !rt.has(o, k)? { continue }
-        let v = rt.get(o, k)?
+        let v = descriptor_field(mut rt, o, k)?
+        if v.is_empty() { continue }
         if k == js.sym.VALUE { d.flags |= HAS_VALUE; d.value = v }
         else if k == js.sym.GET || k == js.sym.SET {
             if !v.is_undefined() && !rt.is_callable(v) { fail rt.type_error("Invalid getter or setter") }
@@ -246,7 +390,7 @@ pub fn Runtime.to_descriptor(mut rt: Runtime, o: Value) -> Desc fails { Throw } 
     d
 }
 
-priv fn define_properties(mut rt: Runtime, o: Value, properties: Value) fails { Throw } {
+priv fn define_properties(mut rt: Runtime, o: Value, properties: Value) needs { jsjit.RunGenerated } fails { Throw } {
     let props = rt.to_object(properties)?
     let entries: Vec<(Key, Desc)> = []
     for k in rt.own_keys(props.ix())? {
@@ -260,7 +404,7 @@ priv fn define_properties(mut rt: Runtime, o: Value, properties: Value) fails { 
     }
 }
 
-priv fn integrity(mut rt: Runtime, id: u32, o: Value) -> Value fails { Throw } {
+priv fn integrity(mut rt: Runtime, id: u32, o: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let query = id >= 29
     if !o.is_object() { return if query { Value.bool(id != 29) } else { o } }
     if query {
@@ -286,7 +430,7 @@ priv fn integrity(mut rt: Runtime, id: u32, o: Value) -> Value fails { Throw } {
     if query { TRUE } else { o }
 }
 
-priv fn function_builtin(mut rt: Runtime, id: u32, a: Args, this: Value, x: Value, y: Value) -> Value fails { Throw } {
+priv fn function_builtin(mut rt: Runtime, id: u32, a: Args, this: Value, x: Value, y: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if id >= 33 && id <= 36 && !rt.is_callable(this) { fail rt.type_error("Not callable") }
     match id {
         32 => dynamic_function(mut rt, P_FUNCTION, a)?

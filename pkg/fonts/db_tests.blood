@@ -121,6 +121,28 @@ test "load_web unwraps WOFF; a local alias does not change installed metrics or 
     assert db.info(c).families[0] == "Fix Web" && db.outline(c, 2).pts.len() == 4
 }
 
+test "a bad web font source does not fail the rule before fallback" {
+    let db = FontDb.new()
+    let id = db.declare_web(WebFace { family: "Fallback" })
+    assert !db.load_web(id, std.bytes.of_str("invalid"))
+    assert !db.web_ready(id) && !db.web_failed(id)
+    assert db.load_web(id, fix(FIX_CFF))
+    assert db.web_ready(id) && !db.web_failed(id)
+}
+
+test "the loader marks a web font rule failed after its last source" {
+    let db = FontDb.new()
+    let id = db.declare_web(WebFace { family: "Last" })
+    assert !db.load_web(id, std.bytes.of_str("invalid"))
+    assert !db.web_failed(id)
+    db.fail_web(id)
+    assert db.web_failed(id)
+    let single = fix_db(FIX_SIMPLE)
+    assert !single.add_web(WebFace { family: "Fix Sans" }, std.bytes.of_str("invalid"))
+    let _ = single.select(Query { families: ["Fix Sans"] }, 'A')
+    assert single.wanted_web().is_empty()
+}
+
 test "CSS ranges prefer stretch then style then the directional weight search" {
     let db = FontDb.new()
     let condensed = db.declare_web(WebFace { family: "Test", stretch_min: 80.0, stretch_max: 90.0, weight_min: 700.0, weight_max: 700.0 })
@@ -137,10 +159,10 @@ test "CSS ranges prefer stretch then style then the directional weight search" {
     assert db.wanted_web() == [italic]
 }
 
-test "incomplete index reads can be retried and missing glyphs report the box face" {
+test "failed index reads can be retried and missing glyphs report the box face" {
     let db = FontDb.new()
     let n = FIX_SIMPLE.len()
-    db.index_file("font", n, 0, FIX_SIMPLE[0..128])
+    db.index_file("font", n, 0, [])
     assert !db.has_file("font")
     db.index_file("font", n, 0, FIX_SIMPLE)
     let q = Query { families: ["Fix Sans"] }
@@ -149,7 +171,30 @@ test "incomplete index reads can be retried and missing glyphs report the box fa
     assert db.fallback_order(q, 0x10FFFF) == [db.select(q, 0x10FFFF)]
 }
 
-test "the index accepts a prefix without glyf data and opens the complete file on demand" {
+test "a collection is asked for again when another of its faces is used" {
+    let db = FontDb.new()
+    let second = off32(FIX_TTC, 16)
+    db.index_file("pair", FIX_TTC.len(), 0, FIX_TTC)
+    let faces: Vec<FaceId> = []
+    for e in 0u32..2 { faces.push(db_face(mut db, e, false, false, [])) }
+    assert !db_ready(mut db, faces[0]) && db.missing() == ["pair"] && db.ask_faces("pair") == [20]
+    // The second face is needed while the first is being read. Its directory is empty in that answer.
+    assert !db_ready(mut db, faces[1])
+    let part = fix(FIX_TTC)
+    part[second + 4] = 0
+    part[second + 5] = 0
+    db.add_file("pair", move part)
+    assert db_ready(mut db, faces[0]) && !db_ready(mut db, faces[1])
+    assert db.missing() == ["pair"] && db.ask_faces("pair") == [20, second]
+    db.add_file("pair", fix(FIX_TTC))
+    assert db_ready(mut db, faces[0]) && db_ready(mut db, faces[1]) && db.missing().is_empty()
+    // A file that changed and lost the face isn't asked for again and again.
+    db.add_file("pair", fix(FIX_SIMPLE))
+    let _ = db_ready(mut db, faces[1])
+    assert db.missing().is_empty()
+}
+
+test "the index accepts a file without glyf data and opens the complete file on demand" {
     let v = fix(FIX_SIMPLE)
     let glyf = read_tables(v, 0).glyf
     let tail = v.slice(glyf.at, glyf.at + glyf.len)
@@ -171,36 +216,6 @@ test "the index accepts a prefix without glyf data and opens the complete file o
     for b in tail { v.push(b) }
     db.add_file("prefix", move v)
     assert db.outline(f, 2).pts.len() == 4
-}
-
-test "a sampled collection needs every face directory in its head" {
-    let db = FontDb.new()
-    let second = off32(FIX_TTC, 16)
-    db.index_file("pair", FIX_TTC.len() + 4096, 0, FIX_TTC, second)
-    assert !db.has_file("pair")
-}
-
-test "the index can read names after a gap but never across it" {
-    let sample = fix(FIX_SIMPLE)
-    let name = read_tables(sample, 0).name
-    let tail = sample.slice(name.at, name.at + name.len)
-    let head = sample.len()
-    let at = head + 4096
-    for i in 0..off16(sample, 4) {
-        let r = 12 + i * 16
-        if rd32(sample, r) == tag4("name") { put32(mut sample, r + 8, at.to_u32()) }
-    }
-    let full = sample.clone()
-    full.resize_u8(at, 0)
-    for b in tail { full.push(b); sample.push(b) }
-    let db = FontDb.new()
-    // Drop the first byte of the name table. The path must remain available for a retry.
-    db.index_file("font", full.len(), 0, sample, head + 1)
-    assert !db.has_file("font")
-    db.index_file("font", full.len(), 0, sample, head)
-    let reference = FontDb.new()
-    reference.index_file("font", full.len(), 0, full)
-    assert db.has_file("font") && db.save_index() == reference.save_index()
 }
 
 test "rounding the descent down leaves the baseline alone" {
@@ -352,4 +367,38 @@ test "a descent of the wrong sign is taken as it is written, so the font's lines
     assert a.ascent == b.ascent
     assert a.descent == 20.0
     assert b.descent == -20.0
+}
+
+test "into_installed and clear_web drop web fonts and fallback while keeping installed files" {
+    let db = fix_db(FIX_SIMPLE)
+    assert db.add_web(WebFace { family: "TempWeb" }, fix(FIX_WEB))
+    let _ = embedded(mut db, Query { families: ["Missing"] })
+    assert !db.web.is_empty() && db.last_resort.is_some()
+    assert db.clear_web()
+    assert db.web.is_empty() && db.last_resort.is_none() && db.has_file("/fix.ttf") && db.missing().is_empty()
+    assert db.path_of(db.select(Query { families: ["TempWeb", "Fix Sans"] }, 'A')) == "/fix.ttf"
+    assert db.add_web(WebFace { family: "TempWeb2" }, fix(FIX_WEB))
+    let _ = embedded(mut db, Query { families: ["Missing"] })
+    let .Some(clean) = FontDb.into_installed(move db) else { assert false; return }
+    assert clean.web.is_empty() && clean.last_resort.is_none() && clean.has_file("/fix.ttf")
+    assert clean.path_of(clean.select(Query { families: ["TempWeb2", "Fix Sans"] }, 'A')) == "/fix.ttf"
+}
+
+test "a failed installed font read requests a rebuild on navigation" {
+    let db = fix_db(FIX_SIMPLE)
+    assert db.add_web(WebFace { family: "TempWeb" }, fix(FIX_WEB))
+    db.add_file("/fix.ttf", [])
+    assert !db.clear_web()
+    assert db.has_file("/fix.ttf") && !db.web.is_empty()
+    // Follow the fallback used by clear_web_fonts. The next layout must ask again.
+    let saved = db.save_index()
+    let files: Map<str, (u64, i64)> = Map.new()
+    files.insert("/fix.ttf", (FIX_SIMPLE.len(), 0))
+    let next = FontDb.new()
+    assert next.load_index(saved, files) == 1
+    let face = next.select(Query { families: ["Fix Sans"] }, 'A')
+    let _ = next.metrics(face, 10.0)
+    assert next.missing() == ["/fix.ttf"]
+    next.add_file("/fix.ttf", fix(FIX_SIMPLE))
+    assert next.metrics(face, 10.0).ascent == 9.0
 }

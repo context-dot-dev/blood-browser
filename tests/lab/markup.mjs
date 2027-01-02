@@ -44,7 +44,7 @@ export const inertMarkup = (html) => {
       if (closeEnd < 0) return out + html.slice(at);
       out += ' ';
       at = closeEnd + 1;
-    } else if (html[at] === '<') {
+    } else if (html[at] === '<' && /[a-zA-Z!/?]/.test(html[at + 1] ?? '')) {
       const end = tagEnd(html, at + 1);
       if (end < 0) return out + html.slice(at);
       out += html.slice(at, end + 1);

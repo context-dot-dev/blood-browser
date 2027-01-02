@@ -132,6 +132,44 @@ priv fn framing_refused(h: Host, head: net.Head) -> Option<str> {
     .None
 }
 
+priv fn is_attachment(head: net.Head) -> bool {
+    let given: view str = header(head, "content-disposition")
+    std.text.eq_ignore_ascii_case(given[..given.find(";") ?? given.len()].trim(), "attachment")
+}
+
+/// Whether the answer to the current frame is a file to save, as in Chrome: an attachment, or a type that frames
+/// don't show. An error isn't one, sound and film show in Chrome, and a sandbox can forbid downloads.
+priv fn saves_answer(h: Host, head: net.Head) -> bool {
+    if h.view.parent == NO_SLOT || h.view.retired || h.view.no_downloads || object_owner(h).is_some() { return false }
+    download_answer(head, true)
+}
+
+/// Share response classification across windows and frames. A top-level PDF
+/// is a viewer navigation (unsupported here), not an implicit download.
+priv fn download_answer(head: net.Head, frame: bool) -> bool {
+    if head.status >= 400 || head.status == 204 || head.status == 205 { return false }
+    if is_attachment(head) { return true }
+    let (kind, _) = document_mime(head)
+    (frame || kind != "application/pdf") && net.normalized_mime(kind).is_some() && shape_of(kind).is_none() && !kind.starts_with("audio/") && !kind.starts_with("video/")
+}
+
+/// Whether request `id`, which a page began for its frame, was answered with a file, when the frame hasn't had
+/// the answer yet: local ones are noted before. `TapNote.Head.file_doc` tells it of the others.
+pub fn Host.saves_frame(mut h: Host, id: u64, head: net.Head) -> bool {
+    let doc: u32 = 0
+    if h.loads.get_view(id) is .Some(p) && p.what is .Document { doc = p.doc } else { return false }
+    let back = h.at
+    h.enter(doc)
+    let file = saves_answer(h, head)
+    h.enter(back)
+    if !file { return false }
+    // The frame gets its answer now: until it has let go of the request, what ends the frame ends the download.
+    let i = h.backlog.find_index({ e => e is .Head { id: whose, .. } && whose.raw == id }) ?? return true
+    let ev = h.backlog.remove(i) catch { NotFound {} => return true }
+    h.on_event(move ev)
+    true
+}
+
 pub const REFUSED_URL: str = "chrome-error://chromewebdata/"
 
 /// Put the error page, an empty document of nobody's origin, into the current frame; frame_error.blood draws it. The frame's `load` fires as for
@@ -139,6 +177,12 @@ pub const REFUSED_URL: str = "chrome-error://chromewebdata/"
 priv fn show_error_page(mut h: Host) {
     h.view.opaque_origin = true
     h.set_content("", REFUSED_URL)
+}
+
+/// The same for the page itself, whose clients read what it says.
+pub fn Page.show_unreached(mut p: Page, text: str) {
+    p.host.view.opaque_origin = true
+    p.host.set_content(text, REFUSED_URL)
 }
 
 priv fn refuse_frame(mut h: Host, id: u64, url: str, why: str) {

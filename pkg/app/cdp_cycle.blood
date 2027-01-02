@@ -52,17 +52,51 @@ priv fn Line.close(move line: Line) needs { std.sys.Poll } {
 
 priv fn begun_command(rest: std.sync.Channel<Vec<u8>>) -> Vec<u8> { match move rest.try_recv() { .Ok(v) => move v, .Err(_) => [] } }
 
-/// Take the commands that have come, without waiting. `rest` holds the beginning of a command whose end
-/// is still on its way: nothing here may block for it, and when a script sends something in between, the
-/// reader thread goes on from there. An empty frame means the front process has gone.
-priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) needs { Sys } {
+/// The front only forwards complete messages, but a frame larger than
+/// the socket buffer can stall midway until we read its prefix. Give
+/// that writer one bounded chance to refill, not a whole extra JS task.
+/// Never wait for the first byte, on a stalled prefix, or when another
+/// command is already complete. The cap covers all refills together.
+priv const REFILL_NS:u64 = 1_000_000
+
+/// Hand off an incomplete command, or the complete end marker when the
+/// page thread already read it. An earlier command may still start the
+/// relay (e.g. by opening a dialog). In that case the reader must report
+/// the ticket without waiting for a second copy from the front.
+priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) needs { Sys, std.sys.Poll } {
+    defer {
+        if !wire.is_empty() {
+            let last = wire[wire.len()-1]
+            if last.len() == 13 && last[0] == FRAME_RETIRE {
+                let marker = turn_marker(std.bytes.load_u64_le(last,5),FRAME_RETIRE)
+                let _ = rest.send(marker.into_vec())
+            }
+        }
+    }
+    let until:u64 = 0
+    let progress = false
     let begun = std.bytes.Bytes.from_vec(begun_command(rest))
     // One read takes what a client sends at once. Only a long command is worth asking again.
     loop {
         let got = Sys.recv(0, mut line.buf.slice_mut(0, 16384), MSG_DONTWAIT) catch {
-            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { break } else { 0 }
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { break }
+                if code == std.os.EAGAIN {
+                    if !progress || !wire.is_empty() { break }
+                    let now = std.perf.now_ns()
+                    if until == 0 { until = now + REFILL_NS }
+                    if now >= until { break }
+                    line.events.clear()
+                    if (try std.sys.Poll.wait(mut line.poller,mut line.events,.Some(until-now))).is_err() { break }
+                    if !line.events.any({ e => e.token.raw == LINE_WIRE }) { break }
+                    progress = false
+                    continue
+                }
+                0
+            }
         }
         if got <= 0 { wire.push([]); return }
+        progress = true
         let n = got.to_u64()
         if begun.is_empty() {
             let used = wire_commands(line.buf.view_range(0, n), mut wire) ?? { wire.push([]); return }
@@ -109,13 +143,14 @@ priv fn finish_command(begun: [u8]) -> Option<Vec<u8>> needs { Sys } {
     .Some(std.bytes.Bytes.into_vec(move body))
 }
 
-priv const FRAME_RETIRE: u8 = 0xF1
+priv const FRAME_RETIRE: u8 = web.FRAME_RETIRE
 priv const FRAME_READY: u8 = 0xF2
 priv const PAGE_TURNS: u64 = 64
 priv const MAX_IDLE_RSS: u64 = 48 * 1024 * 1024
 priv const MAX_PEAK_RSS: u64 = 96 * 1024 * 1024
 
 priv linear struct NetworkTurn {
+    dns_child: bool
     config: net.Config
     cmds: std.sync.Channel<net.Cmd>
     events: std.sync.Sink<net.Event>
@@ -132,7 +167,7 @@ priv fn release_turn(move t: NetworkTurn) {
 priv fn network_thread(starts: std.sync.Channel<NetworkTurn>, boots: std.sync.Channel<net.Boot>, done: std.sync.Channel<bool>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
     while move (try starts.recv()) is .Ok(t) {
-        let ok = net.run_cycle(t.config, t.cmds, t.events, boots, std.mem.replace(mut t.bell, .None))
+        let ok = net.run_cycle(t.config, t.dns_child, t.cmds, t.events, boots, std.mem.replace(mut t.bell, .None))
         release_turn(move t)
         let _ = done.send(ok)
     }
@@ -145,11 +180,17 @@ priv fn network_thread(starts: std.sync.Channel<NetworkTurn>, boots: std.sync.Ch
 /// the retirement barrier instead of saving them for the next client.
 priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { Sys } {
     if !begun.is_empty() {
-        // A ticket comes in one piece, so this is a command.
+        // The only complete frame handed off by line_read is a ticket.
+        // It is already in the controller FIFO: don't enqueue it twice.
+        if begun.len() == 17 && std.bytes.load_u32_le(begun,0) == 13 && begun[4] == FRAME_RETIRE {
+            return std.bytes.load_u64_le(begun,9)
+        }
         let first = finish_command(begun)
         let gone = first.is_none()
+        let end = first is .Some(f) && f.len() == 13 && f[0] == FRAME_RETIRE
+        let ticket = if end && first is .Some(f) { std.bytes.load_u64_le(f,5) } else { 0 }
         let _ = to.send(.WsMessage { id: net.WIRE, text: false, bytes: first ?? [] })
-        if gone { return 0 }
+        if gone || end { return ticket }
     }
     let buf = std.bytes.Bytes.zeroed(16384)
     let at: u64 = 0
@@ -206,7 +247,7 @@ priv linear struct Crew {
     stopped: std.sync.Channel<bool>
     sinks: std.sync.Channel<std.sync.Sink<net.Event>>
     read: std.sync.Channel<u64>
-    /// At most one entry: the beginning of a command (`line_read`).
+    /// At most one entry: a command prefix or an already-read ticket.
     rest: std.sync.Channel<Vec<u8>>
     out: std.sync.Channel<Vec<u8>>
 }
@@ -236,7 +277,7 @@ priv fn set_network(mut job: Job, config: CdpPageConfig) {
 /// Return the ticket only after the page, its popups, workers and heaps
 /// have been destroyed and both input threads have dropped their handles.
 priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut direct: bool) -> u64
-    needs { std.sys.Env, std.sys.Poll, std.tasks.Tasks, Sys } {
+    needs { jsjit.RunGenerated, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Sys, jsjit.Native } {
     let head: [u8; 4] = [0; 4]
     if !read_full(mut head) { return 0 }
     let n = std.bytes.load_u32_le(head, 0).to_u64()
@@ -246,6 +287,7 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     let v = std.json.decode_value_bytes(first.view_range(5, n), 64) ?? return 0
     if !(j_str(v, "op") is "open" | "install") { return 0 }
     let config = std.json.decode<CdpPageConfig>(j_at(v, "config").encode()) ?? return 0
+    config.timezone = std.sys.Env.var("TZ") ?? ""
     let job = Job { native_depth: NATIVE_DEPTH, allow_private: config.private_networks, allow_file: config.files }
     set_network(mut job, config)
     let settings = net_config(job) ?? return 0
@@ -255,7 +297,7 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     let cmds = std.sync.Channel.unbounded<net.Cmd>()
     let events = std.sync.Channel.unbounded<net.Event>()
     let tx = cmds.sink()
-    let turn = NetworkTurn { config: net.host_paths(settings), cmds: move cmds, events: events.sink(), bell: .Some(line.bell.share()) }
+    let turn = NetworkTurn { config: net.host_paths(settings), dns_child: net.in_dns_child(), cmds: move cmds, events: events.sink(), bell: .Some(line.bell.share()) }
     let sent = match move q.starts.send(move turn) {
         .Ok(_) => true
         .Err(e) => {
@@ -270,10 +312,34 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     }
     let live = boot.waker.is_some()
     let io = net.Handle.make(move tx, move events, move boot)
-    let (ticket, relayed) = provide { Replies.Wire } { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed) }
+    let zoneinfo = std.sys.Env.var("TZDIR") ?? ""
+    let mode = std.sys.Env.var("BLOOD_JS_JIT") ?? ""
+    let (ticket, relayed) = provide { Replies.Wire } {
+        // The crew also services command, reply and network traffic.
+        // Never start a kernel worker in the launcher before fork.
+        if j_str(v,"op") == "open" && jsjit.enabled(mode, 4) {
+            let (jobs, back, port) = jsjit.open()
+            defer jobs.release()
+            defer back.release()
+            scope {
+                let task = fork { jsjit.serve(jobs, back) }
+                let answer = cdp_page(move io, v, config, zoneinfo, out, q.sinks, q.rest, mut line, mut seed, .Some(move port))
+                jobs.close()
+                let stats = std.tasks.Task.join_ok(move task)
+                if mode == "trace" { std.sys.Stdio.eprintln(stats.text()) }
+                answer
+            }
+        } else { cdp_page(move io, v, config, zoneinfo, out, q.sinks, q.rest, mut line, mut seed, .None) }
+    }
     direct = !relayed
     if !live || ticket == 0 { return 0 }
-    if relayed && (q.read.recv() ?? 0) != ticket || !(q.stopped.recv() ?? false) { return 0 }
+    if relayed {
+        if (q.read.recv() ?? 0) != ticket { return 0 }
+    } else {
+        let marker = turn_marker(ticket,FRAME_RETIRE)
+        if begun_command(q.rest).view_of() != marker.view_of() { return 0 }
+    }
+    if !(q.stopped.recv() ?? false) { return 0 }
     ticket
 }
 
@@ -295,7 +361,7 @@ priv fn at_baseline(q: Crew, baseline: Vec<str>) -> bool needs { std.sys.Fs } {
     !baseline.is_empty() && open_descriptors() == baseline
 }
 
-priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys } {
+priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
     worker_limits(0)
     let line = Line.open() ?? return 1
     let baseline = open_descriptors()
@@ -313,7 +379,7 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
     sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, read: std.sync.Channel<u64>,
     writes: std.sync.Channel<Vec<u8>>, starts: std.sync.Channel<NetworkTurn>,
     boots: std.sync.Channel<net.Boot>, stopped: std.sync.Channel<bool>)
-    needs { std.sys.Host, std.tasks.Tasks, Sys } {
+    needs { jsjit.RunGenerated, std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
     let out = writes.sink()
     // Each page holds a sender and drops it. Without one of ours the channel would close behind the first
     // page, and the reader thread with it.

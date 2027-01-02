@@ -28,7 +28,7 @@ export function table(meta,rows) {
     const ok=rs.filter(r=>r.ok&&!r.discard);
     const cols=[kind+' ×'+count,name,kind==='crawl'?'Navigate + ≥1 link':'load + price & reviews',
       ok.length+' / '+rs.length];
-    const valid=ok.length===3&&rs.length===3&&new Set(ok.map(r=>r.round)).size===3;
+    const valid=ok.length===3&&rs.length===3&&[0,1,2].every(i=>ok.some(r=>r.round===i));
     for(const key of [kind==='crawl'?'ms':'duration','ms','cpuSec','pssMiB','rssMiB','peakMiB'])
       cols.push(valid?spread(ok.map(r=>r[key])).map(v=>+v.toPrecision(5)).join(' / '):'—');
     lines.push('| '+cols.join(' | ')+' |');

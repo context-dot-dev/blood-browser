@@ -1,0 +1,119 @@
+/// A cloned parser cannot enforce policies which the live parser has not reached.
+namespace web
+
+priv fn csp_stream() -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true })
+    p.host.io.tap.mode = .Hold
+    p.host.doc.url = "https://events.test/page"
+    begin_parse(mut p.host, "utf-8")
+    feed_doc(mut p.host, "<!doctype html><script src=/first.js></script>")
+    assert !p.host.view.spec.scan.is_empty()
+    move p
+}
+
+priv fn finish_csp_script(mut p: Page, index: u64) needs { jsjit.RunGenerated } {
+    let id = p.host.io.tap.held[index].0
+    p.host.on_event(.Done { id, bytes: [] })
+    let _ = script_tasks(mut p)
+}
+
+test "csp speculation: an unblocked parser installs policy before new bytes can preload" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = csp_stream()?
+    defer p.close()
+    finish_csp_script(mut p, 0)
+    assert p.host.view.scripts.blocking == NO_SLOT
+    feed_doc(mut p.host, "<meta http-equiv=Content-Security-Policy content=\"img-src 'none'\"><img src=/x>")
+    end_input(mut p.host)
+    assert !p.host.view.csp.is_empty()
+    assert p.host.io.tap.held.len() == 1
+    }
+}
+
+test "csp speculation: a blocker before a policy cannot leak a later image" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = csp_stream()?
+    defer p.close()
+    feed_doc(mut p.host, "<meta http-equiv=CONTENT-SECURITY-POLICY content=\"img-src 'none'\"><img src=/x>")
+    end_input(mut p.host)
+    assert p.host.view.csp.is_empty() && p.host.io.tap.held.len() == 1
+    finish_csp_script(mut p, 0)
+    assert !p.host.view.csp.is_empty() && p.host.io.tap.held.len() == 1
+    }
+}
+
+test "csp speculation: split policy stops this and later chunks until the live scan" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = csp_stream()?
+    defer p.close()
+    feed_doc(mut p.host, "<meta http-equiv=content-secu")
+    feed_doc(mut p.host, "rity-policy content=\"img-src 'none'\">")
+    assert p.host.view.spec.scan.is_empty()
+    feed_doc(mut p.host, "<img src=/x>")
+    assert p.host.io.tap.held.len() == 1
+    finish_csp_script(mut p, 0)
+    end_input(mut p.host)
+    assert p.host.io.tap.held.len() == 1
+    }
+}
+
+test "csp speculation: an allowed image waits for policy and loads exactly once" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = csp_stream()?
+    defer p.close()
+    feed_doc(mut p.host, "<meta http-equiv=Content-Security-Policy content=\"img-src 'self'\"><img src=/allowed>")
+    assert p.host.io.tap.held.len() == 1
+    finish_csp_script(mut p, 0)
+    end_input(mut p.host)
+    assert p.host.io.tap.held.len() == 2 && p.host.io.tap.held[1].1.url == "https://events.test/allowed"
+    }
+}
+
+test "csp speculation: a later blocker resumes under the installed policy" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = csp_stream()?
+    defer p.close()
+    feed_doc(mut p.host, "<meta http-equiv=Content-Security-Policy content=\"img-src 'self'\"><script src=/second.js></script><img src=/allowed><img src=https://other.test/x>")
+    assert p.host.io.tap.held.len() == 1
+    finish_csp_script(mut p, 0)
+    assert !p.host.view.csp.is_empty() && !p.host.view.spec.scan.is_empty()
+    assert p.host.doc.find(p.host.doc.root, base.atom.IMG).is_none()
+    assert p.host.io.tap.held.len() == 3 && p.host.io.tap.held[2].1.url == "https://events.test/allowed"
+    finish_csp_script(mut p, 1)
+    end_input(mut p.host)
+    assert p.host.io.tap.held.len() == 3
+    }
+}
+
+test "csp speculation: a denied first base cannot redirect predictions or yield to a second base" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.o.scripts = true
+    h.io.tap.mode = .Hold
+    h.set_content("<meta http-equiv=Content-Security-Policy content=\"base-uri 'none'\"><script src=/first.js></script><base href=/wrong/><base href=/other/><img src=x>", "https://events.test/page")
+    assert h.io.tap.held.len() == 2 && h.io.tap.held[1].1.url == "https://events.test/x"
+}
+
+test "csp speculation: predicted parser scripts do not inherit strict-dynamic trust" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.io.tap.mode = .Hold
+    h.set_content("<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-abc' 'strict-dynamic'\"><script nonce=abc src=/first.js></script><script src=/second.js></script>", "https://events.test/page")
+    assert h.io.tap.held.len() == 1 && h.io.tap.held[0].1.url == "https://events.test/first.js"
+}
+
+test "speculation: new blockers and EOF respect cumulative input and clone node limits" {
+    provide { jsjit.RunGenerated.Off } {
+    for pad in [std.text.repeat(" ", 524288), std.text.repeat("<br>", 8193)] {
+        let p = csp_stream()?
+        defer p.close()
+        finish_csp_script(mut p, 0)
+        feed_doc(mut p.host, "$pad<script src=/second.js></script><img src=/later>")
+        assert p.host.view.spec.scan.is_empty() && p.host.io.tap.held.len() == 2
+        end_input(mut p.host)
+        assert p.host.io.tap.held.len() == 2
+    }
+    }
+}

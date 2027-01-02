@@ -1,0 +1,87 @@
+namespace js
+
+test "repeated CDP calls and indirect eval share code but not escaping functions" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("var saved=[]", "setup")?
+    let wrapper = "(function invoke(){saved.push((0,eval)('(function make(x){return ()=>++x})'));return saved.length})"
+    for i in 0..100 {
+        let f = rt.eval_call_expression(wrapper, "client")?
+        assert rt.call(f, rt.global(), [])? == Value.int(i.to_i32() + 1)
+    }
+    assert rt.units.len() == 3
+    rt.collect()
+    assert rt.eval_script("let a=saved[0](1),b=saved[99](10); saved[0]!==saved[99] && saved[0].prototype!==saved[99].prototype && a()===2 && b()===11 && a()===3", "verify")? == TRUE
+    }
+}
+
+test "wrapper reuse checks source and realm and survives GC and window eviction" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.define_global("n", Value.int(7))
+    let source = "(()=>n)"
+    let old = rt.root(rt.eval_call_expression(source, "")?)
+    defer rt.unroot(old)
+    rt.realm = rt.new_realm()?
+    rt.define_global("n", Value.int(8))
+    let f = rt.eval_call_expression(source, "")?
+    assert rt.call(f, rt.global(), [])? == Value.int(8)
+    assert rt.units.len() == 2
+    rt.realm = 0
+    for i in 0..20 {
+        let g = rt.eval_call_expression("(()=>n + $i)", "")?
+        assert rt.call(g, rt.global(), [])? == Value.int(7 + i.to_i32())
+    }
+    rt.collect()
+    let fresh = rt.eval_call_expression(source, "")?
+    assert fresh != rt.rooted(old) && rt.units.len() == 23
+    assert rt.call(rt.rooted(old), rt.global(), [])? == Value.int(7)
+    }
+}
+
+test "wrapper reuse leaves direct eval, template sites and instrumentation distinct" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("function make(n){return eval('(()=>++n)')}let a=make(3),b=make(9);a()===4 && b()===10 && a()===5", "direct")? == TRUE
+    assert rt.units.len() == 3
+    assert rt.eval_script("let fs=[];for(let i=0;i<2;i++)fs.push((0,eval)('(()=> (x=>x)`t`)')); fs[0]()===fs[0]() && fs[0]()!==fs[1]()", "templates")? == TRUE
+    assert rt.units.len() == 6
+    let wrapper = "(()=>1)"
+    let _ = rt.eval_call_expression(wrapper, "")?
+    rt.host.view.debug_evals = true
+    let _ = rt.eval_call_expression(wrapper, "")?
+    rt.host.view.debug_evals = false
+    rt.host.tools.recording_coverage = true
+    let _ = rt.eval_call_expression(wrapper, "")?
+    assert rt.units.len() == 9
+    }
+}
+
+test "rejected CDP wrappers release syntax before compilation" {
+    provide { jsjit.RunGenerated.Off } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let source = "(()=>42)"
+    let tree = parse_web(mut rt.host, source, false, false) catch {
+        js.ast.SyntaxError { .. } => { assert false; return }
+    }
+    let bytes = syntax_bytes(tree)
+    // Creating the exception can also charge metadata. Compare with
+    // ordinary script rejection under the same budget instead of counting
+    // unrelated allocations as retained syntax.
+    let control = Runtime.new()?
+    defer control.close()
+    control.set_heap_limit(control.live_bytes + control.debt + bytes - 1)
+    assert (try control.eval_script(source, "client")).is_err()
+    assert control.units.len() == 1 && control.units[0].tree.nodes.is_empty()
+    rt.set_heap_limit(rt.live_bytes + rt.debt + bytes - 1)
+    let result = try rt.eval_call_expression(source, "client")
+    assert result.is_err() && rt.terminated
+    assert rt.units.len() == 1 && rt.funcs[rt.units[0].first].start == NIL
+    assert rt.units[0].tree.nodes.is_empty() && !rt.units[0].call_wrapper
+    assert rt.metadata_bytes == control.metadata_bytes
+    }
+}

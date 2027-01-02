@@ -46,6 +46,10 @@ pub struct Bfc {
     pub low: f32 = -1.0e9
     pub clear_l: f32 = -1.0e9
     pub clear_r: f32 = -1.0e9
+    /// Floats placed so far, and the highest place probed since the block now open began.
+    priv placed: u32 = 0
+    priv least: f32 = std.f32.INFINITY
+    priv peak: f32 = 0.0
 }
 
 /// The block container whose children are being placed.
@@ -142,6 +146,7 @@ pub fn Bfc.clear_to(f: Bfc, side: css.Clear) -> f32 {
 
 /// Put the laid-out float `b` between `xl` and `xr`, no higher than `y`.
 pub fn Ctx.put_float(mut c: Ctx, mut f: Bfc, b: u32, xl: f32, xr: f32, y0: f32) {
+    f.placed += 1
     let m = c.t.boxes[b].margin
     let mw = c.t.boxes[b].w + m.l + m.r
     let mh = c.t.boxes[b].h + m.t + m.b
@@ -188,6 +193,8 @@ pub fn Ctx.resolve(mut c: Ctx, mut f: Bfc, mut k: Cont) {
     f.y += f.sum()
     f.pos = 0.0
     f.neg = 0.0
+    f.peak = fmax(f.peak,f.y.abs())
+    if f.y < f.least { f.least = f.y }
     if !k.resolved {
         k.resolved = true
         k.top = f.y
@@ -227,6 +234,7 @@ pub fn Ctx.set_relative(mut c: Ctx, b: u32, cw: f32, ch: f32) {
 pub fn Ctx.settle(mut c: Ctx, b: u32, bx: f32, top: f32) {
     let first = std.f32.NAN
     let last = std.f32.NAN
+    let last_line:f32 = 0.0
     if c.has(b, W_INLINE) {
         let from = c.t.boxes[b].lines_from
         let to = c.t.boxes[b].lines_to
@@ -240,6 +248,7 @@ pub fn Ctx.settle(mut c: Ctx, b: u32, bx: f32, top: f32) {
             }
             if first.is_nan() { first = l.y + l.baseline }
             last = l.y + l.baseline
+            last_line = 0.0
         }
         c.inline_bounds(b)
         let q = c.ifcs[c.w[b].ifc]
@@ -253,6 +262,7 @@ pub fn Ctx.settle(mut c: Ctx, b: u32, bx: f32, top: f32) {
                         if !c.t.boxes[it.box].baseline.is_nan() && first.is_nan() { first = y + c.t.boxes[it.box].baseline }
                         if !c.t.boxes[it.box].last_baseline.is_nan() && (last.is_nan() || y + c.t.boxes[it.box].last_baseline > last) {
                             last = y + c.t.boxes[it.box].last_baseline
+                            last_line = c.t.boxes[it.box].last_line
                         }
                     }
                 }
@@ -263,6 +273,7 @@ pub fn Ctx.settle(mut c: Ctx, b: u32, bx: f32, top: f32) {
         if c.start != 0 && c.prefix[0].parent == b {
             first = c.prefix[0].first
             last = c.prefix[0].last
+            last_line = c.prefix[0].last_line
             at = c.start
         }
         while at != NONE {
@@ -270,13 +281,14 @@ pub fn Ctx.settle(mut c: Ctx, b: u32, bx: f32, top: f32) {
             if !c.has(at, W_OOF | W_FLOAT) {
                 let x: view LBox = c.t.boxes[at]
                 if first.is_nan() && !x.baseline.is_nan() { first = x.y + x.baseline }
-                if !(x.kind is .Table) && !x.last_baseline.is_nan() { last = x.y + x.last_baseline }
+                if !(x.kind is .Table) && !x.last_baseline.is_nan() { last = x.y + x.last_baseline; last_line = x.last_line }
                 // Inline-block baseline propagation stops at a scrolling
                 // block. Its in-flow bottom margin edge replaces its last
                 // text baseline, even through intermediate block boxes.
                 if x.kind is .Block && !c.has(at,W_BUTTON) &&
                     (!(c.st(at).overflow_y is .Visible | .Clip) || !(c.st(at).overflow_x is .Visible | .Clip)) {
                     last = x.y + x.h + x.margin.b
+                    last_line = 0.0
                 }
             }
             at = c.t.boxes[at].next
@@ -284,6 +296,7 @@ pub fn Ctx.settle(mut c: Ctx, b: u32, bx: f32, top: f32) {
     }
     c.t.boxes[b].baseline = first
     c.t.boxes[b].last_baseline = last
+    c.t.boxes[b].last_line = last_line
 }
 
 @inline
@@ -728,6 +741,8 @@ pub fn Ctx.layout_box(mut c: Ctx, b: u32, w: f32, h: f32, def: bool, cw: f32, ch
         if c.resuming { c.edges(b,cw) }
         return
     }
+    unsettle(mut c,b)
+    lay_anew(mut c,b)
     c.edges(b, cw)
     c.t.boxes[b].w = w
     c.work += 1
@@ -1110,6 +1125,8 @@ pub fn Ctx.flow_child(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32) {
     let flags = c.w[b].flags
     if flags & W_OOF != 0 {
         c.w[b].sy = f.y + f.sum()
+        f.peak = fmax(f.peak,c.w[b].sy.abs())
+        f.least = fmin(f.least,c.w[b].sy)
         let rtl = c.tx(k.b).rtl
         c.w[b].sx = if rtl { k.x + k.w } else { k.x }
         c.w[b].ex = if rtl { 2 } else { 0 }
@@ -1148,7 +1165,13 @@ pub fn Ctx.flow_child(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32) {
         if f.pend.len() > 0 { c.resolve(mut f, mut k) }
         let to = f.clear_to(c.ls[i].clear)
         let mt = c.t.boxes[b].margin.t
-        if to > -FAR && f.y + fmax(f.pos, mt) + fmin(f.neg, mt) < to {
+        // A descendant's margin may later push the resolved top below this
+        // probe. A float reaching just the probe still changes the outcome.
+        let positive = f.y + fmax(f.pos, mt)
+        let probe = positive + fmin(f.neg, mt)
+        f.peak = fmax(f.peak,fmax(positive.abs(),probe.abs()))
+        f.least = fmin(f.least,probe)
+        if to > -FAR && probe < to {
             c.resolve(mut f, mut k)
             f.y = to
             cleared = true
@@ -1344,6 +1367,7 @@ priv fn root_child(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32, cleared: bool) {
     c.t.boxes[b].x += c.w[b].rx
     c.t.boxes[b].y = y + c.w[b].ry
     f.y = y + h
+    f.peak = fmax(f.peak,fmax(f.y.abs(),c.t.boxes[b].y.abs()))
     f.pos = 0.0
     f.neg = 0.0
     f.add(c.t.boxes[b].margin.b,c.st(b).ua_margin_bottom)
@@ -1351,6 +1375,11 @@ priv fn root_child(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32, cleared: bool) {
 
 /// An in-flow block whose margins and floats mix with its parent's.
 priv fn flow_block(mut c: Ctx, mut f: Bfc, mut up: Cont, b: u32, x: f32, w: f32, cleared: bool) {
+    if !cleared && pass_over(mut c,mut f,mut up,b,x,w) { return }
+    lay_anew(mut c,b)
+    let from = (f.y,f.pos,f.neg,f.placed,f.least,f.pend.len(),f.peak)
+    f.peak = f.y.abs()
+    f.least = std.f32.INFINITY
     c.w[b].flags &= ~W_Y_DONE
     let i = c.w[b].ls
     let mt = c.t.boxes[b].margin.t
@@ -1378,6 +1407,7 @@ priv fn flow_block(mut c: Ctx, mut f: Bfc, mut up: Cont, b: u32, x: f32, w: f32,
     if cleared || bt > 0.0 {
         c.resolve(mut f, mut k)
         f.y += bt
+        f.peak = fmax(f.peak,f.y.abs())
     }
     // A clamp inside an in-flow descendant must leave room for its
     // bottom border, padding and collapsed trailing margin. Siblings
@@ -1394,6 +1424,8 @@ priv fn flow_block(mut c: Ctx, mut f: Bfc, mut up: Cont, b: u32, x: f32, w: f32,
         f.tail_neg = if bb > 0.0 { 0.0 } else { minus }
     }
     c.flow_children(mut f, mut k)
+    // Keep the content end before a fixed height or collapsing margin hides it.
+    f.peak = fmax(f.peak,fmax(f.y.abs(),(f.y + f.sum()).abs()))
     if active {
         f.max_end = budget
         f.tail_pos = pos
@@ -1440,6 +1472,8 @@ priv fn flow_block(mut c: Ctx, mut f: Bfc, mut up: Cont, b: u32, x: f32, w: f32,
             c.t.boxes[b].h = 0.0
             c.settle(b, x, y)
             f.add(mb,c.ls[i].ua_margin_bottom)
+            f.peak = fmax(f.peak,from.6)
+            f.least = fmin(f.least,from.4)
             return
         }
         c.resolve(mut f, mut k)
@@ -1476,4 +1510,8 @@ priv fn flow_block(mut c: Ctx, mut f: Bfc, mut up: Cont, b: u32, x: f32, w: f32,
     c.t.boxes[b].y = k.top + c.w[b].ry
     c.t.boxes[b].h = h
     c.settle(b, x, k.top)
+    f.peak = fmax(f.peak,fmax(f.y.abs(),c.t.boxes[b].y.abs()))
+    if !cleared && from.5 == 0 { keep_flow(mut c,f,up,b,x,k.top,from.0,from.1,from.2,from.3) }
+    f.peak = fmax(f.peak,from.6)
+    f.least = fmin(f.least,from.4)
 }

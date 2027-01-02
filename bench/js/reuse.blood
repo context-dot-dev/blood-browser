@@ -1,0 +1,136 @@
+namespace jsbench
+
+/// No answer-only test can tell whether a function was actually published.
+priv fn published(rt: js.Runtime, f: js.Func) -> bool {
+    if rt.tier.is_empty() { return false }
+    let row: view Vec<u64> = rt.tier[0]
+    f.start < row[js.TW_TARGETS] && row[row[js.TW_TARGETS_AT] + f.start.to_u64()] != 0
+}
+
+/// Compile an evaluated function and its permanent caller. Keep the receiver
+/// and its shape, but remove the function. The replacement needs the very
+/// same function number, PC and first site, not just space in the same heap.
+priv fn reuse(mut rt: js.Runtime, factory: bool) -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    let way = if factory { "Function" } else { "eval" }
+    let generated = jsjit.RunGenerated.enabled()
+    try {
+        let relay = rt.eval_script("(function relay(o){return o.method(2,3,4)+1})","kept.js")?
+        let _ = rt.push(relay)
+        let receiver = rt.new_object()
+        let _ = rt.push(receiver)
+        let key = rt.key("method")
+        let work = std.text.repeat("t+=x.left;", 96)
+        let body = "let x={left:1},t=0;${work}return a+t"
+        let source = if factory { "new Function('a','$body')" } else { "(0,eval)('(function earlier(a){$body})')" }
+        let old = rt.eval_script(source,"make.js")?
+        rt.define(receiver,key,old)
+        // Compile the body next to its eval wrapper, before the retained caller
+        // places its own code. Their ranges must coalesce at collection.
+        if rt.call_open(old,js.UNDEFINED,[js.Value.int(2)])? != js.Value.int(98) { return 10 }
+        let n = rt.heap[old.ix()+2].to_u32()
+        let caller = rt.heap[relay.ix()+2].to_u32()
+        for _ in 0..200 {
+            if rt.call_open(relay,js.UNDEFINED,[receiver])? != js.Value.int(99) { return 11 }
+        }
+        let before = rt.funcs[n]
+        if published(rt,before) != generated || published(rt,rt.funcs[caller]) != generated { return 12 }
+        rt.set(receiver,key,js.UNDEFINED)?
+        rt.gc_stress = true
+        rt.collect()
+        rt.gc_stress = false
+        if !rt.released(before.unit) { return 13 }
+        if published(rt,before) || rt.funcs[n].heat != 0 { return 14 }
+        let next = if factory { "new Function('a','b','c','let y={right:36};return a*b+c+y.right')" }
+            else { "(0,eval)('(function later(a,b,c){let y={right:36};return a*b+c+y.right})')" }
+        let fresh = rt.eval_script(next,"replace.js")?
+        rt.set(receiver,key,fresh)?
+        let m = rt.heap[fresh.ix()+2].to_u32()
+        if m != n || rt.funcs[m].unit != before.unit { return 15 }
+        for _ in 0..200 {
+            if rt.call_open(relay,js.UNDEFINED,[receiver])? != js.Value.int(47) { return 16 }
+        }
+        let after = rt.funcs[m]
+        std.sys.Stdio.write_out("$way function=$n pc=${before.start}/${after.start} site=${before.first_site}/${after.first_site} regs=${before.regs}/${after.regs} compiled=$generated\n")?
+        if before.start != after.start || before.first_site != after.first_site || before.regs == after.regs { return 17 }
+        if published(rt,after) != generated || published(rt,rt.funcs[caller]) != generated { return 18 }
+        if factory { relocation(mut rt)? } else { 0 }
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); 19 }
+        _ => ?
+    }
+}
+
+priv fn reuse_mode(mut rt: js.Runtime, factory: bool, mode: str) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    if !jsjit.enabled(mode) { return reuse(mut rt, factory)? }
+    let (result, stats) = jsjit.with_worker({ move port =>
+        let prior = std.mem.replace(mut rt.host.jit, .Some(move port))
+        if move prior is .Some(old) { old.close() }
+        try reuse(mut rt, factory)
+    })
+    if mode == "trace" { std.sys.Stdio.eprintln(stats.text()) }
+    result?
+}
+
+/// Request collection *inside* the hot loop, not between calls. The native
+/// returns first: the next call or back edge must take the polling turn.
+priv fn pressure(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    if argc == 1 && rt.stack[base] == js.TRUE {
+        // Even the test interpreter reports a resident MiB.
+        rt.host.o.memory_limit = 524288
+        rt.want_gc()
+    } else if rt.host.o.memory_limit == 524288 {
+        // Do not accept a collection deferred to the outer return tick.
+        rt.host.o.memory_limit = js.PAGE_LIMIT
+        if rt.heap.cap() >= 2097152 || rt.latin.cap() >= 16777216 || rt.wide.cap() >= 8388608 {
+            rt.ret = js.Value.int(-1)
+            return true
+        }
+    }
+    rt.ret = if rt.tier.is_empty() { js.Value.int(0) } else { js.Value.int(js.tier_attempts(rt).to_i32()) }
+    true
+}
+
+priv fn relocation(mut rt: js.Runtime) -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    let m = rt.add_mod(js.NativeMod.Custom(pressure))
+    rt.define_global("pressure",rt.new_native(m,0,"pressure",1))
+    let limit = rt.host.o.memory_limit
+    defer { rt.host.o.memory_limit = limit }
+    try {
+        let f = rt.eval_script("""
+            (function walk(drop) {
+                const x = {sum:0,s:"az",w:"Ωz"};
+                let at = 0;
+                for(let i=0;i<512;i++){
+                    if(i===96) at = pressure(drop);
+                    x.s = i&1 ? "ab" : "ac";
+                    x.w = i&1 ? "Ωb" : "Ωc";
+                    x.sum += x.s.charCodeAt(0) + x.w.charCodeAt(0);
+                }
+                const end = pressure(false);
+                return end < 0 ? -1 : x.sum + (end>at ? 1 : 0);
+            })
+            ""","relocation.js")?
+        let _ = rt.push(f)
+        for _ in 0..80 { let _ = rt.call_open(f,js.UNDEFINED,[js.FALSE])? }
+        let compiled = jsjit.RunGenerated.enabled()
+        if published(rt,rt.funcs[rt.heap[f.ix()+2].to_u32()]) != compiled { return 31 }
+        // Each live store is small enough to copy and has over 8 MiB
+        // spare. Sample process growth now, before the bounded test turn.
+        rt.heap.reserve(2097152)
+        rt.latin.reserve(16777216)
+        rt.wide.reserve(8388608)
+        rt.begin_read()
+        rt.end_read()
+        rt.poll()?
+        let before = rt.gc_count
+        let actual = rt.call_open(f,js.UNDEFINED,[js.TRUE])?
+        rt.host.o.memory_limit = limit
+        if actual != js.Value.int(if compiled { 529409 } else { 529408 }) { return 32 }
+        if rt.gc_count == before || rt.heap.cap() >= 2097152 || rt.latin.cap() >= 16777216 || rt.wide.cap() >= 8388608 { return 33 }
+        std.sys.Stdio.write_out("relocated heap, latin and wide; compiled=$compiled\n")?
+        0
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); 34 }
+        _ => ?
+    }
+}

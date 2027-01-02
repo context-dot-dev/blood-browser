@@ -22,6 +22,8 @@ priv struct Peer {
     sent: u64 = 0
     writable: bool = false
     parts: WsParts
+    /// A request over the limit on MCP's standard input.
+    long: LongLine
     /// The session of messages without a `sessionId`.
     root: u32 = 0
     /// Close once everything is written.
@@ -48,8 +50,8 @@ priv struct Context {
     names: Map<str, str> = Map.new()
     grants: str = "[]"
     databases: Vec<web.DatabaseImage> = []
-    /// `localStorage`, by origin, as the pages last told it.
-    storage: Map<str, str>
+    /// Authoritative `localStorage` contents by origin, updated by page mutations.
+    storage: Map<str, Map<str,str>>
 }
 
 priv struct Target {
@@ -90,9 +92,13 @@ priv struct Target {
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes
     sent: u64 = 0
+    /// Bytes of `BroadcastChannel` messages that its process has not taken yet.
+    broadcast_due: u64 = 0
     writable: bool = false
     /// Nobody has let it run yet, so new sessions may still hold it.
     fresh: bool = true
+    /// When to close it without the page's word that its `pagehide` handlers ran. 0 while it isn't closing.
+    leave_by: u64 = 0
 }
 
 priv struct CdpConfig {
@@ -136,14 +142,19 @@ priv struct CdpPageConfig {
     history_cache: bool = false
     host_rules: str = ""
     block_requests: Vec<net.RequestBlock> = []
+    strict_interception: bool = false
     /// Frames of another site than the one around them are targets of their own.
     frame_targets: bool = false
     /// Sandboxed frames too: `IsolateSandboxedIframes`.
     sandbox_targets: bool = false
+    /// Frames don't wait for the ticks of a screen: `--disable-frame-rate-limit`.
+    fast_frames: bool = false
     width: u32 = 800
     height: u32 = 600
     user_agent: str = ""
     language: str = ""
+    /// Time zone of pages without an override, from the page process's `TZ`. Empty is UTC.
+    timezone: str = ""
     proxy: str = ""
     no_proxy: str = ""
     insecure: bool = false
@@ -154,6 +165,7 @@ priv struct CdpPageConfig {
     allow_origins: Vec<str> = []
     /// Trusted local operator setting, parsed only by `serve --cdp`; never from DevTools.
     memory_limit: u64 = js.PAGE_LIMIT
+    settle_ms: u64 = 5000
 }
 
 priv struct Front {
@@ -236,7 +248,7 @@ priv fn uuid() -> str needs { std.sys.Random } {
 }
 
 priv fn new_peer(fd: i32, tag: u64) -> Peer {
-    Peer { fd, out: fd, tag, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), parts: WsParts { body: std.bytes.Bytes.new() } }
+    Peer { fd, out: fd, tag, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), parts: WsParts { body: std.bytes.Bytes.new() }, long: long_line() }
 }
 
 priv fn add_peer(mut f: Front, move p: Peer) -> u64 {
@@ -575,7 +587,7 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
         f.targets[t].fd = pair.1
         return
     }
-    if may_wait && f.queue.len() < f.spares.len() {
+    if may_wait && f.queue.len() < waitable(f) {
         f.targets[t].waiting = true
         f.queue.push(AwaitPage { t, until: std.perf.now_ns() + 8_000_000 })
         return
@@ -749,6 +761,7 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
     f.targets[t].rx = std.bytes.Bytes.new()
     f.targets[t].tx = std.bytes.Bytes.new()
     f.targets[t].sent = 0
+    f.targets[t].broadcast_due = 0
 }
 
 /// How long a connection may take to say what it wants.
@@ -799,6 +812,7 @@ priv fn front_wait(f: Front) -> Option<u64> {
     for call in f.calls { end = std.num.min(end, call.deadline) }
     for s in f.spares { end = std.num.min(end, s.until) }
     for w in f.queue { end = std.num.min(end, w.until) }
+    for t in f.targets { if t.leave_by != 0 { end = std.num.min(end, t.leave_by) } }
     let wait = std.u64.MAX
     if end != std.u64.MAX {
         let now = std.perf.now_ns()
@@ -814,6 +828,7 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
     let events: Vec<std.sys.PollEvent> = []
     while !f.quit {
         if !f.calls.is_empty() { driver_expire(mut f) }
+        expire_leaving(mut f)
         expire_spares(mut f)
         assign_waiters(mut f)
         reap(mut f)
@@ -886,7 +901,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
     }
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
-    let env: Vec<str> = []
+    let env: Vec<str> = if cfg.tool_policy.enabled { tool_worker_env() } else { [] }
     for e in std.sys.inherited_env() {
         let hide = false
         for h in HIDDEN_ENV { if e.starts_with(h) { hide = true } }
@@ -966,3 +981,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
     if end is .Err(e) { fail e }
     0
 }
+
+/// No inherited host strings for MCP, run or agent pages. The explicit
+/// local opt-out prevents an empty environment from selecting native code.
+priv fn tool_worker_env() -> Vec<str> { ["BLOOD_JS_JIT=0"] }

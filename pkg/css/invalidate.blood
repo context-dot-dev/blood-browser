@@ -7,6 +7,8 @@ namespace css
 priv struct Escapes {
     names: [u64;16] = [0;16]
     all_classes: bool = false
+    /// Positive class required on the same element as a sibling attribute test.
+    class_guards:u64 = 0
     all_ids: bool = false
     child_state: bool = false
     style:bool = false
@@ -36,11 +38,10 @@ priv fn collect_reads(mut m:Vec<str>, k:u16) {
         kw.ENABLED | kw.DISABLED => add_all(mut m,["disabled"])
         kw.REQUIRED | kw.OPTIONAL => add_all(mut m,["required"])
         kw.OPEN => add_all(mut m,["open"])
-        kw.INDETERMINATE => add_all(mut m,["value"])
-        kw.IN_RANGE | kw.OUT_OF_RANGE => add_all(mut m,["type","min","max","value","readonly","disabled"])
-        kw.VALID | kw.INVALID => add_all(mut m,["type","min","max","value","readonly","disabled","required","multiple","checked","selected",STATE])
+        kw.INDETERMINATE => add_all(mut m,["value","type",STATE])
+        // Every change of `Document.form_state` is logged as a state, whatever it came from.
+        kw.IN_RANGE | kw.OUT_OF_RANGE | kw.VALID | kw.INVALID | kw.PLACEHOLDER_SHOWN => add_all(mut m,[STATE])
         kw.READ_ONLY | kw.READ_WRITE => add_all(mut m,["readonly","disabled","contenteditable"])
-        kw.PLACEHOLDER_SHOWN => add_all(mut m,["placeholder","value"])
         kw.LINK | kw.ANY_LINK => add_all(mut m,["href"])
         kw.LANG => add_all(mut m,["lang"])
         kw.DIR => add_all(mut m,["dir","type","value"])
@@ -54,7 +55,7 @@ priv fn collect_names(mut m:Escapes, c:Compound) {
     if c.id != "" { add_escape(mut m,c.id) }
     for t in c.tests {
         if t.k == kw.TARGET { m.all_ids = true }
-        if t.k is kw.EMPTY | kw.DIR | kw.HAS | kw.HAS_SLOTTED | kw.VALID | kw.INVALID | kw.FOCUS_WITHIN {
+        if t.k is kw.EMPTY | kw.DIR | kw.HAS | kw.HAS_SLOTTED | kw.FOCUS_WITHIN {
             m.child_state = true
         }
         let read:Vec<str> = []
@@ -63,7 +64,10 @@ priv fn collect_names(mut m:Escapes, c:Compound) {
     }
     for name in c.classes { add_escape(mut m,name) }
     for a in c.attrs {
-        if a.name == "class" { m.all_classes = true }
+        if a.name == "class" {
+            if c.classes.is_empty() { m.all_classes = true }
+            else { m.class_guards |= bit(c.classes[0]) }
+        }
         if a.name == "id" { m.all_ids = true }
         if a.name == "style" { m.style = true }
         add_escape(mut m,a.name)
@@ -139,7 +143,7 @@ priv fn add_subjects(mut to:Subjects, names:[u32], place:u8) {
 /// Collect the names of one element that decide whether another one matches, and where that one is, seen
 /// from the first. `own`: the last compound is that other one, which is matched again when its own names
 /// change; else it is an element for which the other one is at `place`.
-priv fn other_names(mut out:Vec<(u32,u8)>, s:Selector, own:bool, place:u8) {
+priv fn other_names(mut predicates:Vec<str>, mut out:Vec<(u32,u8)>, s:Selector, own:bool, place:u8) {
     let last = s.parts.len() - 1
     for i in 0..s.parts.len() {
         let c = s.parts[i]
@@ -152,12 +156,12 @@ priv fn other_names(mut out:Vec<(u32,u8)>, s:Selector, own:bool, place:u8) {
         if other {
             if c.id != "" { out.push((hash_lower(c.id),at)) }
             for name in c.classes { out.push((hash_lower(name),at)) }
-            for a in c.attrs { out.push((hash_lower(a.name),at)) }
+            for a in c.attrs { out.push((attr_read(mut predicates,a),at)) }
         }
         for t in c.tests {
             // `:has()` looks down, which Watch is for.
             // Its argument can still ask about what is around, though.
-            if t.k == kw.HAS { for sub in t.sub.items { for x in reaching_out(sub) { other_names(mut out,x,false,INSIDE) } }
+            if t.k == kw.HAS { for sub in t.sub.items { for x in reaching_out(sub) { other_names(mut predicates,mut out,x,false,INSIDE) } }
                 continue }
             if other && t.k is kw.HOVER | kw.ACTIVE | kw.FOCUS | kw.FOCUS_VISIBLE && key_of(c) != 0 {
                 // A name that comes or goes together with the state is a change of its own.
@@ -170,7 +174,7 @@ priv fn other_names(mut out:Vec<(u32,u8)>, s:Selector, own:bool, place:u8) {
             let inside = mine && !(t.k is kw.HOST | kw.HOST_CONTEXT | kw.NTH_CHILD | kw.NTH_LAST_CHILD)
             // `:nth-child(2 of .a)`: the names of one decide for its siblings.
             let from = if t.k is kw.HOST_CONTEXT { INSIDE } else if t.k is kw.NTH_CHILD | kw.NTH_LAST_CHILD { BESIDE } else { at }
-            for sub in t.sub.items { other_names(mut out,sub,inside,from) }
+            for sub in t.sub.items { other_names(mut predicates,mut out,sub,inside,from) }
         }
     }
 }
@@ -214,16 +218,16 @@ priv fn placed(s:Selector, mut above:Vec<(u32,bool)>) -> u8 {
     }
     out
 }
-priv fn note_reads(mut reads:Map<u32,Subjects>, mut places:Subjects, mut place_reads:Map<u32,Subjects>, mut place_under:Map<u32,Subjects>, mut by_list:bool, s:Selector, scopes:Vec<Scope>) {
+priv fn note_reads(mut predicates:Vec<str>, mut reads:Map<u32,Subjects>, mut places:Subjects, mut place_reads:Map<u32,Subjects>, mut place_under:Map<u32,Subjects>, mut by_list:bool, s:Selector, scopes:Vec<Scope>) {
     if scopes.is_empty() && s.parts.len() == 1 && s.parts[0].tests.is_empty() { return }
     let subjects = subjects_of(s)
     let names:Vec<(u32,u8)> = []
-    other_names(mut names,s,true,BESIDE)
+    other_names(mut predicates,mut names,s,true,BESIDE)
     let above:Vec<(u32,bool)> = []
     let place = placed(s,mut above)
     for scope in scopes {
-        for sel in scope.start.items { other_names(mut names,sel,false,INSIDE); if placed(sel,mut above) != 0 { place = 2; above.push((0,false)) } }
-        for sel in scope.limit.items { other_names(mut names,sel,false,INSIDE); if placed(sel,mut above) != 0 { place = 2; above.push((0,false)) } }
+        for sel in scope.start.items { other_names(mut predicates,mut names,sel,false,INSIDE); if placed(sel,mut above) != 0 { place = 2; above.push((0,false)) } }
+        for sel in scope.limit.items { other_names(mut predicates,mut names,sel,false,INSIDE); if placed(sel,mut above) != 0 { place = 2; above.push((0,false)) } }
     }
     if place == 1 { by_list = true }
     if place == 2 {
@@ -250,12 +254,10 @@ priv fn attr_names(d:dom.Document, n:base.NodeId, name:base.Atom, old:Option<str
     let text = d.atoms.text(name)
     if name == base.atom.CLASS || name == base.atom.ID {
         names.insert(hash_lower(text))
-        let was:Set<u32> = Set.new()
-        let now:Set<u32> = Set.new()
-        if old is .Some(v) { word_names(v,mut was) }
-        if d.attr(n,name) is .Some(v) { word_names(v,mut now) }
-        for x in was.items_view() { if !now.contains(x) { names.insert(x) } }
-        for x in now.items_view() { if !was.contains(x) { names.insert(x) } }
+        let a:view str = if old is .Some(s) { s } else { "" }
+        let b:view str = if d.attr(n,name) is .Some(s) { s } else { "" }
+        if name == base.atom.ID { names.insert(hash_lower(a)); names.insert(hash_lower(b)) }
+        else { changed_tokens(a,b,mut names); changed_tokens(b,a,mut names) }
         return true
     }
     if name == base.atom.DIR || name == base.atom.LANG || name == base.atom.CELLPADDING || name == base.atom.SLOT || text == "exportparts" ||
@@ -263,6 +265,19 @@ priv fn attr_names(d:dom.Document, n:base.NodeId, name:base.Atom, old:Option<str
         text == "disabled" && (d.atoms.text(d.at(n).name) is "fieldset" | "optgroup") { return false }
     names.insert(hash_lower(text))
     true
+}
+
+// Compare before folding or hashing: .X and .x may have different
+// matches even though the dependency table uses the same key.
+priv fn changed_tokens(a:str,b:str,mut names:Set<u32>) {
+    if a.len() > 1024 || b.len() > 1024 { word_names(a,mut names); return }
+    let i:u64 = 0
+    while i < a.len() {
+        let start = i
+        while i < a.len() && !is_ws(a.byte(i)) { i += 1 }
+        if i > start && !word_in(b,a[start..i]) { names.insert(hash_lower(a[start..i])) }
+        i += 1
+    }
 }
 
 // Bounded exact token comparison avoids widening invalidation just
@@ -273,7 +288,11 @@ priv fn class_escapes(m:Escapes, a:str, b:str) -> bool {
     while i < a.len() {
         let start = i
         while i < a.len() && !is_ws(a.byte(i)) { i += 1 }
-        if i > start && may_escape(m,a[start..i]) && !word_in(b,a[start..i]) { return true }
+        if i > start {
+            let token = a[start..i]
+            if m.class_guards != 0 && m.class_guards & bit(token) != 0 { return true }
+            if may_escape(m,token) && !word_in(b,token) { return true }
+        }
         i += 1
     }
     false
@@ -430,7 +449,7 @@ priv fn names_of(d:dom.Document, n:base.NodeId, mut out:Set<u32>) {
     if el.id != base.NO_ATOM { out.insert(hash_lower(d.atoms.text(el.id))) }
     for cl in el.classes { out.insert(hash_lower(d.atoms.text(cl))) }
     for at in el.attrs { out.insert(hash_lower(d.atoms.text(at.name))) }
-    if el.flags & (dom.F_HOVER | dom.F_FOCUS | dom.F_ACTIVE | dom.F_POPOVER_OPEN | dom.F_MODAL | dom.F_CHECKED_DIRTY) != 0 { let _ = out.insert(hash_lower(STATE)) }
+    if el.flags & (dom.F_HOVER | dom.F_FOCUS | dom.F_ACTIVE | dom.F_POPOVER_OPEN | dom.F_MODAL | dom.F_CHECKED | dom.F_CHECKED_DIRTY) != 0 || d.mixed.contains(n.ix) { let _ = out.insert(hash_lower(STATE)) }
 }
 
 /// The names of a subtree, and of its shadow trees: the focus shows through those.
@@ -772,18 +791,22 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
         plan.why |= match changes[i] { .Attr { .. } => 1, .State { .. } => 2, .Text { .. } => 4, .Children { .. } => 8 }
         let here = base.NO_NODE
         let structural = false
+        // Everything in the shadow trees around the change and in what they show, but nothing beyond their host. `n`
+        // can be much further up, where something watches: whom that concerns has a name.
+        let hosted = false
         let names:Set<u32> = Set.new()
         match changes[i] {
             .Attr { target,name,ns,old } => {
                 plan.forced.insert(target.ix)
                 here = target
                 if !(ns is .None) || !attr_names(d,target,name,old,mut names) { deep = true; plan.why |= W_MEANING }
+                if ns is .None { changed_tests(e.predicates.view_of(),d,target,name,old,mut names) }
                 if name == base.atom.SRCSET && d.is_element(target,base.atom.SOURCE) { deep = true }
             }
             .State { target,.. } => {
                 plan.forced.insert(target.ix)
                 here = target
-                if d.at(target).shadow.is_some() { deep = true; plan.why |= W_HOST }
+                if d.at(target).shadow.is_some() { hosted = true; plan.why |= W_HOST }
                 let own:Set<u32> = Set.new()
                 names_of(d,target,mut own)
                 for name in own.items_view() { names.insert(state_on(name)) }
@@ -794,7 +817,7 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
                 here = target
                 structural = true
                 // Slots: who is in which is no business of selectors.
-                if d.at(target).shadow.is_some() || d.at(d.root_of(target)).host.is_some() { deep = true; plan.why |= W_HOST }
+                if d.at(target).shadow.is_some() || d.at(d.root_of(target)).host.is_some() { hosted = true; plan.why |= W_HOST }
                 for x in added { plan.deep.insert(x.ix); if e.explaining && d.at(x).first.is_some() { plan.why |= W_ADDED } }
             }
         }
@@ -856,8 +879,12 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
             if s.beside {
                 plan.why |= W_BESIDE
                 let up = d.at(here).parent
-                if foreign || up.is_none() || up == d.root { deep = true } else { plan.deep.insert(up.ix) }
+                if foreign { hosted = true } else if up.is_none() || up == d.root { deep = true } else { plan.deep.insert(up.ix) }
             }
+        }
+        if hosted {
+            let host = outer_host(d,here)
+            if host.is_some() { plan.deep.insert(host.ix) } else { deep = true }
         }
         if !(d.at(n).kind is .Element) {
             if deep { plan.all = true }
@@ -865,7 +892,7 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
             continue
         }
         if deep { plan.deep.insert(n.ix) }
-        if !deep && !below && changes[i] is .Attr { target,.. } && target == n {
+        if !deep && !hosted && !below && changes[i] is .Attr { target,.. } && target == n {
             if !plan.alone.contains(n) { plan.alone.push(n) }
             continue
         }
@@ -874,9 +901,11 @@ priv fn restyle_plan(e:Engine, d:dom.Document, styled:[u32], changes:[dom.Change
     if sheets {
         plan.why |= W_SHEETS
         if e.sheets_whole { plan.all = true; plan.everywhere = true }
-        for name in e.sheet_names.items_view() { plan.only.insert(name) }
-        for name in e.sheet_insides.items_view() { plan.inside.insert(name) }
-        if !e.sheet_names.is_empty() || !e.sheet_insides.is_empty() { plan.everywhere = true }
+        if !sparse_sheet(e,d,mut plan,mut seen) {
+            for name in e.sheet_names.items_view() { plan.only.insert(name) }
+            for name in e.sheet_insides.items_view() { plan.inside.insert(name) }
+            if !e.sheet_names.is_empty() || !e.sheet_insides.is_empty() { plan.everywhere = true }
+        }
         for t in e.sheet_trees {
             let host = d.at(t).host
             let n = if host.is_some() { outer_host(d,host) } else { host }
@@ -933,6 +962,8 @@ priv struct Outline {
     whole:bool = false
     /// It names layers.
     layered:bool = false
+    /// It declares `@namespace`, which affects selector parsing of appended rules.
+    has_namespace:bool = false
     /// Every subject has at least one of these names, or is inside of an element with one of `insides`.
     names:Vec<u32> = []
     insides:Vec<u32> = []
@@ -940,7 +971,10 @@ priv struct Outline {
 
 priv fn outline(sh:Sheet, held:Sheet) -> Outline {
     let out = Outline { edition:sh.edition,tree:sh.tree }
-    for at in held.at_rules { if at.name is "property" | "counter-style" { out.general = true } }
+    for at in held.at_rules {
+        if at.name is "property" | "counter-style" { out.general = true }
+        if at.name == "namespace" { out.has_namespace = true }
+    }
     if !held.layers.is_empty() { out.layered = true }
     for rule in held.rules {
         if !rule.layer_name.is_empty() { out.layered = true }
@@ -1019,7 +1053,7 @@ priv fn note_sheets(mut e:Engine) {
             if last is .Some(k) && k > j { e.sheets_new = true }
             last = .Some(j)
             kept.insert(j)
-            now.push(Outline { edition:sh.edition,tree:sh.tree,general:old[j].general,layered:old[j].layered,whole:old[j].whole,names:std.mem.take(mut old[j].names),insides:std.mem.take(mut old[j].insides) })
+            now.push(Outline { edition:sh.edition,tree:sh.tree,general:old[j].general,layered:old[j].layered,whole:old[j].whole,has_namespace:old[j].has_namespace,names:std.mem.take(mut old[j].names),insides:std.mem.take(mut old[j].insides) })
         } else {
             let o = outline(sh,e.sheets[holder(e.sheets,i.to_u32(),e.author_start)])
             note_outline(mut e,o)
@@ -1038,10 +1072,79 @@ priv fn note_outline(mut e:Engine, o:Outline) {
     for name in o.insides { e.sheet_insides.insert(name) }
 }
 
+/// Record one incrementally appended rule in `e.outlines[cascade_index]` and
+/// (when currently active) in the pending sheet-invalidation targets.
+priv fn note_appended_rule(mut e:Engine, cascade_index:u32, rule:Rule, active:bool) {
+    let tree = e.outlines[cascade_index].tree
+    if tree.is_some() {
+        if active && !e.sheet_trees.contains(tree) { e.sheet_trees.push(tree) }
+        return
+    }
+    let track_outline = !e.outlines[cascade_index].general && !e.outlines[cascade_index].whole
+    let names:Vec<u32> = []
+    for sel in rule.selectors.items {
+        names.clear()
+        if subject_names(sel.parts[sel.parts.len()-1], mut names) {
+            if track_outline {
+                for name in names { e.outlines[cascade_index].names.push(name) }
+            }
+            if active {
+                for name in names { e.sheet_names.insert(name) }
+            }
+            continue
+        }
+        let above = crossed(sel)
+        if above == 0 {
+            if track_outline {
+                e.outlines[cascade_index].whole = true
+                e.outlines[cascade_index].names.clear()
+                e.outlines[cascade_index].insides.clear()
+                track_outline = false
+            }
+            if active { e.sheets_whole = true }
+            continue
+        }
+        if track_outline { e.outlines[cascade_index].insides.push(above) }
+        if active { e.sheet_insides.insert(above) }
+    }
+}
+
 priv fn has_name(names:Set<u32>, d:dom.Document, n:base.NodeId) -> bool {
     let el = d.at(n)
     if names.contains(hash_lower(d.atoms.text(el.name))) || el.id != base.NO_ATOM && names.contains(hash_lower(d.atoms.text(el.id))) { return true }
     for cl in el.classes { if names.contains(hash_lower(d.atoms.text(cl))) { return true } }
     for at in el.attrs { if names.contains(hash_lower(d.atoms.text(at.name))) { return true } }
     false
+}
+
+/// Resolve a sparse sheet delta separately from the mutation journal.
+/// Otherwise "try .item below this toolbar" plus "match body anywhere"
+/// becomes "try .item everywhere". Only names are probed on this pass;
+/// the normal walk handles the cascade and inheritance in ancestor order.
+/// For dense or shadow changes keep the single filtered document walk.
+priv fn sparse_sheet(e:Engine, d:dom.Document, mut plan:Plan, mut seen:Set<u32>) -> bool {
+    if plan.everywhere || d.shadows != 0 || !e.sheet_trees.is_empty() { return false }
+    if e.sheet_names.is_empty() && e.sheet_insides.is_empty() { return true }
+    let test_plan = Plan { only:e.sheet_names.entries.clone(),inside:e.sheet_insides.entries.clone() }
+    let targets:Vec<base.NodeId> = []
+    let subtrees:Vec<base.NodeId> = []
+    let at = d.at(d.root).first
+    while at.is_some() {
+        if d.at(at).kind is .Element {
+            let bits = named(mut test_plan,d,at)
+            if bits & 4 != 0 { subtrees.push(at) }
+            else if bits != 0 { targets.push(at) }
+            if targets.len()+subtrees.len() > 32 { return false }
+        }
+        at = d.next_in(at,d.root)
+    }
+    for n in targets {
+        plan.forced.insert(n.ix)
+        if !plan.alone.contains(n) { plan.alone.push(n) }
+    }
+    for n in subtrees {
+        plan.deep.insert(n.ix)
+        if !seen.contains(n.ix) { seen.insert(n.ix); plan.roots.push(n) }
+    }
+    true
 }

@@ -18,6 +18,15 @@ For a specific release, put its `SHA256SUMS`, `NOTICES.txt` and `blood-browser-w
 
 To download and install a specific release instead of the latest, pass its tag, for example `.\install.ps1 -Version v1.2.3`. The release must include the Windows executable.
 
+Automatic updates are off by default. To opt in, run `.\install.ps1 -UpdateMode auto`
+and use the installed copy instead of any standalone download. Windows has no
+prompt mode. Reinstalling the latest release keeps your verified choice.
+Use `-UpdateMode off` to opt out. Installing with `-Version` or `-FromDirectory`
+also disables automatic updates.
+
+The CLI checks at most once a day on use. It skips checks when running as
+administrator, in CI or with `BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1`.
+
 ## Standalone executable
 
 Download `blood-browser-windows-x64.exe` and `SHA256SUMS` from the same GitHub release. The experimental executable is unsigned and requires an x86-64-v3 CPU, including AVX2. In PowerShell, check the hash before running it.
@@ -30,13 +39,24 @@ if (-not ((Get-Content SHA256SUMS) -contains "$hash  $exe")) { throw 'Unexpected
 .\blood-browser-windows-x64.exe html example.com
 ```
 
-Releases containing the Windows npm package also work with `npx -y @context-dot-dev/blood-browser html example.com`. Leave optional dependencies enabled. Node and the launcher resolve a matching `@context-dot-dev/blood-browser-win32-x64` package locally.
+Releases containing the Windows npm package also work with `npx -y @context-dot-dev/blood-browser@latest html example.com`. Leave optional dependencies enabled. Node and the launcher resolve a matching `@context-dot-dev/blood-browser-win32-x64` package locally.
 
 ## Scope
 
 Page commands include HTML, text, Markdown, JavaScript evaluation, screenshots and PDFs. Multiple URLs run sequentially. For more than fit on a command line, put them in a UTF-8 text file, one per line, and pass `--urls-file urls.txt`. Each invocation shares a process, so a crash ends the batch. Only open trusted pages. The service, agent, saved scripts, MCP, CDP and WebDriver still need Unix worker support. Windows uses the system DNS resolver. A slow DNS lookup can block the I/O thread.
 
 A fresh Windows installation may have only a few cached trusted roots. On an unknown issuer during a direct handshake, the CLI asks Windows to resolve the chain under its automatic root update policy. The browser then repeats its normal certificate checks against the updated store. If an organization restricts root updates, ask the administrator to provision the required trusted roots. Use `blood-browser doctor` to inspect the count.
+
+## Scripts and JSON from files
+
+Windows PowerShell 5.1 removes the double quotes inside an argument when it starts a program, which breaks JSON. Put the JSON or script in a UTF-8 file and pass its name after `@`. Keep the quotes around `@`, which has its own meaning in PowerShell.
+
+```powershell
+'{"about":"p"}' | Set-Content -Encoding utf8 about.json
+blood-browser extract example.com --spec '@about.json'
+```
+
+This works for `--spec`, `--actions` and `--script`. `'@-'` reads standard input. Don't create the file with `>` in Windows PowerShell 5.1: that writes UTF-16.
 
 ## Servers, MCP and agents through WSL
 

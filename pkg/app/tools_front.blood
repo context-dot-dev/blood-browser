@@ -48,17 +48,30 @@ pub struct ToolResult {
     pub failed: bool = false
     pub png: str = ""
     pub replay: str = ""
+    pub next_offset: u64 = 0
 }
 
 priv fn tool_bad(why:str) -> ToolResult { ToolResult { text:base.own(why),failed:true } }
 
-priv fn tool_slice(text:str,args:std.json.Value) -> str {
+priv fn tool_slice_parts(text:str,args:std.json.Value) -> (str,u64) {
     let start = std.num.min(j_num(args,"offset",0.0).to_u64(),text.len())
     let a = text.floor_char_boundary(start)
     let size = std.num.min(j_num(args,"limit",8000.0).to_u64(),64000)
-    let b = text.floor_char_boundary(std.num.min(a+std.num.max(size,4),text.len()))
-    let more = if b < text.len() { "nextOffset=$b\n" } else { "" }
-    "$more${text[a..b]}"
+    let b = text.floor_char_boundary(std.num.min(a+size,text.len()))
+    // If even the first character cannot fit, advance by exactly one scalar.
+    if b == a && a < text.len() {
+        b += 1
+        while b < text.len() && !text.is_char_boundary(b) { b += 1 }
+    }
+    if b < text.len() { ("nextOffset=$b\n${text[a..b]}",b) }
+    else { (base.own(text[a..b]),0) }
+}
+
+priv fn tool_slice(text:str,args:std.json.Value) -> str { tool_slice_parts(text,args).0 }
+
+priv fn tool_sliced(text:str,args:std.json.Value,replay:str = "") -> ToolResult {
+    let (sliced,next_offset) = tool_slice_parts(text,args)
+    ToolResult { text:sliced,replay:base.own(replay),next_offset }
 }
 
 priv fn tool_query(s:str) -> str {
@@ -106,7 +119,7 @@ priv fn tool_mask(text:str,masks:Vec<str>) -> str {
 
 priv fn tool_output(browser:ToolBrowser,result:ToolResult) -> ToolResult {
     if browser.masks.is_empty() { return result.clone() }
-    ToolResult { text:tool_mask(result.text,browser.masks),failed:result.failed,replay:tool_mask(result.replay,browser.masks) }
+    ToolResult { text:tool_mask(result.text,browser.masks),failed:result.failed,replay:tool_mask(result.replay,browser.masks),next_offset:result.next_offset }
 }
 
 /// Some: answer immediately. None: match the "tool" control frame by
@@ -118,7 +131,6 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
     if !f.cfg.tool_policy.allow.is_empty() && !f.cfg.tool_policy.allow.contains(name) { return .Some(tool_bad("Tool not exposed.")) }
     let why = tool_validate(tool,args)
     if why != "" { return .Some(tool_bad(why)) }
-    if !tool_admit(mut f.cfg.tool_policy.rate,std.perf.now_ns()) { return .Some(tool_bad("Busy. Retry in one second.")) }
     let timeout = j_num(args,"timeoutMs",30000.0).to_u64()
     // A continuation reads the tab list produced by the first request.
     let action = if name == "tabs" && j_num(args,"offset",0.0) > 0.0 { "list" } else { j_str(args,"action") }
@@ -126,12 +138,12 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
         let c = find_context(f,ctx) ?? return .Some(tool_bad("Browser closed. Open a new one."))
         if action == "clear" {
             f.contexts[c].cookies = "[]"
-            share_cookies(mut f,c,.None)
+            share_cookies(mut f,c)
             return .Some(ToolResult { text:"Cookies cleared." })
         } else {
             let text = ""
             for cookie in jar_of(f,c) { text.push("${cookie.name} ${cookie.domain}${cookie.path}\n") }
-            return .Some(ToolResult { text:tool_slice(tool_mask(text,browser.masks),args) })
+            return .Some(tool_sliced(tool_mask(text,browser.masks),args))
         }
     }
     if name == "tabs" {
@@ -177,7 +189,7 @@ priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:st
         }
         browser.tab = tab
         if text == "" { text = "No tabs. Use goto or tabs open." }
-        return .Some(ToolResult { text:tool_slice(tool_mask(text,browser.masks),args),replay })
+        return .Some(tool_sliced(tool_mask(text,browser.masks),args,replay))
     }
     let t = find_target(f,tab) ?? std.u32.MAX
     if t >= f.targets.len() || f.targets[t].ctx != ctx {

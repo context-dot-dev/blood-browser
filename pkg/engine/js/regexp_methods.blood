@@ -2,7 +2,7 @@
 /// through the runtime: species constructors and overrides are observable.
 namespace js
 
-priv fn rx_string(mut rt: Runtime, id: u32, o: Value, x: Value, y: Value) -> Value fails { Throw } {
+priv fn rx_string(mut rt: Runtime, id: u32, o: Value, x: Value, y: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if o.is_nullish() { fail rt.type_error("String method called on null or undefined") }
     let key = match id {
         20 => js.sym.AT_MATCH, 21 => js.sym.AT_MATCH_ALL, 22 => js.sym.AT_SEARCH,
@@ -11,6 +11,10 @@ priv fn rx_string(mut rt: Runtime, id: u32, o: Value, x: Value, y: Value) -> Val
     // Only objects participate in the symbol protocol. Do not box primitives
     // here: even looking up an inherited getter is observable.
     if x.is_object() {
+        if o.is_string() {
+            let direct = rx_direct(mut rt, id, o, x, y)?
+            if !direct.is_empty() { return direct }
+        }
         if (id == 21 || id == 25) && rt.is_regexp(x)? {
             let f = rt.get(x, js.sym.FLAGS)?
             if f.is_nullish() || !rx_has(mut rt, rt.to_string(f)?, 'g') {
@@ -38,7 +42,10 @@ priv fn rx_unicode(mut rt: Runtime, flags: Value) -> bool {
     rx_has(mut rt, flags, 'u') || rx_has(mut rt, flags, 'v')
 }
 
-priv fn rx_symbol(mut rt: Runtime, id: u32, o: Value, text: Value, arg: Value) -> Value fails { Throw } {
+priv fn rx_symbol(mut rt: Runtime, id: u32, o: Value, text: Value, arg: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let replacement = if id == 13 && !rt.is_callable(arg) { rt.to_string(arg)? } else { arg }
+    let direct = rx_direct(mut rt, id + 10, text, o, replacement)?
+    if !direct.is_empty() { return direct }
     if id == 12 {
         let old = rt.get(o, js.sym.LAST_INDEX)?
         if !rt.same_value(old, Value.int(0)) { rt.set(o, js.sym.LAST_INDEX, Value.int(0))? }
@@ -48,8 +55,7 @@ priv fn rx_symbol(mut rt: Runtime, id: u32, o: Value, text: Value, arg: Value) -
         return if m.is_null() { Value.int(-1) } else { rt.get(m, js.sym.INDEX)? }
     }
     let ctor = if id == 11 || id == 14 { rx_species(mut rt, o)? } else { UNDEFINED }
-    let replacement = if id == 13 && !rt.is_callable(arg) { rt.to_string(arg)? } else { arg }
-    let flags = rt.to_string(rt.get(o, js.sym.FLAGS)?)?
+    let flags = if plain_flags(mut rt, o) is .Some(f) { f } else { rt.to_string(rt.get(o, js.sym.FLAGS)?)? }
     let global = rx_has(mut rt, flags, 'g')
     let unicode = rx_unicode(mut rt, flags)
     if id == 11 {
@@ -63,7 +69,7 @@ priv fn rx_symbol(mut rt: Runtime, id: u32, o: Value, text: Value, arg: Value) -
         let f = if rx_has(mut rt, flags, 'y') { flags } else { rt.concat(flags, rt.str_unit('y'))? }
         let splitter = rt.construct(ctor, [o, f])?
         let limit = rx_limit(mut rt, arg)?
-        return rx_split(mut rt, splitter, text, unicode, limit, ctor == rt.proto(F_REGEXP))?
+        return rx_split(mut rt, splitter, text, unicode, limit)?
     }
     if id == 10 && !global { return rx_exec(mut rt, o, text)? }
     if global { rt.set(o, js.sym.LAST_INDEX, Value.int(0))? }
@@ -82,15 +88,21 @@ priv fn rx_symbol(mut rt: Runtime, id: u32, o: Value, text: Value, arg: Value) -
     if results.is_empty() { NULL } else { rt.new_array(results) }
 }
 
+/// The omitted intrinsic exec would take a three-value native frame.
+priv fn rx_can_inline(rt: Runtime) -> bool {
+    rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit)
+        && rt.top.to_u64() + 3 <= rt.max_stack
+}
+
 /// Reentrant user exec can report success forever without advancing.
-priv fn rx_poll(mut rt: Runtime, count: u64) fails { Throw } {
+priv fn rx_poll(mut rt: Runtime, count: u64) needs { jsjit.RunGenerated } fails { Throw } {
     if (count & 255) == 0 {
         rt.poll()?
         if count >= 4_194_304 { fail rt.range_error("Too many regular expression results") }
     }
 }
 
-priv fn rx_species(mut rt: Runtime, o: Value) -> Value fails { Throw } {
+priv fn rx_species(mut rt: Runtime, o: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let c = rt.get(o, js.sym.CONSTRUCTOR)?
     if c.is_undefined() { return rt.proto(F_REGEXP) }
     if !c.is_object() { fail rt.type_error("Invalid RegExp constructor") }
@@ -109,50 +121,31 @@ priv fn rx_advance(rt: Runtime, c: Chars, i: u64, unicode: bool) -> u64 {
     i + 1
 }
 
-priv fn rx_bump(mut rt: Runtime, o: Value, text: Value, unicode: bool) fails { Throw } {
+priv fn rx_bump(mut rt: Runtime, o: Value, text: Value, unicode: bool) needs { jsjit.RunGenerated } fails { Throw } {
     let index = rt.to_length(rt.get(o, js.sym.LAST_INDEX)?)?
     let c = rt.chars(text)
     rt.set(o, js.sym.LAST_INDEX, Value.uint(rx_advance(rt, c, index, unicode)))?
 }
 
-priv fn rx_next(mut rt: Runtime, o: Value) -> Value fails { Throw } {
+priv fn rx_next(mut rt: Runtime, o: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if !rt.is_state(o, STATE_REGEXP_ITERATOR) { fail rt.type_error("Invalid RegExp String Iterator") }
-    let value = UNDEFINED
-    if rt.hidden(o, 5) != TRUE {
-        let matcher = rt.hidden(o, 1)
-        let text = rt.hidden(o, 2)
-        let m = rx_exec(mut rt, matcher, text)?
-        if m.is_null() {
-            rt.set_hidden(o, 5, TRUE)
-        } else {
-            value = m
-            if rt.hidden(o, 3) != TRUE {
-                rt.set_hidden(o, 5, TRUE)
-            } else {
-                let matched = rt.to_string(rt.get(m, Key.index(0))?)?
-                if rt.str_len(matched) == 0 { rx_bump(mut rt, matcher, text, rt.hidden(o, 4) == TRUE)? }
-            }
-        }
-    }
-    rt.iter_result(value, value.is_undefined())
+    let value = rx_step(mut rt, o)? ?? UNDEFINED
+    // The iterator always returns fresh own data properties, even if
+    // Object.prototype has acquired setters with the same names.
+    let shape = rt.root_shape(rt.proto(P_OBJECT).ix(), CLASS_OBJECT, 0, 4)
+    shape = rt.shape_with(shape, js.sym.VALUE, PLAIN)
+    shape = rt.shape_with(shape, js.sym.DONE, PLAIN)
+    let result = rt.new_cell(shape)
+    rt.set_val(result + 2, value)
+    rt.set_val(result + 3, Value.bool(value.is_undefined()))
+    Value.object(result)
 }
 
-priv fn rx_limit(mut rt: Runtime, v: Value) -> u32 fails { Throw } {
+priv fn rx_limit(mut rt: Runtime, v: Value) -> u32 needs { jsjit.RunGenerated } fails { Throw } {
     if v.is_undefined() { std.u32.MAX } else { rt.to_uint32(v)? }
 }
 
-/// Only the intrinsic constructor gives us a private splitter. Check exec
-/// and the program ticket after limit coercion, which can change either.
-priv fn rx_split_slot(mut rt: Runtime, o: Value) -> u64 {
-    let proto = rt.proto(P_REGEXP).ix()
-    let own = rt.shapes[rt.shape_of(o.ix())]
-    if own.count == 1 && own.proto == proto && ordinary_get_own(mut rt, proto, js.sym.EXEC) is .Some(d) {
-        if d.flags & ACCESSOR == 0 && d.value == rt.proto(F_RX_EXEC) { return rx_cached_slot(rt, o) }
-    }
-    RX_KEPT
-}
-
-priv fn rx_split(mut rt: Runtime, o: Value, text: Value, unicode: bool, limit: u32, intrinsic: bool) -> Value fails { Throw } {
+priv fn rx_split(mut rt: Runtime, o: Value, text: Value, unicode: bool, limit: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let items: Vec<Value> = []
     if limit == 0 { return rt.new_array([]) }
     let c = rt.chars(text)
@@ -160,22 +153,11 @@ priv fn rx_split(mut rt: Runtime, o: Value, text: Value, unicode: bool, limit: u
         let m = rx_exec(mut rt, o, text)?
         return if m.is_null() { rt.new_array([text]) } else { rt.new_array([]) }
     }
-    // With surrogate pairs a step can consume two code units.
-    let slot = if intrinsic && !(unicode && c.wide) { rx_split_slot(mut rt, o) } else { RX_KEPT }
     let p: u32 = 0
     let q: u32 = 0
     let steps: u64 = 0
     while q < c.len {
         rx_poll(mut rt, steps)?
-        if slot != RX_KEPT {
-            let r: view js.regexp.Regex = rt.regexp_cache.programs[slot].program
-            let from = q.to_u64()
-            let to = std.num.min(c.len.to_u64(), from + 256 - (steps & 255))
-            let next = if c.wide { r.skip_misses(rt.units(c), from, to) } else { r.skip_misses(rt.narrow(c), from, to) }
-            steps += next - from
-            q = next.to_u32()
-            if next == to { continue }
-        }
         steps += 1
         rt.set(o, js.sym.LAST_INDEX, Value.uint(q.to_u64()))?
         let m = rx_exec(mut rt, o, text)?
@@ -205,7 +187,7 @@ priv fn rx_split(mut rt: Runtime, o: Value, text: Value, unicode: bool, limit: u
 }
 
 /// Where String split and replace find their text without a symbol hook. After too many near misses with a prefix function.
-priv fn rx_positions(mut rt: Runtime, text: Chars, needle: Chars, limit: u32) -> Vec<u32> fails { Throw } {
+priv fn rx_positions(mut rt: Runtime, text: Chars, needle: Chars, limit: u32) -> Vec<u32> needs { jsjit.RunGenerated } fails { Throw } {
     let out: Vec<u32> = []
     if limit == 0 || needle.len > text.len { return out }
     if needle.len == 0 {
@@ -216,8 +198,21 @@ priv fn rx_positions(mut rt: Runtime, text: Chars, needle: Chars, limit: u32) ->
         }
         return out
     }
-    let (places, rest) = find_places(rt, text, needle, limit)
-    out = move places
+    // Keep the search and its single result buffer in this frame. A
+    // succession of near misses switches to the prefix algorithm below.
+    let rest: Option<u32> = .None
+    let wide: Vec<u16> = if text.wide && !needle.wide { widened(rt, needle) } else { [] }
+    let thin: Vec<u8> = if text.wide || !needle.wide { [] } else if narrowed(rt, needle) is .Some(own) { own.clone() } else { rx_poll(mut rt, 0)?; return out }
+    let at: u32 = 0
+    while out.len() < limit {
+        let next = if text.wide { find_wide(rt.units(text), if needle.wide { rt.units(needle) } else { wide.view_of() }, at) }
+            else { find_bytes(rt.narrow(text), if needle.wide { thin.view_of() } else { rt.narrow(needle) }, at) }
+        match next {
+            .At(i) => { out.push(i); at = i + needle.len }
+            .Nowhere => break
+            .Slow(from) => { rest = .Some(from); break }
+        }
+    }
     rx_poll(mut rt, 0)?
     let .Some(from) = rest else { return out }
     let prefix: Vec<u32> = [0]
@@ -243,13 +238,20 @@ priv fn rx_positions(mut rt: Runtime, text: Chars, needle: Chars, limit: u32) ->
     out
 }
 
-priv fn rx_plain_split(mut rt: Runtime, text: Value, sep: Value, arg: Value) -> Value fails { Throw } {
+priv fn rx_plain_split(mut rt: Runtime, text: Value, sep: Value, arg: Value) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     let limit = rx_limit(mut rt, arg)?
     let s = rt.to_string(sep)?
     if limit == 0 { return rt.new_array([]) }
     if sep.is_undefined() { return rt.new_array([text]) }
     let c = rt.chars(text)
     let needle = rt.chars(s)
+    if needle.len == 1 && c.len > 0 && c.len <= 256 && !c.wide {
+        let v = rt.unit(needle,0)
+        if v < 256 {
+            let result = split_byte(mut rt,text,c,v.to_u8(),limit)?
+            if !result.is_empty() { return result }
+        }
+    }
     let items: Vec<Value> = []
     if needle.len == 0 {
         for i in 0u32..std.num.min(c.len, limit) {
@@ -266,4 +268,77 @@ priv fn rx_plain_split(mut rt: Runtime, text: Value, sep: Value, arg: Value) -> 
         if items.len() < limit { items.push(rt.substring(text, from, c.len)) }
     }
     rt.new_array(items)
+}
+
+/// Keep short split positions and values on the stack. Conversion,
+/// symbol dispatch and the limit have already run in their usual order.
+priv fn split_byte(mut rt: Runtime, text: Value, c: Chars, sep: u8, limit: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    let offsets: [u32;16] = [0;16]
+    let count = 0u32
+    let bytes = rt.narrow(c)
+    for i in 0u32..c.len {
+        if bytes[i] == sep {
+            if count == 16 { return EMPTY }
+            offsets[count] = i
+            count += 1
+            if count == limit { break }
+        }
+    }
+    rx_poll(mut rt, 0)?
+    let items:[Value;17] = [UNDEFINED;17]
+    let begin = 0u32
+    for i in 0u32..count {
+        items[i] = rt.substring(text,begin,offsets[i])
+        begin = offsets[i]+1
+    }
+    if count < limit {
+        items[count] = rt.substring(text,begin,c.len)
+        count += 1
+    }
+    rt.new_array(items[..count.to_u64()])
+}
+
+/// Elide a non-escaping split result, not a later read of an exposed
+/// array. Primitive string receivers/separators have no conversions or
+/// symbol dispatch in rx_string. A missing element must still perform
+/// the prototype lookup on a real result. Match split_byte's one poll.
+@inline(never)
+priv fn split_result(mut rt: Runtime, frame: Frame, pc: u32, dst: u32, at: u32) -> Value needs { jsjit.RunGenerated } fails { Throw } {
+    if pc+5 > rt.funcs[frame.func].end || rt.code[pc+1] != PRIVATE_INDEX ||
+        rt.code[pc+3] != dst || rt.code[pc]&65535 != (LOAD | (rt.code[pc+4]<<8)) ||
+        rt.fuel <= 4 || rt.gc_due || rt.full_due || rt.gc_stress || rt.terminated ||
+        rt.out_of_memory || rt.host.jit.is_none() || rt.host.tools.recording_coverage ||
+        rt.bump_end-rt.bump < 2 || rt.live_bytes+rt.debt+4096 > rt.heap_limit ||
+        rt.depth >= rt.max_depth || rt.recursion_guard && rt.depth >= rt.native_limit ||
+        rt.heap[rt.stack[at].ix()+2]>>40 != rt.realm.to_u64() { return EMPTY }
+    let text = rt.stack[at+1]
+    let sep = rt.stack[at+2]
+    let index = rt.consts[rt.code[pc]>>16]
+    if !text.is_string() || !sep.is_string() || !index.is_int() || index.ix() > 16 ||
+        (rt.heap[text.ix()] | rt.heap[sep.ix()]) & (HF_WIDE|HF_ROPE) != 0 ||
+        rt.str_len(sep) != 1 || rt.str_len(text) > 256 || rt.str_len(text) == 0 { return EMPTY }
+    let byte = rt.latin[rt.heap[sep.ix()+1].to_u32()]
+    let off = rt.heap[text.ix()+1].to_u32()
+    let last = rt.str_len(text)
+    let begin = 0u32
+    let field = 0u32
+    for i in 0u32..last {
+        if rt.latin[off+i] == byte {
+            if field == index.ix() { last = i; break }
+            begin = i+1
+            field += 1
+        }
+    }
+    if field != index.ix() { return EMPTY }
+    rt.poll()?
+    let v = rt.substring(text,begin,last)
+    rt.fuel -= 4
+    if rt.host.o.timings { rt.host.clock.add("js elided splits #n",1) }
+    v
+}
+
+@inline
+priv fn bitset_has(b0: u64, b1: u64, b2: u64, b3: u64, ch: u8) -> bool {
+    let w = if ch < 64 { b0 } else if ch < 128 { b1 } else if ch < 192 { b2 } else { b3 }
+    ((w >> (ch & 63).to_u64()) & 1) != 0
 }

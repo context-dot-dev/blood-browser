@@ -1,15 +1,20 @@
 // Judge each dimension independently. Use positions only in memory to
 // identify pages to replay. No reference identifiers go in the report.
 export const axes=['content','visual'];
+function vote(row,axis){
+  const value=row?.pass?.[axis];
+  if(typeof value!=='boolean')throw Error('invalid '+axis+' vote');
+  return Number(value);
+}
 export function count(rounds,i,axis){
-  return rounds.reduce((n,r)=>n+Number(r[i].pass[axis]),0);
+  return rounds.reduce((n,r)=>n+vote(r[i],axis),0);
 }
 export function compare(A,B){
   const n=A[0].length;
   if(!n||A.length!==3||B.length!==3||![...A,...B].every(r=>r.length===n))throw Error('need three complete pairs');
   const lost=new Map(), summary={};
   for(const axis of axes){
-    const totals=r=>r.map(a=>a.reduce((k,x)=>k+Number(x.pass[axis]),0));
+    const totals=r=>r.map(a=>a.reduce((k,x)=>k+vote(x,axis),0));
     const a=totals(A),b=totals(B),spread=Math.max(...a)-Math.min(...a);
     let base=0,next=0,gains=0,losses=0;
     for(let i=0;i<n;i++){

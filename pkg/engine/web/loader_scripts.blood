@@ -21,6 +21,8 @@ pub struct Script {
     pub ran: bool = false
     pub deps: Vec<u32> = []
     pub program: Vec<js.ast.Program> = []
+    /// For a module: one that it needs and that was still on its way when last looked at.
+    awaited: u32 = NO_SLOT
     /// Why its code can't run although it came: whether that's a syntax error, and what it says. A failure without this is
     /// one of loading, and only the script element hears of it.
     fault: Option<(bool, str)> = .None
@@ -43,6 +45,14 @@ pub struct Scripts {
     /// child-list observers. Binding handles live in the parked script heap.
     pub watch_parser: bool = false
     pub parser_edits: Vec<dom.Change> = []
+    /// `<details open>` from markup, by node, until their `toggle` has been.
+    pub unfolded: Vec<u32> = []
+    /// Open details in template contents have no task until connected.
+    pub template_details: base.IdSet = base.IdSet {}
+    /// `<svg>` elements inside others that the parser made, until their `load` has been.
+    pub drawings: Vec<base.NodeId> = []
+    /// The parser made some, and their first nodes haven't been told yet.
+    pub slots: bool = false
     /// SVG animations that wait for the document to load.
     pub timed: Vec<base.NodeId> = []
     /// Where those of a loaded document are: svg_events.blood.
@@ -54,6 +64,7 @@ pub struct Scripts {
     pub blocking: u32 = NO_SLOT
     pub deferred: Vec<u32> = []
     pub next: u64 = 0
+    pub again: Vec<u32> = []
     pub realm: u32 = NO_SLOT
     pub interactive: bool = false
     pub dom_ready: bool = false
@@ -61,12 +72,18 @@ pub struct Scripts {
     /// `document.open` made the parser: only `document.close` ends its input. And how often it did.
     pub opened: bool = false
     pub opens: u32 = 0
+    /// `stop()` cut the parser off: `document.open` and `document.write` do nothing from then on.
+    pub aborted: bool = false
     /// Steps within the document: entries of the session history made, changed or gone to.
     pub moves: u32 = 0
     pub ignore_destructive_writes: bool = false
     pub current: base.NodeId = base.NO_NODE
     pub modules: Map<str, u32> = Map.new()
-    pub imports: Map<str, str> = Map.new()
+    /// Flat (scope, name, address) triples to keep View within Blood's closure type limit.
+    pub imports: Vec<str> = []
+    /// Which module asked for what, for the first 1024 of them. A later import map leaves that alone.
+    /// Alternating referrers and names keep the Page type graph within the compiler limit.
+    pub asked: Vec<str> = []
 }
 
 priv fn classic_type(t: str) -> bool {
@@ -94,6 +111,7 @@ priv fn queue_script(mut h: Host, node: base.NodeId, parser: bool) {
     let module = kind == "module"
     if kind == "importmap" {
         h.doc.nodes[node.ix].flags |= dom.F_SCRIPT_STARTED
+        if script_source(h.doc, node).is_some() { h.schedule(.ScriptFailure, node.ix, 0, false); return }
         let text = h.doc.text_content(node)
         import_map(mut h, text)
         return
@@ -185,7 +203,7 @@ priv fn blocked(h: Host) -> bool {
     false
 }
 
-priv fn run_script(mut p: Page, ix: u32) {
+priv fn run_script(mut p: Page, ix: u32) needs { jsjit.RunGenerated } {
     // document.open (including implicit open from document.write) replaces
     // Scripts. No slot or pending count survives that call, even at the same ix.
     let opens = p.host.view.scripts.opens
@@ -208,31 +226,126 @@ priv fn run_script(mut p: Page, ix: u32) {
     if p.host.view.scripts.opens == opens { load_ended(mut p.host) }
 }
 
-/// Parser blockers and deferred scripts wait for styles; async scripts do not.
-priv fn script_tasks(mut p: Page) -> bool {
+/// Controller pumps can suspend a loader pass. Keep just the cursor,
+/// never a second queue (document.open replaces the queues themselves).
+@derive(Copy)
+priv enum LoadStage { Begin, Network, Windows, Urls, Parser, Html, Media, Resources, Blocking, Scripts, Deferred, Load }
+@derive(Copy)
+priv struct LoaderScan {
+    stage:LoadStage = .Begin
+    doc:u32 = 0
+    stop:u32 = 0
+    opens:u32 = 0
+    left:u64 = 0
+    item:u64 = 0
+    end:u64 = 0
+    waiting:bool = false
+    imported:bool = false
+}
+
+/// In a controller, resume after the last callback instead of restarting
+/// at the highest priority source. A synchronous caller still drains the
+/// same snapshots in one pass. Recheck once after a suspended scan ends:
+/// work added behind the cursor must not be stranded by a sleeping pump.
+priv fn script_tasks(mut p: Page, one:bool = false) -> bool needs { jsjit.RunGenerated } {
+    let scan = std.mem.replace(mut p.host.scheduler.loader, LoaderScan {})
+    let resumed = !(scan.stage is .Begin)
+    if !one { scan = LoaderScan {} }
+    let changed = scan_loader(mut p,mut scan,one)
+    if one && changed { p.host.scheduler.loader = scan }
+    changed || resumed
+}
+
+priv fn scan_loader(mut p:Page, mut s:LoaderScan, one:bool) -> bool needs { jsjit.RunGenerated } {
     if p.host.unsettled { p.host.bound.clear() }
-    if !p.host.bound.is_empty() && pump_network(mut p) { return true }
-    if !p.host.o.scripts { return false }
-    let changed = !p.host.tops.is_empty() && sweep_windows(mut p.host)
-    if changed { tell_leaving(mut p) }
-    if run_travels(mut p) { changed = true }
+    if s.stage is .Begin {
+        s.stage = .Network
+        s.left = p.host.bound.len()
+    }
+    if s.stage is .Network {
+        if s.left != 0 && !p.host.bound.is_empty() {
+            s.left -= 1
+            if pump_network(mut p) { return true }
+        }
+        s.stage = .Windows
+    }
+    if !p.host.o.scripts { s = LoaderScan {}; return false }
+    let changed = false
+    if s.stage is .Windows {
+        changed = !p.host.tops.is_empty() && sweep_windows(mut p.host)
+        if changed { tell_leaving(mut p) }
+        if run_travels(mut p) { changed = true }
+        // Keep this limit across yields even when listeners add frames.
+        s.stop = p.host.documents().saturating_add(MAX_FRAME_DEPTH)
+        s.stage = .Urls
+        if one && changed { return true }
+    }
     let back = p.host.at
-    let doc: u32 = 0
-    // A load listener can remove and reinsert its own frame indefinitely.
-    // Yield to the page deadline even when sweeping keeps the live count low.
-    let stop = p.host.documents().saturating_add(MAX_FRAME_DEPTH)
-    while doc < p.host.documents() && doc < stop {
+    defer { p.host.enter(back) }
+    while s.doc < p.host.documents() && s.doc < s.stop {
         if p.host.documents() >= p.host.sweep_at { sweep_documents(mut p) }
-        p.host.enter(doc)
-        doc += 1
-        if p.host.view.retired || p.host.view.phase is .Failed | .Requested | .Empty { continue }
-        if run_script_urls(mut p) { changed = true }
-        if due_scripts(mut p) { changed = true }
+        p.host.enter(s.doc)
+        if !p.host.view.retired && !(p.host.view.phase is .Failed | .Requested | .Empty) {
+            if s.stage is .Urls { s.opens = p.host.view.scripts.opens }
+            if s.opens == p.host.view.scripts.opens && scan_document(mut p,mut s,one,mut changed) {
+                // Up to the async sweep the ordinary pass continues on
+                // the replacement document. Keep that position, not the
+                // old queue. Once scanning script slots, an open ends
+                // this document's pass instead. An open *between* turns
+                // still invalidates the cursor at the check above.
+                if s.stage is .Parser | .Html | .Media | .Resources | .Blocking {
+                    s.opens = p.host.view.scripts.opens
+                }
+                return true
+            }
+        }
+        s.doc += 1
+        s.stage = .Urls
+        if one && changed { return true }
+    }
+    s = LoaderScan {}
+    changed
+}
+
+/// Keep the synchronous path's O(1) snapshot. A controller consumes
+/// only the front item and leaves both the tail and any subsequent
+/// appends in the document (so a replacement discards them together).
+priv fn loader_batch<T: std.Storable>(mut queue:Vec<T>, mut left:u64, one:bool) -> Vec<T> {
+    if !one { return std.mem.take(mut queue) }
+    // Count on first entry, after the preceding stage's checkpoint.
+    // The caller advances stages as soon as the count reaches zero.
+    if left == 0 { left = queue.len() }
+    if queue.is_empty() { left = 0; return [] }
+    left -= 1
+    if queue.len() == 1 { return std.mem.take(mut queue) }
+    let item = queue.remove(0) catch { NotFound {} => return [] }
+    let out:Vec<T> = []
+    out.push(move item)
+    move out
+}
+
+/// True suspends the scan at this document. False advances to the
+/// next document, including when a callback replaced the old queues.
+priv fn scan_document(mut p:Page, mut s:LoaderScan, one:bool, mut changed:bool) -> bool needs { jsjit.RunGenerated } {
+    if s.stage is .Urls {
+        s.stage = .Parser
+        if run_script_urls(mut p) { changed = true; if one { return true } }
+    }
+    if s.stage is .Parser {
+        s.stage = .Html
+        if due_scripts(mut p) { changed = true; if one { return true } }
+    }
+    if s.stage is .Html {
         if !p.host.unsettled && p.host.view.scripts.realm != NO_SLOT && resource_ready(p.host) {
             let _ = dispatch(mut p, .HtmlResources)
             changed = true
         }
-        let media_events = std.mem.take(mut p.host.view.scripts.media_events)
+        s.left = 0
+        s.stage = .Media
+        if one && changed { return true }
+    }
+    if s.stage is .Media {
+        let media_events = loader_batch(mut p.host.view.scripts.media_events,mut s.left,one)
         let opened = p.host.view.scripts.opens
         for (ix, generation, n, kind) in media_events {
             if p.host.view.scripts.opens != opened { break }
@@ -241,17 +354,28 @@ priv fn script_tasks(mut p: Page) -> bool {
             fire(mut p, kind, n)
             changed = true
         }
-        let finished = std.mem.take(mut p.host.view.scripts.resources)
+        if p.host.view.scripts.opens != opened { s.left = 0 }
+        if one && s.left != 0 { return true }
+        s.stage = .Resources
+        if one && changed { return true }
+    }
+    if s.stage is .Resources {
+        let finished = loader_batch(mut p.host.view.scripts.resources,mut s.left,one)
         let before = p.host.view.scripts.opens
         for r in finished {
-            // A listener opened the document again: the others are for nodes that are gone.
             if p.host.view.scripts.opens != before { break }
             fire(mut p, if r.1 { "load" } else { "error" }, r.0)
             changed = true
         }
+        if p.host.view.scripts.opens != before { s.left = 0 }
+        if one && s.left != 0 { return true }
+        s.stage = .Blocking
+        if one && changed { return true }
+    }
+    if s.stage is .Blocking {
         while p.host.view.scripts.blocking != NO_SLOT && !blocked(p.host) {
             let ix = p.host.view.scripts.blocking
-            if !runnable(p.host.view.scripts, ix) { break }
+            if !runnable(mut p.host.view.scripts, ix) { break }
             p.host.view.scripts.blocking = NO_SLOT
             if p.host.view.scripts.suspended && !p.host.view.parser.is_empty() {
                 p.host.view.parser[0].resume_script()
@@ -263,97 +387,142 @@ priv fn script_tasks(mut p: Page) -> bool {
                 let _ = due_scripts(mut p)
             }
             changed = true
+            // parse_more may already have exposed another runnable
+            // blocker. Resume here before scanning any async scripts.
+            if one { return true }
         }
-        let opens = p.host.view.scripts.opens
-        let waiting = false
-        for i in 0..p.host.view.scripts.items.len() {
-            if p.host.view.scripts.opens != opens { break }
-            if p.host.view.scripts.items[i].importing && runnable(p.host.view.scripts, i.to_u32()) {
+        s.stage = .Scripts
+        s.item = 0
+        s.end = p.host.view.scripts.items.len()
+        s.waiting = false
+        s.imported = false
+    }
+    let opens = p.host.view.scripts.opens
+    if s.stage is .Scripts {
+        // A dynamic import and its item's ordinary script order are two
+        // checks of the same slot. Do not retry the import on resumption.
+        while s.item < s.end && s.item < p.host.view.scripts.items.len() {
+            if p.host.view.scripts.opens != opens { return false }
+            let i = s.item
+            if !s.imported && p.host.view.scripts.items[i].importing && runnable(mut p.host.view.scripts, i.to_u32()) {
                 let _ = dispatch(mut p, .Script(i.to_u32()))
                 changed = true
-                if p.host.view.scripts.opens != opens { break }
+                if p.host.view.scripts.opens != opens { return false }
+                if p.host.view.scripts.items[i].importing && !p.host.view.scripts.again.contains(i.to_u32()) {
+                    if p.host.view.scripts.again.is_empty() { p.host.schedule(.ImportAgain, 0, 0, false) }
+                    p.host.view.scripts.again.push(i.to_u32())
+                }
                 p.host.view.scripts.items[i].importing = false
+                s.imported = true
+                if one { return true }
             }
+            s.item += 1
+            s.imported = false
             let order = p.host.view.scripts.items[i].order
             if p.host.view.scripts.items[i].ran || !(order is .Async | .Ordered) { continue }
-            if waiting && order is .Ordered { continue }
-            if !runnable(p.host.view.scripts, i.to_u32()) {
-                if order is .Ordered { waiting = true }
+            if s.waiting && order is .Ordered { continue }
+            if !runnable(mut p.host.view.scripts, i.to_u32()) {
+                if order is .Ordered { s.waiting = true }
                 continue
             }
             run_script(mut p, i.to_u32())
             changed = true
+            if one { return true }
         }
-        if p.host.view.scripts.opens != opens { continue }
+        if p.host.view.scripts.opens != opens { return false }
+        if load_inner_drawings(mut p) { changed = true }
+        if p.host.view.scripts.opens != opens { return false }
+        s.stage = .Deferred
+        s.end = p.host.view.scripts.deferred.len()
+    }
+    if s.stage is .Deferred {
         if p.host.view.phase is .Interactive && !p.host.view.scripts.dom_ready {
             let root = p.host.doc.root
             if !p.host.view.scripts.interactive {
                 p.host.view.scripts.interactive = true
                 fire(mut p, "readystatechange", root)
             }
-            while p.host.view.scripts.opens == opens && p.host.view.scripts.next < p.host.view.scripts.deferred.len() && !blocked(p.host) {
+            while (!one || p.host.view.scripts.next < s.end) && p.host.view.scripts.opens == opens && p.host.view.scripts.next < p.host.view.scripts.deferred.len() && !blocked(p.host) {
                 let ix = p.host.view.scripts.deferred[p.host.view.scripts.next]
-                if !runnable(p.host.view.scripts, ix) { break }
+                if !runnable(mut p.host.view.scripts, ix) { break }
                 p.host.view.scripts.next += 1
                 run_script(mut p, ix)
                 changed = true
+                if one { return true }
             }
-            if p.host.view.scripts.opens != opens { changed = true; continue }
+            if p.host.view.scripts.opens != opens { changed = true; return false }
             if p.host.view.scripts.next == p.host.view.scripts.deferred.len() {
+                toggle_parsed(mut p)
+                if p.host.view.scripts.opens != opens { changed = true; return false }
+                if std.mem.take(mut p.host.view.scripts.slots) && (p.host.view.scripts.realm != NO_SLOT || p.host.doc.atoms.find("onslotchange").is_some()) {
+                    let _ = dispatch(mut p, .Slots)
+                    if p.host.view.scripts.opens != opens { changed = true; return false }
+                }
                 p.host.view.scripts.dom_ready = true
                 p.host.view.ready_at = now()
                 p.host.platform.realm.timing.content_start = elapsed_ms(p.host)
                 fire(mut p, "DOMContentLoaded", root)
-                if p.host.view.scripts.opens != opens { changed = true; continue }
+                if p.host.view.scripts.opens != opens { changed = true; return false }
                 p.host.platform.realm.timing.content_end = elapsed_ms(p.host)
                 maybe_complete(mut p.host)
+                s.stage = .Load
                 changed = true
+                if one { return true }
             }
         }
-        if p.host.view.phase is .Complete && (p.host.view.parent != NO_SLOT || p.host.view.creator != NO_SLOT || p.host.view.context > 0 && p.host.view.context != NO_SLOT) && pending_navigation(mut p) {
-            changed = true
-            continue
-        }
-        if p.host.view.phase is .Complete && !p.host.view.scripts.loaded {
-            if p.host.view.scripts.realm != NO_SLOT && p.host.o.visuals {
-                let _ = p.host.start_late_loads()
-                if p.host.view.pending != 0 { p.host.view.phase = .Interactive; continue }
-            }
-            p.host.view.scripts.loaded = true
-            reload_scroll(mut p.host)
-            let root = p.host.doc.root
-            fire(mut p, "readystatechange", root)
-            p.host.platform.realm.timing.load_start = elapsed_ms(p.host)
-            fire(mut p, "load", base.NO_NODE)
-            if p.host.view.scripts.opens == opens {
-                start_timers(mut p.host)
-                p.host.view.load_over = true
-                p.host.platform.realm.timing.load_end = elapsed_ms(p.host)
-                if p.host.platform.realm.timing.largest_wanted { p.host.request_frame(0.0) }
-                if p.host.o.timings && p.host.at == 0 { p.host.scheduler.load_stamp = now() }
-            }
-            if p.host.view.parent != NO_SLOT {
-                let child = p.host.at
-                let owner = p.host.view.owner
-                let asleep = p.host.view.asleep
-                let barred = p.host.view.barred
-                p.host.enter(p.host.view.parent)
-                if !asleep { fire(mut p, if barred && holds_document(p.host.doc, owner) { "error" } else { "load" }, owner) }
-                p.host.enter(child)
-            }
-            // Initial page transition: after the window load checkpoint
-            // and the frame element's load, before releasing the parent.
-            if !p.host.view.retired && p.host.view.scripts.opens == opens {
-                fire(mut p, "pageshow", base.NO_NODE)
-            }
-            if p.host.view.parent != NO_SLOT { left_frame(mut p.host) }
-            if p.host.view.print_pending {
-                p.host.view.print_pending = false
-                let _ = dispatch(mut p, .Print)
-            }
-            changed = true
-        }
+        s.stage = .Load
     }
-    p.host.enter(back)
-    changed
+    if p.host.view.phase is .Complete && (p.host.view.parent != NO_SLOT || p.host.view.creator != NO_SLOT || p.host.view.context > 0 && p.host.view.context != NO_SLOT) && pending_navigation(mut p) {
+        changed = true
+        return false
+    }
+    if p.host.view.phase is .Complete && !p.host.view.scripts.loaded {
+        if p.host.view.scripts.realm != NO_SLOT && p.host.o.visuals {
+            let _ = p.host.start_late_loads()
+            if p.host.view.pending != 0 { p.host.view.phase = .Interactive; return false }
+        }
+        p.host.view.scripts.loaded = true
+        reload_scroll(mut p.host)
+        let root = p.host.doc.root
+        fire(mut p, "readystatechange", root)
+        // A listener opened the document again: the new one loads by itself.
+        if p.host.view.scripts.opens != opens { changed = true; return false }
+        load_drawings(mut p)
+        if p.host.view.scripts.opens != opens { changed = true; return false }
+        p.host.platform.realm.timing.load_start = elapsed_ms(p.host)
+        fire(mut p, "load", base.NO_NODE)
+        if p.host.view.scripts.opens == opens {
+            start_timers(mut p.host)
+            p.host.view.load_over = true
+            p.host.platform.realm.timing.load_end = elapsed_ms(p.host)
+            if p.host.platform.realm.timing.largest_wanted { p.host.request_frame(0.0) }
+            if p.host.o.timings && p.host.at == 0 { p.host.scheduler.load_stamp = now() }
+        }
+        if p.host.view.parent != NO_SLOT {
+            let child = p.host.at
+            let owner = p.host.view.owner
+            let asleep = p.host.view.asleep
+            let barred = p.host.view.barred
+            p.host.enter(p.host.view.parent)
+            if !asleep { fire(mut p, if barred && holds_document(p.host.doc, owner) { "error" } else { "load" }, owner) }
+            p.host.enter(child)
+        }
+        // Initial page transition: after the window load checkpoint
+        // and the frame element's load, before releasing the parent.
+        if !p.host.view.retired && p.host.view.scripts.opens == opens {
+            fire(mut p, "pageshow", base.NO_NODE)
+        }
+        // Whoever waits for the load may type at once. The page's own listeners came first, as in Chrome,
+        // where the first frame of a small page follows its load.
+        if p.host.view.parent == NO_SLOT && !p.host.view.retired && p.host.view.scripts.opens == opens && autofocus_waits(p.host) {
+            let _ = dispatch(mut p, .Autofocus)
+        }
+        if p.host.view.parent != NO_SLOT { left_frame(mut p.host) }
+        if p.host.view.print_pending {
+            p.host.view.print_pending = false
+            let _ = dispatch(mut p, .Print)
+        }
+        changed = true
+    }
+    false
 }

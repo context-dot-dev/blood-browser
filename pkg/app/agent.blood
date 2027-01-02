@@ -35,12 +35,15 @@ blood-browser run FILE.js [--allow-origin URL] [--allow-private-networks] [--dow
   --tools LIST limits calls. --secret NAME=https://site grants a named
   credential to page.fill({selector:"#password",secret:"NAME"}).
   --attach PATH binds a named upload for replay. Tabs accept @1, @2 in list order.
+  --storage-state-in FILE starts with the cookies and local storage in FILE,
+  --storage-state-out FILE saves them after a script that didn't fail. The JSON
+  is Playwright's storageState. It holds live sign-ins, unencrypted, mode 0600.
   --trace writes step metadata (not arguments) as JSON lines on stderr.
 """
 
 /// Trace mode always writes JSON Lines, including failures. Do not copy
 /// exceptions from page code, private filenames or input values to traces.
-priv fn agent_command(args:Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+priv fn agent_command(args:Vec<str>) -> u8 needs { jsjit.RunGenerated, std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
     if !args.contains("--trace") { return agent_start(args)? }
     agent_start(args) catch {
         ApiError { message,.. } => {
@@ -57,15 +60,16 @@ priv fn agent_command(args:Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host
     }
 }
 
-priv fn agent_start(args:Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+priv fn agent_start(args:Vec<str>) -> u8 needs { jsjit.RunGenerated, std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
     let run = args[0] == "run"
     if args.contains("--help") || args.contains("-h") { std.sys.Stdio.write_out(if run { "$SCRIPT_HELP\n" } else { "$AGENT_HELP\n" })?; return 0 }
     if run && args.len() < 2 { fail bad("run needs a script path") }
     let opts = agent_options(args,if run { 2 } else { 1 })?
+    if !run && (opts.state_in != "" || opts.state_out != "") { fail bad("--storage-state-in and --storage-state-out need blood-browser run") }
     let cfg = tool_config(opts.flags)?
     let signals = std.sys.Signals.open([.Term,.Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
-    let f = Front { cfg:move cfg,poller:std.sys.Poll.open()?,port:0,browser_id:uuid(),by_sid:Map.new(),env:[],scratch:std.bytes.Bytes.zeroed(262144) }
+    let f = Front { cfg:move cfg,poller:std.sys.Poll.open()?,port:0,browser_id:uuid(),by_sid:Map.new(),env:tool_worker_env(),scratch:std.bytes.Bytes.zeroed(262144) }
     defer {
         for t in 0..f.targets.len() { stop_page(mut f,t) }
         for k in 0..f.dead.len() { let pid = f.dead[k]; let st = std.sys.SpawnStatus { value:0 }; let _ = std.sys.ProcSys.wait(pid,mut st,0) ?? 0 }
@@ -85,9 +89,18 @@ priv fn agent_start(args:Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, 
     }
     if run {
         let source = script_source(args[1])?
+        let (state_in,state_out) = (a.opts.state_in.clone(),a.opts.state_out.clone())
+        if state_out != "" { state_write(state_out,.None)? }
+        if state_in != "" {
+            let at = find_context(f,a.browser.context) ?? fail bad("Could not start browser")
+            state_read(mut f.contexts[at],state_in)?
+        }
         let answer = script_run_local(mut f,mut a,signals,source,false)?
-        if answer != "" { std.sys.Stdio.write_out("$answer\n")? }
+        // A closed pipe at the output is no reason to lose a sign-in, nor the other way round.
+        let printed = try { if answer != "" { std.sys.Stdio.write_out("$answer\n")? } }
         agent_later(mut a)
+        if state_out != "" { state_save(mut f,a,signals,state_out)? }
+        printed?
         return 0
     }
     agent_session(mut f,mut a,signals)?
@@ -96,7 +109,7 @@ priv fn agent_start(args:Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, 
 
 priv fn agent_reply(mut f:Front,t:u64,v:std.json.Value) {
     if f.local_target != f.targets[t].id || j_at(v,"seq").as_u64() != .Some(f.local_call) { return }
-    f.local_result = .Some(ToolResult { text:j_str(v,"text"),failed:j_bool(v,"failed",false),png:j_str(v,"png"),replay:j_str(v,"replay") })
+    f.local_result = .Some(ToolResult { text:j_str(v,"text"),failed:j_bool(v,"failed",false),png:j_str(v,"png"),replay:j_str(v,"replay"),next_offset:j_at(v,"nextOffset").as_u64() ?? 0 })
 }
 
 priv fn agent_poll(mut f:Front,signals:std.sys.SignalWatcher,wait:u64) -> bool needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
@@ -127,6 +140,8 @@ priv fn agent_call(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,name:st
     let seq = a.calls
     let until = web.deadline_in(std.num.min(j_num(args,"timeoutMs",30000.0).to_u64(),60000)+1000)
     f.local_call = seq
+    // Opening and closing tabs answers at once, without a poll to collect the ended processes.
+    reap(mut f)
     if name == "search" && a.opts.search != "" && a.opts.search != "web" {
         let t = tool_named("search") ?? return tool_bad("No search tool")
         let why = tool_validate(t,args)
@@ -181,14 +196,13 @@ priv fn agent_whole(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,name:s
     // One call for the user is one step in the recording and in the trace.
     let text = ""
     let page = first.text.clone()
+    let next = first.next_offset
     let failed = first.failed
     a.recording = false
     a.trace = false
     loop {
-        let next = agent_next(page)
         if failed || next == 0 { text.push(page); break }
-        let end = page.find("\n") ?? page.len()
-        text.push(page[std.num.min(end+1,page.len())..])
+        text.push(agent_page_body(page,next))
         if name == "evaluate" { text = "The value is over 64,000 bytes. Return less, or read it in parts with offset and limit."; failed = true; break }
         if text.len() >= most {
             a.later = "Cut after ${text.len()} bytes. Add offset=$next for the rest."
@@ -197,6 +211,7 @@ priv fn agent_whole(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,name:s
         let more = agent_call(mut f,mut a,signals,name,args_with(args,next))?
         failed = more.failed
         page = more.text.clone()
+        next = more.next_offset
         if failed { text = "" }
     }
     a.recording = record
@@ -209,9 +224,10 @@ priv fn agent_later(mut a:Agent) needs { std.sys.Stdio } {
     a.later = ""
 }
 
-priv fn agent_next(page:str) -> u64 {
-    if !page.starts_with("nextOffset=") { return 0 }
-    std.num.parse_u64(page[11..page.find("\n") ?? page.len()]) ?? 0
+priv fn agent_page_body(page:str,next:u64) -> str {
+    if next == 0 || !page.starts_with("nextOffset=") { return base.own(page) }
+    let end = page.find("\n") ?? page.len()
+    base.own(page[std.num.min(end+1,page.len())..])
 }
 
 priv fn args_with(args:std.json.Value,offset:u64) -> std.json.Value {

@@ -14,12 +14,32 @@ test "redirect only replays the upload on a preserving hop" {
         } else {
             assert next.method == "GET" && next.body.is_empty() && next.headers.is_empty()
         }
-        assert redirect_status(status)
+        assert net.redirect_status(status)
     }
-    assert !redirect_status(304)
+    assert !net.redirect_status(304)
+}
+
+test "form-action survives DevTools navigation and redirect method changes" {
+    let lists: Vec<net.FormActionPolicy> = [net.FormActionPolicy { sources: ["https://a.test/submit"], page: 123 }]
+    let form = net.Request { url: "https://a.test/submit", method: "POST", body: [1], form_origin: "https://a.test",
+        chain: net.Chain { secure_context: true, form_submission: true },
+        form_action: std.json.encode(lists) }
+    let first = net.Request { url: form.url.clone(), method: "POST" }
+    take_body(mut first, form)
+    assert first.form_action == form.form_action && first.form_origin == form.form_origin
+    for status in [301u16,302u16,303u16,307u16,308u16] {
+        let next = net.Request { url: "https://a.test/done" }
+        redirect_upload(mut next, first, status)
+        assert next.chain.secure_context && next.chain.form_submission && next.form_origin == form.form_origin
+        let policies = std.json.decode<Vec<net.FormActionPolicy>>(next.form_action)?
+        assert next.chain.hops == 1 && policies.len() == 1 && policies[0].page == 123
+        assert net.form_action_allows(std.url.parse(next.url)?, next.form_origin, policies, next.chain.hops == 0)
+        assert !net.form_action_allows(std.url.parse("https://other.test/done")?, next.form_origin, policies, false)
+    }
 }
 
 test "same-document fragment navigation does not consume a form POST" {
+    provide { jsjit.RunGenerated.Off } {
     let c = Cdp {
         id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
         net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
@@ -70,10 +90,11 @@ test "same-document fragment navigation does not consume a form POST" {
     p.host.tools.sessions.clear()
     let allowed = navigate(mut c, mut p, 0, "http://127.0.0.1:8080/next", "", 0, 0)?
     assert allowed.is_none() && c.nav.is_some()
+    }
 }
 
 
-test "an HTTPS form stays protected after the inspector rebuilds a navigation and follows a redirect" {
+test "inspector form redirects allow HTTP top-level navigation but still protect frames" {
     let form = net.Request { url: "https://a.example/submit", method: "POST", body: [1, 2, 3],
         chain: net.Chain { secure_context: true, form_submission: true } }
     let first = net.Request { url: form.url.clone(), method: form.method.clone(), mode: .Navigate, dest: .Document }
@@ -84,11 +105,14 @@ test "an HTTPS form stays protected after the inspector rebuilds a navigation an
         redirect_upload(mut next, first, status)
         assert next.chain.form_submission && next.chain.secure_context
         assert (next.method == "POST" && next.body == form.body) == (status >= 307)
-        assert net.blocks_mixed_content(next.mode, next.dest, .None, std.url.parse(next.url)?, next.chain)
+        let target = std.url.parse(next.url)?
+        assert !net.blocks_mixed_content(next.mode, next.dest, .None, target, next.chain)
+        assert net.blocks_mixed_content(next.mode, .Frame, .None, target, next.chain)
     }
 }
 
 test "document.open announces lifecycle init before its new completion" {
+    provide { jsjit.RunGenerated.Off } {
     let c = Cdp {
         id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
         net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
@@ -120,9 +144,384 @@ test "document.open announces lifecycle init before its new completion" {
     // counter on the surviving frame must not announce another one.
     c.tx.clear()
     replace_document(mut c, mut p,"https://example.test/next","second")
-    c.committed(p,0)
+    c.committed(mut p,0)
     assert std.text.from_utf8_lossy(c.tx).contains("\"name\":\"init\"")
     c.tx.clear()
     sync_phases(mut c, mut p)
     assert !std.text.from_utf8_lossy(c.tx).contains("\"name\":\"init\"")
+    }
+}
+
+test "a preload with nothing to run makes its named world only when it is to run at once" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.sess.push(PageSess { ix: 1, sid: "", runtime: true })
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "about:blank")
+    for (now, worlds) in [(false, 0u64), (true, 1u64), (true, 1u64)] {
+        let v = std.json.Value.parse("{\"source\":\"\",\"worldName\":\"utility\",\"runImmediately\":$now}")?
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            let _ = page_command(mut c, mut p, 1, 1, "Page.addScriptToEvaluateOnNewDocument", v)?
+        }
+        assert c.worlds.len() == worlds
+        assert std.text.from_utf8_lossy(c.tx).contains("Runtime.executionContextCreated") == now
+    }
+    }
+}
+
+test "referrer: controlled frames and redirects cannot restore stripped details" {
+    let link = net.Request { url: "https://a.test/next", referrer: "https://a.test/from?q", referer_policy: "no-referrer" }
+    let frame = net.Request { url: link.url.clone(), referrer: link.referrer.clone(), mode: .Navigate, dest: .Frame }
+    take_body(mut frame, link)
+    assert frame.referer_policy == "no-referrer" && net.inspector_referer(frame) == ""
+    let head = net.Head { url: link.url.clone(), status: 302, status_text: "Found", protocol: "h2", redirected: false,
+        headers: [net.Header { name: "referrer-policy", value: "origin, unsafe-url, unknown" }] }
+    let next = net.Request { url: "https://a.test/final", referrer: link.referrer.clone() }
+    redirect_referrer(mut next, link, head)
+    assert next.referer_policy == "unsafe-url" && net.inspector_referer(next) == ""
+    link.referer_policy = "origin"
+    redirect_referrer(mut next, link, head)
+    assert net.inspector_referer(next) == "https://a.test/"
+    head.headers[0].value = "no-referrer"
+    link.referer_policy = "unsafe-url"
+    redirect_referrer(mut next, link, head)
+    assert net.inspector_referer(next) == ""
+}
+
+priv fn replay_lifecycle(mut c: Cdp, mut p: web.Page, seen: Steps) -> Vec<str> needs { jsjit.RunGenerated, std.tasks.Tasks } fails { CdpError } {
+    c.frames[0].seen = seen
+    c.tx = std.bytes.Bytes.new()
+    let on = std.json.Value.parse("{\"enabled\":true}") ?? .Null
+    let _ = page_domain(mut c, mut p, 1, 1, "Page.setLifecycleEventsEnabled", on)?
+    let names: Vec<str> = []
+    while take_frame(mut c.tx) is .Some(frame) {
+        let msg = std.json.Value.parse(std.text.from_utf8_lossy(frame.body)) ?? .Null
+        if j_str(msg, "method") == "Page.lifecycleEvent" {
+            names.push(j_str(j_at(msg, "params"), "name"))
+        }
+    }
+    names
+}
+
+/// Check the order and the shared request id, including the Page.navigate reply.
+priv fn navigation_packet(mut c: Cdp, loader: str, method: str) -> std.json.Value {
+    let .Some(frame) = take_frame(mut c.tx) else { assert false; return .Null }
+    assert frame.kind == FRAME_CDP && frame.session == 1
+    let msg = std.json.Value.parse(std.text.from_utf8_lossy(frame.body)) ?? .Null
+    if method == "Page.navigate" {
+        let result = j_at(msg, "result")
+        assert j_num(msg, "id", 0.0) == 7.0 && j_str(result, "loaderId") == loader
+        return result
+    }
+    let params = j_at(msg, "params")
+    let key = if method == "Fetch.requestPaused" { "networkId" } else { "requestId" }
+    assert j_str(msg, "method") == method && j_str(params, key) == loader
+    params
+}
+
+test "oversized final documents expose the response but fail Page.navigate" {
+    provide { jsjit.RunGenerated.Off } {
+    // A redirect status without a Location is also a final response.
+    for status in [200u16, 307u16, 429u16, 503u16] {
+        let c = runtime_test_cdp()
+        c.sess.push(PageSess { ix: 1, sid: "", network: true })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+        defer p.close()
+        net_modes(mut c, mut p)
+        let events = p.host.io.rx.sink()
+        defer events.release()
+        let url = "https://192.0.2.8/end"
+        let _ = navigate(mut c, mut p, 0, url, "", 1, 7)?
+        let .Some(nav) = c.nav.clone() else { assert false; return }
+        let id = net.ReqId { raw: nav.req }
+        let headers: Vec<net.Header> = [net.Header { name: "content-length", value: "67108865" }]
+        if status != 200 { headers.push(net.Header { name: "retry-after", value: "47" }) }
+        if status is 307 | 503 { p.host.io.tap.gate.armed.insert(id.raw, true) }
+        let head = net.Head { status, status_text: "", url: url.clone(), protocol: "h2", redirected: false, body_rejected: true,
+            headers: headers.clone(), wire: .Some(net.WireHeaders { sent: [], received: move headers }) }
+        let _ = events.send(.Head { id, head: move head })
+        assert p.host.io.next(0).is_none()
+        net_notes(mut c, mut p)
+        let _ = navigation_packet(mut c, nav.loader, "Network.requestWillBeSent")
+        let _ = navigation_packet(mut c, nav.loader, "Network.requestWillBeSentExtraInfo")
+        let extra = navigation_packet(mut c, nav.loader, "Network.responseReceivedExtraInfo")
+        let response = j_at(navigation_packet(mut c, nav.loader, "Network.responseReceived"), "response")
+        let code = status.to_u32().to_f64()
+        assert j_num(extra, "statusCode", 0.0) == code && j_num(response, "status", 0.0) == code
+        if status != 200 {
+            assert j_str(j_at(extra, "headers"), "retry-after") == "47"
+            assert j_str(j_at(response, "headers"), "retry-after") == "47"
+        }
+        assert c.tx.len() == 0 && c.nav.is_some() && c.frames[0].url == "about:blank" && !p.host.loads.contains(id.raw)
+
+        let _ = events.send(.Failed { id, kind: .TooLarge, message: "" })
+        assert p.host.io.next(0) is .Some(.Failed { kind: .TooLarge, .. })
+        net_notes(mut c, mut p)
+        let failure = navigation_packet(mut c, nav.loader, "Network.loadingFailed")
+        let reply = navigation_packet(mut c, nav.loader, "Page.navigate")
+        assert j_str(failure, "errorText") == "net::ERR_INSUFFICIENT_RESOURCES" && !j_bool(failure, "canceled", true)
+        assert j_str(reply, "errorText") == "net::ERR_INSUFFICIENT_RESOURCES"
+        assert c.tx.len() == 0 && c.nav.is_none() && c.frames[0].url == web.REFUSED_URL && c.unreached == url
+    }
+    }
+}
+
+test "an oversized 307 waits for Fetch and finishes the shared CDP request once" {
+    provide { jsjit.RunGenerated.Off } {
+    for method in ["", "Fetch.continueResponse", "Fetch.continueRequest", "Fetch.failRequest", "Fetch.fulfillRequest"] {
+    let c = runtime_test_cdp()
+    c.sess.push(PageSess { ix: 1, sid: "", network: true })
+    if method != "" {
+        // Skip the cookie lookup on the offline handle.
+        c.net.synchronous = true
+        c.sess[0].fetch = web.FetchPolicy { enabled: true, patterns: [web.FetchPattern { url: "*/start", kind: "Document", response: true }] }
+    }
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+    defer p.close()
+    net_modes(mut c, mut p)
+    let events = p.host.io.rx.sink()
+    defer events.release()
+    let url = "https://192.0.2.8/start"
+    let _ = navigate(mut c, mut p, 0, url, "", 1, 7)?
+    let .Some(nav) = c.nav.clone() else { assert false; return }
+    let id = net.ReqId { raw: nav.req }
+    let fields: Vec<net.Header> = [net.Header { name: "content-length", value: "67108865" },
+        net.Header { name: "location", value: "/next" }, net.Header { name: "retry-after", value: "47" }]
+    let head = net.Head { status: 307, status_text: "", url, protocol: "h2", redirected: false, body_rejected: true,
+        headers: fields.clone(), wire: .Some(net.WireHeaders { sent: [], received: move fields }) }
+    net_notes(mut c, mut p)
+    let _ = navigation_packet(mut c, nav.loader, "Network.requestWillBeSent")
+    let _ = events.send(.Head { id, head: move head })
+    assert p.host.io.next(0).is_none()
+    // Try both body commands before and after the transport failure.
+    let late = method is "Fetch.continueRequest" | "Fetch.fulfillRequest"
+    if !late { let _ = events.send(.Failed { id, kind: .TooLarge, message: "" }) }
+    if method != "" {
+        if !late { assert p.host.io.next(0).is_none() }
+        net_notes(mut c, mut p)
+        let pause = navigation_packet(mut c, nav.loader, "Fetch.requestPaused")
+        assert j_num(pause, "responseStatusCode", 0.0) == 307.0 && c.tx.len() == 0
+        assert c.nav is .Some(waiting) && waiting.req == id.raw
+        let job = q(j_str(pause, "requestId"))
+        let read = std.json.Value.parse("{\"requestId\":$job}")?
+        assert (try fetch_command(mut c, mut p, 1, 8, "Fetch.getResponseBody", read)).is_err()
+        assert (try fetch_command(mut c, mut p, 1, 9, "Fetch.takeResponseBodyAsStream", read)).is_err()
+        let extra = match method {
+            "Fetch.failRequest" => ",\"errorReason\":\"BlockedByClient\""
+            "Fetch.fulfillRequest" => ",\"responseCode\":200,\"body\":\"\""
+            _ => ""
+        }
+        let args = std.json.Value.parse("{\"requestId\":$job$extra}")?
+        let _ = fetch_command(mut c, mut p, 1, 10, method, args)?
+        if late { let _ = events.send(.Failed { id, kind: .TooLarge, message: "" }) }
+        assert p.host.io.next(0).is_none()
+        if method == "Fetch.failRequest" {
+            net_notes(mut c, mut p)
+            let failure = navigation_packet(mut c, nav.loader, "Network.loadingFailed")
+            let reply = navigation_packet(mut c, nav.loader, "Page.navigate")
+            assert j_str(failure, "errorText") == "net::ERR_BLOCKED_BY_CLIENT" && j_str(reply, "errorText") == "net::ERR_BLOCKED_BY_CLIENT"
+            assert c.tx.len() == 0 && c.nav.is_none()
+            continue
+        }
+        if method == "Fetch.fulfillRequest" {
+            net_notes(mut c, mut p)
+            let response = j_at(navigation_packet(mut c, nav.loader, "Network.responseReceived"), "response")
+            assert j_num(response, "status", 0.0) == 200.0 && j_str(response, "url") == nav.url
+            assert !j_has(navigation_packet(mut c, nav.loader, "Page.navigate"), "errorText")
+            let _ = navigation_packet(mut c, nav.loader, "Network.loadingFinished")
+            assert c.tx.len() == 0 && c.nav.is_none() && !c.damaged
+            continue
+        }
+    }
+    assert p.host.io.next(0) is .Some(.Failed { kind: .TooLarge, .. })
+    net_notes(mut c, mut p)
+    net_notes(mut c, mut p)
+    let _ = navigation_packet(mut c, nav.loader, "Network.requestWillBeSentExtraInfo")
+    let extra = navigation_packet(mut c, nav.loader, "Network.responseReceivedExtraInfo")
+    assert j_num(extra, "statusCode", 0.0) == 307.0 && j_str(j_at(extra, "headers"), "retry-after") == "47"
+    let next = navigation_packet(mut c, nav.loader, "Network.requestWillBeSent")
+    assert j_bool(next, "redirectHasExtraInfo", false)
+    let redirect = j_at(next, "redirectResponse")
+    let headers = j_at(redirect, "headers")
+    assert j_num(redirect, "status", 0.0) == 307.0 && j_str(headers, "location") == "/next" && j_str(headers, "retry-after") == "47"
+    let target = "https://192.0.2.8/next"
+    assert j_str(j_at(next, "request"), "url") == target && c.tx.len() == 0
+    let .Some(active) = c.nav.clone() else { assert false; return }
+    assert active.req != nav.req && active.loader == nav.loader
+    let last = net.ReqId { raw: active.req }
+    let final = net.Head { status: 200, status_text: "", url: target.clone(), protocol: "h2", redirected: true,
+        headers: [net.Header { name: "content-type", value: "text/html" }] }
+    let _ = events.send(.Head { id: last, head: move final })
+    assert p.host.io.next(0) is .Some(.Head { .. })
+    let _ = events.send(.Done { id: last, bytes: [] })
+    assert p.host.io.next(0) is .Some(.Done { .. })
+    net_notes(mut c, mut p)
+    let response = j_at(navigation_packet(mut c, nav.loader, "Network.responseReceived"), "response")
+    assert j_num(response, "status", 0.0) == 200.0 && j_str(response, "url") == target
+    assert !j_has(navigation_packet(mut c, nav.loader, "Page.navigate"), "errorText")
+    let _ = navigation_packet(mut c, nav.loader, "Network.loadingFinished")
+    assert c.tx.len() == 0 && c.nav.is_none() && c.frames[0].url == target && !c.damaged
+    }
+    }
+}
+
+test "Page.stopLoading stops the committed document without cancelling API requests" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "about:blank" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let url = "http://127.0.0.1:8080/stream"
+    let _ = navigate(mut c, mut p, 0, url, "", 0, 0)?
+    let .Some(nav) = c.nav else { assert false }
+    let id = nav.req
+    nav_head(mut c, mut p, net.Head { url, status: 200, status_text: "OK", protocol: "http/1.1", redirected: false,
+        headers: [net.Header { name: "content-type", value: "text/html" }] })
+    assert c.nav.is_none() && p.host.loads.get_view(id).is_some()
+    let api = id + 100
+    p.host.loads.insert(api, web.Pending { doc: p.top, what: .Bound { api: 0, token: 1 } })
+    p.host.active += 1
+    provide { std.tasks.PoolTasks } {
+        let _ = page_domain(mut c, mut p, 0, 1, "Page.stopLoading", .Null)?
+        assert p.host.view.stopped && p.host.loads.get_view(id).is_none()
+        assert p.host.loads.get_view(api).is_some() && p.host.active == 1
+        // Repeated stops and already queued document bytes cannot revive the load.
+        let _ = page_domain(mut c, mut p, 0, 2, "Page.stopLoading", .Null)?
+    }
+    p.host.on_event(.Data { id: net.ReqId { raw: id }, bytes: std.bytes.of_str("<p>too late</p>") })
+    assert !p.html().contains("too late")
+    assert p.host.loads.get_view(api).is_some() && p.host.active == 1
+    }
+}
+
+test "a stop after DOMContentLoaded settles idle deadlines and permits a fresh document.open" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let _ = p.set_content("<p>old</p>", "about:blank")
+    c.frames[0].seen = Steps { commit:true, dom:true }
+    c.frames[0].loading = true
+    p.host.view.stopped = true
+    p.host.quiet_since = 0
+    p.host.quiet_two_since = 0
+    let before = std.perf.now_ns()
+    assert next_look(c,p) < before + 100_000_000
+    sync_phases(mut c,mut p)
+    assert !c.frames[0].loading && !c.frames[0].seen.load
+    assert c.frames[0].seen.almost && c.frames[0].seen.idle
+    assert next_look(c,p) > before + 1_000_000_000
+    let _ = p.evaluate("document.open();document.write('<p>new</p>');document.close();1")?
+    assert !p.host.view.stopped
+    sync_phases(mut c,mut p)
+    assert c.frames[0].opens == 1
+    }
+}
+
+test "Page.setLifecycleEventsEnabled replays networkAlmostIdle independently of networkIdle" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.sess.push(PageSess { ix: 1, sid: "s1", page: true })
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "loader-1", url: "http://127.0.0.1:8080/p" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>ok</p>", "http://127.0.0.1:8080/p")
+
+    provide { std.tasks.PoolTasks } {
+        assert replay_lifecycle(mut c, mut p, Steps { commit: true, dom: true, load: true, almost: true, idle: false })? == ["commit", "DOMContentLoaded", "load", "networkAlmostIdle"]
+        assert replay_lifecycle(mut c, mut p, Steps { commit: true, dom: true, load: true, almost: false, idle: false })? == ["commit", "DOMContentLoaded", "load"]
+        assert replay_lifecycle(mut c, mut p, Steps { commit: true, dom: true, load: true, almost: true, idle: true })? == ["commit", "DOMContentLoaded", "load", "networkAlmostIdle", "networkIdle"]
+    }
+    }
+}
+
+test "a navigation that fails takes the old page away, and one that is aborted doesn't" {
+    provide { jsjit.RunGenerated.Off } {
+    for error in ["net::ERR_ABORTED", "net::ERR_NAME_NOT_RESOLVED", "net::ERR_CERT_AUTHORITY_INVALID"] {
+        let c = Cdp {
+            id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://old.test/" })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<title>Old</title>", "https://old.test/")
+        c.nav = .Some(Nav { req: 5, url: "https://new.test/a", frame: 0, referrer: "", loader: "second", session: 0, cmd: 0, start_ns: 0 })
+        nav_failed(mut c, mut p, error)
+        assert c.nav.is_none()
+        if error == "net::ERR_ABORTED" {
+            assert p.title() == "Old" && c.frames[0].url == "https://old.test/" && c.frames[0].loader == "first" && c.unreached == ""
+            continue
+        }
+        assert p.title() == if error.contains("CERT") { "Privacy error" } else { "new.test" }
+        assert c.frames[0].url == web.REFUSED_URL && c.frames[0].loader == "second"
+        assert c.unreached == "https://new.test/a" && frame_json(c, p, 0).contains("\"unreachableUrl\":\"https://new.test/a\"")
+    }
+    }
+}
+
+test "window.stop looks past intercepted events but bounds its poll work" {
+    let commands = std.sync.Channel.unbounded<net.Cmd>()
+    defer commands.release()
+    let io = net.Handle.make(commands.sink(), std.sync.Channel.unbounded<net.Event>(), net.Boot.disabled(0.0, [0u8; 32]))
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.io.tap.mode = .Watch
+    let tx = p.host.io.rx.sink()
+    defer tx.release()
+    let other = net.ReqId { raw: 12 }
+    let nav = net.ReqId { raw: 13 }
+    p.host.io.tap.gate.armed.insert(other.raw, true)
+    let head = net.Head { status: 200, status_text: "OK", url: "http://127.0.0.1/next", redirected: false, headers: [], protocol: "http/1.1" }
+    let _ = tx.send(.Head { id: other, head: head.clone() })
+    let _ = tx.send(.Head { id: nav, head: head.clone() })
+    collect_before_stop(mut p.host)
+    assert p.host.io.tap.gate.paused.contains(other.raw)
+    assert p.host.backlog.len() == 1 && p.host.backlog[0] is .Head { id, .. } && id == nav
+    p.host.backlog.clear()
+    for _ in 0..33 { let _ = tx.send(.Data { id: other, bytes: [1] }) }
+    collect_before_stop(mut p.host)
+    assert p.host.io.rx.len() == 1 && p.host.backlog.is_empty()
+}
+
+test "a queued frame head is committed once without losing its body or unrelated events" {
+    provide { jsjit.RunGenerated.Off } {
+        let c = download_target()
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<iframe srcdoc='old'></iframe>", "https://example.test/")
+        p.wait(.Load, 2000)?
+        assert p.host.documents() == 2
+        let id = net.ReqId { raw: 44 }
+        let other = net.ReqId { raw: 45 }
+        let head = net.Head { status: 200, status_text: "OK", url: "https://example.test/next", redirected: false,
+            headers: [net.Header { name: "content-type", value: "text/html" }], protocol: "http/1.1" }
+        c.frames.push(FrameRec { doc: 1, id: "child", parent: 0, loader: "old", pending_loader: "new", pending_request: id.raw })
+        p.host.backlog.push(.Head { id: other, head: head.clone() })
+        p.host.backlog.push(.Head { id, head: head.clone() })
+        p.host.backlog.push(.Data { id, bytes: [65] })
+        p.host.backlog.push(.Done { id, bytes: [] })
+        finish_frame_request(mut c, mut p, id, .Some(head))
+        assert c.frames[1].loader == "new"
+        assert p.host.backlog.len() == 3
+        assert p.host.backlog[0] is .Head { id: seen, .. } && seen == other
+        assert p.host.backlog[1] is .Data { id: seen, bytes } && seen == id && bytes == [65]
+        assert p.host.backlog[2] is .Done { id: seen, .. } && seen == id
+    }
 }

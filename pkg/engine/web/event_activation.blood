@@ -13,7 +13,7 @@ priv struct Activation {
 /// `<a>` of SVG with an address.
 priv fn svg_link(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && d.at(n).kind is .Element && d.at(n).ns is .Svg && d.at(n).name == base.atom.A && !SVGURIReference_link(d, n).is_empty() }
 
-priv fn pre_activate(mut rt: js.Runtime, h: Handle, name: str) -> Activation {
+priv fn pre_activate(mut rt: js.Runtime, h: Handle, name: str) -> Activation needs { jsjit.RunGenerated } {
     let c = rt.host.slots.event.cls[h.ix]
     if name != "click" || c < CLS_MOUSE_EVENT || c > CLS_MOUSE_EVENT_END { return Activation {} }
     let n = base.NO_NODE
@@ -30,6 +30,7 @@ priv fn pre_activate(mut rt: js.Runtime, h: Handle, name: str) -> Activation {
     let a = Activation { node: n }
     if !rt.host.doc.is_element(n, base.atom.INPUT) { return a }
     let t = input_type(rt.host.doc, n)
+    if t == "image" { note_spot(mut rt, h, n) }
     if !(t is "checkbox" | "radio") { return a }
     a.checkable = true
     a.old = HTMLInputElement_checked(rt.host.doc, n)
@@ -45,13 +46,35 @@ priv fn pre_activate(mut rt: js.Runtime, h: Handle, name: str) -> Activation {
     a
 }
 
-priv fn input_changed(mut rt: js.Runtime, n: base.NodeId) {
+/// An image button sends where it was clicked. A click from the keyboard or a script is at its corner.
+priv fn note_spot(mut rt: js.Runtime, h: Handle, n: base.NodeId) needs { jsjit.RunGenerated } {
+    let x = 0i32
+    let y = 0i32
+    if field_or(mut rt, h, "pointerId", js.Value.int(0)) != js.Value.int(-1) {
+        let b = fresh_box(mut rt.host, n)
+        // As the button itself sees the point, whatever transforms are around it.
+        if b != layout.NONE && turned_back(box_matrix(rt.host, b, layout.NONE)) is .Some(back) {
+            // Click getters floor viewport coordinates. Round only after mapping the original point.
+            let px = field_or(mut rt, h, "clientX", js.Value.int(0)).as_num().to_f32()
+            let py = field_or(mut rt, h, "clientY", js.Value.int(0)).as_num().to_f32()
+            let at = back.apply(px, py)
+            let edge = rt.host.view.tree.boxes[b].border
+            x = (at.x - edge.l).round().to_i32()
+            y = (at.y - edge.t).round().to_i32()
+        }
+    }
+    let i = field_ix(mut rt.host, n)
+    rt.host.html_api.data[i].spot_x = x
+    rt.host.html_api.data[i].spot_y = y
+}
+
+priv fn input_changed(mut rt: js.Runtime, n: base.NodeId) needs { jsjit.RunGenerated } {
     let target = node_target(rt.host.doc, n)
     let _ = fire_event(mut rt, target, "input", true, false, true)
     let _ = fire_event(mut rt, target, "change", true, false, false)
 }
 
-priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted: bool) {
+priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted: bool) needs { jsjit.RunGenerated } {
     let n = a.node
     if n.is_none() { return }
     if !allowed {
@@ -69,7 +92,7 @@ priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted:
     if svg_link(rt.host.doc, n) {
         let link = SVGURIReference_link(rt.host.doc, n)
         if rt.host.resolve(link) is .Some(url) {
-            if trusted && opens_tab(rt) && url.starts_with("http") { open_apart(mut rt.host, url, false, "", true); return }
+            if trusted && opens_tab(rt) && url.starts_with("http") { if rt.host.view.no_popups { return }; let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone()); open_apart(mut rt.host, url, false, "", true, policy); return }
             if !follow_elsewhere(mut rt, n, url) { input_follow(mut rt, url, n, trusted) }
         }
         return
@@ -84,7 +107,9 @@ priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted:
         }
         "label" => {
             let control = HTMLLabelElement_control(rt.host.doc, n)
-            if control.is_some() && !rt.host.doc.has_attr(control, base.atom.DISABLED) {
+            // An `<output>`, `<meter>` or `<progress>` can't be disabled, so a fieldset doesn't matter to it.
+            let off = click_disabled(rt.host.doc, control) || html_custom_control(rt.host.doc, control) && control_disabled(rt.host.doc, control)
+            if control.is_some() && !off {
                 HTMLOrSVGOrMathMLElement_focus(mut rt, control, FocusOptions {})
                 synthetic_click(mut rt, control, trusted)
             }
@@ -119,7 +144,7 @@ priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted:
                     rt.host.tools.downloads.push((url.clone(), base.own(ha(rt.host.doc, n, "download")), move snapshot))
                     return
                 }
-                if trusted && opens_tab(rt) && url.starts_with("http") { open_apart(mut rt.host, url, false, "", true); return }
+                if trusted && opens_tab(rt) && url.starts_with("http") { if rt.host.view.no_popups { return }; let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone()); open_apart(mut rt.host, url, false, "", true, policy); return }
                 if follow_elsewhere(mut rt, n, url) { return }
                 input_follow(mut rt, url, n, trusted)
             }
@@ -136,11 +161,16 @@ priv fn opens_tab(rt: js.Runtime) -> bool { rt.host.tools.on && rt.host.events.i
 priv fn middle_click(mut rt: js.Runtime, on: base.NodeId) {
     let n = on
     while n.is_some() && !(html_tag(rt.host.doc, n) is "a" | "area" && rt.host.doc.has_attr(n, base.atom.HREF)) { n = rt.host.doc.at(n).parent }
-    if n.is_none() || !rt.host.tools.on { return }
-    if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) { if url.starts_with("http") { open_apart(mut rt.host, url, false, "", true) } }
+    if n.is_none() || !rt.host.tools.on || rt.host.view.no_popups { return }
+    if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) {
+        if url.starts_with("http") {
+            let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone())
+            open_apart(mut rt.host, url, false, "", true, policy)
+        }
+    }
 }
 
-pub fn synthetic_click(mut rt: js.Runtime, n: base.NodeId, trusted: bool) {
+pub fn synthetic_click(mut rt: js.Runtime, n: base.NodeId, trusted: bool) needs { jsjit.RunGenerated } {
     let ui = UIEventInit { base: EventInit { bubbles: true, cancelable: true, composed: true } }
     let mouse = MouseEventInit { base: EventModifierInit { base: move ui } }
     let h = PointerEvent_new(mut rt, "click", PointerEventInit { base: move mouse, pointer_id: -1 })
@@ -148,7 +178,7 @@ pub fn synthetic_click(mut rt: js.Runtime, n: base.NodeId, trusted: bool) {
     let _ = dispatch_event(mut rt, target, h, trusted)
 }
 
-priv fn input_follow(mut rt: js.Runtime, url: str, source: base.NodeId, user: bool) {
+priv fn input_follow(mut rt: js.Runtime, url: str, source: base.NodeId, user: bool) needs { jsjit.RunGenerated } {
     if is_script_url(url) {
         let here = rt.host.at
         send_script_url(mut rt.host, here, url)
@@ -164,13 +194,15 @@ priv fn input_follow(mut rt: js.Runtime, url: str, source: base.NodeId, user: bo
         // The event for a download has been.
         if !rt.host.doc.has_attr(source, base.atom.DOWNLOAD) && !(navigate_turn(mut rt, ask) ?? false) { return }
         // Navigation replaces the runtime. Never start it on a listener's stack.
-        rt.host.events.navigation = .Some((base.own(url), .None))
+        let policy = navigation_referrer_policy(rt.host.doc, source, rt.host.view.referer_policy.clone())
+        let from = NavigationSource { doc: rt.host.at, url: rt.host.doc.url.clone(), policy }
+        rt.host.events.navigation = .Some((base.own(url), from))
         rt.host.view.arrival = .Auto
         rt.host.view.initiator = rt.host.at
     }
 }
 
-priv fn input_submit(mut rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) {
+priv fn input_submit(mut rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) needs { jsjit.RunGenerated } {
     // With no default button, a second blocking field prevents implicit submission.
     if submitter.is_none() {
         let root = html_tree_root(rt.host.doc, form)
@@ -190,22 +222,33 @@ priv fn input_submit(mut rt: js.Runtime, form: base.NodeId, submitter: base.Node
     submit_form(mut rt, form, submitter, true)
 }
 
-priv fn input_close_dialog(mut rt: js.Runtime, n: base.NodeId) {
+priv fn input_close_dialog(mut rt: js.Runtime, n: base.NodeId) needs { jsjit.RunGenerated } {
     HTMLDialogElement_close(mut rt, n, .None)
 }
 
 /// Several changes before the task runs share a single notification, from
 /// the first old state to the current one. This includes detached details.
 priv fn queue_details(mut rt: js.Runtime, n: base.NodeId, was_open: bool) {
-    if !rt.host.doc.is_element(n, base.atom.DETAILS) || rt.host.events.details.contains(n.ix) { return }
+    if !rt.host.doc.is_element(n, base.atom.DETAILS) || rt.host.events.details.contains(n.ix) || rt.host.view.scripts.unfolded.contains(n.ix) { return }
     rt.host.events.details.insert(n.ix, was_open)
     rt.host.schedule(.Details, n.ix, 0, false)
 }
 
-priv fn notify_details(mut rt: js.Runtime, ix: u32) {
-    let .Some(was_open) = rt.host.events.details.remove(ix) else { return }
+priv fn notify_details(mut rt: js.Runtime, ix: u32) needs { jsjit.RunGenerated } {
+    let changed = rt.host.events.details.remove(ix)
+    let fresh = rt.host.view.scripts.unfolded.contains(ix)
+    if fresh { rt.host.view.scripts.unfolded.retain { x => x != ix } }
+    let was_open = changed ?? false
+    if changed.is_none() && !fresh { return }
     if ix >= rt.host.doc.nodes.len() { return }
     let node = base.NodeId { ix }
+    // Fragment parsing can put the node in a template after queuing its task.
+    if in_template(rt.host, node) {
+        if fresh { let _ = rt.host.view.scripts.template_details.insert(ix) }
+        return
+    }
+    // A detached toggle also satisfies any notification deferred by a template.
+    let _ = rt.host.view.scripts.template_details.remove(ix)
     let open = rt.host.doc.has_attr(node, base.atom.OPEN)
     let h = ToggleEvent_new(mut rt, "toggle", ToggleEventInit {
         old_state: if was_open { "open" } else { "closed" }, new_state: if open { "open" } else { "closed" }

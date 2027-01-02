@@ -20,6 +20,11 @@ test('an incomplete or contended series must not receive a median',()=>{
   const meta={versions:[],tasks:[['automation',100]]};
   const rows=[0,1,2].map(round=>({round,name:'blood',kind:'automation',count:100,ok:true,duration:123,ms:150,cpuSec:1,pssMiB:3,rssMiB:4,peakMiB:5}));
   assert.match(table(meta,rows),/123 \/ 123/);
+  assert.match(table(meta,rows.toReversed()),/123 \/ 123/);
+  for(const round of [3,-1,1.5,undefined,'2']){
+    const invalid=[rows[0],rows[1],{...rows[2],round}];
+    assert.doesNotMatch(table(meta,invalid),/123 \/ 123/);
+  }
   rows[1].discard=true;
   assert.doesNotMatch(table(meta,rows),/123 \/ 123/);
 });

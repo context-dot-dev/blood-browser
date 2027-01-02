@@ -48,6 +48,12 @@ export function flows({site,add,api,cli}) {
       [{type:'input',text:'été 42'},{click:'button'}]],
     keyboard:['<input>',`document.querySelector('input').onkeydown=e=>{if(e.key==='Enter')done(e.target.value)}`,
       'Kyoto',[{type:'input',text:'Kyoto'},{press:'Enter'}]],
+    fill:['<input value="Osaka">',`document.querySelector('input').onchange=e=>done(e.target.value)`,
+      'Kyoto',[{fill:'input',value:'Kyoto'},{press:'Tab'}]],
+    uncheck:['<input type="checkbox">',`document.querySelector('input').onchange=e=>{if(!e.target.checked)done('Off')}`,
+      'Off',[{check:'input'},{check:'input',checked:false}]],
+    ready:['<button>Go</button>',`document.querySelector('button').onclick=()=>setTimeout(()=>{window.ready=true},20)`,
+      'Ready',[{click:'button'},{wait_function:'window.ready'},{evaluate:'done("Ready")'}]],
     upload:['<input type="file" name="attachment">',`document.querySelector('input').onchange=e=>{
       const data=new FormData();data.append('attachment',e.target.files[0]);
       fetch('/upload',{method:'POST',body:data}).then(r=>r.text()).then(done)}`,'Received report.txt',

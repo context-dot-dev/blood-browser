@@ -18,6 +18,8 @@ priv struct FrameRec {
     seen: Steps = Steps {}
     loading: bool = false
     pending_request: u64 = 0
+    pending_from_page: bool = false
+    pending_tool: u64 = 0
     pending_start: u64 = 0
     pending_loader: str = ""
     /// `document.open` calls clients know of.
@@ -36,7 +38,7 @@ priv struct FrameRec {
     /// The registration of a service worker.
     service: u32 = NONE_IX
     /// Where it goes next, and when.
-    go: Option<(u64, str)> = .None
+    go: Option<(u64, str, web.NavigationSource)> = .None
 }
 
 /// A service worker that ended with the page it ran beside, while its registration goes on. For clients it's still
@@ -97,9 +99,18 @@ priv fn is_far(c: Cdp, p: web.Page, f: u32) -> bool {
     false
 }
 
+/// The front's detach can arrive after the frame and its sessions are gone.
+priv fn drop_frame_sessions(mut c: Cdp, mut p: web.Page, f: u32) {
+    let listeners: Vec<u32> = []
+    for s in c.sess { if s.worker == f && s.fetch.enabled { listeners.push(s.ix) } }
+    for ix in listeners { disable_fetch(mut c, mut p, ix) }
+    c.sess.retain { s => s.worker != f }
+    if !listeners.is_empty() { net_modes(mut c, mut p) }
+}
+
 /// Frame `f` shows a new document: it may become a target of its own, or stop being one, as frames do
 /// in Chrome when they change process. Here they all stay in the page's process.
-priv fn swap_frame(mut c: Cdp, p: web.Page, f: u32) {
+priv fn swap_frame(mut c: Cdp, mut p: web.Page, f: u32) {
     let far = is_far(c, p, f)
     let id = c.frames[f].id.clone()
     if !far && !c.frames[f].remote { return }
@@ -114,7 +125,7 @@ priv fn swap_frame(mut c: Cdp, p: web.Page, f: u32) {
         return
     }
     c.frames[f].remote = false
-    c.sess.retain { s => s.worker != f }
+    drop_frame_sessions(mut c, mut p, f)
     c.tell_front("{\"op\":\"worker_gone\",\"id\":\"$id\"}")
     c.emit_swap(up, "Page.frameAttached", "{\"frameId\":\"$id\",\"parentFrameId\":\"${c.frames[up].id}\"}")
 }
@@ -141,9 +152,10 @@ priv fn frame_json(c: Cdp, p: web.Page, f: u32) -> str {
     let name = if r.name == "" { "" } else { ",\"name\":${q(r.name)}" }
     let cut = r.url.find("#") ?? r.url.len()
     let hash = if cut < r.url.len() { ",\"urlFragment\":${q(r.url[cut..])}" } else { "" }
+    let missed = if f == 0 && c.unreached != "" && r.url == web.REFUSED_URL { ",\"unreachableUrl\":${q(c.unreached)}" } else { "" }
     let origin = origin_of(r.url)
     let secure = origin.starts_with("https:") || origin.contains("//127.0.0.1") || origin.contains("//localhost")
-    "{\"id\":\"${r.id}\"$parent,\"loaderId\":\"${r.loader}\"$name,\"url\":${q(r.url[..cut])}$hash,\"domainAndRegistry\":\"\",\"securityOrigin\":${q(origin)},\"mimeType\":${q(mime)},\"secureContextType\":\"${if secure { "Secure" } else { "InsecureScheme" }}\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
+    "{\"id\":\"${r.id}\"$parent,\"loaderId\":\"${r.loader}\"$name,\"url\":${q(r.url[..cut])}$hash$missed,\"domainAndRegistry\":\"\",\"securityOrigin\":${q(origin)},\"mimeType\":${q(mime)},\"secureContextType\":\"${if secure { "Secure" } else { "InsecureScheme" }}\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
 }
 
 priv fn frame_tree(c: Cdp, p: web.Page, f: u32) -> str {
@@ -197,7 +209,7 @@ pub fn Cdp.drop_worlds(mut c: Cdp, mut p: web.Page, frame: u32) {
         c.emit_in(frame, .Runtime, "Runtime.executionContextDestroyed", "{\"executionContextId\":$id,\"executionContextUniqueId\":\"$id.${c.frames[frame].loader}\"}")
     }
     c.worlds.retain { w => w.live }
-    forget_objects(mut c, mut p, { r => r.doc == doc }, false)
+    forget_objects(mut c, mut p, { r => r.doc == doc }, .HeapGone)
     let i: u64 = 0
     while i < c.waits.len() {
         if c.waits[i].doc != doc { i += 1; continue }
@@ -255,6 +267,22 @@ priv fn frame_for_clients(c: Cdp, frame: u32) -> u32 {
     f
 }
 
+/// A load handler can remove the frame before the traffic tap is drained.
+/// Keep its path alive until clients can associate the download with the page.
+/// settle_until syncs frames again immediately after net_notes.
+priv fn pending_frame_download(c: Cdp, p: web.Page, frame: u32) -> bool {
+    for note in p.host.io.tap.notes {
+        if note is .Head { file_doc: .Some(doc), .. } {
+            let at = c.frame_of_doc(doc)
+            while at != 0 && at < c.frames.len() {
+                if at == frame { return true }
+                at = c.frames[at].parent
+            }
+        }
+    }
+    false
+}
+
 /// Compare the frames clients know with the documents the page has.
 priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
     // Gone first. A document stays parked when its frame leaves the tree, so ask the parent.
@@ -284,6 +312,8 @@ priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
                 if !gone {
                     let f = i.to_u32()
                     cancel_frame_request(mut c, mut p, f)
+                    // The browsing context survives, not the outgoing document's holds.
+                    cancel_frame_pauses(mut c, mut p, doc)
                     for k in 1..c.frames.len() {
                         if c.frames[k].live && c.frames[k].parent == f { drop_frame(mut c, mut p, k.to_u32()) }
                     }
@@ -297,11 +327,11 @@ priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
                     c.frames[i].opens = 0
                     first_step(mut c, mut p, f)
                     c.start_loading(f)
-                    if phase is .Loading | .Interactive | .Complete { c.committed(p, f) }
+                    if phase is .Loading | .Interactive | .Complete { c.committed(mut p, f) }
                 }
             }
         }
-        if gone { drop_frame(mut c, mut p, i.to_u32()) }
+        if gone && !pending_frame_download(c, p, i.to_u32()) { drop_frame(mut c, mut p, i.to_u32()) }
     }
     for doc in 0..p.host.documents() {
         if c.frames.any({ f => f.live && f.doc == doc }) || p.host.window_of(doc) != c.window { continue }
@@ -347,7 +377,7 @@ priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
         // those for its old document's.
         if url == "about:blank" || phase is .Loading | .Interactive | .Complete {
             c.frames[n].url = url
-            c.committed(p, n)
+            c.committed(mut p, n)
         }
     }
 }
@@ -369,6 +399,48 @@ priv fn first_step(mut c: Cdp, mut p: web.Page, f: u32) {
 /// Shadow trees count: a frame there is a frame of the page.
 priv fn in_document(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && n.ix < d.nodes.len() && web.connected(d, n) }
 
+/// A removed frame can stay parked with its loads. Cancel its intercepted
+/// loads before a listener can hand them on, even when the page owns the pause.
+priv fn cancel_frame_pauses(mut c: Cdp, mut p: web.Page, doc: u32) {
+    // Preflight uses its own interception id but belongs to the original load.
+    let ids: Vec<(net.ReqId, net.ReqId, bool)> = []
+    for held in p.host.io.tap.held { ids.push((held.0, held.1.probe ?? held.0, false)) }
+    for raw in p.host.io.tap.gate.paused.keys_view() {
+        let id = net.ReqId { raw }
+        let source = if c.net.reqs.get_view(raw) is .Some(r) { r.req.probe ?? id } else { id }
+        ids.push((id, source, false))
+    }
+    // A terminal notice can still be queued when frames sync before net_notes.
+    // Include it once, alongside prompts already delivered to this window.
+    let queued: Set<u64> = Set.new()
+    for note in p.host.io.tap.notes {
+        if note is .ProxyPrompt { id, .. } { let _ = queued.insert(id.raw) }
+    }
+    // ProxyPrompt consumed the terminal IO failure. Only this window's
+    // request log still owns the pause; no worker can finish it for us.
+    for raw in c.net.reqs.keys_view() {
+        let .Some(r) = c.net.reqs.get_view(raw) else { continue }
+        if r.done || r.failed { continue }
+        if queued.contains(raw) || (r.auth_wait && r.head is .Some(head) && head.protocol == "proxy") {
+            let id = net.ReqId { raw }
+            ids.push((id, r.req.probe ?? id, true))
+        }
+    }
+    let discard: Set<u64> = Set.new()
+    for (id, source, local) in ids {
+        let .Some(load) = p.host.loads.get_view(source.raw) else { continue }
+        if load.doc != doc || p.host.network.persistent.contains(source.raw) { continue }
+        finish_pause(mut c, id.raw)
+        if local {
+            if queued.contains(id.raw) { let _ = discard.insert(id.raw) }
+            answer_failed(mut p, id, "net::ERR_ABORTED")
+        } else { p.host.io.cancel(id) }
+    }
+    if !discard.is_empty() {
+        p.host.io.tap.notes.retain { note => match note { .ProxyPrompt { id, .. } => !discard.contains(id.raw), _ => true } }
+    }
+}
+
 /// `inner`: the frame around it goes too.
 priv fn drop_frame(mut c: Cdp, mut p: web.Page, f: u32, inner: bool = false) {
     if !c.frames[f].live { return }
@@ -376,15 +448,17 @@ priv fn drop_frame(mut c: Cdp, mut p: web.Page, f: u32, inner: bool = false) {
     if c.frames[f].worker != 0 {
         c.drop_worlds(mut p, f)
         c.frames[f].live = false
-        c.sess.retain { s => s.worker != f }
+        drop_frame_sessions(mut c, mut p, f)
         c.tell_front("{\"op\":\"worker_gone\",\"id\":\"${c.frames[f].id}\"}")
         return
     }
+    let doc = c.frames[f].doc
+    cancel_frame_pauses(mut c, mut p, doc)
     for i in 1..c.frames.len() { if c.frames[i].live && c.frames[i].parent == f { drop_frame(mut c, mut p, i.to_u32(), true) } }
     c.drop_worlds(mut p, f)
     c.frames[f].live = false
     if c.frames[f].remote {
-        c.sess.retain { s => s.worker != f }
+        drop_frame_sessions(mut c, mut p, f)
         c.emit_in(c.frames[f].parent, .Page, "Page.frameDetached", "{\"frameId\":\"${c.frames[f].id}\",\"reason\":\"remove\"}")
         c.tell_front("{\"op\":\"worker_gone\",\"id\":\"${c.frames[f].id}\"}")
         return
@@ -413,7 +487,7 @@ priv fn put_workers_to_sleep(mut c: Cdp, mut p: web.Page) {
 }
 
 /// A command for a worker that sleeps: start it again, and let its script run first.
-priv fn wake_worker(mut c: Cdp, mut p: web.Page, session: u32) {
+priv fn wake_worker(mut c: Cdp, mut p: web.Page, session: u32) needs { jsjit.RunGenerated } {
     let k = c.asleep.find_index({ a => a.sess.any({ s => s.ix == session }) }) ?? return
     let reg = c.asleep[k].reg
     if !p.host.wake_service(reg) { return }
@@ -427,7 +501,7 @@ priv fn find_world(c: Cdp, id: u32) -> Option<u32> {
 }
 
 /// Open the heap of a context, with its globals in force.
-priv fn open_context(c: Cdp, mut p: web.Page, id: u32) -> web.Heap fails { CdpError } {
+priv fn open_context(c: Cdp, mut p: web.Page, id: u32) -> web.Heap needs { jsjit.RunGenerated } fails { CdpError } {
     for w in c.worlds {
         if !w.live || w.id != id { continue }
         return p.open_world(c.frames[w.frame].doc, world_key(w)) ?? fail cdp_fail("Scripts are disabled")

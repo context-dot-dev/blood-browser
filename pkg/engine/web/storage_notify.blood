@@ -1,5 +1,8 @@
 namespace web
 
+/// Keep a full replication batch in each receiving realm. Payload bytes
+/// are bounded separately so large values cannot fill all these slots.
+priv const STORAGE_EVENT_LIMIT: u64 = 4096
 priv const STORAGE_TASK: u32 = 0x7ffffffe
 priv struct StorageChange {
     area: u32
@@ -11,7 +14,10 @@ priv struct StorageChange {
 /// with strings; never pass the sender's Storage wrapper or listener IDs.
 priv fn storage_changed(mut h: Host, area: u32, key: Option<str>, old: Option<str>, value: Option<str>) {
     storage_dirty(mut h, area)
-    storage_notice(mut h,area,key,old,value)
+    let noticed = storage_notice(mut h,area,key,old,value)
+    if h.tools.on && !h.platform.areas[area].session {
+        storage_mutation(mut h,area,key,value,noticed)
+    }
     if !h.o.scripts || h.documents() <= 1 { return }
     let sender = h.at
     let url = h.doc.url.clone()
@@ -26,10 +32,11 @@ priv fn queue_storage_events(mut h: Host, area: u32, key: Option<str>, old: Opti
     for i in 0u32..h.documents() {
         h.enter(i)
         if i == exclude || h.view.retired { continue }
+        if h.platform.areas[area].session && h.platform.areas[area].window != h.window_of(i) { continue }
         // A receiving document can be activated by an event listener or by
         // an onstorage attribute even when it has no realm yet.
         if h.view.scripts.realm == NO_SLOT && h.doc.atoms.find("onstorage").is_none() || h.platform.realm.worker_cls != 0 { continue }
-        if h.platform.realm.changes.len() >= 1024 || h.platform.realm.change_bytes + bytes > 16777216 { continue }
+        if h.platform.realm.changes.len() >= STORAGE_EVENT_LIMIT || h.platform.realm.change_bytes + bytes > 16777216 { continue }
         if frame_origin(h,h.at) != h.platform.areas[area].origin { continue }
         let init = StorageEventInit { url: url.clone(), key: key.clone(), old_value: old.clone(), new_value: value.clone() }
         h.platform.realm.changes.push(StorageChange { area, init: move init, bytes })
@@ -40,12 +47,13 @@ priv fn queue_storage_events(mut h: Host, area: u32, key: Option<str>, old: Opti
 }
 priv fn string_space(s: Option<str>) -> u64 { if s is .Some(text) { text.len() } else { 0 } }
 
-priv fn storage_event(mut rt: js.Runtime) fails { js.Throw } {
+priv fn storage_event(mut rt: js.Runtime) needs { jsjit.RunGenerated } fails { js.Throw } {
     let c = rt.host.platform.realm.changes.remove(0) catch { NotFound {} => return }
     rt.host.platform.realm.change_bytes -= c.bytes
     if !rt.host.o.scripts || rt.host.platform.realm.worker_cls != 0 { return }
     if rt.host.platform.areas[c.area].origin != Window_origin(rt) { return }
     let session = rt.host.platform.areas[c.area].session
+    if session && rt.host.platform.areas[c.area].window != rt.host.window_of(rt.host.at) { return }
     let init = c.init.clone()
     init.storage_area = storage_area(mut rt,session)?
     let h = StorageEvent_new(mut rt, "storage", init)

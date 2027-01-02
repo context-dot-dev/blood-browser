@@ -19,7 +19,7 @@ The website's landing page is built from the two lists below, so keep each item 
 
 ## Not yet
 
-- **Tagged PDF.** With `generateTaggedPDF: true`, CDP prints a basic text structure for headings, paragraphs and table cells. It follows paint order, skips repeated headers and opacity layers, and does not describe images or provide complete reading order. Other PDF paths carry the document language but no structure tree.
+- **Tagged PDF.** Use `pdf --tagged-pdf`, `tagged_pdf: true` on `/v1/pdf`, or `generateTaggedPDF: true` in CDP to include a basic text structure for headings, paragraphs and table cells. It follows paint order, skips repeated headers and opacity layers, and does not describe images or provide complete reading order. By default PDFs carry the document language but no structure tree.
 - **Looking exactly like Chrome.** Many pages still differ from Chrome in layout or detail.
 - **All of WebDriver.** Some of the standard's own tests that Chrome passes still fail here.
 - **Live service tests.** Hosted model providers and paid search APIs were tested with local responses only.

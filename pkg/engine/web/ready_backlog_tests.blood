@@ -1,6 +1,7 @@
 namespace web
 
 test "due DOM-ready tasks get a turn before queued I/O without starving the loader" {
+    provide { jsjit.RunGenerated.Off } {
     let p = input_page("<div>start</div>")?
     defer p.close()
     // Model a document whose parser has finished but a resource still
@@ -25,4 +26,126 @@ test "due DOM-ready tasks get a turn before queued I/O without starving the load
     load_ended(mut p.host)
     let _ = script_tasks(mut p)
     assert p.evaluate("log")? == "\"ABL\""
+    }
+}
+
+test "the controller can run after each ready callback, but not before its checkpoint" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<div>start</div>")?
+    defer p.close()
+    p.sync_hook = true
+    p.host.view.phase = .Interactive
+    p.host.view.scripts.dom_ready = true
+    p.host.view.scripts.loaded = false
+    p.host.view.pending = 1
+    let _ = p.evaluate("""
+        var log = '';
+        setTimeout(() => {
+            log+='A';
+            Promise.resolve().then(()=>log+='m');
+            setTimeout(()=>log+='nested',0)
+        },0);
+        setTimeout(()=>log+='B',0)
+        """)?
+    p.host.backlog.push(.Failed { id:net.ReqId { raw:70 },kind:.Aborted,message:"unrelated" })
+    assert p.pump_ready(deadline_in(1000)) == 0
+    assert p.evaluate("log+='C'")? == "\"AmC\""
+    assert p.pump_ready(deadline_in(1000)) == 0
+    assert !p.host.backlog.is_empty()
+    assert p.pump_ready(deadline_in(1000)) == 0
+    assert p.host.backlog.is_empty()
+    assert p.evaluate("log")? == "\"AmCB\""
+    assert p.pump_ready(deadline_in(1000)) == 0
+    assert p.evaluate("log")? == "\"AmCBnested\""
+    }
+}
+
+test "requeued image failures cannot overtake deferred scripts and load" {
+    provide { jsjit.RunGenerated.Off } {
+    for one in [false,true] {
+        let p = input_page("<img id=bad>")?
+        p.host.o.visuals = true
+        defer p.close()
+        // Model the moment the deferred script response becomes runnable.
+        let _ = p.evaluate("""
+            var log='', image=document.getElementById('bad');
+            image.onerror=()=>{log+='E'; Promise.resolve().then(()=>image.src='http://['+log.length)};
+            addEventListener('load',()=>log+='L');
+            image.src='http://['
+        """)?
+        assert !p.host.view.scripts.resources.is_empty()
+        p.host.view.phase = .Interactive
+        p.host.view.scripts.dom_ready = false
+        p.host.view.scripts.loaded = false
+        let n = p.host.doc.create_element("script")
+        p.host.view.scripts.deferred.push(p.host.view.scripts.items.len().to_u32())
+        p.host.view.scripts.items.push(Script { node:n,order:.Deferred,module:false,state:.Done,src:"log+='D'",url:"https://events.test/d.js",external:true })
+        p.host.view.pending = 1
+        p.sync_hook = one
+        if one {
+            for _i in 0..6 {
+                if p.host.view.scripts.loaded { break }
+                assert p.pump_ready(deadline_in(1000)) == 0
+            }
+        } else { assert script_tasks(mut p) }
+        assert p.evaluate("log")? == "\"EDL\""
+        assert !p.host.view.scripts.resources.is_empty()
+    }
+    }
+}
+
+test "requeued media failures leave a turn for resources and ordered scripts" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = input_page("<video id=v></video><img id=bad>")?
+    defer p.close()
+    p.host.o.visuals = true
+    p.sync_hook = true
+    let _ = p.evaluate("""
+        var log='', video=document.getElementById('v'), image=document.getElementById('bad');
+        video.onerror=()=>{log+='M';video.load()};
+        image.onerror=()=>log+='E';
+        video.src='';video.load();image.src='http://['
+    """)?
+    assert !p.host.view.scripts.media_events.is_empty()
+    assert !p.host.view.scripts.resources.is_empty()
+    for source in ["log+='A'","log+='B'"] {
+        let n = p.host.doc.create_element("script")
+        p.host.view.scripts.items.push(Script { node:n,order:.Ordered,module:false,state:.Done,src:base.own(source),url:"https://events.test/a.js",external:true })
+        p.host.view.pending += 1
+    }
+    for _i in 0..8 {
+        if p.host.view.pending == 0 { break }
+        assert p.pump_ready(deadline_in(1000)) == 0
+    }
+    assert p.evaluate("log")? == "\"MEAB\""
+    assert !p.host.view.scripts.media_events.is_empty()
+    }
+}
+
+test "resource snapshot includes image failure queued by a media checkpoint" {
+    provide { jsjit.RunGenerated.Off } {
+    for one in [false,true] {
+        let p = input_page("<video id=v></video><img id=bad>")?
+        defer p.close()
+        p.host.o.visuals = true
+        let _ = p.evaluate("""
+            var log='', video=document.getElementById('v'), image=document.getElementById('bad');
+            video.onerror=()=>{log+='M'; Promise.resolve().then(()=>image.src='http://[')};
+            image.onerror=()=>log+='E';
+            addEventListener('load',()=>log+='L');
+            video.src='';video.load()
+        """)?
+        assert !p.host.view.scripts.media_events.is_empty()
+        assert p.host.view.scripts.resources.is_empty()
+        p.host.view.phase = .Interactive
+        p.host.view.scripts.dom_ready = false
+        p.host.view.scripts.loaded = false
+        let n = p.host.doc.create_element("script")
+        p.host.view.scripts.deferred.push(p.host.view.scripts.items.len().to_u32())
+        p.host.view.scripts.items.push(Script { node:n,order:.Deferred,module:false,state:.Done,src:"log+='D'",url:"https://events.test/d.js",external:true })
+        p.host.view.pending = 1
+        for _i in 0..12 { if !script_tasks(mut p,one) { break } }
+        assert p.evaluate("log")? == "\"MEDL\""
+    }
+    }
 }

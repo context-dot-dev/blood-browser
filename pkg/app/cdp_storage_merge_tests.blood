@@ -1,0 +1,79 @@
+namespace app
+
+test "local storage mutations from stale pages retain independent keys and removals" {
+    let context = Context { id:"test",storage:Map.new() }
+    let a = std.json.Value.parse(storage_change_frame("https://a.test",.Some("a"),.None,.Some("one"),"https://a.test/"))?
+    let b = std.json.Value.parse(storage_change_frame("https://a.test",.Some("b"),.None,.Some("two"),"https://a.test/"))?
+    assert merge_storage_change(mut context,a).is_none()
+    assert merge_storage_change(mut context,b).is_none()
+    let items = std.json.Value.parse(storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()))?
+    assert j_str(items,"a") == "one" && j_str(items,"b") == "two"
+    let remove = std.json.Value.parse(storage_change_frame("https://a.test",.Some("a"),.Some("one"),.None,"https://a.test/"))?
+    assert merge_storage_change(mut context,remove) == .Some("one")
+    let items = std.json.Value.parse(storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()))?
+    assert !j_has(items,"a") && j_str(items,"b") == "two"
+    let other = std.json.Value.parse(storage_change_frame("https://b.test",.Some("b"),.None,.Some("other"),"https://b.test/"))?
+    let _ = merge_storage_change(mut context,other)
+    let clear = std.json.Value.parse(storage_change_frame("https://a.test",.None,.None,.None,"https://a.test/"))?
+    let _ = merge_storage_change(mut context,clear)
+    assert storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()) == "{}"
+    assert j_str(std.json.Value.parse(storage_items_json(context.storage.lookup("https://b.test") ?? Map.new()))?,"b") == "other"
+}
+
+test "front storage ordering replaces only the last writer's key" {
+    let context = Context { id:"test",storage:Map.new() }
+    for value in ["first","last"] {
+        let frame = std.json.Value.parse(storage_change_frame("https://a.test",.Some("key"),.None,.Some(value.clone()),"https://a.test/"))?
+        let _ = merge_storage_change(mut context,frame)
+    }
+    assert j_str(std.json.Value.parse(storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()))?,"key") == "last"
+}
+
+test "broadcasts stay in their context and wait for a page that takes nothing" {
+    provide { jsjit.RunGenerated.Off } {
+    let t = Target { id:"t",tab:"t",ctx:"one",fd:9,rx:std.bytes.Bytes.new(),tx:std.bytes.Bytes.new() }
+    let body = q("\"\\é".repeat(256))
+    let msg = broadcast_frame("https://a.test","a \"b\"",body)
+    let v = std.json.Value.parse(msg)?
+    assert j_str(v,"op") == "broadcast" && j_str(v,"origin") == "https://a.test" && j_str(v,"name") == "a \"b\""
+    assert j_str(v,"body") == body
+    push_frame(mut t.tx, FRAME_CTL, 0, msg)
+    let size = t.tx.len()
+    assert !broadcast_room(mut t,"two",msg) && t.broadcast_due == 0
+    t.broadcast_due = BROADCAST_DUE - size + 1
+    assert !broadcast_room(mut t,"one",msg)
+    t.broadcast_due -= 1
+    assert broadcast_room(mut t,"one",msg) && t.broadcast_due == BROADCAST_DUE
+    t.broadcast_due = 0
+    t.fd = -1
+    assert !broadcast_room(mut t,"one",msg)
+
+    // The page gives back exactly what the front charged, including escaping and framing.
+    let wire: Vec<Vec<u8>> = []
+    assert wire_commands(t.tx, mut wire) == .Some(size)
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    provide { std.tasks.PoolTasks } { wire_frame(mut c, mut p, wire[0]) }
+    let .Some(reply) = take_frame(mut c.tx) else { assert false; return }
+    let ack = std.json.decode_value_bytes(reply.body,32)?
+    assert j_str(ack,"op") == "broadcast_taken" && j_num(ack,"size",0.0).to_u64() == size
+    }
+}
+
+test "storage launch and profile objects retain insertion order and string values" {
+    let items = storage_items_of(std.json.Value.parse("{\"b\":\"one\",\"a\":\"two\"}")?)
+    assert storage_items_json(items) == "{\"b\":\"one\",\"a\":\"two\"}"
+    let context = Context { id:"test",storage:Map.new() }
+    context.storage.insert("https://a.test",items)
+    let updates: Vec<(str,Option<str>)> = [("b",.Some("updated")),("b",.None),("b",.Some("last"))]
+    for (key,value) in updates {
+        let frame = std.json.Value.parse(storage_change_frame("https://a.test",.Some(key.clone()),.None,value.clone(),"https://a.test/"))?
+        let _ = merge_storage_change(mut context,frame)
+    }
+    assert storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()) == "{\"a\":\"two\",\"b\":\"last\"}"
+}

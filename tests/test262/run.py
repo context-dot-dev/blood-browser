@@ -72,6 +72,8 @@ def batch(cases):
             manifest.write_text(''.join(c[2] + '\n' for c in cases))
             try:
                 proc = subprocess.run([ENGINE, manifest], capture_output=True, timeout=3 + len(cases))
+                if proc.returncode == 4 and os.environ.get('BLOOD_JS_JIT') == 'baseline':
+                    raise RuntimeError(proc.stderr.decode(errors='replace') or 'baseline execution unavailable')
                 output = proc.stdout
                 failure = f'exit {proc.returncode}: ' + proc.stderr.decode(errors='replace')[:240]
             except subprocess.TimeoutExpired as e:

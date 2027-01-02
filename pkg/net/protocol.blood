@@ -60,6 +60,16 @@ pub struct Chain {
     pub end_ns: u64 = 0
 }
 
+/// One Content Security Policy `form-action` source list. Every enforced policy
+/// must allow a submission, on its first URL and on every redirect.
+@derive(std.Json)
+pub struct FormActionPolicy {
+    pub sources: Vec<str> = []
+    pub report: bool = false
+    pub doc: u32 = 0
+    pub page: u64 = 0
+}
+
 pub struct Request {
     pub chain: Chain = Chain {}
     pub inspect: bool = false
@@ -90,6 +100,8 @@ pub struct Request {
     pub redirect: Redirect = .Follow
     pub worker_policy: Option<CspRedirectPolicy> = .None
     pub object_policy: Option<CspRedirectPolicy> = .None
+    /// The enforced policies that also judge where a redirect lands.
+    pub csp_redirect: Option<CspRedirectPolicy> = .None
     /// URL of the page asking, for `Referer`, `Origin`, cookies and CORS. "" for a navigation.
     pub referrer: str = ""
     /// Fetch metadata never changes the client URL used to decide CORS or cookies.
@@ -113,6 +125,21 @@ pub struct Request {
     /// Send `Event.Data` as bytes arrive rather than one block with `Event.Done`. Brotli and
     /// Zstandard bodies are decoded when complete, so `Fetch` and `Xhr` streams ask for gzip only.
     pub stream: bool = false
+    /// Form submissions carry the document's `form-action` policies so redirects enforce them too.
+    pub form_action: str = ""
+    pub form_origin: str = ""
+}
+
+/// Drop only the previous origin's overrides. The destination still uses
+/// the request's credentials mode and its own cookie jar.
+pub fn Request.clear_origin_credentials(mut req: Request) {
+    req.cookies = .None
+    req.headers.retain { h => !origin_field(h.name) }
+    req.byte_fields.retain { h => !origin_field(h.name) }
+}
+
+priv fn origin_field(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "authorization") || std.text.eq_ignore_ascii_case(name, "cookie")
 }
 
 @derive(Copy, Eq, Show)
@@ -160,6 +187,11 @@ pub struct TransferClock {
 }
 
 pub struct Head {
+    /// Final policy-filtered Referer. Synthetic responses may have no transport.
+    pub navigation_referrer: Option<str> = .None
+    /// Final method and policy for replay after transport-followed redirects.
+    pub redirected_post: bool = false
+    pub redirected_post_policy: str = ""
     pub timing: Vec<TransferClock> = []
     /// Zero or one sanitized next request. The tap consumes this head,
     /// never the page. A vector keeps the ordinary response small.
@@ -182,6 +214,19 @@ pub struct Head {
     pub cors: bool = false
     /// The jar took cookies from this exchange, though a script's answer doesn't show them.
     pub cookies: bool = false
+    /// Inspector metadata only. The declared length was refused and Failed follows.
+    pub body_rejected: bool = false
+}
+
+pub fn redirect_status(code: u16) -> bool { code is 301 | 302 | 303 | 307 | 308 }
+
+/// A manual redirect can be followed from its headers alone.
+pub fn Head.redirect_location(head: Head) -> view str {
+    if !redirect_status(head.status) { return "" }
+    for i in 0..head.headers.len() {
+        if head.headers[i].name == "location" { return head.headers[i].value }
+    }
+    ""
 }
 
 pub enum Cmd {
@@ -197,7 +242,12 @@ pub enum Cmd {
     Cookie { id: ReqId, url: str, set: str, top: str, above: Vec<str> = [] }
     /// Replace or add cookies from automation: `Set-Cookie` lines with a URL.
     PutCookies(Vec<(str, str)>)
+    /// Final inspector edits carry the same cookie context as a network response.
+    ResponseCookies { url: std.url.Url, lines: Vec<str>, rel: SiteRel, nav: bool, top: str, ancestor: bool }
     AllCookies(ReqId)
+    /// Opt in to page-local cookie mutations, excluding replicated updates.
+    WatchCookies
+    CookieChanges(ReqId)
     /// Private worker protocol. The service passes a bounded HTTP cache
     /// between successful jobs in one session, independently of disk caching.
     RestoreHttp(str)
@@ -207,7 +257,7 @@ pub enum Cmd {
     ClearCookies
     ClearHttp
     /// Font and other local files the engine asks for by path. Answered with `Event.Done`.
-    ReadFile { id: ReqId, path: str, sample: Option<FileSample> = .None }
+    ReadFile { id: ReqId, path: str, font: Option<FontPart> = .None }
     /// A file for an `<input>`, or all that is in a folder. Answered with `Event.Uploads`.
     ReadUpload { id: ReqId, path: str }
     /// Installed fonts and the last published index, returned in one Fonts event.
@@ -240,6 +290,8 @@ pub struct UploadFile {
 }
 
 pub enum Event {
+    /// A redirect that violated the submitting document's form-action policy.
+    FormViolation { id: ReqId, doc: u32, page: u64, policy: str, origin: str, report: bool }
     Uploads { id: ReqId, files: Vec<UploadFile> }
     UploadReady(ReqId)
     /// Consumed by the active traffic tap; never by script bindings.
@@ -253,6 +305,8 @@ pub enum Event {
     Failed { id: ReqId, kind: ErrorKind, message: str, sent: Vec<Header> = [], cookies: bool = false, blocked_url: str = "" }
     Cookies { id: ReqId, text: str }
     CookieList { id: ReqId, cookies: Vec<Cookie> }
+    /// Ordered local operations published before the next cookie reply or response head.
+    CookieBatch(Vec<Cookie>)
     Fonts { id: ReqId, files: Vec<FontFile>, watch: Vec<FontFile> = [], hit: bool = false, index: Vec<u8> = [] }
     /// Response body bytes on the wire, before decompression and including
     /// HTTP/1 chunk framing. Inspector-only, sent just before Done.
@@ -264,9 +318,8 @@ pub enum Event {
     WsClosed { id: ReqId, code: u16, reason: str, clean: bool }
 }
 
-/// Read both ends of a file of the given size, returning the head followed by the tail.
-@derive(Copy)
-pub struct FileSample { pub size: u64, pub head: u64, pub tail: u64 }
+/// What to read of a font file: names, metrics and coverage of every face, or all tables of the faces at these offsets.
+pub enum FontPart { Index, Faces(Vec<u64>) }
 
 @derive(Eq)
 pub struct FontFile {
@@ -294,9 +347,15 @@ pub struct Cookie {
     pub http_only: bool = false
     /// "Strict", "Lax", "None" or "" when the server didn't say.
     pub same_site: str = ""
+    /// Unix seconds when it got its value, 0 if unknown.
+    pub created: i64 = 0
+    /// Pending mutations only: the batch contains a value transition even if the final value matches.
+    pub changed_value: bool = false
 }
 
 pub struct Proxy {
+    /// An invalid inherited proxy must fail closed if selected.
+    pub invalid: bool = false
     /// "http", "https", "socks5" (names resolved here) or "socks5h" (names resolved by the proxy).
     pub scheme: str
     pub host: str
@@ -328,6 +387,9 @@ pub struct Config {
     /// Hosts that skip the proxy: `example.com`, `.example.com`, `*`.
     pub no_proxy: Vec<str> = []
     pub browser_proxy: bool = false
+    /// A Chrome PDF can inherit native proxy URLs independently of its bypass rules.
+    pub browser_patterns_only: bool = false
+    pub implicit_loopback: bool = false
     /// `MAP host other[:port]` and `EXCLUDE host`, with commas between: Chromium's `--host-resolver-rules`.
     pub host_rules: str = ""
     /// How long a server may stay silent: before its answer starts, and between pieces of it.
@@ -449,6 +511,8 @@ pub fn Handle.next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
         tapped_event(mut h, ev)
         match move ev {
             .Head { id, head } => {
+                // Rejected heads are for the inspector only, even after a pause.
+                if head.body_rejected { return .None }
                 let clean = head.clone()
                 clean.wire = .None
                 return .Some(.Head { id, head: move clean })
@@ -489,4 +553,18 @@ pub fn Handle.close(move h: Handle) {
 
 pub fn Boot.disabled(ms: f64, seed: [u8; 32]) -> Boot {
     Boot { waker: .None, epoch_ms: ms, epoch_ns: std.perf.now_ns(), seed }
+}
+
+pub fn is_xml_type(t: str) -> bool { t == "text/xml" || t == "application/xml" || t.ends_with("+xml") }
+
+pub fn is_text_type(t: str) -> bool {
+    if t.starts_with("text/") || t.ends_with("+json") { return true }
+    t == "application/json" || t == "application/javascript" || t == "application/x-javascript" || t == "application/ecmascript"
+        || t == "application/x-sh" || t == "application/manifest+json" || t == "application/yaml" || t == "application/toml"
+}
+
+/// Keep interrupted document handling consistent with the navigation loader.
+pub fn download_type(headers: Vec<Header>) -> bool {
+    let (t, _) = document_type(headers)
+    !t.is_empty() && !t.starts_with("image/") && !is_xml_type(t) && !is_text_type(t)
 }

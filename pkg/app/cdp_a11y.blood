@@ -69,11 +69,22 @@ priv struct AxLabels {
     tables: Map<u32, bool> = Map.new()
     /// What form controls hold now, where a script may have changed it.
     values: Map<u32, str> = Map.new()
+    /// Present ARIA atoms in this document's atom table, avoiding 52 atom lookups per element.
+    aria_ready: bool = false
+    has_inner_aria: bool = false
+    global_aria: Vec<base.Atom> = []
+    other_aria: Vec<base.Atom> = []
 }
 
 priv fn ax_labels(h: web.Host) -> AxLabels {
     let d: view dom.Document = h.doc
     let out = AxLabels {}
+    out.aria_ready = true
+    out.has_inner_aria = !h.html_api.inner_aria.is_empty()
+    if !out.has_inner_aria {
+        for name in GLOBAL_ARIA { if d.atoms.find(name) is .Some(a) { out.global_aria.push(a) } }
+        for name in OTHER_ARIA { if d.atoms.find(name) is .Some(a) { out.other_aria.push(a) } }
+    }
     let word = d.atoms.find("label") ?? base.NO_ATOM
     let table = d.atoms.find("table") ?? base.NO_ATOM
     let owns = d.atoms.find("aria-owns").is_some() || !h.html_api.inner_aria.is_empty()
@@ -187,6 +198,23 @@ priv fn has_aria(h: web.Host, n: base.NodeId, names: [str]) -> bool {
     false
 }
 
+priv fn has_global_aria(h: web.Host, l: AxLabels, n: base.NodeId) -> bool {
+    if l.aria_ready && !l.has_inner_aria {
+        for a in l.global_aria { if h.doc.attr(n, a).is_some() { return true } }
+        return false
+    }
+    has_aria(h, n, GLOBAL_ARIA)
+}
+
+priv fn has_any_aria(h: web.Host, l: AxLabels, n: base.NodeId) -> bool {
+    if l.aria_ready && !l.has_inner_aria {
+        for a in l.global_aria { if h.doc.attr(n, a).is_some() { return true } }
+        for a in l.other_aria { if h.doc.attr(n, a).is_some() { return true } }
+        return false
+    }
+    has_aria(h, n, GLOBAL_ARIA) || has_aria(h, n, OTHER_ARIA)
+}
+
 /// The role a `role` attribute gives, "" for none that counts. What can be focused can't be nothing.
 priv fn ax_given(h: web.Host, l: AxLabels, n: base.NodeId) -> str {
     let all = aria_of(h, n, "role") ?? return ""
@@ -194,7 +222,7 @@ priv fn ax_given(h: web.Host, l: AxLabels, n: base.NodeId) -> str {
         let name = r.trim()
         if !aria_role(name) { continue }
         match name {
-            "none" | "presentation" => { return if web.takes_focus(h.doc, n) || has_aria(h, n, GLOBAL_ARIA) { "" } else { "none" } }
+            "none" | "presentation" => { return if web.takes_focus(h.doc, n) || has_global_aria(h, l, n) { "" } else { "none" } }
             "img" => return "image"
             "directory" => return "list"
             // These are part of something, and nothing without it.
@@ -313,7 +341,7 @@ priv fn ax_native(h: web.Host, l: AxLabels, n: base.NodeId) -> str {
     let tag = tag_of(d, n)
     if in_svg(d, n) {
         return match tag {
-            "svg" => if ax_svg_said(h, n) || ax_marked(h, n) { "image" } else if !ax_has_element(d, n) { "none" } else if ax_svg_named(d, n) { "SvgRoot" } else { "image" }
+            "svg" => if ax_svg_said(h, n) || ax_marked(h, l, n) { "image" } else if !ax_has_element(d, n) { "none" } else if ax_svg_named(d, n) { "SvgRoot" } else { "image" }
             "g" | "foreignObject" | "foreignobject" => "group", "image" => "image", "use" => "graphics-object"
             "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" => "graphics-symbol"
             "a" => if attr_of(d, n, "href").is_some() || xlink_text(d, n, "href") != "" { "link" } else { "group" }
@@ -422,8 +450,8 @@ priv fn ax_clicked(h: web.Host, n: base.NodeId) -> bool {
 }
 
 /// Whether something about `n` itself makes it count, whatever its role.
-priv fn ax_marked(h: web.Host, n: base.NodeId) -> bool {
-    has_aria(h, n, GLOBAL_ARIA) || has_aria(h, n, OTHER_ARIA) || attr_text(h.doc, n, "title") != "" || ax_clicked(h, n)
+priv fn ax_marked(h: web.Host, l: AxLabels, n: base.NodeId) -> bool {
+    has_any_aria(h, l, n) || attr_text(h.doc, n, "title") != "" || ax_clicked(h, n)
         || web.takes_focus(h.doc, n) || web.editable_region(h.doc, n) == n
 }
 
@@ -501,7 +529,7 @@ priv fn ax_left_out(h: web.Host, l: AxLabels, n: base.NodeId, role: str, in_butt
     if in_svg(d, n) {
         if tag == "svg" { return if role == "none" { "drop" } else { "" } }
         if tag == "symbol" || role == "none" || tag is "tspan" | "textPath" | "textpath" && !(tag_of(d, d.at(n).parent) is "text" | "tspan") { return "drop" }
-        if given != "" || role == "link" || ax_marked(h, n) { return "" }
+        if given != "" || role == "link" || ax_marked(h, l, n) { return "" }
         if tag is "foreignObject" | "foreignobject" { return "presentationalRole" }
         if ax_part(d, n, "title").is_some() || ax_part(d, n, "desc").is_some() { return "" }
         return if tag == "text" { "uninteresting" } else { "drop" }
@@ -516,12 +544,12 @@ priv fn ax_left_out(h: web.Host, l: AxLabels, n: base.NodeId, role: str, in_butt
         return if role == "LabelText" && tag == "label" && label_redundant(d, l, n) && !ax_clicked(h, n) && !ax_holds_more(h, l, n) { "labelFor" } else { "" }
     }
     if tag == "section" || tag == "marquee" { return "" }
-    if tag == "slot" { return if ax_marked(h, n) { "" } else if d.at(d.root_of(n)).flags & dom.F_SHADOW_ROOT != 0 { "uninteresting" } else { "drop" } }
+    if tag == "slot" { return if ax_marked(h, l, n) { "" } else if d.at(d.root_of(n)).flags & dom.F_SHADOW_ROOT != 0 { "uninteresting" } else { "drop" } }
     let s = css.style_id(h.view.styles, n, .None)
     if s == css.NO_STYLE { return "uninteresting" }
     let style: view css.ComputedStyle = h.view.styles.pool[s]
     if !in_button {
-        if attr_text(d, n, "id") != "" || ax_marked(h, n) { return "" }
+        if attr_text(d, n, "id") != "" || ax_marked(h, l, n) { return "" }
         if tag == "a" && attr_text(d, n, "name") != "" { return "" }
         if style.display is .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable { return "" }
         // A span means nothing, wherever it stands.

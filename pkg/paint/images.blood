@@ -20,17 +20,21 @@ pub struct Encoded {
     pub orientation: u8 = 1
     pub jpeg: bool = false
     pub is_avif: bool = false
+    /// The file ended too early: it may have only some of its rows.
+    pub cut: bool = false
 }
 
 /// Pictures only get better: an item may go from `Broken` to something else, but what was painted
 /// once stays, because a render cache remembers decoded files and styled SVG by index.
 pub struct Images {
+    /// CSS references use the authored URL rather than an element slot.
+    pub prefer_upgraded: bool = false
     /// For images that styles name, by absolute URL.
     pub by_url: Map<str, u32>
     /// What a replaced element shows, by `NodeId.ix`: an `<img>` after `srcset` and `<picture>`, an
     /// SVG `<image>`, an `<input type=image>`, a video's poster, a `<canvas>`, or an `<iframe>` painted
     /// at device scale to fill its content box. An element that isn't here has nothing to show.
-    pub by_node: Map<u32, u32> = Map.new()
+    pub by_node: base.IdIndex = base.IdIndex {}
     /// Non-unit srcset densities, by NodeId.ix. Different elements can
     /// select the same URL with different intrinsic CSS sizes.
     pub density: Map<u32, f32> = Map.new()
@@ -70,6 +74,12 @@ pub fn Images.add_node(mut im: Images, n: base.NodeId, move p: Picture) -> u32 {
 }
 
 pub fn Images.find(im: Images, url: str) -> Option<u32> {
+    if im.prefer_upgraded && url.starts_with("http:") && im.by_url.get_view("$url upgraded") is .Some(i) { return .Some(i.to_owned()) }
+    im.find_slot(url)
+}
+
+/// An element slot is already keyed for its own document, not the last one painted.
+pub fn Images.find_slot(im: Images, url: str) -> Option<u32> {
     if im.by_url.get_view(url) is .Some(i) { .Some(i.to_owned()) } else { .None }
 }
 
@@ -108,6 +118,7 @@ pub fn probe(move bytes: Vec<u8>) -> Picture {
         bytes[22] = 0
         bytes[23] = 0
     }
+    let cut = mend(mut bytes)
     // Adobe's encoder puts a restart marker after the last row too, right before the end. Browsers pass over it.
     let n = bytes.len()
     if n > 6 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[n - 2] == 0xFF && bytes[n - 1] == 0xD9 && bytes[n - 4] == 0xFF && bytes[n - 3] & 0xF8 == 0xD0 {
@@ -119,7 +130,7 @@ pub fn probe(move bytes: Vec<u8>) -> Picture {
     let jpeg = h.format is .Jpeg
     let o = raster_orientation(bytes, h.format)
     let turned = o >= 5
-    .Encoded(Encoded { bytes: move bytes, w: if turned { h.h } else { h.w }, h: if turned { h.w } else { h.h }, orientation: o, jpeg })
+    .Encoded(Encoded { bytes: move bytes, w: if turned { h.h } else { h.w }, h: if turned { h.w } else { h.h }, orientation: o, jpeg, cut })
 }
 
 /// Straight RGBA to premultiplied, in place. Opaque pixels are left alone.
@@ -145,6 +156,27 @@ pub fn premultiply(mut px: [u8]) {
     }
 }
 
+/// Exact Q16 reciprocals `ceil(255 * 65536 / a)` so `min(255, (v * inv + 32768) >> 16)`
+/// matches `min(255, (v * 255 + a / 2) / a)` for all 256 * 254 pairs without division.
+priv const UNPREMUL_INV: [u32; 256] = [
+    0, 16711680, 8355840, 5570560, 4177920, 3342336, 2785280, 2387383, 2088960, 1856854, 1671168, 1519244, 1392640, 1285514, 1193692, 1114112,
+    1044480, 983040, 928427, 879563, 835584, 795795, 759622, 726595, 696320, 668468, 642757, 618952, 596846, 576265, 557056, 539087,
+    522240, 506415, 491520, 477477, 464214, 451668, 439782, 428505, 417792, 407602, 397898, 388644, 379811, 371371, 363298, 355568,
+    348160, 341055, 334234, 327680, 321379, 315315, 309476, 303849, 298423, 293188, 288133, 283249, 278528, 273962, 269544, 265265,
+    261120, 257103, 253208, 249429, 245760, 242199, 238739, 235376, 232107, 228928, 225834, 222823, 219891, 217035, 214253, 211541,
+    208896, 206318, 203801, 201346, 198949, 196608, 194322, 192089, 189906, 187772, 185686, 183645, 181649, 179696, 177784, 175913,
+    174080, 172286, 170528, 168805, 167117, 165463, 163840, 162250, 160690, 159159, 157658, 156184, 154738, 153319, 151925, 150556,
+    149212, 147891, 146594, 145319, 144067, 142835, 141625, 140435, 139264, 138114, 136981, 135868, 134772, 133694, 132633, 131589,
+    130560, 129548, 128552, 127571, 126604, 125652, 124715, 123791, 122880, 121984, 121100, 120228, 119370, 118523, 117688, 116865,
+    116054, 115253, 114464, 113685, 112917, 112159, 111412, 110674, 109946, 109227, 108518, 107818, 107127, 106444, 105771, 105105,
+    104448, 103800, 103159, 102526, 101901, 101283, 100673, 100070, 99475, 98886, 98304, 97730, 97161, 96600, 96045, 95496,
+    94953, 94417, 93886, 93362, 92843, 92330, 91823, 91321, 90825, 90334, 89848, 89368, 88892, 88422, 87957, 87496,
+    87040, 86590, 86143, 85701, 85264, 84831, 84403, 83979, 83559, 83143, 82732, 82324, 81920, 81521, 81125, 80733,
+    80345, 79961, 79580, 79203, 78829, 78459, 78092, 77729, 77369, 77013, 76660, 76310, 75963, 75619, 75278, 74941,
+    74606, 74275, 73946, 73620, 73297, 72977, 72660, 72345, 72034, 71724, 71418, 71114, 70813, 70514, 70218, 69924,
+    69632, 69344, 69057, 68773, 68491, 68211, 67934, 67659, 67386, 67116, 66847, 66581, 66317, 66055, 65795, 65536,
+]
+
 /// The reverse of `premultiply`, for encoders that want straight alpha.
 @overflow(wrap)
 pub fn unpremultiply(mut px: [u8]) {
@@ -157,12 +189,15 @@ pub fn unpremultiply(mut px: [u8]) {
             i += 32
             continue
         }
-        let a = px[i + 3].to_u32()
+        let a = px[i + 3].to_u64()
         if a != 255 && a != 0 {
-            for k in 0u64..3 {
-                let t = (px[i + k].to_u32() * 255 + a / 2) / a
-                px[i + k] = if t > 255 { 255 } else { t.to_u8() }
-            }
+            let inv = UNPREMUL_INV[a]
+            let r = (px[i].to_u32() * inv + 32768) >> 16
+            let g = (px[i + 1].to_u32() * inv + 32768) >> 16
+            let b = (px[i + 2].to_u32() * inv + 32768) >> 16
+            px[i] = if r > 255 { 255 } else { r.to_u8() }
+            px[i + 1] = if g > 255 { 255 } else { g.to_u8() }
+            px[i + 2] = if b > 255 { 255 } else { b.to_u8() }
         }
         i += 4
     }
@@ -226,7 +261,13 @@ pub fn Encoded.decode(e: Encoded, need_w: f32, need_h: f32) -> Option<raster.Bit
         } else {
             image.decode(e.bytes, IMAGE_CAPS)?
         }
-    } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None } }
+    } catch {
+        image.Error.Malformed => {
+            let .Some(part) = decode_part(e.bytes) else { return .None }
+            move part
+        }
+        image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None
+    } }
     let w = img.w
     let h = img.h
     if w == 0 || h == 0 || img.pixels.len() < w.to_u64() * h.to_u64() * 4 { return .None }

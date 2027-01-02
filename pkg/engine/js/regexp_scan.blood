@@ -14,6 +14,12 @@ pub trait Unit {
     fn find(xs: [Self], from: u64, to: u64, c: u32) -> u64;
     /// The first place in `from..to` where all of `want` stands (two units or more), or `to`.
     fn find_text(xs: [Self], from: u64, to: u64, want: [u16]) -> u64;
+    /// The first place from `from` of a pattern that is literal text, or the end.
+    fn literal(r: Regex, xs: [Self], from: u64) -> u64;
+    /// The first place from `from` a match can start at, for a pattern with a `head` and a class to seek.
+    fn head(r: Regex, xs: [Self], from: u64) -> u64;
+    /// The first unit from `from` a match can start with, for a pattern with `byte_pair`, or the end.
+    fn either(r: Regex, xs: [Self], from: u64) -> u64;
 }
 
 @inline
@@ -43,7 +49,153 @@ priv fn in_wide(r: Regex, class: u32, c: u32) -> bool {
     ((lo - w.from.to_u64()) & 1) == 1
 }
 
+priv fn any_literal<T: Unit>(r: Regex, xs: [T], from: u64) -> u64 {
+    if r.literal == 1 { return T.find(xs, from, xs.len(), r.seek_from) }
+    let a: u64 = r.seek_from.to_u64()
+    T.find_text(xs, from, xs.len(), r.text.view_of()[a..a + r.literal.to_u64()])
+}
+
+priv const ONES: u64 = 0x0101_0101_0101_0101
+priv const TOPS: u64 = 0x8080_8080_8080_8080
+
+/// Eight bytes from `at`, which must be inside, with zeros past the end.
+@inline
+@overflow(wrap)
+priv fn word_at(xs: [u8], at: u64) -> u64 {
+    let n: u64 = xs.len()
+    if at + 8 <= n { return std.bytes.load_u64_le(xs, at) }
+    word_near_end(xs, at)
+}
+
+/// Out of line, as its loop would be unrolled into every search.
+@inline(never)
+@overflow(wrap)
+priv fn word_near_end(xs: [u8], at: u64) -> u64 {
+    let n: u64 = xs.len()
+    if n >= 8 { return std.bytes.load_u64_le(xs, n - 8) >> ((at + 8 - n) * 8) }
+    let w: u64 = 0
+    for i in at..n { w = w | (xs[i].to_u64() << ((i - at) * 8)) }
+    w
+}
+
+/// Whether the head stands at `at`, from where there is room for it.
+@inline(always)
+@overflow(wrap)
+priv fn has_head(r: Regex, xs: [u8], at: u64) -> bool {
+    (word_at(xs, at) & r.head_mask) == r.head_word && (r.head_len <= 8 || has_rest(r, xs, at))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn has_rest(r: Regex, xs: [u8], at: u64) -> bool {
+    for k in 8..r.head_len { if (xs[at + k] & r.head[k * 2 + 1]) != r.head[k * 2] { return false } }
+    true
+}
+
+/// Where the first and the last unit of the head are in place, for 32 places from `i`, lowest bit first.
+@inline
+@overflow(wrap)
+priv fn head_places(r: Regex, xs: [u8], i: u64) -> u32 {
+    let ends: u32 = r.head_ends
+    let a: simd<bool, 32> = (std.simd.u8x32.load_slice(xs, i) & std.simd.u8x32.splat((ends >> 8).to_u8())) == std.simd.u8x32.splat(ends.to_u8())
+    let b: simd<bool, 32> = (std.simd.u8x32.load_slice(xs, i + r.head_len - 1) & std.simd.u8x32.splat((ends >> 24).to_u8())) == std.simd.u8x32.splat((ends >> 16).to_u8())
+    (a & b).bitmask()
+}
+
+/// The first place from `from` where the head stands before `to`, or `to`. `xs` may go on after `to`, and then
+/// a short text takes one look.
+@inline
+@overflow(wrap)
+priv fn find_head(r: Regex, xs: [u8], from: u64, to: u64) -> u64 {
+    let m: u64 = r.head_len
+    if from > to || m > to - from { return to }
+    if from + m + 31 > xs.len() { return find_head_far(r, xs, from, to) }
+    let hit: u32 = head_places(r, xs, from)
+    if hit == 0 { return if to - m - from < 32 { to } else { find_head_far(r, xs, from + 32, to) } }
+    let at: u64 = from + hit.trailing_zeros().to_u64()
+    if at > to - m { return to }
+    if has_head(r, xs, at) { at } else { find_head_far(r, xs, at + 1, to) }
+}
+
+/// The first step of 32 places from `i` in which a head may stand, and where: nothing before `stop` if that is
+/// past it. `i` must leave room for a step, as must all before `stop`.
+@inline(never)
+@overflow(wrap)
+priv fn next_places(r: Regex, xs: [u8], from: u64, stop: u64) -> (u64, u32) {
+    let ends: u32 = r.head_ends
+    let m: u64 = r.head_len
+    let first: simd<u8, 32> = std.simd.u8x32.splat(ends.to_u8())
+    let first_mask: simd<u8, 32> = std.simd.u8x32.splat((ends >> 8).to_u8())
+    let end: simd<u8, 32> = std.simd.u8x32.splat((ends >> 16).to_u8())
+    let end_mask: simd<u8, 32> = std.simd.u8x32.splat((ends >> 24).to_u8())
+    let i: u64 = from
+    while i < stop {
+        let a: simd<bool, 32> = (std.simd.u8x32.load_slice(xs, i) & first_mask) == first
+        let b: simd<bool, 32> = (std.simd.u8x32.load_slice(xs, i + m - 1) & end_mask) == end
+        let hit: u32 = (a & b).bitmask()
+        if hit != 0 { return (i, hit) }
+        i += 32
+    }
+    (i, 0)
+}
+
+/// Where such steps have to end: after the last place of a head before `to`, and where the memory ends.
+@inline
+@overflow(wrap)
+priv fn steps_end(r: Regex, xs: [u8], to: u64) -> u64 {
+    let room: u64 = if xs.len() >= r.head_len + 31 { xs.len() - r.head_len - 30 } else { 0 }
+    std.num.min(room, to - r.head_len + 1)
+}
+
+/// The same for long texts and the end of the memory, in steps of 32 and then of eight.
+@inline(never)
+@overflow(wrap)
+priv fn find_head_far(r: Regex, xs: [u8], from: u64, to: u64) -> u64 {
+    let m: u64 = r.head_len
+    if from > to || m > to - from { return to }
+    let last: u64 = to - m
+    let stop: u64 = steps_end(r, xs, to)
+    let i: u64 = from
+    while i < stop {
+        let (at, some) = next_places(r, xs, i, stop)
+        let hit: u32 = some
+        while hit != 0 {
+            let place: u64 = at + hit.trailing_zeros().to_u64()
+            if place > last { return to }
+            if has_head(r, xs, place) { return place }
+            hit = hit & (hit - 1)
+        }
+        i = if some == 0 { at } else { at + 32 }
+    }
+    let want: u64 = (r.head_ends & 255).to_u64() * ONES
+    let some: u64 = ((r.head_ends >> 8) & 255).to_u64() * ONES
+    while i <= last {
+        // A byte that is the first unit under its mask becomes zero; the lowest one found is always one.
+        let x: u64 = (word_at(xs, i) & some) ^ want
+        let hit: u64 = (x - ONES) & ~x & TOPS
+        while hit != 0 {
+            let at: u64 = i + (hit.trailing_zeros() >> 3)
+            if at > last { return to }
+            if has_head(r, xs, at) { return at }
+            hit = hit & (hit - 1)
+        }
+        i += 8
+    }
+    to
+}
+
+@inline
+priv fn any_run<T: Unit>(r: Regex, class: u32, xs: [T], from: u64) -> u64 { T.run(r, class, xs, from, xs.len()) }
+
 impl Unit for u8 {
+    fn literal(r: Regex, xs: [u8], from: u64) -> u64 { if r.headed { find_head(r, xs, from, xs.len()) } else { xs.len() } }
+    fn head(r: Regex, xs: [u8], from: u64) -> u64 { find_head(r, xs, from, xs.len()) }
+
+    fn either(r: Regex, xs: [u8], from: u64) -> u64 {
+        let pair: u32 = r.byte_pair - 1
+        std.bytes.find_byte2(xs, from, xs.len(), (pair >> 8).to_u8(), (pair & 255).to_u8())
+    }
+
     @inline
     fn at(xs: [u8], i: u64) -> u32 { xs[i].to_u32() }
 
@@ -142,6 +294,10 @@ impl Unit for u8 {
 }
 
 impl Unit for u16 {
+    fn literal(r: Regex, xs: [u16], from: u64) -> u64 { any_literal(r, xs, from) }
+    fn head(r: Regex, xs: [u16], from: u64) -> u64 { any_run(r, r.seek_class, xs, from) }
+    fn either(r: Regex, xs: [u16], from: u64) -> u64 { any_run(r, r.seek_class, xs, from) }
+
     @inline
     fn at(xs: [u16], i: u64) -> u32 { xs[i].to_u32() }
 

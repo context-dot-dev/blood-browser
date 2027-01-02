@@ -28,6 +28,8 @@ priv struct AxMaker {
     controls: Map<u32, AxControl>
     /// Elements that name or describe others.
     refers: Set<u32>
+    /// Shared fragment index across all `shown_lines_indexed` lookups in this snapshot.
+    lines: web.LineIndex = web.LineIndex.new()
     /// The document shown has the focus and none of its elements does.
     root_focus: bool = false
     made: i64 = 0
@@ -117,9 +119,10 @@ priv fn AxMaker.describe(mut m: AxMaker, h: web.Host, n: base.NodeId, role: str,
     // Reading metadata does not provide a playback decoder.
     let unplayable = tag is "video" | "audio"
     let given = ax_given(h, m.labels, n) != ""
-    let off = (control && !(tag is "fieldset" | "output") || tag == "option") && web.is_off(d, n) || aria_text(h, n, "aria-disabled") == "true" && !(tag is "iframe" | "optgroup") || unplayable || tag is "object" | "embed" && attr_text(d, n, "src") == ""
+    let off = ax_off(h, n) || unplayable || tag is "object" | "embed" && attr_text(d, n, "src") == ""
     let field = m.controls.get_view(n.ix)
     let held = if field is .Some(f) { f.value.clone() } else { "" }
+    let broken = if field is .Some(f) { f.bad } else { false }
     let out: Vec<str> = []
     // Live regions, by role or by attribute.
     let live = aria_text(h, n, "aria-live")
@@ -132,8 +135,7 @@ priv fn AxMaker.describe(mut m: AxMaker, h: web.Host, n: base.NodeId, role: str,
         out.push(ax_prop("relevant", "tokenList", q(if rel != "" { rel } else { "additions text" })))
     }
     if off { out.push(ax_flag("disabled", true)) }
-    let bad = aria_text(h, n, "aria-invalid")
-    if control || bad != "" { out.push(ax_prop("invalid", "token", if bad != "" && bad != "false" { "\"true\"" } else if bad == "" && field is .Some(f) && f.bad && !(written && held == "") { "\"true\"" } else { "\"false\"" })) }
+    if control || aria_text(h, n, "aria-invalid") != "" { out.push(ax_prop("invalid", "token", if ax_invalid(h, n, broken, held) { "\"true\"" } else { "\"false\"" })) }
     if web.takes_focus(d, n) && !(tag is "iframe" | "frame" | "object" | "embed") && !(tag == "a" && editable != 0 && attr_of(d, n, "tabindex").is_none()) || role == "option" && tag == "option" && !web.is_off(d, n) { out.push(ax_state("focusable", true)) }
     if d.at(n).flags & dom.F_FOCUS != 0 { out.push(ax_state("focused", true)) }
     for e in editable_prop(editable) { out.push(e.clone()) }
@@ -146,9 +148,7 @@ priv fn AxMaker.describe(mut m: AxMaker, h: web.Host, n: base.NodeId, role: str,
     if pop is "" | "false" { pop = if role == "combobox" && tag == "select" { "menu" } else if role == "combobox" { "listbox" } else { "" } }
     if pop != "" && pop != "false" { out.push(ax_prop("hasPopup", "token", q(if pop == "true" { "menu" } else { pop }))) }
     if role == "heading" {
-        let level = std.num.parse_u64(aria_text(h, n, "aria-level")) ?? 0
-        if level == 0 { level = if tag.len() == 2 && tag.starts_with("h") { std.num.parse_u64(tag[1..]) ?? 2 } else { 2 } }
-        out.push(ax_prop("level", "integer", "$level"))
+        out.push(ax_prop("level", "integer", "${ax_level(h, n)}"))
     } else if role is "listitem" | "treeitem" | "row" | "comment" {
         let level = std.num.parse_u64(aria_text(h, n, "aria-level")) ?? (if role == "listitem" { if at.lists > 0 { at.lists } else { 1 } } else if role == "treeitem" { at.items + 1 } else if role == "comment" { 1 } else { 0 }).to_u64()
         if level > 0 { out.push(ax_prop("level", "integer", "$level")) }
@@ -160,9 +160,7 @@ priv fn AxMaker.describe(mut m: AxMaker, h: web.Host, n: base.NodeId, role: str,
     if turn is "horizontal" | "vertical" { out.push(ax_prop("orientation", "token", q(turn))) }
     if role == "textbox" { out.push(ax_flag("multiline", aria_text(h, n, "aria-multiline") == "true" && tag != "input" || tag == "textarea" || editable != 0 && tag != "input")) }
     if role is "textbox" | "grid" | "treegrid" | "gridcell" | "columnheader" | "rowheader" { out.push(ax_flag("readonly", readonly && !off)) }
-    if role is "textbox" | "combobox" && tag != "select" || role is "spinbutton" | "listbox" | "tree" | "treegrid" | "radiogroup" | "gridcell" | "columnheader" | "rowheader" {
-        out.push(ax_flag("required", control && attr_of(d, n, "required").is_some() || aria_text(h, n, "aria-required") == "true"))
-    }
+    if ax_required(h, n, role) is .Some(on) { out.push(ax_flag("required", on)) }
     let text = ""
     match role {
         "slider" | "spinbutton" | "scrollbar" | "progressbar" | "meter" | "separator" => {
@@ -184,24 +182,17 @@ priv fn AxMaker.describe(mut m: AxMaker, h: web.Host, n: base.NodeId, role: str,
         "button" => if kind == "file" { text = if held == "" { "No file chosen" } else { held.clone() } }
         _ => {}
     }
-    if tag == "select" && !(ax_native(h, m.labels, n) == "listbox") { let seen: Set<u32> = Set.new(); text = ax_held(h, m.labels, n, role, AxAsk {}, mut seen) }
+    if tag == "select" && !(ax_native(h, m.labels, n) == "listbox") { let seen: Set<u32> = Set.new(); text = ax_held(h, m.labels, mut m.lines, n, role, AxAsk {}, mut seen) }
     if text == "" && !control && (editable != 0 && web.editable_region(d, n) == n || role is "textbox" | "searchbox" || role == "combobox" && web.takes_focus(d, n)) { text = web.inner_text_now(h, n) }
     if tag == "textarea" { text = held.clone() }
     if text != "" { x.value = "{\"type\":\"string\",\"value\":${q(text)}}" }
-    if role is "checkbox" | "radio" | "switch" | "menuitemcheckbox" | "menuitemradio" {
-        let given = aria_text(h, n, "aria-checked")
-        let on = if tag == "input" { web.HTMLInputElement_checked(d, n) } else { given == "true" }
-        out.push(ax_prop("checked", "tristate", if given == "mixed" { "\"mixed\"" } else if on { "\"true\"" } else { "\"false\"" }))
-    }
-    else if role == "option" && aria_text(h, n, "aria-checked") is "true" | "false" | "mixed" { out.push(ax_prop("checked", "tristate", q(aria_text(h, n, "aria-checked")))) }
-    let pressed = aria_text(h, n, "aria-pressed")
-    if role == "button" && pressed is "true" | "false" | "mixed" { out.push(ax_prop("pressed", "tristate", q(pressed))) }
-    let open = if role is "application" | "button" | "checkbox" | "menuitemcheckbox" | "menuitemradio" | "switch" | "columnheader" | "rowheader" | "gridcell" | "combobox" | "link" | "menuitem" | "row" | "tab" | "listitem" | "treeitem" { aria_text(h, n, "aria-expanded") } else { "" }
-    if role is "DisclosureTriangle" | "DisclosureTriangleGrouped" { open = if attr_of(d, d.at(n).parent, "open").is_some() { "true" } else { "false" } }
-    if role == "combobox" && tag == "select" { open = "false" }
-    if open is "true" | "false" { out.push(ax_state("expanded", open == "true")) }
-    if role == "option" && tag == "option" { if !off { out.push(ax_state("selected", web.HTMLOptionElement_selected(d, n))) } }
-    else if role is "tab" | "option" | "treeitem" && !ax_chosen(h, m.labels, n) || role == "gridcell" && aria_text(h, n, "aria-selected") is "true" | "false" { out.push(ax_state("selected", aria_text(h, n, "aria-selected") == "true")) }
+    let checked = ax_checked(h, n, role)
+    if checked != "" { out.push(ax_prop("checked", "tristate", q(checked))) }
+    let pressed = ax_pressed(h, n, role)
+    if pressed != "" { out.push(ax_prop("pressed", "tristate", q(pressed))) }
+    let open = ax_expanded(h, n, role)
+    if open != "" { out.push(ax_state("expanded", open == "true")) }
+    if ax_selected(h, m.labels, n, role, off) is .Some(on) { out.push(ax_state("selected", on)) }
     if role is "dialog" | "alertdialog" { out.push(ax_flag("modal", aria_text(h, n, "aria-modal") == "true")) }
     let to = if role == "link" { attr_of(d, n, "href") ?? xlink_text(d, n, "href") } else if tag == "img" && role == "image" { attr_text(d, n, "src") } else { "" }
     let url = if to != "" || role == "link" && attr_of(d, n, "href").is_some() { web.resolve(d, to) ?? "" } else { "" }
@@ -244,8 +235,8 @@ priv fn ax_typed(d: dom.Document, n: base.NodeId) -> bool {
 
 priv fn AxMaker.area(mut m: AxMaker, h: web.Host, n: base.NodeId, at: AxPlace) {
     let role = ax_role(h, m.labels, n)
-    let said = ax_name(h, m.labels, n)
-    let x = AxItem { id: node_number(h.at, n).to_i64(), node: n, name: ax_told(said), about: ax_description(h, m.labels, n, said) }
+    let said = ax_name_indexed(h, m.labels, mut m.lines, n)
+    let x = AxItem { id: node_number(h.at, n).to_i64(), node: n, name: ax_told(said), about: ax_description_indexed(h, m.labels, mut m.lines, n, said) }
     m.describe(h, n, role, at, 0, said.from is .Label, mut x)
     x.role = move role
     let _ = m.add(move x, at)
@@ -268,7 +259,7 @@ priv fn AxMaker.walk(mut m: AxMaker, h: web.Host, n: base.NodeId, move at: AxPla
     let d: view dom.Document = h.doc
     let id = node_number(h.at, n).to_i64()
     if d.at(n).kind is .Text {
-        let lines = web.shown_lines(h, n)
+        let lines = web.shown_lines_indexed(h, n, mut m.lines)
         if lines.is_empty() && web.collapse(d.at(n).text) != "" && ax_in_canvas(d, n) { m.text(id, n, web.collapse(d.at(n).text), [], at); return }
         if lines.is_empty() || web.collapse(d.at(n).text) == "" && !(at.editable != 0) { return }
         if at.unsaid != 0 { let _ = m.add(AxItem { id, node: n, ignored: if at.unsaid == 1 { "presentationalRole" } else { "-" } }, at) }
@@ -299,7 +290,7 @@ priv fn AxMaker.walk(mut m: AxMaker, h: web.Host, n: base.NodeId, move at: AxPla
         }
         return
     }
-    if tag == "canvas" && d.at(n).first.is_none() && !ax_marked(h, n) { return }
+    if tag == "canvas" && d.at(n).first.is_none() && !ax_marked(h, m.labels, n) { return }
     if tag == "br" {
         let up = m.add(AxItem { id, node: n, role: "LineBreak", name: "\n" }, at)
         let _ = m.add(AxItem { id: 0, role: "InlineTextBox", name: "\n" }, AxPlace { up })
@@ -333,9 +324,9 @@ priv fn AxMaker.walk(mut m: AxMaker, h: web.Host, n: base.NodeId, move at: AxPla
     if reason != "drop" {
         let x = AxItem { id, node: n }
         if reason != "" { x.ignored = reason } else {
-            let said = ax_name(h, m.labels, n)
+            let said = ax_name_indexed(h, m.labels, mut m.lines, n)
             x.name = ax_told(said)
-            x.about = ax_description(h, m.labels, n, said)
+            x.about = ax_description_indexed(h, m.labels, mut m.lines, n, said)
             m.describe(h, n, role, at, if role == "image" && editable != 0 { 1 } else { editable }, said.from is .Label, mut x)
             x.role = role.clone()
         }
@@ -413,25 +404,19 @@ priv fn AxMaker.generated(mut m: AxMaker, text: str, move at: AxPlace) {
 }
 
 priv fn ax_title(h: web.Host) -> str {
-    let t = h.doc.find(h.doc.root, base.atom.TITLE)
+    let t = h.doc.title_of(h.doc.root)
     if t.is_none() { "" } else { web.collapse(h.doc.text_content(t)) }
 }
 
 /// What form controls hold now, by node, and which of them isn't allowed to.
-priv fn ax_controls(mut p: web.Page, doc: u32) -> Map<u32, AxControl> {
+priv fn ax_controls(mut p: web.Page, doc: u32) -> Map<u32, AxControl> needs { jsjit.RunGenerated } {
     let out: Map<u32, AxControl> = Map.new()
     let h = p.open_heap(doc) ?? return out
     for i in 0..p.runtimes[h.ix].host.doc.nodes.len() {
         let n = base.NodeId { ix: i.to_u32() }
         let tag = tag_of(p.runtimes[h.ix].host.doc, n)
         if !(tag is "input" | "textarea" | "select" | "button") || !in_document(p.runtimes[h.ix].host.doc, n) { continue }
-        let v = match tag {
-            "input" => web.HTMLInputElement_value(p.runtimes[h.ix], n)
-            "textarea" => web.HTMLTextAreaElement_value(p.runtimes[h.ix], n)
-            _ => ""
-        }
-        if lower_ascii(attr_text(p.runtimes[h.ix].host.doc, n, "type")) is "checkbox" | "radio" | "submit" | "button" | "reset" | "hidden" { v = "" }
-        out.insert(n.ix, AxControl { value: v, bad: !web.control_passes(p.runtimes[h.ix], n) })
+        out.insert(n.ix, ax_field(p.runtimes[h.ix], n))
     }
     p.close_heap(h)
     out
@@ -474,7 +459,7 @@ priv fn ax_make(h: web.Host, move controls: Map<u32, AxControl>) -> AxMaker {
     m
 }
 
-priv fn accessibility_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+priv fn accessibility_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> needs { jsjit.RunGenerated } fails { CdpError } {
     let _ = session
     if method is "Accessibility.enable" | "Accessibility.disable" { return .Some("{}") }
     let at = NodeAt { doc: 0, node: base.NO_NODE }

@@ -1,0 +1,623 @@
+/// Patterns that need no matcher, which is most of them. What kind a pattern is gets settled once, when it
+/// is compiled, and each kind has a search of its own over Latin-1 text:
+///
+/// - `HEAD`: every unit is settled but for the bits that case changes, as in `/harbor/i` or `/abc/`.
+/// - `RUNS`: one class, once or repeated, as in `/\d+/`, `/[&<>"]/` or `/\s{2,}/`.
+/// - `LINE`: wherever there is a choice the next unit makes it, as in `/^[A-Z]{2}-\d+$/`, `/(\w+):(\d+)/` or
+///   `/warn|error/`. A match is one walk along the text that never comes back.
+///
+/// They read the text where it stands among others: `xs` is the memory and `lo..hi` the text. So they can
+/// look at 32 places at once and forget those past the end, where a slice of a short text would have to be
+/// read unit by unit. What lies around a text never decides anything.
+namespace js.regexp
+
+priv const FORM_ANY: u8 = 0
+priv const FORM_HEAD: u8 = 1
+priv const FORM_RUNS: u8 = 2
+priv const FORM_LINE: u8 = 3
+
+/// Chooses the form and writes the program for it. It is the one in `code` with everything looked up that
+/// can be, where
+/// - `Run` has the class in `a` and how often at least and at most in `b` and `c`. `F_ON`: it begins the match
+///   and has no upper bound, so no match starts inside of one that failed;
+/// - `Text` is up to eight units under masks, as for the head: units in `a` and `c`, how many in `b`, and the
+///   masks in `a` and `c` of the instruction after it;
+/// - `Save` notes the place `b` units back, as one inside a text comes after it.
+/// What the head says is not in there: the search has checked it.
+@overflow(wrap)
+priv fn plan_form(mut r: Regex) {
+    r.body = r.code.len()
+    r.manner = if r.group_count > 9 { MANY } else if r.flags.sticky { THERE } else if r.flags.global { ONWARD } else if r.headed { PLAIN } else { ONCE }
+    if r.headed { r.form = FORM_HEAD; return }
+    let first: Inst = r.code[0]
+    if r.code.len() == 2 && r.group_count == 0 {
+        if first.op == .Set || first.op == .Point {
+            r.form = FORM_RUNS
+            r.code.push(Inst { op: .Run, a: first.a, b: 1, c: 1 })
+            return
+        }
+        if first.op == .Run || first.op == .RunLazy {
+            let l: Loop = r.loops[first.a.to_u64()]
+            if l.least != 0 {
+                r.form = FORM_RUNS
+                r.code.push(Inst { op: .Run, a: l.class, b: l.least, c: if first.op == .RunLazy { l.least } else { l.most } })
+                return
+            }
+        }
+    }
+    // Only loops with a count and assertions have registers of their own.
+    if r.group_count > 9 || r.regs != (r.group_count + 1) * 2 || r.code.len() > 4096 { return }
+    if (r.seek == .Unit || r.seek == .Text) && r.head_len == 0 { return }
+    for i in r.code {
+        let fine: bool = match i.op {
+            .Char | .Pair | .Set | .Point | .Text | .Save | .Clear | .Jump | .Match => true,
+            .Bol | .BolLine | .Eol | .EolLine | .Word | .NotWord => true,
+            .Run => r.loops[i.a.to_u64()].whole,
+            .Split => {
+                let settled: bool = i.c != EOF
+                if settled { for k in i.c..i.c + 258 { settled = settled && r.tables[k.to_u64()] != 3 } }
+                settled
+            },
+            _ => false,
+        }
+        if !fine { return }
+    }
+    // A loop may come back to what the head covers.
+    r.ahead = r.head_len
+    let seen: u64 = 0
+    for pc in 0..r.code.len() {
+        if seen >= r.head_len { break }
+        for i in r.code { if (i.op == .Split && (i.a.to_u64() == pc || i.b.to_u64() == pc)) || (i.op == .Jump && i.a.to_u64() == pc) { r.ahead = 0 } }
+        seen += match r.code[pc].op { .Char | .Pair => 1, .Text => r.code[pc].b.to_u64(), _ => 0 }
+    }
+    let line: Vec<Inst> = flat(r)
+    for i in line { r.code.push(i) }
+    r.form = FORM_LINE
+}
+
+@overflow(wrap)
+priv fn flat(r: Regex) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    let aims: Vec<bool> = Vec.filled(r.code.len(), false)
+    for i in r.code {
+        if i.op == .Split { aims[i.a.to_u64()] = true; aims[i.b.to_u64()] = true }
+        if i.op == .Jump { aims[i.a.to_u64()] = true }
+    }
+    let places: Vec<u32> = Vec.filled(r.code.len(), 0)
+    let units: [u8; 8] = [0; 8]
+    let masks: [u8; 8] = [0; 8]
+    let n: u64 = 0
+    let saves: Vec<Inst> = []
+    // Units still to come that the head covers, and how long it is.
+    let known: u64 = r.ahead
+    for pc in 0..r.code.len() {
+        let i: Inst = r.code[pc]
+        if aims[pc] { flush(mut out, mut saves, units, masks, mut n) }
+        places[pc] = out.len().to_u32()
+        let wide: u64 = match i.op { .Char | .Pair => 1, .Text => i.b.to_u64(), _ => 0 }
+        if wide != 0 && known != 0 {
+            // `plan_head` takes an instruction or leaves it. All units of the head come before any choice.
+            known -= wide
+            for k in 0..saves.len() { saves[k].b += wide.to_u32() }
+            if known == 0 { flush(mut out, mut saves, units, masks, mut n) }
+            continue
+        }
+        if i.op == .Save {
+            saves.push(Inst { op: .Save, a: i.a })
+            if n == 0 && known == 0 { flush(mut out, mut saves, units, masks, mut n) }
+            continue
+        }
+        let pair: bool = i.op == .Pair && i.a < 256 && i.b < 256 && (i.a ^ i.b).popcount() == 1
+        if i.op == .Char && i.a < 256 || i.op == .Text || pair {
+            for k in 0..wide {
+                let u: u32 = if i.op == .Text { r.text[i.a.to_u64() + k].to_u32() } else if pair { i.a & i.b } else { i.a }
+                if u > 255 { break }
+                units[n] = u.to_u8()
+                masks[n] = if pair { (255 ^ i.a ^ i.b).to_u8() } else { 255 }
+                n += 1
+                for s in 0..saves.len() { saves[s].b += 1 }
+                if n == 8 { flush(mut out, mut saves, units, masks, mut n) }
+            }
+            // Text past Latin-1 never stands in it.
+            if i.op == .Text { for k in i.a..i.a + i.b { if r.text[k.to_u64()] > 255 { flush(mut out, mut saves, units, masks, mut n); out.push(Inst { op: .Char, a: 256 }); break } } }
+            continue
+        }
+        flush(mut out, mut saves, units, masks, mut n)
+        places[pc] = out.len().to_u32()
+        if i.op == .Run {
+            let l: Loop = r.loops[i.a.to_u64()]
+            out.push(Inst { op: .Run, flags: if r.lead == i.a + 1 && pc == 0 { F_ON } else { 0 }, a: l.class, b: l.least, c: l.most })
+        } else { out.push(i) }
+    }
+    for k in 0..out.len() {
+        let i: Inst = out[k]
+        if k != 0 && out[k - 1].op == .Text { continue }
+        if i.op == .Split { out[k].a = places[i.a.to_u64()]; out[k].b = places[i.b.to_u64()] }
+        if i.op == .Jump { out[k].a = places[i.a.to_u64()] }
+    }
+    move out
+}
+
+/// Writes the text so far and what was to be saved inside of it.
+@overflow(wrap)
+priv fn flush(mut out: Vec<Inst>, mut saves: Vec<Inst>, units: [u8; 8], masks: [u8; 8], mut n: u64) {
+    if n != 0 {
+        let word: u64 = 0
+        let mask: u64 = 0
+        for k in 0..n {
+            word = word | (units[k].to_u64() << (8 * k))
+            mask = mask | (masks[k].to_u64() << (8 * k))
+        }
+        out.push(Inst { op: .Text, a: word.to_u32(), b: n.to_u32(), c: (word >> 32).to_u32() })
+        out.push(Inst { op: .Jump, a: mask.to_u32(), c: (mask >> 32).to_u32() })
+        n = 0
+    }
+    for s in saves { out.push(s) }
+    saves.clear()
+}
+
+/// Which of the 32 units from `at` belong to `class`, lowest bit first.
+@inline
+@overflow(wrap)
+priv fn members(r: Regex, class: u32, xs: [u8], at: u64) -> u32 {
+    let t: u64 = class.to_u64() * 64
+    let tables: [u8] = r.shuffle.view_of()[t..t + 64]
+    let low: simd<u8, 32> = std.simd.u8x32.load_slice(tables, 0)
+    let high: simd<u8, 32> = std.simd.u8x32.load_slice(tables, 32)
+    let bit: simd<u8, 32> = std.simd.u8x32.from_array([
+        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+    ])
+    let nibble: simd<u8, 32> = std.simd.u8x32.splat(15)
+    let v: simd<u8, 32> = std.simd.u8x32.load_slice(xs, at)
+    let lo: simd<u8, 32> = v & nibble
+    let rows: simd<u8, 32> = std.simd.u8x32.select(v < std.simd.u8x32.splat(128), std.simd.u8x32.swizzle(low, lo), std.simd.u8x32.swizzle(high, lo))
+    let hit: simd<u8, 32> = rows & std.simd.u8x32.swizzle(bit, (v >> std.simd.u8x32.splat(4)) & nibble)
+    ~(hit == std.simd.u8x32.splat(0)).bitmask()
+}
+
+/// The same near the end of the memory, for the units before `to`.
+@inline(never)
+@overflow(wrap)
+priv fn members_slow(r: Regex, class: u32, xs: [u8], at: u64, to: u64) -> u32 {
+    let m: u32 = 0
+    for k in 0..std.num.min(to - at, 32) { if in_bits(r, class, xs[at + k].to_u32()) { m = m | (1u32 << k.to_u32()) } }
+    m
+}
+
+@inline
+@overflow(wrap)
+priv fn members_any(r: Regex, class: u32, xs: [u8], at: u64, to: u64) -> u32 {
+    if at + 32 <= xs.len() { members(r, class, xs, at) } else { members_slow(r, class, xs, at, to) }
+}
+
+/// The end of the run of members of `class` that starts at `from`, at most `to`.
+@inline
+@overflow(wrap)
+priv fn run_end(r: Regex, class: u32, xs: [u8], from: u64, to: u64) -> u64 {
+    if from >= to { return to }
+    let m: u32 = ~members_any(r, class, xs, from, to)
+    let end: u64 = from + (if m == 0 { 32 } else { m.trailing_zeros().to_u64() })
+    if end >= to { return to }
+    if m != 0 { end } else { run_end_far(r, class, xs, end, to) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn run_end_far(r: Regex, class: u32, xs: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while i < to {
+        let m: u32 = ~members_any(r, class, xs, i, to)
+        if m != 0 { return std.num.min(i + m.trailing_zeros().to_u64(), to) }
+        i += 32
+    }
+    to
+}
+
+/// The head of the pattern at `from` or later, or only there if `sticky`; `to` for nowhere.
+@inline
+@overflow(wrap)
+priv fn next_head(r: Regex, xs: [u8], from: u64, to: u64, sticky: bool) -> u64 {
+    if !sticky { return find_head(r, xs, from, to) }
+    if from <= to && r.head_len <= to - from && has_head(r, xs, from) { from } else { to }
+}
+
+/// How a pattern is tested: one search from the start, with `g` from `lastIndex` on, with `y` only there.
+/// `MANY` for more than nine groups. `PLAIN` is `ONCE` for a pattern that `find_plain` finds.
+pub const ONCE: u8 = 0
+pub const PLAIN: u8 = 1
+pub const ONWARD: u8 = 2
+pub const THERE: u8 = 3
+pub const MANY: u8 = 4
+
+/// Where a pattern of nothing but settled units stands first in the text `lo..hi` of `xs`, or `hi`.
+@inline
+pub fn find_plain(r: Regex, xs: [u8], lo: u64, hi: u64) -> u64 { find_head(r, xs, lo, hi) }
+
+/// How many units such a match has.
+pub fn Regex.plain_len(r: Regex) -> u64 { r.head_len }
+
+/// The first match from `start` units into the text `lo..hi` of `xs`, or only there if `sticky`. Answers
+/// like `compact`, and with places counted from `lo`.
+@inline(always)
+@overflow(wrap)
+pub fn Regex.first(r: Regex, xs: [u8], lo: u64, hi: u64, start: u64, sticky: bool, mut out: [i64; 20]) -> u8 {
+    if start > hi - lo { return MISSED }
+    if r.form != FORM_HEAD {
+        if r.walks(hi - lo - start) { return walk(r, xs, lo, hi, lo + start, sticky, mut out) }
+        return first_other(r, xs, lo, hi, start, sticky, mut out)
+    }
+    let at: u64 = next_head(r, xs, lo + start, hi, sticky)
+    if at == hi { return MISSED }
+    out[0] = (at - lo).to_i64()
+    out[1] = (at - lo + r.head_len).to_i64()
+    MATCHED
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn first_other(r: Regex, xs: [u8], lo: u64, hi: u64, start: u64, sticky: bool, mut out: [i64; 20]) -> u8 {
+    if r.form == FORM_RUNS {
+        if !sticky { return first_run(r, xs, lo, hi, lo + start, mut out) }
+        let i: Inst = r.code[r.body]
+        let from: u64 = lo + start
+        if from >= hi || !in_bits(r, i.a, xs[from].to_u32()) { return MISSED }
+        let (a, b) = next_run(r, i, xs, from, hi, true)
+        if a >= hi { return MISSED }
+        out[0] = (a - lo).to_i64()
+        out[1] = (b - lo).to_i64()
+        return MATCHED
+    }
+    if !r.linear { out[0] = start.to_i64(); return STOPPED }
+    r.compact(xs[lo..hi], start, sticky, mut out, easy_steps(hi - lo))
+}
+
+/// The same for a whole text and patterns that aren't settled units.
+@inline
+@overflow(wrap)
+pub fn Regex.formed(r: Regex, xs: [u8], lo: u64, hi: u64, mut out: [i64; 20]) -> u8 {
+    if r.walks(hi - lo) { return walk(r, xs, lo, hi, lo, false, mut out) }
+    if r.form == FORM_RUNS { return first_run(r, xs, lo, hi, lo, mut out) }
+    first_other(r, xs, lo, hi, 0, false, mut out)
+}
+
+/// One look is enough when the first run ends within 32 places.
+@inline(never)
+@overflow(wrap)
+priv fn first_run(r: Regex, xs: [u8], lo: u64, hi: u64, from: u64, mut out: [i64; 20]) -> u8 {
+    let i: Inst = r.code[r.body]
+    let size: u64 = hi - from
+    if size == 0 { return MISSED }
+    let m: u32 = members_any(r, i.a, xs, from, hi)
+    if size < 32 { m = m & ((1u32 << size.to_u32()) - 1) }
+    if m == 0 && size <= 32 { return MISSED }
+    let a: u64 = m.trailing_zeros().to_u64()
+    let b: u64 = a + (~(m >> a.to_u32())).trailing_zeros().to_u64()
+    if m == 0 || b >= 32 || i.b != 1 { return far_run(r, i, xs, lo, hi, from, mut out) }
+    out[0] = (from - lo + a).to_i64()
+    out[1] = (from - lo + (if i.c.to_u64() < b - a { a + i.c.to_u64() } else { b })).to_i64()
+    MATCHED
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn far_run(r: Regex, i: Inst, xs: [u8], lo: u64, hi: u64, from: u64, mut out: [i64; 20]) -> u8 {
+    let (a, b) = next_run(r, i, xs, from, hi, false)
+    if a >= hi { return MISSED }
+    out[0] = (a - lo).to_i64()
+    out[1] = (b - lo).to_i64()
+    MATCHED
+}
+
+/// Whether a `LINE` is walked. In a long text it can pay to look first for a unit or a text that every
+/// match has, which `compact` does.
+@inline
+priv fn Regex.walks(r: Regex, size: u64) -> bool { r.form == FORM_LINE && (size <= 64 || (r.inner_len == 0 && r.need == EOF)) }
+
+// -- Runs --------------------------------------------------------------------------------------
+
+/// The next match of the one instruction `i` of `RUNS` from `from` on; it starts at `to` or later if there is
+/// none. With `sticky` the unit at `from` is known to be a member.
+@overflow(wrap)
+priv fn next_run(r: Regex, i: Inst, xs: [u8], from: u64, to: u64, sticky: bool) -> (u64, u64) {
+    let block: u64 = from - 32
+    let bits: u32 = 0
+    let at: u64 = from
+    loop {
+        let (a, b) = one_run(r, i, xs, to, at, mut block, mut bits)
+        if a >= to || b - a >= i.b.to_u64() { return (a, b) }
+        if sticky { return (to, to) }
+        at = b
+    }
+}
+
+/// The next run of members from `from` on, cut where the loop `i` ends. `bits` says which of the 32 units
+/// from `block` are members, so that runs close together are found with one look at the text.
+@inline(always)
+@overflow(wrap)
+priv fn one_run(r: Regex, i: Inst, xs: [u8], to: u64, from: u64, mut block: u64, mut bits: u32) -> (u64, u64) {
+    let a: u64 = next_member(r, i.a, xs, to, to, from, mut block, mut bits, 0)
+    if a >= to { return (to, to) }
+    if i.c == 1 { return (a, a + 1) }
+    // No further than the loop can take: the next match looks at the rest.
+    let most: u64 = if i.c != INF && i.c.to_u64() < to - a { a + i.c.to_u64() } else { to }
+    (a, std.num.min(next_member(r, i.a, xs, to, most, a + 1, mut block, mut bits, 0xFFFF_FFFF), most))
+}
+
+/// The next place from `from` that is a member, or isn't (`flip` is all ones), or something from `stop` on. The
+/// bits are good up to `to`, the end of the text, wherever this stops: what comes next asks them too.
+@inline(always)
+@overflow(wrap)
+priv fn next_member(r: Regex, class: u32, xs: [u8], to: u64, stop: u64, from: u64, mut block: u64, mut bits: u32, flip: u32) -> u64 {
+    let i: u64 = from
+    while i < stop {
+        if i - block >= 32 {
+            block = i
+            bits = members_any(r, class, xs, i, to)
+        }
+        let m: u32 = (bits ^ flip) >> (i - block).to_u32()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i = block + 32
+    }
+    stop
+}
+
+// -- Lines -------------------------------------------------------------------------------------
+
+/// Tries one place after the other. What can match in one place only, as most anchored patterns do, doesn't get
+/// to the loop.
+@inline(never)
+@overflow(wrap)
+priv fn walk(r: Regex, xs: [u8], lo: u64, hi: u64, from: u64, sticky: bool, mut out: [i64; 20]) -> u8 {
+    if r.minimum > hi - from { return MISSED }
+    let origin: u64 = from
+    if r.exact_tail {
+        if sticky && from != hi - r.minimum { return MISSED }
+        origin = hi - r.minimum
+    } else if !sticky && r.seek != .Start { return walk_on(r, xs, lo, hi, from, mut out) }
+    if r.seek == .Start && origin != lo { return MISSED }
+    if r.ahead != 0 && !(r.ahead <= hi - origin && has_head(r, xs, origin)) { return MISSED }
+    let reach: u64 = origin + r.ahead
+    let led: u64 = 0
+    if !follow(r, xs, lo, hi, mut reach, mut led, mut out) { return MISSED }
+    out[0] = (origin - lo).to_i64()
+    out[1] = (reach - lo).to_i64()
+    MATCHED
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn walk_on(r: Regex, xs: [u8], lo: u64, hi: u64, from: u64, mut out: [i64; 20]) -> u8 {
+    // No match starts later.
+    let last: u64 = hi - r.minimum
+    let origin: u64 = from
+    let fuel: i64 = easy_steps(hi - lo)
+    loop {
+        if r.head_ends != 0 {
+            origin = find_head(r, xs, origin, hi)
+            if origin == hi { return MISSED }
+        } else if r.seek == .Class {
+            origin = run_end(r, r.seek_class, xs, origin, hi)
+            if origin == hi && !r.seek_end { return MISSED }
+        }
+        if origin > last { return MISSED }
+        // Where it got to, and where the loop a match starts with ended.
+        let reach: u64 = origin + r.ahead
+        let led: u64 = 0
+        if follow(r, xs, lo, hi, mut reach, mut led, mut out) {
+            out[0] = (origin - lo).to_i64()
+            out[1] = (reach - lo).to_i64()
+            return MATCHED
+        }
+        // Every later start inside an unbounded leading run has been covered.
+        fuel -= 4 + ((reach - origin) >> 2).to_i64()
+        origin = if led > origin { led } else { origin + 1 }
+        if origin > last { return MISSED }
+        if fuel < 0 { out[0] = (origin - lo).to_i64(); return STOPPED }
+    }
+}
+
+/// Whether there is a match from `reach` on, which is where the program begins. Then it ends at `reach`.
+@inline(never)
+@overflow(wrap)
+priv fn follow(r: Regex, xs: [u8], lo: u64, hi: u64, mut reach: u64, mut led: u64, mut out: [i64; 20]) -> bool {
+    let code: [Inst] = r.code.view_of()[r.body..r.code.len()]
+    for k in 2..(r.group_count.to_u64() + 1) * 2 { out[k] = -1 }
+    let at: u64 = reach
+    let pc: u64 = 0
+    let found: bool = false
+    loop {
+        let i: Inst = code[pc]
+        pc += 1
+        match i.op {
+            .Text => {
+                let j: Inst = code[pc]
+                pc += 1
+                if i.b.to_u64() > hi - at || (word_at(xs, at) & (j.a.to_u64() | (j.c.to_u64() << 32))) != (i.a.to_u64() | (i.c.to_u64() << 32)) { break }
+                at += i.b.to_u64()
+            },
+            .Run => {
+                let to: u64 = if i.c.to_u64() < hi - at { at + i.c.to_u64() } else { hi }
+                let end: u64 = run_end(r, i.a, xs, at, to)
+                if i.flags != 0 { led = end }
+                if end - at < i.b.to_u64() { break }
+                at = end
+            },
+            .Set | .Point => {
+                if at >= hi || !in_bits(r, i.a, xs[at].to_u32()) { break }
+                at += 1
+            },
+            .Char => {
+                if at >= hi || xs[at].to_u32() != i.a { break }
+                at += 1
+            },
+            .Pair => {
+                if at >= hi || (xs[at].to_u32() != i.a && xs[at].to_u32() != i.b) { break }
+                at += 1
+            },
+            .Save => out[i.a.to_u64()] = (at - lo - i.b.to_u64()).to_i64(),
+            .Clear => for k in i.a..i.b { out[k.to_u64()] = -1 },
+            .Split => {
+                let way: u8 = r.tables[i.c.to_u64() + (if at < hi { xs[at].to_u64() } else { 257 })]
+                if way == 0 { break }
+                pc = (if way == 1 { i.a } else { i.b }).to_u64()
+            },
+            .Jump => pc = i.a.to_u64(),
+            .Bol => if at != lo { break },
+            .BolLine => if at != lo && !is_line_end(xs[at - 1].to_u32()) { break },
+            .Eol => if at != hi { break },
+            .EolLine => if at != hi && !is_line_end(xs[at].to_u32()) { break },
+            .Word | .NotWord => {
+                let a: bool = at > lo && is_word(xs[at - 1].to_u32(), false)
+                let b: bool = at < hi && is_word(xs[at].to_u32(), false)
+                if (a != b) != (i.op == .Word) { break }
+            },
+            .Match => { found = true; break },
+            _ => break,
+        }
+    }
+    reach = at
+    found
+}
+
+// -- All matches -------------------------------------------------------------------------------
+
+priv const HITS: u64 = 128
+
+/// Matches a global operation has found, one after the other: starts and ends, those of the groups after
+/// each, `NONE` for a group that took no part. What a search sets up serves all that fit at once.
+pub struct Hits {
+    at: [u32; 128]
+    /// Numbers of one match.
+    wide: u64
+    /// How many matches there are, and how many to look for at a time.
+    pub count: u64
+    pub most: u64
+    /// Where the next one may start.
+    pub next: u64
+    /// There are no more.
+    pub done: bool
+    /// From `next` on only `search` will do.
+    pub hard: bool
+}
+
+pub fn Hits.new(r: Regex, start: u64, most: u64) -> Hits {
+    let wide: u64 = (r.group_count.to_u64() + 1) * 2
+    Hits { at: [0; 128], wide, count: 0, most: std.num.min(most, HITS / wide), next: start, done: false, hard: false }
+}
+
+/// Start and end of match `i`, or of one of its groups.
+@inline
+pub fn Hits.span(h: Hits, i: u64, group: u64) -> (u32, u32) { (h.at[i * h.wide + group * 2], h.at[i * h.wide + group * 2 + 1]) }
+
+/// A match without groups.
+@inline
+@overflow(wrap)
+priv fn Hits.push(mut h: Hits, a: u64, b: u64) {
+    h.at[h.count * 2] = a.to_u32()
+    h.at[h.count * 2 + 1] = b.to_u32()
+    h.count += 1
+}
+
+/// One with its groups, where a search for the next one goes on at `next`.
+@overflow(wrap)
+pub fn Hits.add(mut h: Hits, caps: [i64; 20], next: u64) {
+    for k in 0..h.wide { h.at[h.count * h.wide + k] = caps[k].to_u32() }
+    h.count += 1
+    h.next = next
+}
+
+/// The next matches in the text `lo..hi` of `xs`, in place of those there were.
+@overflow(wrap)
+pub fn Regex.each_latin(r: Regex, xs: [u8], lo: u64, hi: u64, sticky: bool, mut h: Hits) {
+    h.count = 0
+    if h.next > hi - lo { h.done = true; return }
+    let from: u64 = lo + h.next
+    if r.form == FORM_HEAD && !sticky { return each_head(r, xs, lo, hi, mut h) }
+    if r.form == FORM_RUNS && !sticky { return each_run(r, xs, lo, hi, mut h) }
+    if r.form == FORM_ANY || (r.form == FORM_LINE && !r.walks(hi - from)) {
+        each_any(r, xs[lo..hi], sticky, mut h)
+        return
+    }
+    let out: [i64; 20] = [-1; 20]
+    while h.count < h.most {
+        let end: u8 = if r.form == FORM_LINE { walk(r, xs, lo, hi, lo + h.next, sticky, mut out) } else { r.first(xs, lo, hi, h.next, sticky, mut out) }
+        if end != MATCHED { h.leave(end, out[0]); break }
+        h.add(out, if out[0] == out[1] { out[1].to_u64() + 1 } else { out[1].to_u64() })
+        if h.next > hi - lo { h.done = true; break }
+    }
+}
+
+@overflow(wrap)
+priv fn each_head(r: Regex, xs: [u8], lo: u64, hi: u64, mut h: Hits) {
+    let m: u64 = r.head_len
+    let i: u64 = lo + h.next
+    // No match starts before, as the last one took the units.
+    let free: u64 = i
+    if m > hi - i { h.done = true; return }
+    let stop: u64 = steps_end(r, xs, hi)
+    while h.count < h.most {
+        if i >= stop {
+            // The end of the text, or of the memory.
+            let at: u64 = find_head(r, xs, std.num.max(free, i), hi)
+            if at == hi { h.done = true; break }
+            h.push(at - lo, at - lo + m)
+            free = at + m
+            i = free
+            continue
+        }
+        let (from, some) = next_places(r, xs, i, stop)
+        let hit: u32 = some
+        while hit != 0 {
+            let at: u64 = from + hit.trailing_zeros().to_u64()
+            hit = hit & (hit - 1)
+            if at < free { continue }
+            if at > hi - m { break }
+            if !has_head(r, xs, at) { continue }
+            h.push(at - lo, at - lo + m)
+            free = at + m
+            if h.count == h.most { break }
+        }
+        if h.count == h.most { break }
+        i = if some == 0 { from } else { std.num.max(from + 32, free) }
+    }
+    h.next = free - lo
+}
+
+@overflow(wrap)
+priv fn each_run(r: Regex, xs: [u8], lo: u64, hi: u64, mut h: Hits) {
+    let i: Inst = r.code[r.body]
+    let from: u64 = lo + h.next
+    let block: u64 = from - 32
+    let bits: u32 = 0
+    while h.count < h.most {
+        let (a, b) = one_run(r, i, xs, hi, from, mut block, mut bits)
+        if a >= hi { h.done = true; break }
+        from = b
+        if b - a >= i.b.to_u64() { h.push(a - lo, b - lo) }
+    }
+    h.next = from - lo
+}
+
+/// The same with `compact`, in either width.
+@overflow(wrap)
+pub fn each_any<T: Unit>(r: Regex, xs: [T], sticky: bool, mut h: Hits) {
+    h.count = 0
+    let n: u64 = xs.len()
+    if h.next > n { h.done = true; return }
+    if !r.takes(T.pairs()) { h.hard = true; return }
+    let regs: [u32; 12] = [0; 12]
+    let stack: [u64; 64] = [0; 64]
+    let out: [i64; 20] = [-1; 20]
+    while h.count < h.most {
+        let end: u8 = compact_in(r, xs, h.next, sticky, mut out, mut regs, mut stack, easy_steps(n))
+        if end != MATCHED { h.leave(end, out[0]); break }
+        h.add(out, if out[0] == out[1] { out[1].to_u64() + 1 } else { out[1].to_u64() })
+        if h.next > n { h.done = true; break }
+    }
+}
+
+/// A search ended without a match, or stopped at `at`.
+priv fn Hits.leave(mut h: Hits, end: u8, at: i64) {
+    if end == STOPPED { h.hard = true; h.next = at.to_u64() } else { h.done = true }
+}

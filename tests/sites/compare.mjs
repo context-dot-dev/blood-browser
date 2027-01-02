@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {args, mkdir, pool, readJson, writeJson, run, sha, quantile, fontHash} from '../lab/util.mjs';
 import {visual,textSimilarity} from '../lab/score.mjs';
@@ -47,6 +48,30 @@ async function reference(browser,dir,a) {
     writeJson(dir+'/ref.json',{loaded,settled,text,errors,missing,ms,rss,chrome:browser.version});
   });
 }
+// Reference keys are shared across builds. Only the candidate cache depends on the executable.
+// Recheck PATH and file identity at each site and after each run, but hash unchanged bytes once.
+let cachedBinary;
+const sameBuild=(a,b)=>a.dev===b.dev && a.ino===b.ino && a.size===b.size &&
+  a.mtimeNs===b.mtimeNs && a.ctimeNs===b.ctimeNs;
+function binaryHash(bin) {
+  const paths=bin.includes('/')?[bin]:(process.env.PATH||'').split(path.delimiter).map(dir=>path.join(dir,bin));
+  for(const file of paths) {
+    try {
+      fs.accessSync(file,fs.constants.X_OK);
+      const stat=fs.statSync(file,{bigint:true});
+      if(!stat.isFile()) continue;
+      if(cachedBinary?.file===file && sameBuild(cachedBinary.stat,stat)) return cachedBinary.digest;
+      try {
+        const digest=sha(fs.readFileSync(file));
+        if(!sameBuild(stat,fs.statSync(file,{bigint:true}))) return null;
+        cachedBinary={file,stat,digest};
+        return digest;
+      } catch { return null; }
+    } catch { /* An unknown build cannot reuse a prior result. */ }
+  }
+  return null;
+}
+
 async function candidate(bin,dir,entry,refdir,budget) {
   const png=dir+'/got.png';
   fs.rmSync(png,{force:true});
@@ -71,7 +96,7 @@ export function summary(rows) {
   const median=k=>quantile(rows.filter(x=>x[k]!=null).map(x=>x[k]),.5);
   const ok=r=>!r.failure&&!r.soft&&!r.chromeTimeout&&!r.referenceFailure;
   return {total:rows.length,images:count(r=>r.visual!=null),equal:count(r=>ok(r)&&r.equal),similar:count(r=>ok(r)&&r.dice>=.99),
-    visual:count(r=>ok(r)&&r.visual>=.99),shell:count(r=>r.ref>=100&&r.got<r.ref*.1),
+    visual:count(r=>ok(r)&&!r.size&&r.visual>=.99),shell:count(r=>r.ref>=100&&r.got<r.ref*.1),
     errors:count(r=>r.errors),extra:count(r=>r.extra),timeout:count(r=>r.timeout),soft:count(r=>r.soft),failed:count(r=>r.failure&&!r.timeout),
     referenceFailed:count(r=>r.referenceFailure),chromeTimeout:count(r=>r.chromeTimeout),chromeErrors:count(r=>r.chromeErrors),
     ms:median('ms'),rss:median('rss'),chromeMs:median('chromeMs'),chromeRss:median('chromeRss'),agreement:median('visual')};
@@ -113,9 +138,13 @@ if(process.argv[1]===new URL(import.meta.url).pathname) {
         rows.push({id,key,failure:ref.failure,settled:ref.settled}); return;
       }
       const dir=mkdir(out+'/'+id);
+      const binary=binaryHash(opt.bin);
       let result=opt.reuse&&readJson(dir+'/result.json',null);
-      if(!result||result.key!==key||(result.budget||0)!==budget) {
-        try {result={id,key,budget,...await candidate(opt.bin,dir,entry,refdir,budget)};}
+      if(!result||!binary||result.binary!==binary||result.key!==key||(result.budget||0)!==budget) {
+        try {
+          result={id,key,budget,binary,...await candidate(opt.bin,dir,entry,refdir,budget)};
+          if(binary && binaryHash(opt.bin)!==binary) result.binary=null;
+        }
         catch(e) {result={id,key,failure:String(e)};}
         writeJson(dir+'/result.json',result);
       }

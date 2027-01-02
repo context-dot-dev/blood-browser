@@ -163,20 +163,25 @@ priv fn ident_end(s: [u8], at: u64) -> u64 {
     }
 }
 
-/// Short, unescaped names normally hit on the first probe. This does
-/// not rely on the hash being unique, even for one-word strings.
-@inline
-priv fn ascii_name(mut p: Parser, at: u64, len: u64) -> u32 {
-    if len <= 8 {
-        let w = std.bytes.load_u64_le(p.src, at) & LOW_BYTES[len]
-        let h = mix(len, w)
-        let slot = p.names.slots[h & p.names.mask]
-        if slot != 0 && slot >> 32 == h >> 32 {
-            let id = (slot & 0xFFFF_FFFF) - 1
-            if p.names.info[id].word == w && p.names.strs[id].len == len { return id.to_u32() }
-        }
-    }
-    intern_source(mut p, at, len)
+@inline(never)
+priv fn ident_one_miss(mut p: Parser, at: u64, c: u8) fails { Bad } {
+    let id = intern_source(mut p, at, 1)
+    p.one[c.to_u64()] = id
+    p.tok.from = at.to_u32()
+    p.tok.to = at.to_u32() + 1
+    p.tok.val = id
+    p.tok.kind = T_NAME
+    p.at = at + 1
+}
+
+@inline(never)
+priv fn ident_miss(mut p: Parser, at: u64, to: u64) fails { Bad } {
+    let id = intern_source(mut p, at, to - at)
+    p.tok.from = at.to_u32()
+    p.tok.to = to.to_u32()
+    p.tok.val = id
+    p.tok.kind = if id < N_RESERVED { T_KEYWORD + id.to_u8() } else { T_NAME }
+    p.at = to
 }
 
 /// Reads the token after the current one into `p.tok`.
@@ -187,6 +192,8 @@ priv fn next_token(mut p: Parser) fails { Bad } {
     scan(mut p)?
 }
 
+/// Hot-path lexer: skips ASCII spaces and finishes single-character punctuators and common
+/// identifiers without calls so the common path needs no callee-saved spills.
 priv fn scan(mut p: Parser) fails { Bad } {
     let at = p.at
     loop {
@@ -200,7 +207,6 @@ priv fn scan(mut p: Parser) fails { Bad } {
             return
         }
         if class == 1 {
-            p.tok.from = at.to_u32()
             let to = at + 1
             let after = p.src[to]
             let k = CLASS[after.to_u64()]
@@ -209,26 +215,49 @@ priv fn scan(mut p: Parser) fails { Bad } {
                 after = p.src[to]
             }
             if after >= 0x80 || after == '\\' { return wide_ident(mut p, at)? }
-            let id: u32 = 0
-            if to - at == 1 {
-                id = p.one[c.to_u64()]
-                if id == 0 {
-                    id = intern_source(mut p, at, 1)
-                    p.one[c.to_u64()] = id
-                }
-            } else {
-                id = ascii_name(mut p, at, to - at)
+            let len = to - at
+            if len == 1 {
+                let id = p.one[c.to_u64()]
+                if id == 0 { return ident_one_miss(mut p, at, c)? }
+                p.tok.from = at.to_u32()
+                p.tok.to = to.to_u32()
+                p.tok.val = id
+                p.tok.kind = T_NAME
+                p.at = to
+                return
             }
-            p.tok.to = to.to_u32()
-            p.tok.val = id
-            p.tok.kind = if id < N_RESERVED { T_KEYWORD + id.to_u8() } else { T_NAME }
-            p.at = to
-            return
+            if len <= 8 {
+                let w = std.bytes.load_u64_le(p.src, at) & LOW_BYTES[len]
+                let h = mix(len, w)
+                let slot = p.names.slots[h & p.names.mask]
+                if slot != 0 && slot >> 32 == (((h >> 36) << 4) | len) {
+                    let id = (slot & 0xFFFF_FFFF) - 1
+                    if p.names.info[id].word == w {
+                        p.tok.from = at.to_u32()
+                        p.tok.to = to.to_u32()
+                        p.tok.val = id.to_u32()
+                        p.tok.kind = if id < N_RESERVED.to_u64() { T_KEYWORD + id.to_u8() } else { T_NAME }
+                        p.at = to
+                        return
+                    }
+                }
+            }
+            return ident_miss(mut p, at, to)?
         }
         if class == 3 {
             at += 1
             continue
         }
+        return scan_other(mut p, at, c, class)?
+    }
+}
+
+@inline(never)
+priv fn scan_other(mut p: Parser, start: u64, first_c: u8, first_class: u8) fails { Bad } {
+    let at = start
+    let c = first_c
+    let class = first_class
+    loop {
         if class == 4 {
             p.tok.nl = true
             at += 1
@@ -242,45 +271,46 @@ priv fn scan(mut p: Parser) fails { Bad } {
                 }
                 at += 16
             }
-            continue
-        }
-        if class == 2 { return number(mut p, at)? }
-        if class == 5 { return string(mut p, at)? }
-        if class == 6 {
+        } else if class == 2 {
+            return number(mut p, at)?
+        } else if class == 5 {
+            return string(mut p, at)?
+        } else if class == 6 {
             let d = decode(p.src, at)
             if d.ch == 0x2028 || d.ch == 0x2029 {
                 p.tok.nl = true
                 at += 3
-                continue
-            }
-            if is_wide_space(d.ch) {
+            } else if is_wide_space(d.ch) {
                 at += d.len
-                continue
+            } else {
+                return wide_ident(mut p, at)?
             }
-            return wide_ident(mut p, at)?
-        }
-        if c == '/' {
-            let d = p.src[at + 1]
-            if d == '/' {
-                at = line_end(p.src, at + 2, p.end)
-                continue
-            }
-            if d == '*' {
-                at = skip_block_comment(mut p, at)?
-                continue
-            }
-        } else if c == '<' {
-            if !p.is_module && p.src[at + 1] == '!' && p.src[at + 2] == '-' && p.src[at + 3] == '-' {
+        } else if class == 3 {
+            at += 1
+        } else {
+            if c == '/' {
+                let d = p.src[at + 1]
+                if d == '/' {
+                    at = line_end(p.src, at + 2, p.end)
+                } else if d == '*' {
+                    at = skip_block_comment(mut p, at)?
+                } else {
+                    return punctuator(mut p, at, c)?
+                }
+            } else if c == '<' && !p.is_module && p.src[at + 1] == '!' && p.src[at + 2] == '-' && p.src[at + 3] == '-' {
                 at = line_end(p.src, at + 4, p.end)
-                continue
-            }
-        } else if c == '-' {
-            if !p.is_module && p.src[at + 1] == '-' && p.src[at + 2] == '>' && p.tok.nl {
+            } else if c == '-' && !p.is_module && p.src[at + 1] == '-' && p.src[at + 2] == '>' && p.tok.nl {
                 at = line_end(p.src, at + 3, p.end)
-                continue
+            } else {
+                return punctuator(mut p, at, c)?
             }
         }
-        return punctuator(mut p, at, c)?
+        c = p.src[at]
+        class = CLASS[c.to_u64()]
+        if class >= 16 || class == 1 {
+            p.at = at
+            return scan(mut p)?
+        }
     }
 }
 

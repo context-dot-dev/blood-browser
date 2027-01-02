@@ -1,6 +1,7 @@
 namespace web
 
 test "a document without a window takes what is written to it" {
+    provide { jsjit.RunGenerated.Off } {
     let rt = js.Runtime.new()?
     defer rt.close()
     lab(mut rt, "<!doctype html><p>page</p>")
@@ -8,4 +9,87 @@ test "a document without a window takes what is written to it" {
     assert run(mut rt, "d.close();d.write('z');d.body.innerHTML") == "z"
     assert run(mut rt, "document.body.firstChild.textContent") == "page"
     assert run(mut rt, "globalThis.r='';try{new DOMParser().parseFromString('<p/>','text/xml').write('a')}catch(e){r=e.name};r") == "InvalidStateError"
+    }
+}
+
+test "inert document writes keep nodes and listeners until another open" {
+    provide { jsjit.RunGenerated.Off } {
+        let rt = js.Runtime.new()?
+        defer rt.close()
+        lab(mut rt, "<!doctype html><p>page</p>")
+        for source in ["document.implementation.createHTMLDocument('')","new DOMParser().parseFromString('<p>old','text/html')"] {
+            assert run(mut rt, """
+                (()=>{
+                    const d=$source;
+                    d.write('<!doctype html><p>one');
+                    const p=d.querySelector('p'), type=d.doctype;
+                    let hits=0;
+                    p.addEventListener('probe',()=>hits++);
+                    p.saved=7;
+                    d.write('two</p><i>three');
+                    d.close();
+                    const q=d.querySelector('p');
+                    q.dispatchEvent(new Event('probe'));
+                    return [p===q,p.isConnected,p.textContent,hits,q.saved,type===d.doctype,
+                            d.querySelector('i').ownerDocument===d,d.body.innerHTML].join('|')
+                })()
+                """) == "true|true|onetwo|1|7|true|true|<p>onetwo</p><i>three</i>"
+        }
+        assert run(mut rt, "var d=document.implementation.createHTMLDocument('');d.write('<p>one');var p=d.querySelector('p');d.open();d.write('<p>fresh');d.close();[p.isConnected,d.body.innerHTML].join()") == "false,<p>fresh</p>"
+    }
+}
+
+test "inert writes follow an exposed template or adopted insertion parent" {
+    provide { jsjit.RunGenerated.Off } {
+        let rt = js.Runtime.new()?
+        defer rt.close()
+        lab(mut rt, "<body>page")
+        assert run(mut rt, """
+            (()=>{
+                const d=document.implementation.createHTMLDocument('');
+                d.write('<template><i>A</i>');
+                const f=d.querySelector('template').content, first=f.firstChild;
+                d.write('<b>B</b></template>');
+                d.close();
+                return f.firstChild===first && f.childNodes.length===2 &&
+                    [first,f.lastChild,f.lastChild.firstChild].every(n=>n.ownerDocument===f.ownerDocument)
+            })()
+            """) == "true"
+        assert run(mut rt, """
+            (()=>{
+                const d=document.implementation.createHTMLDocument(''), other=document.implementation.createHTMLDocument('');
+                d.write('<div><i>A</i>');
+                const parent=other.body.appendChild(d.querySelector('div'));
+                d.write('<b>B</b>');
+                d.close();
+                return parent.lastChild.textContent==='B' && parent.lastChild.ownerDocument===other &&
+                    parent.lastChild.firstChild.ownerDocument===other
+            })()
+            """) == "true"
+    }
+}
+
+test "inert writes queue only matching child records without running scripts" {
+    provide { jsjit.RunGenerated.Off } {
+        let rt = js.Runtime.new()?
+        defer rt.close()
+        lab(mut rt, "<body>page")
+        assert run(mut rt, """
+            (()=>{
+                const d=document.implementation.createHTMLDocument('');
+                d.write('<div><i>A</i>');
+                const p=d.querySelector('div'), first=p.firstChild;
+                const m=new MutationObserver(()=>{}), unrelated=new MutationObserver(()=>{});
+                m.observe(p,{childList:true});
+                unrelated.observe(document.body,{childList:true,subtree:true});
+                d.write('<b>B</b>');
+                const records=m.takeRecords(), r=records[0];
+                d.write('<script>window.unexpected=1</script>');
+                d.close();
+                return records.length===1 && r.type==='childList' && r.target===p &&
+                    r.previousSibling===first && r.addedNodes[0]===first.nextSibling &&
+                    unrelated.takeRecords().length===0 && !window.unexpected
+            })()
+            """) == "true"
+    }
 }
