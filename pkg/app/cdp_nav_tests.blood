@@ -207,6 +207,120 @@ priv fn replay_lifecycle(mut c: Cdp, mut p: web.Page, seen: Steps) -> Vec<str> n
     names
 }
 
+/// Check the order and the shared request id, including the Page.navigate reply.
+priv fn navigation_packet(mut c: Cdp, loader: str, method: str) -> std.json.Value {
+    let .Some(frame) = take_frame(mut c.tx) else { assert false; return .Null }
+    assert frame.kind == FRAME_CDP && frame.session == 1
+    let msg = std.json.Value.parse(std.text.from_utf8_lossy(frame.body)) ?? .Null
+    if method == "Page.navigate" {
+        let result = j_at(msg, "result")
+        assert j_num(msg, "id", 0.0) == 7.0 && j_str(result, "loaderId") == loader
+        return result
+    }
+    let params = j_at(msg, "params")
+    assert j_str(msg, "method") == method && j_str(params, "requestId") == loader
+    params
+}
+
+test "oversized final documents expose the response but fail Page.navigate" {
+    provide { jsjit.RunGenerated.Off } {
+    for status in [200u16, 429u16, 503u16] {
+        let c = runtime_test_cdp()
+        c.sess.push(PageSess { ix: 1, sid: "", network: true })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+        defer p.close()
+        net_modes(mut c, mut p)
+        let events = p.host.io.rx.sink()
+        defer events.release()
+        let url = "https://192.0.2.8/end"
+        let _ = navigate(mut c, mut p, 0, url, "", 1, 7)?
+        let .Some(nav) = c.nav.clone() else { assert false; return }
+        let id = net.ReqId { raw: nav.req }
+        let headers: Vec<net.Header> = [net.Header { name: "content-length", value: "67108865" }]
+        if status != 200 { headers.push(net.Header { name: "retry-after", value: "47" }) }
+        if status == 503 { p.host.io.tap.gate.armed.insert(id.raw, true) }
+        let head = net.Head { status, status_text: "", url: url.clone(), protocol: "h2", redirected: false, body_rejected: true,
+            headers: headers.clone(), wire: .Some(net.WireHeaders { sent: [], received: move headers }) }
+        let _ = events.send(.Head { id, head: move head })
+        assert p.host.io.next(0).is_none()
+        net_notes(mut c, mut p)
+        let _ = navigation_packet(mut c, nav.loader, "Network.requestWillBeSent")
+        let _ = navigation_packet(mut c, nav.loader, "Network.requestWillBeSentExtraInfo")
+        let extra = navigation_packet(mut c, nav.loader, "Network.responseReceivedExtraInfo")
+        let response = j_at(navigation_packet(mut c, nav.loader, "Network.responseReceived"), "response")
+        let code = status.to_u32().to_f64()
+        assert j_num(extra, "statusCode", 0.0) == code && j_num(response, "status", 0.0) == code
+        if status != 200 {
+            assert j_str(j_at(extra, "headers"), "retry-after") == "47"
+            assert j_str(j_at(response, "headers"), "retry-after") == "47"
+        }
+        assert c.tx.len() == 0 && c.nav.is_some() && c.frames[0].url == "about:blank" && !p.host.loads.contains(id.raw)
+
+        let _ = events.send(.Failed { id, kind: .TooLarge, message: "" })
+        assert p.host.io.next(0) is .Some(.Failed { kind: .TooLarge, .. })
+        net_notes(mut c, mut p)
+        let failure = navigation_packet(mut c, nav.loader, "Network.loadingFailed")
+        let reply = navigation_packet(mut c, nav.loader, "Page.navigate")
+        assert j_str(failure, "errorText") == "net::ERR_INSUFFICIENT_RESOURCES" && !j_bool(failure, "canceled", true)
+        assert j_str(reply, "errorText") == "net::ERR_INSUFFICIENT_RESOURCES"
+        assert c.tx.len() == 0 && c.nav.is_none() && c.frames[0].url == web.REFUSED_URL && c.unreached == url
+    }
+    }
+}
+
+test "an oversized 307 leaves the shared CDP request open for the next hop" {
+    provide { jsjit.RunGenerated.Off } {
+    let c = runtime_test_cdp()
+    c.sess.push(PageSess { ix: 1, sid: "", network: true })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: false, visuals: false })
+    defer p.close()
+    net_modes(mut c, mut p)
+    let events = p.host.io.rx.sink()
+    defer events.release()
+    let url = "https://192.0.2.8/start"
+    let _ = navigate(mut c, mut p, 0, url, "", 1, 7)?
+    let .Some(nav) = c.nav.clone() else { assert false; return }
+    let id = net.ReqId { raw: nav.req }
+    let fields: Vec<net.Header> = [net.Header { name: "content-length", value: "67108865" },
+        net.Header { name: "location", value: "/next" }, net.Header { name: "retry-after", value: "47" }]
+    let head = net.Head { status: 307, status_text: "", url, protocol: "h2", redirected: false, body_rejected: true,
+        headers: fields.clone(), wire: .Some(net.WireHeaders { sent: [], received: move fields }) }
+    // The old hop fails in the same batch, before the new Start can retire its record.
+    let _ = events.send(.Head { id, head: move head })
+    assert p.host.io.next(0).is_none()
+    let _ = events.send(.Failed { id, kind: .TooLarge, message: "" })
+    assert p.host.io.next(0) is .Some(.Failed { kind: .TooLarge, .. })
+    net_notes(mut c, mut p)
+    net_notes(mut c, mut p)
+    let _ = navigation_packet(mut c, nav.loader, "Network.requestWillBeSent")
+    let _ = navigation_packet(mut c, nav.loader, "Network.requestWillBeSentExtraInfo")
+    let extra = navigation_packet(mut c, nav.loader, "Network.responseReceivedExtraInfo")
+    assert j_num(extra, "statusCode", 0.0) == 307.0 && j_str(j_at(extra, "headers"), "retry-after") == "47"
+    let next = navigation_packet(mut c, nav.loader, "Network.requestWillBeSent")
+    assert j_bool(next, "redirectHasExtraInfo", false)
+    let redirect = j_at(next, "redirectResponse")
+    let headers = j_at(redirect, "headers")
+    assert j_num(redirect, "status", 0.0) == 307.0 && j_str(headers, "location") == "/next" && j_str(headers, "retry-after") == "47"
+    let target = "https://192.0.2.8/next"
+    assert j_str(j_at(next, "request"), "url") == target && c.tx.len() == 0
+    let .Some(active) = c.nav.clone() else { assert false; return }
+    assert active.req != nav.req && active.loader == nav.loader
+    let last = net.ReqId { raw: active.req }
+    let final = net.Head { status: 200, status_text: "", url: target.clone(), protocol: "h2", redirected: true,
+        headers: [net.Header { name: "content-type", value: "text/html" }] }
+    let _ = events.send(.Head { id: last, head: move final })
+    assert p.host.io.next(0) is .Some(.Head { .. })
+    let _ = events.send(.Done { id: last, bytes: [] })
+    assert p.host.io.next(0) is .Some(.Done { .. })
+    net_notes(mut c, mut p)
+    let response = j_at(navigation_packet(mut c, nav.loader, "Network.responseReceived"), "response")
+    assert j_num(response, "status", 0.0) == 200.0 && j_str(response, "url") == target
+    assert !j_has(navigation_packet(mut c, nav.loader, "Page.navigate"), "errorText")
+    let _ = navigation_packet(mut c, nav.loader, "Network.loadingFinished")
+    assert c.tx.len() == 0 && c.nav.is_none() && c.frames[0].url == target && !c.damaged
+    }
+}
+
 test "Page.stopLoading stops the committed document without cancelling API requests" {
     provide { jsjit.RunGenerated.Off } {
     let c = Cdp {
