@@ -234,7 +234,7 @@ generation, a function given up or coverage recording show as a missing
 target. The frequent exits are run by tier_step from the decoded operands, by
 the functions the interpreter's arms use; the rest run one instruction of the
 dispatch loop. Counters are moved to the page's statistics when
-Blood.getJitStats asks, for every document's heap.
+Blood.getJitStats or CLI timings ask, and before a heap is parked or discarded.
 
 The attempts word is written **per block entered, not per bytecode**: when a call
 enters the function (at the bytecode after the copied arguments, which every
