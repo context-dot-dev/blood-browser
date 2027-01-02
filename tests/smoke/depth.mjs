@@ -142,6 +142,66 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
     }),
   ]);
   server.close(); server.closeAllConnections?.();
+
+  if (process.platform === 'linux' && process.arch === 'x64') {
+    // One page on a stack limit of its own, with its functions kept compiled.
+    const small = async (kB, html) => {
+      const child = spawn(limitStack, [String(kB), bin, 'eval', '--html', html, '--script', 'document.title'], {
+        env: { ...process.env, BLOOD_JS_JIT: 'baseline', BLOOD_JS_TIER: 'exit=0' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let text = '', err = '';
+      child.stdout.on('data', x => { text += x; });
+      child.stderr.on('data', x => { err += x; });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
+      const [code, signal] = await new Promise(done => child.on('close', (c, s) => done([c, s])));
+      clearTimeout(timer);
+      const denied = code === 4 && err.includes('baseline execution unavailable') &&
+        !['baseline', 'profile'].includes(process.env.BLOOD_JS_JIT);
+      return { code, denied, text: text.trim(), why: `${text.trim()} exit ${code} ${signal ?? ''} ${err.slice(-300)}` };
+    };
+    // A direct eval re-enters the interpreter below a waiting driver. Keep
+    // the function compiled while the native stack fills. At 4 MiB even
+    // builds with smaller frames used to fault before reaching NATIVE_DEPTH.
+    const deep = await small(4096, `<!doctype html><script>
+      var depth = 0;
+      function throughEval() { ++depth; return eval('throughEval()'); }
+      try { throughEval() } catch (e) { document.title = e.name + ':' + depth; }
+    </script>`);
+    if (deep.denied) {
+      console.error('skip compiled eval depth probe: baseline execution unavailable');
+    } else {
+      const match = /^"RangeError:(\d+)"$/.exec(deep.text);
+      check('depth: compiled direct eval on a small stack', deep.code === 0 && match && Number(match[1]) > 64, deep.why);
+
+      // Every link is started with room, then resumed by the link before it, one run on the machine's stack deeper
+      // each time: the only entries on the way down are resumes. With room to spare NATIVE_DEPTH refuses one of them.
+      // On a smaller stack the machine's own limit does, earlier. That refusal used to end the generator it refused.
+      const chain = `<!doctype html><script>
+        var pool = [], refused = -1, dive = true, name = 'none';
+        function* link(i) {
+          yield 'ready';
+          if (dive) try { pool[i + 1].next(); } catch (e) { if (refused < 0) refused = i + 1; throw e; }
+          yield 'resumed ' + i;
+        }
+        for (var i = 0; i < 2000; i++) { pool.push(link(i)); pool[i].next(); }
+        try { pool[0].next(); } catch (e) { name = e.name; }
+        dive = false;
+        var r = refused < 0 ? {} : pool[refused].next();
+        document.title = name + ':' + refused + ':' + r.value + ':' + r.done;
+      </script>`;
+      // The link that was refused, if it went on from its yield when asked again.
+      const resumed = (r) => { const m = /^"RangeError:(\d+):resumed \1:false"$/.exec(r.text); return r.code === 0 && m ? Number(m[1]) : -1; };
+      const roomy = await small(stack, chain), limit = resumed(roomy);
+      let tight = roomy, found = -1, kB = 3584;
+      for (; kB >= 2560 && limit > 0; kB -= 128) {
+        tight = await small(kB, chain); found = resumed(tight);
+        if (found < limit) break;
+      }
+      check('depth: a generator refused for machine stack stays suspended', limit > 0 && found > 0 && found < limit,
+        `${stack} kB: ${roomy.why} | ${kB} kB: ${tight.why}`);
+    }
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

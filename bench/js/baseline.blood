@@ -1,0 +1,186 @@
+namespace jsbench
+
+priv fn measure(src:str, n:u64, stress:bool) -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    let host = web.Host.offline()?
+    let rt = js.Runtime.with_host(move host)
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+300000000000)
+    try {
+        let f = rt.eval_script(src,"baseline")?
+        if n == 0 || rt.class_of(f) != js.CLASS_FUNCTION { return 2 }
+        let _ = rt.push(f)
+        for _ in 0..3 { let _ = plain(mut rt,f)? }
+        let info = rt.funcs[rt.heap[f.ix()+2].to_u32()]
+        if info.generator || info.async_fn || !rt.frames.is_empty() { return 2 }
+        run_batch(mut rt,f,n,stress)?
+        0
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); 6 }
+        _ => ?
+    }
+}
+
+/// Floor for the transition alone: return the supplied fuel and feed
+/// it back to the same entry. No operation, dispatch or polling.
+priv fn transition_cost() -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    let ptr = jsjit.RunGenerated.publish([0x4c,0x89,0xc0,0xc3],true)
+    if ptr == 0 { return 4 }
+    defer { let _ = jsjit.RunGenerated.reset() }
+    let generation = jsjit.RunGenerated.generation()
+    let regs = [js.UNDEFINED;1]
+    let heap = [0u64;1]
+    let count = [0u64;1]
+    let fuel = 1u64
+    let frames:Vec<js.Frame> = []
+    let start = std.perf.now_ns()
+    for _ in 0..10000000 { fuel = jsjit.RunGenerated.enter(generation,mut regs,mut heap,fuel,mut count,mut frames,[],[]) }
+    let ns = std.perf.now_ns()-start
+    std.sys.Stdio.write_out("$ns ns for 10000000 transitions\n")?
+    if fuel == 1 { 0 } else { 5 }
+}
+
+priv fn plain(mut rt:js.Runtime,f:js.Value) -> js.Value fails { js.Throw } {
+    provide { jsjit.RunGenerated.Off } { rt.call_open(f,js.UNDEFINED,[])? }
+}
+
+priv fn run_batch(mut rt:js.Runtime,f:js.Value,n:u64,stress:bool)
+    needs { jsjit.RunGenerated,std.sys.Stdio } fails { js.Throw,std.sys.IoError } {
+        js.init_tier(mut rt)
+        for _ in 0..3 { let _ = rt.call_open(f,js.UNDEFINED,[])? }
+        let before = js.tier_attempts(rt)
+        for i in 0..5 { rt.tier[0][js.TW_EXITS+i] = 0 }
+        rt.tier[0][js.TW_CALLS] = 0
+        rt.tier[0][js.TW_RETURNS] = 0
+        rt.tier[0][js.TW_STRESS] = if stress { 1 } else { 0 }
+        let interp = 0u64
+        let native = 0u64
+        let result = js.UNDEFINED
+        for _ in 0..n {
+            let start = std.perf.now_ns()
+            let expected = plain(mut rt,f)?
+            interp += std.perf.now_ns()-start
+            let root = rt.push(expected)
+            let middle = std.perf.now_ns()
+            result = rt.call_open(f,js.UNDEFINED,[])?
+            native += std.perf.now_ns()-middle
+            rt.top = root
+            if !rt.same_value(result,expected) { fail rt.type_error("baseline result mismatch") }
+        }
+        let attempts = js.tier_attempts(rt)-before
+        let answer = rt.to_text(result)?
+        std.sys.Stdio.write_out("$answer\t${interp/n}\t${native/n}\t${rt.tier[0][js.TW_COMPILE_NS]}\t${rt.tier[0][js.TW_OPS]}\t${rt.tier[0][js.TW_BYTES]}\t$attempts\t${rt.tier[0][js.TW_EXITS]}\t${rt.tier[0][js.TW_EXITS+1]}\t${rt.tier[0][js.TW_EXITS+2]}\t${rt.tier[0][js.TW_EXITS+3]}\t${rt.tier[0][js.TW_EXITS+4]}\t0\t${rt.tier[0][js.TW_CALLS]}\t${rt.tier[0][js.TW_RETURNS]}\n")?
+    }
+
+/// `n` calls in one mode after a warm-up, for counting instructions around
+/// a process: two runs that differ in `n` leave only the calls.
+priv fn repeat_calls(src:str,n:u64,native:bool) -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    let host = web.Host.offline()?
+    let rt = js.Runtime.with_host(move host)
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+60000000000)
+    try {
+        let f = rt.eval_script(src,"calls")?
+        let _ = rt.push(f)
+        for _ in 0..6 { let _ = if native { rt.call_open(f,js.UNDEFINED,[])? } else { plain(mut rt,f)? } }
+        js.flush_tier(mut rt)
+        rt.host.jit_stats = []
+        let start = std.perf.now_ns()
+        for _ in 0..n { let _ = if native { rt.call_open(f,js.UNDEFINED,[])? } else { plain(mut rt,f)? } }
+        let ns = std.perf.now_ns()-start
+        js.flush_tier(mut rt)
+        let out = "$ns"
+        for i in 9..22 { out = "$out ${jsjit.stat_get(rt.host.jit_stats,i)}" }
+        std.sys.Stdio.write_out("$out\n")?
+        0
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); 6 }
+        _ => ?
+    }
+}
+
+/// What the compiler emits for every function a script has run:
+/// `jsbench codegen file.js [setup.js] [hex]`. Prints functions, bytecodes,
+/// bytes, fastest nanoseconds of twenty passes and a hash of all code, so
+/// two builds can be compared without executing anything.
+priv fn codegen(args:Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    provide { jsjit.RunGenerated.Off } {
+    let host = web.Host.offline()?
+    let rt = js.Runtime.with_host(move host)
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+30000000000)
+    // With a tier there is a lookup table to compile against.
+    js.init_tier(mut rt)
+    let ran = try {
+        if args.len() > 2 && args[2] != "-" { let _ = rt.eval_script(std.sys.Fs.read_text(args[2])?,"setup")? }
+        let _ = rt.eval_script(std.sys.Fs.read_text(args[1])?,args[1])?
+        true
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); false }
+        _ => ?
+    }
+    if !ran { return 6 }
+    let hex = args.len() > 3 && args[3] == "hex"
+    // Per opcode: how many, and bytes up to the next one. Slow paths,
+    // exits, routines and constants come last, under number 256.
+    let by_op = args.len() > 3 && args[3] == "sizes"
+    let sizes = Vec.filled<u64>(514,0)
+    let functions = 0u64
+    let ops = 0u64
+    let failed = 0u64
+    let bytes = 0u64
+    let best = 0xffff_ffff_ffffu64
+    let hash = 14695981039346656037u64
+    for pass in 0..20 {
+        let ns = 0u64
+        for n in 0..rt.funcs.len() {
+            let f = rt.funcs[n]
+            if f.start == 0xffff_ffff || f.generator || f.async_fn { continue }
+            let start = std.perf.now_ns()
+            let plan = js.baseline_compile(rt,f,false,n.to_u32())
+            ns += std.perf.now_ns()-start
+            if pass != 0 { continue }
+            if plan.far != 0 {
+                failed += 1
+                std.sys.Stdio.eprintln("function $n: no jump at ${plan.far} of ${plan.asm64.bytes.len()}")
+                if hex {
+                    let line = std.bytes.Bytes.new()
+                    for x in plan.asm64.bytes { line.push_hex(x.to_u64(),2,.Lower) }
+                    std.sys.Stdio.eprintln("code ${line.to_str()?}")
+                }
+            }
+            if plan.instructions == 0 { continue }
+            functions += 1
+            ops += plan.instructions.to_u64()
+            if by_op { inline_sizes(rt,f,plan,mut sizes) }
+            bytes += plan.asm64.bytes.len()
+            for x in plan.asm64.bytes { hash = (hash ^ x.to_u64()).wrapping_mul(1099511628211) }
+            if hex {
+                let line = std.bytes.Bytes.new()
+                for x in plan.asm64.bytes { line.push_hex(x.to_u64(),2,.Lower) }
+                line.push_byte(10)
+                std.sys.Stdio.write_out(line.to_str()?)?
+            }
+        }
+        best = std.num.min(best,ns)
+    }
+    if by_op { for op in 0..257 { if sizes[op*2] != 0 { std.sys.Stdio.write_out("$op\t${sizes[op*2]}\t${sizes[op*2+1]}\n")? } } }
+    std.sys.Stdio.write_out("$functions functions, $failed failed, $ops bytecodes, $bytes bytes (${bytes*100/std.num.max(ops,1)} per 100), $best ns (${best/std.num.max(ops,1)} each), hash $hash\n")?
+    0
+    }
+}
+
+priv fn inline_sizes(rt:js.Runtime, f:js.Func, plan:js.Baseline, mut sizes:Vec<u64>) {
+    let at = plan.asm64.labels[0].to_u64()
+    let op = 0u64
+    for i in 0u64..(f.end-f.start).to_u64() {
+        let here = plan.asm64.labels[i].to_u64()
+        if here == 0xffff_ffff { continue }
+        sizes[op*2+1] += here-at
+        at = here
+        op = js.opcode_at(rt,f.start+i.to_u32()).to_u64()
+        sizes[op*2] += 1
+    }
+    // The last instruction is a RET: 19 bytes.
+    sizes[513] += plan.asm64.bytes.len()-at
+    sizes[512] += 1
+}
