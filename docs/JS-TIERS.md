@@ -6,6 +6,12 @@ remains automatic when the variable is unset. Long initial warm-ups can
 use the worker until the compiler is ready (see below). With the default setting
 the new compiler does not publish code or map its arena. Use Blood.getJitStats: baselineAttempts, baselineCalls and
 baselineCompileNs are cumulative; enabled refers to the old worker.
+
+Both tiers can use the interpreter's guarded local string predicate in
+native array methods. This plan needs neither a numeric ticket nor a
+compiled function: the worker need not be running. `fused` counts these
+hits too, including during cold sampling. Explicit interpreter-only
+mode (`BLOOD_JS_JIT=0`) keeps the unfused callback path for comparison.
 Do not enable on untrusted pages without independent validation of the
 emitter, guards and lifetime protocol.
 

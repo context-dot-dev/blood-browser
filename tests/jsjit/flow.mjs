@@ -189,4 +189,27 @@ for(const n of [89,254,320,321]){
   exercise(columnArrays,n,300);
 }
 exercise(guards,257,300);
+
+// A local predicate needs neither a numeric ticket nor enough heat to
+// publish baseline code. Use a short visit, including a guard failure.
+function localPredicate() {
+  const rows=[];
+  for(let i=0;i<256;i++)rows.push({text:i%2?'onetwo':'three'});
+  const query='two', matches=x=>x.text.includes(query);
+  const a=rows.filter(matches).length, b=rows.filter(matches).length;
+  let hits=0;
+  Object.defineProperty(rows[100],'text',{get(){hits++;return query}});
+  return [a,b,rows.filter(matches).length,hits].join(':');
+}
+for(const mode of ['0','baseline']){
+  const env={...process.env,BLOOD_JS_JIT:mode,BLOOD_JS_TIER:'heat=64'};
+  const p=spawnSync(exe,['eval','--html','<!doctype html>','--timings','--script',
+    '('+localPredicate.toString()+')()'],{encoding:'utf8',env,timeout:20000});
+  assert.equal(p.status,0,p.stderr||p.signal);
+  const {data,timings}=JSON.parse(p.stdout);
+  assert.equal(data,localPredicate());
+  const fused=timings['js fused predicates #n']||0;
+  if(mode==='0')assert.equal(fused,0);
+  else if(requireNative)assert(fused>0,'no local predicates during warmup');
+}
 console.log('native flows, private results, guard invalidation and string controls passed');
