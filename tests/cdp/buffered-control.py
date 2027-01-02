@@ -57,6 +57,119 @@ class BufferedControl(unittest.TestCase):
                 replies[r['id']] = r['result']
         return replies
 
+    # A named link makes a popup without window.open's synchronous hold.
+    # Its opener can therefore ask a question in the new window before
+    # the outer page loop even knows that the window exists.
+    early = """(()=>{
+        const a=document.createElement('a');
+        a.target='guest';a.href='about:blank';document.body.append(a);a.click();
+        return window.open('','guest').confirm('hello');
+    })()"""
+
+    @staticmethod
+    def guest(i, method, **params):
+        return frame(1, 2, dict(id=i, method=method, params=params, sessionId='cd'))
+
+    attach = frame(2, 2, dict(op='attach', win=1, sid='cd'))
+    release = frame(2, 1, dict(op='run'))
+
+    def test_guest_frame_tree_before_dismiss(self):
+        self.enable()
+        self.socket.sendall(command(2, self.early))
+        popup = self.read()
+        self.assertEqual(popup.get('op'), 'window')
+        self.socket.sendall(self.attach + self.guest(3, 'Page.enable') + self.release)
+        self.assertEqual(self.read()['id'], 3)
+        self.assertEqual(self.read()['method'], 'Page.javascriptDialogOpening')
+        self.socket.sendall(self.guest(4, 'Page.getFrameTree'))
+        tree = self.read()
+        self.assertEqual(tree['id'], 4)
+        self.assertEqual(tree['result']['frameTree']['frame']['id'], popup['id'])
+        # Don't send this until the tree reply has actually arrived.
+        self.socket.sendall(self.guest(5, 'Page.handleJavaScriptDialog', accept=False))
+        self.assertEqual(self.read()['id'], 5)
+        self.assertEqual(self.read()['method'], 'Page.javascriptDialogClosed')
+        self.assertIs(self.read()['result']['result']['value'], False)
+
+    def transcript(self, arm, pending):
+        self.enable()
+        start = command(2, 'window.open(); 0' if arm == 'Go' else self.early)
+        setup = self.attach
+        if arm == 'Nobody':
+            # Run without a listener. The tree proves attachment was seen.
+            setup += self.guest(3, 'Page.getFrameTree') + self.release
+        else:
+            setup += self.guest(3, 'Page.enable') + self.release
+        if arm == 'Queued':
+            setup += self.guest(4, 'Network.enable')
+        elif arm == 'Changed':
+            setup += self.guest(4, 'Page.addScriptToEvaluateOnNewDocument', source='window.x=1')
+        elif arm == 'Read':
+            setup += self.guest(4, 'Page.getFrameTree')
+        elif arm == 'Waiting':
+            setup += command(4, '40+2')
+        if arm not in ('Go', 'Nobody'):
+            setup += self.guest(5, 'Page.handleJavaScriptDialog', accept=True)
+        # Another command after the modal exit must not pass a deferred one.
+        setup += command(6, '6')
+        self.socket.sendall(start + (setup if pending else b''))
+        popup = self.read()
+        self.assertEqual(popup.get('op'), 'window')
+        if not pending:
+            self.socket.sendall(setup)
+        result = []
+        while True:
+            msg = self.read()
+            self.assertNotIn('error', msg)
+            # Only cross-process identities and the clock differ. Keep
+            # every event and reply in sequence, including the deferred
+            # commands before our final fence.
+            params = msg.get('params', {})
+            if 'timestamp' in params:
+                self.assertGreater(params['timestamp'], 0)
+                params['timestamp'] = 'time'
+            tree = msg.get('result', {}).get('frameTree', {})
+            f = tree.get('frame') or params.get('frame')
+            if f:
+                self.assertEqual(f['id'], popup['id'])
+                self.assertTrue(f['loaderId'])
+                f['loaderId'] = 'loader'
+            result.append(json.dumps(msg, sort_keys=True).replace(popup['id'], 'popup'))
+            if msg.get('id') == 6:
+                break
+        ids = [json.loads(m)['id'] for m in result if 'id' in json.loads(m)]
+        if arm in ('Go', 'Nobody'):
+            self.assertEqual(ids, [3, 2, 6])
+        elif arm == 'Waiting':
+            self.assertEqual(ids, [3, 5, 2, 4, 6])
+        else:
+            self.assertEqual(ids, [3, 4, 5, 2, 6])
+        return result
+
+    def compare_guest(self, arm):
+        arriving = self.transcript(arm, False)
+        self.doCleanups()
+        self.setUp()
+        self.assertEqual(self.transcript(arm, True), arriving)
+
+    def test_guest_nobody(self):
+        self.compare_guest('Nobody')
+
+    def test_guest_queued(self):
+        self.compare_guest('Queued')
+
+    def test_guest_changed(self):
+        self.compare_guest('Changed')
+
+    def test_guest_go(self):
+        self.compare_guest('Go')
+
+    def test_guest_read(self):
+        self.compare_guest('Read')
+
+    def test_guest_waiting(self):
+        self.compare_guest('Waiting')
+
     def test_unannounced_dialog_keeps_its_command(self):
         # Attached, but no Page.enable. The last evaluation is a FIFO
         # fence: we can detect a dropped reply without waiting for timeout.
