@@ -1,4 +1,4 @@
-"""Linux x64 with strace: python3 tests/jsjit/refused.py /path/to/jsbench"""
+"""Linux x64 with strace: python3 tests/jsjit/refused.py /path/to/jsbench /path/to/jsprobe /path/to/blood-browser"""
 import os
 from pathlib import Path
 import subprocess
@@ -27,3 +27,7 @@ with tempfile.TemporaryDirectory() as tmp:
     script.write_text('()=>42')
     for command in ['baseline', 'native']:
         refused(directory, sys.argv[1], command, script, '2')
+    manifest = directory/'manifest'
+    manifest.write_text(f'{script}\tstrict\t\t\t0\n')
+    refused(directory, sys.argv[2], manifest)
+    refused(directory, sys.argv[3], 'eval', '--html', '<body>', '--script', '1+1')

@@ -46,7 +46,14 @@ export async function registers(bin, check) {
     const child = spawn(bin, ['eval', '--html', '', '--script', script], { env: { ...process.env, BLOOD_JS_JIT: jit, BLOOD_JS_TIER: tier }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (x) => { out += x; }); child.stderr.on('data', (x) => { out += x; });
-    await new Promise((done) => child.on('close', done));
-    check(`js: calls from functions of about 256 registers, ${jit === '0' ? 'interpreted' : jit === '1' ? 'numeric' : 'compiled'}`, out.trim() === '"210 alike"', out.slice(0, 1500));
+    const status = await new Promise((done) => child.on('close', done));
+    // The portable smoke suite also runs where baseline isn't supported.
+    // Never call a fallback a compiled pass or skip an explicit request.
+    if (jit === 'baseline' && status === 4 && out.includes('baseline execution unavailable') &&
+        !['baseline', 'profile'].includes(process.env.BLOOD_JS_JIT)) {
+      console.error('skip compiled register probe: baseline execution unavailable');
+      continue;
+    }
+    check(`js: calls from functions of about 256 registers, ${jit === '0' ? 'interpreted' : jit === '1' ? 'numeric' : 'compiled'}`, status === 0 && out.trim() === '"210 alike"', out.slice(0, 1500));
   }
 }
