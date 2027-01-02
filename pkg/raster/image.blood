@@ -172,6 +172,28 @@ priv fn same_row(s: Shader, t: Texture, b: Bitmap, u0: f32, v0: f32, n: u64, mut
     true
 }
 
+/// Direct 1:1 SrcOver blend onto `dst` without an intermediate scratch copy.
+fn over_same_row(s: Shader, t: Texture, b: Bitmap, x0: i32, y0: i32, n: u64, mut dst: [u8]) -> bool {
+    if s.inv.a != 1.0 || s.inv.b != 0.0 || s.inv.c != 0.0 || s.inv.d != 1.0 || t.step_x > 0.0 || t.step_y > 0.0 || t.q is .Cubic { return false }
+    let u = (x0.to_f32() + 0.5) + s.inv.e - 0.5
+    let v = (y0.to_f32() + 0.5) + s.inv.f - 0.5
+    if u != u.floor() || v != v.floor() || u.abs() > 1000000.0 || v.abs() > 1000000.0 || n > 1000000 { return false }
+    let x = to_px(u)
+    let y = to_px(v)
+    let z = x + n.to_i32()
+    let from = imin(imax(x, t.x0), z)
+    let to = imax(imin(z, t.x1), from)
+    if y < t.y0 || y >= t.y1 { to = from }
+    if t.clamp && (from != x || to != z) { return false }
+    if to > from {
+        let at = (y.to_u32().to_u64() * b.w.to_u64() + from.to_u32().to_u64()) * 4
+        let len = (to - from).to_u64() * 4
+        let start = (from - x).to_u64() * 4
+        over_row(mut dst[start..start + len], b.px[at..at + len])
+    }
+    true
+}
+
 /// Axis-aligned bilinear row with precomputed vertical taps and cached
 /// source pixels for horizontal upscaling. Edge samples fall back to
 /// `bilinear` so results match it byte for byte.
@@ -204,45 +226,91 @@ priv fn bilinear_row(s: Shader, t: Texture, b: Bitmap, u0: f32, v0: f32, n: u64,
     let wy: u32 = if is_linear { (fy * 16.0).to_u32() } else { (fy * 256.0 + 0.5).to_u32() }
     let x_lo = t.x0
     let x_hi = t.x1 - 1
-    let have = false
-    let prev_ix: i32 = 0
-    let a: u32 = 0
-    let b0: u32 = 0
-    let c: u32 = 0
-    let d: u32 = 0
-    let m: u32 = 0x00ff00ff
-    for i in 0..n {
-        let u = (u0 + i.to_f32() * s.inv.a) - 0.5
-        let uf = u.floor()
-        let ix = to_px(uf)
-        let px: u32 = if ix >= x_lo && ix < x_hi {
-            if !have || ix != prev_ix {
-                let ux = ix.to_u32().to_u64() * 4
-                a = std.bytes.load_u32_le(b.px, row0 + ux)
-                b0 = std.bytes.load_u32_le(b.px, row0 + ux + 4)
-                c = std.bytes.load_u32_le(b.px, row1 + ux)
-                d = std.bytes.load_u32_le(b.px, row1 + ux + 4)
-                prev_ix = ix
-                have = true
+    let inv_a = s.inv.a
+    // Split monotonic u into left edge, interior (no edge checks), and right edge.
+    let i: u64 = 0
+    while i < n {
+        let u = (u0 + i.to_f32() * inv_a) - 0.5
+        if to_px(u.floor()) >= x_lo { break }
+        std.bytes.store_u32_le_slice(mut out, i * 4, bilinear(b, t, u, v))
+        i += 1
+    }
+    let mid_end = n
+    if inv_a > 0.0 && i < n {
+        let last_u = (u0 + (n - 1).to_f32() * inv_a) - 0.5
+        if to_px(last_u.floor()) >= x_hi {
+            // Search with the same rounded coordinate used for sampling.
+            let lo = i
+            while lo < mid_end {
+                let mid = lo + (mid_end - lo) / 2
+                let u = (u0 + mid.to_f32() * inv_a) - 0.5
+                if to_px(u.floor()) < x_hi { lo = mid + 1 }
+                else { mid_end = mid }
             }
-            let fx = u - uf
-            if is_linear {
-                let ii = (fx * 16.0).to_u32()
-                let wa = (16 - ii) * (16 - wy)
-                let wb = ii * (16 - wy)
-                let wc = (16 - ii) * wy
+        }
+    } else if i < n {
+        let u = u0 - 0.5
+        if to_px(u.floor()) >= x_hi { mid_end = i }
+    }
+    if i < mid_end {
+        let have = false
+        let prev_ix: i32 = 0
+        let a: u32 = 0
+        let b0: u32 = 0
+        let c: u32 = 0
+        let d: u32 = 0
+        if is_linear {
+            let m: u32 = 0x00ff00ff
+            let nwy = 16 - wy
+            while i < mid_end {
+                let u = (u0 + i.to_f32() * inv_a) - 0.5
+                let uf = u.floor()
+                let ix = to_px(uf)
+                if !have || ix != prev_ix {
+                    let ux = ix.to_u32().to_u64() * 4
+                    a = std.bytes.load_u32_le(b.px, row0 + ux)
+                    b0 = std.bytes.load_u32_le(b.px, row0 + ux + 4)
+                    c = std.bytes.load_u32_le(b.px, row1 + ux)
+                    d = std.bytes.load_u32_le(b.px, row1 + ux + 4)
+                    prev_ix = ix
+                    have = true
+                }
+                let ii = ((u - uf) * 16.0).to_u32()
+                let nii = 16 - ii
+                let wa = nii * nwy
+                let wb = ii * nwy
+                let wc = nii * wy
                 let wd = ii * wy
                 let rb = (a & m) * wa + (b0 & m) * wb + (c & m) * wc + (d & m) * wd
                 let ga = ((a >> 8) & m) * wa + ((b0 >> 8) & m) * wb + ((c >> 8) & m) * wc + ((d >> 8) & m) * wd
-                ((rb >> 8) & m) | (ga & 0xff00ff00)
-            } else {
-                let wx = (fx * 256.0 + 0.5).to_u32()
-                mix_px(mix_px(a, b0, wx), mix_px(c, d, wx), wy)
+                std.bytes.store_u32_le_slice(mut out, i * 4, ((rb >> 8) & m) | (ga & 0xff00ff00))
+                i += 1
             }
         } else {
-            bilinear(b, t, u, v)
+            while i < mid_end {
+                let u = (u0 + i.to_f32() * inv_a) - 0.5
+                let uf = u.floor()
+                let ix = to_px(uf)
+                if !have || ix != prev_ix {
+                    let ux = ix.to_u32().to_u64() * 4
+                    a = std.bytes.load_u32_le(b.px, row0 + ux)
+                    b0 = std.bytes.load_u32_le(b.px, row0 + ux + 4)
+                    c = std.bytes.load_u32_le(b.px, row1 + ux)
+                    d = std.bytes.load_u32_le(b.px, row1 + ux + 4)
+                    prev_ix = ix
+                    have = true
+                }
+                let wx = ((u - uf) * 256.0 + 0.5).to_u32()
+                let px = mix_px(mix_px(a, b0, wx), mix_px(c, d, wx), wy)
+                std.bytes.store_u32_le_slice(mut out, i * 4, px)
+                i += 1
+            }
         }
-        std.bytes.store_u32_le_slice(mut out, i * 4, px)
+    }
+    while i < n {
+        let u = (u0 + i.to_f32() * inv_a) - 0.5
+        std.bytes.store_u32_le_slice(mut out, i * 4, bilinear(b, t, u, v))
+        i += 1
     }
     true
 }

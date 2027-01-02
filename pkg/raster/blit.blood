@@ -90,6 +90,29 @@ fn mul255(a: u32, b: u32) -> u32 {
     (p + (p >> 8)) >> 8
 }
 
+/// Overwrites bytes with one value.
+@overflow(wrap)
+fn fill_bytes(mut d: [u8], val: u8) {
+    let v = std.simd.u8x32.splat(val)
+    let n = d.len()
+    let at: u64 = 0
+    while at + 128 <= n {
+        std.simd.u8x32.store(v, mut d, at)
+        std.simd.u8x32.store(v, mut d, at + 32)
+        std.simd.u8x32.store(v, mut d, at + 64)
+        std.simd.u8x32.store(v, mut d, at + 96)
+        at += 128
+    }
+    while at + 32 <= n {
+        std.simd.u8x32.store(v, mut d, at)
+        at += 32
+    }
+    while at < n {
+        d[at] = val
+        at += 1
+    }
+}
+
 /// Overwrites with one colour. `d` holds whole pixels.
 @overflow(wrap)
 fn fill_span(mut d: [u8], c: u32) {
@@ -139,18 +162,28 @@ fn over_span(mut d: [u8], c: u32) {
     let ga = (cc & std.simd.u16x16.splat(0xFF00)) + half
     let n = d.len()
     let at: u64 = 0
+    while at + 128 <= n {
+        std.simd.u16x16.store(over_solid8(std.simd.u16x16.load(d, at), rb, ga, i), mut d, at)
+        std.simd.u16x16.store(over_solid8(std.simd.u16x16.load(d, at + 32), rb, ga, i), mut d, at + 32)
+        std.simd.u16x16.store(over_solid8(std.simd.u16x16.load(d, at + 64), rb, ga, i), mut d, at + 64)
+        std.simd.u16x16.store(over_solid8(std.simd.u16x16.load(d, at + 96), rb, ga, i), mut d, at + 96)
+        at += 128
+    }
     while at + 32 <= n {
         let v = std.simd.u16x16.load(d, at)
         std.simd.u16x16.store(over_solid8(v, rb, ga, i), mut d, at)
         at += 32
     }
     if at < n {
-        let t: [u8; 32] = [0; 32]
-        let k = n - at
-        for j in 0..k { t[j] = d[at + j] }
-        let v = std.simd.u16x16.load(t, 0)
-        std.simd.u16x16.store(over_solid8(v, rb, ga, i), mut t, 0)
-        for j in 0..k { d[at + j] = t[j] }
+        let crb = ((c & 0x00FF_00FF) << 8) + 0x0080_0080
+        let cga = (c & 0xFF00_FF00) + 0x0080_0080
+        while at + 4 <= n {
+            let p = std.bytes.load_u32_le(d, at)
+            let a = (((p & 0x00FF_00FF) * inv + crb) >> 8) & 0x00FF_00FF
+            let b = (((p >> 8) & 0x00FF_00FF) * inv + cga) & 0xFF00_FF00
+            std.bytes.store_u32_le_slice(mut d, at, a | b)
+            at += 4
+        }
     }
 }
 
@@ -190,9 +223,17 @@ fn over_cov(mut d: [u8], cov: [u8], c: u32) {
     let ca = std.simd.u16x16.splat((c >> 24).to_u16())
     let i: u64 = 0
     while i + 8 <= n {
-        let v = std.simd.u16x16.load(d, i * 4)
-        let r = over_cov8(v, cov_u16(cov, i), crb, cga, ca)
-        std.simd.u16x16.store(r, mut d, i * 4)
+        let lo = std.bytes.load_u32_le(cov, i)
+        let hi = std.bytes.load_u32_le(cov, i + 4)
+        if (lo | hi) != 0 {
+            let cv = std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi])
+            let t: [u8; 32] = [0; 32]
+            std.simd.u32x8.store(cv, mut t, 0)
+            let k = u8_u16(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), std.simd.u8x32.from_array(COV_SPREAD)))
+            let v = std.simd.u16x16.load(d, i * 4)
+            let r = over_cov8(v, k, crb, cga, ca)
+            std.simd.u16x16.store(r, mut d, i * 4)
+        }
         i += 8
     }
     while i < n {
@@ -513,29 +554,53 @@ priv fn blend_hsl(mode: Blend, s: Px8, d: Px8) -> Px8 {
 @overflow(wrap)
 priv fn glyph_row(mut dst:[u8], cov:[u8], px:u32) {
     if px >> 24 != 255 { over_cov(mut dst,cov,px); return }
-    let ink = u32_u16(std.simd.u32x8.splat(px))
-    let byte = std.simd.u16x16.splat(255)
-    let half = std.simd.u16x16.splat(128)
+    let n = cov.len()
     let i:u64 = 0
-    while i + 8 <= cov.len() {
-        let v = std.simd.u16x16.load(dst,i*4)
-        let k = cov_u16(cov,i)
-        let inv = byte - k
-        let a = (v & byte) * inv + (ink & byte) * k + half
-        let b = (v >> 8) * inv + (ink >> 8) * k + half
-        let rb = (a + (a >> 8)) >> 8
-        let ga = (b + (b >> 8)) & std.simd.u16x16.splat(0xff00)
-        std.simd.u16x16.store(rb | ga,mut dst,i*4)
-        i += 8
-    }
-    while i < cov.len() {
-        let k = cov[i].to_u32()
-        if k != 0 {
-            for j in 0..4 {
-                let x = i*4+j
-                let mix = dst[x].to_u32()*(255-k) + ((px >> (8*j).to_u32()) & 255)*k + 128
-                dst[x] = ((mix + (mix >> 8)) >> 8).to_u8()
+    if n >= 8 {
+        let ink = u32_u16(std.simd.u32x8.splat(px))
+        let byte = std.simd.u16x16.splat(255)
+        let half = std.simd.u16x16.splat(128)
+        let hi_mask = std.simd.u16x16.splat(0xff00)
+        let ink_rb = ink & byte
+        let ink_ga = ink >> 8
+        let spread = std.simd.u8x32.from_array(COV_SPREAD)
+        while i + 8 <= n {
+            let lo = std.bytes.load_u32_le(cov, i)
+            let hi = std.bytes.load_u32_le(cov, i + 4)
+            if (lo | hi) != 0 {
+                if (lo & hi) == 0xFFFF_FFFF {
+                    std.simd.u16x16.store(ink, mut dst, i * 4)
+                } else {
+                    let cv = std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi])
+                    let t: [u8; 32] = [0; 32]
+                    std.simd.u32x8.store(cv, mut t, 0)
+                    let k = u8_u16(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), spread))
+                    let v = std.simd.u16x16.load(dst, i * 4)
+                    let inv = byte - k
+                    let a = (v & byte) * inv + ink_rb * k + half
+                    let b = (v >> 8) * inv + ink_ga * k + half
+                    let rb = (a + (a >> 8)) >> 8
+                    let ga = (b + (b >> 8)) & hi_mask
+                    std.simd.u16x16.store(rb | ga, mut dst, i * 4)
+                }
             }
+            i += 8
+        }
+    }
+    let prb = px & 0x00FF_00FF
+    let pga = (px >> 8) & 0x00FF_00FF
+    while i < n {
+        let k = cov[i].to_u32()
+        if k == 255 {
+            std.bytes.store_u32_le_slice(mut dst, i * 4, px)
+        } else if k != 0 {
+            let d = std.bytes.load_u32_le(dst, i * 4)
+            let inv = 255 - k
+            let rb = (d & 0x00FF_00FF) * inv + prb * k + 0x0080_0080
+            let ga = ((d >> 8) & 0x00FF_00FF) * inv + pga * k + 0x0080_0080
+            let r = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
+            let g = (ga + ((ga >> 8) & 0x00FF_00FF)) & 0xFF00_FF00
+            std.bytes.store_u32_le_slice(mut dst, i * 4, r | g)
         }
         i += 1
     }
