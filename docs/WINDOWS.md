@@ -1,5 +1,9 @@
 # Windows x64 CLI
 
+For interactive browsing, see the [Windows desktop build](../apps/windows/README.md).
+Its x64 and ARM64 executables each contain a Win32 window and Blood page workers.
+The installer and platform restrictions on this page apply to the CLI.
+
 ## Install and update
 
 Download [install.ps1](https://github.com/context-dot-dev/blood-browser/releases/latest/download/install.ps1) from the latest release and review it. In x64 PowerShell, run the following commands from its download directory.

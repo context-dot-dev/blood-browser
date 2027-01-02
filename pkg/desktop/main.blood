@@ -1,0 +1,149 @@
+/// The window and its tabs run the same executable. Only the window talks to
+/// Win32. Each child owns a live Page, including its JS heap and history.
+namespace desktop
+
+pub shareable extern service Windows {
+    @target(os: "windows")
+    fn run() -> i32 = "blood_windows_desktop";
+    @target(os: "windows")
+    fn resolve_root(der: [u8]) -> i32 = "blood_windows_chain";
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Windows } {
+        if std.os.target() is .Windows {
+            let args = std.os.args()
+            if args.len() == 2 && args[0] == "__windows_root" {
+                let der = std.enc.base64_decode_vec(args[1], .Standard) ?? return 2
+                return if Windows.resolve_root(der.view_of()) == 1 { 0 } else { 1 }
+            }
+            if args.len() == 1 && args[0] == "__desktop_tab" {
+                return net.with_io(net.Config { allow_file: false, windows_roots: true }, { move io =>
+                    tab(move io) ?? 1
+                })
+            }
+            return Windows.run().to_u8()
+        }
+        2
+    }
+}
+
+priv fn receive(n: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        let left = n - b.len()
+        if std.sys.Stdio.read_in_max(mut b, left)? == 0 { break }
+    }
+    move b
+}
+
+priv fn resize(mut p: web.Page, w: f32, h: f32, scale: f32) -> bool {
+    if p.host.o.width == w && p.host.o.height == h && p.host.o.scale == scale { return false }
+    p.host.o.width = w
+    p.host.o.height = h
+    p.host.o.scale = scale
+    p.host.view.size = base.Size { w, h }
+    p.host.view.phone_dirty = true
+    for i in 0..p.host.documents() {
+        p.host.enter(i)
+        p.host.view.css.media = web.media_of(p.host.o, p.host.view.size)
+        p.host.view.sheets_dirty = true
+        p.host.view.layout_dirty = true
+    }
+    p.host.enter(p.top)
+    if !(p.host.view.phase is .Empty) && p.open_heap(p.top) is .Some(heap) {
+        web.user_resized(mut p.runtimes[heap.ix])
+        p.close_heap(heap)
+    }
+    true
+}
+
+priv fn act(mut p: web.Page, op: u32, x: f32, y: f32, delta: f32, text: str) fails { web.LoadError } {
+    match op {
+        1 => {
+            let _ = p.goto(text)?
+            p.wait(.DomReady, 15_000)?
+        }
+        2 => p.click_at(x, y)?
+        3 => p.hover_at(x, y)?
+        4 => p.scroll_at(x, y, 0.0, delta)?
+        5 => p.press(text)?
+        6 | 7 => {
+            p.host.travel(p.host.window_of(p.top), if op == 6 { -1 } else { 1 })
+            p.make_journeys()
+        }
+        8 => {
+            let url = p.loaded().url
+            let _ = p.goto(url)?
+            p.wait(.DomReady, 15_000)?
+        }
+        9 => {
+            if !(p.host.view.phase is .Empty) && p.open_heap(p.top) is .Some(heap) {
+                web.user_text(mut p.runtimes[heap.ix], text)
+                p.close_heap(heap)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// The binary header is shared with Request and Reply in browser.cpp. Pixels
+/// stay in Blood's top-down RGBA format. No encoding, snapshot files or server.
+priv fn reply(p: web.Page, bitmap: raster.Bitmap, error: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let url = p.host.doc.url.clone()
+    let title = p.title()
+    let (entries, at) = p.host.page_history(p.host.window_of(p.top))
+    let flags: u32 = if at > 0 { 1 } else { 0 }
+    if at + 1 < entries.len() { flags += 2 }
+    if p.host.view.phase is .Requested | .Loading | .Interactive { flags += 4 }
+    let b = std.bytes.Bytes.new()
+    for v in [bitmap.w, bitmap.h, flags, url.len().to_u32(), title.len().to_u32(), error.len().to_u32()] {
+        b.push_u32_le(v)
+    }
+    b.push_str(url)
+    b.push_str(title)
+    b.push_str(error)
+    std.sys.Stdio.write_out(b.view_of())?
+    if bitmap.w > 0 { std.sys.Stdio.write_out(bitmap.px.view_of())? }
+}
+
+priv fn tab(move io: net.Handle) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: true, observe_wait: true })
+    defer p.close()
+    loop {
+        let b = receive(32)?
+        if b.len() != 32 { return 0 }
+        let op = std.bytes.load_u32_le(b.view_of(), 0)
+        let w = std.bytes.load_u32_le(b.view_of(), 4)
+        let h = std.bytes.load_u32_le(b.view_of(), 8)
+        let dpi = std.bytes.load_u32_le(b.view_of(), 12)
+        let n = std.bytes.load_u32_le(b.view_of(), 28).to_u64()
+        if n > 1_048_576 || w == 0 || h == 0 || w > 8192 || h > 8192 || dpi < 48 || dpi > 768 { return 2 }
+        let raw = receive(n)?
+        if raw.len() != n { return 2 }
+        let text = std.bytes.Bytes.into_str(move raw) ?? return 2
+        let scale = dpi.to_f32() / 96.0
+        let x = std.bytes.load_u32_le(b.view_of(), 16).to_f32() / scale
+        let y = std.bytes.load_u32_le(b.view_of(), 20).to_f32() / scale
+        let delta = std.bytes.load_u32_le(b.view_of(), 24).to_i32().to_f32()
+        p.host.deadline = web.deadline_in(30_000)
+        let dirty = resize(mut p, w.to_f32() / scale, h.to_f32() / scale, scale) || op != 0
+        let error = ""
+        act(mut p, op, x, y, delta, text) catch {
+            web.LoadError { message, .. } => { if op is 1 | 8 { error = message.clone() } }
+        }
+        let until = web.deadline_in(12)
+        while std.perf.now_ns() < until {
+            if p.pump_ready(until) != 0 { break }
+            dirty = true
+        }
+        if p.host.view.error is .Some(e) { error = e.message.clone() }
+        let bitmap = raster.Bitmap { w: 0, h: 0, px: [] }
+        if dirty && error.is_empty() && !(p.host.view.phase is .Requested | .Failed) {
+            bitmap = p.screenshot(web.ShotOptions {}) catch {
+                web.LoadError { message, .. } => { error = message.clone(); raster.Bitmap { w: 0, h: 0, px: [] } }
+            }
+        }
+        reply(p, bitmap, error)?
+    }
+}

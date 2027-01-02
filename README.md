@@ -28,6 +28,11 @@
 
 ## Quickstart
 
+**Windows desktop** — The [native desktop application](apps/windows/README.md) has
+an address bar and tabs backed by Blood's engine. Build it for x64 or ARM64 with
+`python apps/windows/build.py --arch both`. The CLI installer below installs
+only the command-line program.
+
 With Node, there's nothing to install at all:
 
 ```sh
