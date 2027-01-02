@@ -1,0 +1,91 @@
+namespace jsbench
+
+/// Like the app's Interpreted: the ordinary test layer always reports
+/// 1 MiB, which cannot exercise an RSS-triggered release.
+pub layer MeasuredInterpreter: jsjit.RunGenerated needs { jsjit.PageProcess } {
+    fn warm(mut rt:js.Runtime, entry:u64) -> Result<js.Value,js.Value> { .Ok(js.EMPTY) }
+    fn enabled() -> bool { false }
+    fn profiling() -> bool { false }
+    fn tuning() -> jsjit.Tuning { jsjit.Tuning {} }
+    fn generation() -> u64 { 0 }
+    fn link(mut plan:jsjit.X64) -> u64 { 0 }
+    fn publish(bytes:[u8],launcher:bool) -> u64 { 0 }
+    fn reset() -> bool { false }
+    fn enter(generation:u64, mut regs:[js.Value], mut heap:[u64], fuel:u64, mut control:[u64], mut frames:[js.Frame], latin:[u8], wide:[u16]) -> u64 { 0 }
+    fn resident_bytes() -> Option<u64> { jsjit.PageProcess.resident_bytes() }
+    fn native(mut rt:js.Runtime, module:u32, id:u32, base:u32, argc:u32) -> bool {
+        provide { MeasuredInterpreter } { js.invoke_native(mut rt,module,id,base,argc) }
+    }
+    fn sync_network(mut h:web.Host, raw:u64, until:u64) {}
+    fn exotic(mut rt:js.Runtime, op:u32, o:u32, key:js.Key, v:js.Value) -> bool {
+        provide { MeasuredInterpreter } { js.invoke_exotic(mut rt,op,o,key,v) }
+    }
+}
+
+pub fn relocate(mode:str) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    relocate_mode(mut rt,mode)?
+}
+
+priv fn relocate_mode(mut rt:js.Runtime, mode:str) -> u8 needs { jsjit.RunGenerated, jsjit.Native, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    if !jsjit.enabled(mode) { return move_stores(mut rt)? }
+    let (result, _) = jsjit.with_worker({ move port =>
+        let prior = std.mem.replace(mut rt.host.jit, .Some(move port))
+        if move prior is .Some(old) { old.close() }
+        try move_stores(mut rt)
+    })
+    result?
+}
+
+priv fn move_stores(mut rt:js.Runtime) -> u8 needs { jsjit.RunGenerated, std.sys.Stdio } fails { std.sys.IoError } {
+    rt.set_deadline(std.perf.now_ns()+30000000000)
+    try {
+        let run = rt.eval_script("""
+            const obj = {n:0, a:"AB", b:"αβ"};
+            function read(o, i) {
+              o.n += o.a.charCodeAt(i&1) + o.b.charCodeAt(i&1);
+            }
+            function run(n) {
+              obj.n = 0;
+              for (let i=0; i<n; ++i) read(obj,i);
+              return obj.n;
+            }
+            run
+            ""","relocate.js")?
+        let _ = rt.push(run)
+        for _ in 0..200 { let _ = rt.call_open(run,js.UNDEFINED,[js.Value.int(32)])? }
+        rt.collect()
+        // Touch 16 MiB beyond the live end of each store. Truncate
+        // without freeing: the tails are not cells or reachable text.
+        let heap = rt.heap.len()
+        let latin = rt.latin.len()
+        let wide = rt.wide.len()
+        rt.heap.append_copy(Vec.filled(2097152,1u64))
+        rt.latin.append_copy(Vec.filled(16777216,1u8))
+        rt.wide.append_copy(Vec.filled(8388608,1u16))
+        rt.heap.truncate(heap)
+        rt.latin.truncate(latin)
+        rt.wide.truncate(wide)
+        rt.host.o.memory_limit = 33554432
+        let size = jsjit.RunGenerated.resident_bytes() ?? 0
+        if size <= rt.host.o.memory_limit { return 2 }
+        // call_open doesn't service a pending GC at entry. Exhaust
+        // positive fuel inside the loop, not at the initial call tick.
+        let n = rt.gc_count
+        let generated = jsjit.RunGenerated.enabled()
+        if generated && rt.tier.is_empty() { return 7 }
+        let polls = if generated { rt.tier[0][js.TW_EXITS+4] } else { 0 }
+        rt.gc_due = true
+        rt.fuel = 100
+        let v = rt.call_open(run,js.UNDEFINED,[js.Value.int(4096)])?
+        if v != js.Value.int(4096*1011) { return 3 }
+        if n == rt.gc_count || rt.heap.cap() >= 2097152 || rt.latin.cap() >= 16777216 || rt.wide.cap() >= 8388608 { return 4 }
+        if generated && rt.tier[0][js.TW_EXITS+4] <= polls+1 { return 5 }
+        std.sys.Stdio.write_out("generated=$generated rss=$size collections=${rt.gc_count-n} capacities=${rt.heap.cap()},${rt.latin.cap()},${rt.wide.cap()}\n")?
+        0
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); 6 }
+        _ => ?
+    }
+}
