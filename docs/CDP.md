@@ -15,6 +15,50 @@ The default profile snapshot holds up to 4,096 nonempty localStorage origins and
 
 Pages get 60 frames a second, as on a screen. Tests that wait for frames, like Playwright before each click, can start the browser with `--disable-frame-rate-limit`: `requestAnimationFrame` callbacks, animations and observers then run up to 1000 times a second, each still in a whole frame with its own time stamp. Animations take as long as before. A page that animates all the time uses more CPU.
 
+## DOM snapshots
+
+`DOMSnapshot.captureSnapshot` takes a required `computedStyles` array. Pass
+`[]` to skip CSS values. The command works without calling
+`DOMSnapshot.enable`. Both `enable` and `disable` return an empty object.
+
+```js
+const { documents, strings } = await session.send('DOMSnapshot.captureSnapshot', {
+  computedStyles: ['display', 'color'],
+  includePaintOrder: true,
+  includeDOMRects: true
+})
+```
+
+The first document belongs to the target. Follow
+`nodes.contentDocumentIndex` to child frames. Open and closed shadow trees
+are flattened, including slot assignments. A live frame whose owner has
+no matching slot still appears in `documents` without an owner row.
+Its DOM is available and its layout has just a zero-sized document row.
+All documents share the string table. A string index of `-1` means an
+empty value, including an image with no current source. Document language
+comes from Content-Language metadata.
+
+Styles use the resolved values returned by `getComputedStyle`. Layout
+bounds are in document coordinates. Paint order numbers a layer before
+its children, including negative z-index layers. Boxes in the same
+layer share an index.
+
+Use `textBoxes.start` and `length` to slice the original text node's
+`nodeValue` in UTF-16 code units. Ranges skip collapsed whitespace.
+`layout.text` includes CSS case changes and can have a different length.
+For example, an uppercase `ß` occupies one source unit even when it
+renders as `SS`. If a line break splits an expansion, both fragments
+refer to the same source character. Blood keeps `::first-letter` and
+the rest of the text under one layout row with their original offsets.
+Chromium can count the expanded glyphs in a box length and report the
+first letter separately under a pseudo-element.
+
+The experimental `includeBlendedBackgroundColors` and
+`includeTextColorOpacities` options
+estimate solid backgrounds and opacity along the box ancestry. They omit
+overlapping siblings, images and filters. The pseudo-element and script
+origin columns are empty. Snapshots can contain private form values.
+
 ## PDF headers and footers
 
 `Page.printToPDF` ignores the HTML in `headerTemplate` and `footerTemplate`. With `displayHeaderFooter: true`, Blood Browser uses the document title and page numbers instead, if the margins are large enough.

@@ -624,9 +624,12 @@ priv fn text_steps(h: Host, b: u32) -> Vec<(u32, u32)> {
     if x.node.is_none() { return out }
     let src: view str = h.doc.at(x.node).text
     let shown = h.view.tree.text.to_str_range(x.text_from.to_u64(), x.text_to.to_u64()) ?? ""
-    let i: u64 = 0
+    let i = x.source_from.to_u64()
+    let end = std.num.min(x.source_to.to_u64(), src.len())
+    let st: view css.Styles = h.view.styles
+    let tx: view css.TextStyle = st.texts[st.pool[x.style].text]
     let j: u64 = 0
-    while i < src.len() {
+    while i < end {
         let a = std.text.decode_char(src, i)
         out.push((i.to_u32(), x.text_from + j.to_u32()))
         if j >= shown.len() { i += a.len; continue }
@@ -635,10 +638,44 @@ priv fn text_steps(h: Host, b: u32) -> Vec<(u32, u32)> {
         let shown_space = c.c == ' ' || c.c == '\n' || c.c == '\t'
         if space && !shown_space { i += a.len; continue }
         if !space && shown_space && c.c != a.c { j += c.len; continue }
-        i += a.len
-        j += c.len
+        // Casing can expand a letter (ß → SS) or consume a combining
+        // mark. Apply the same transform as layout to the base and its
+        // marks, keeping both ends of the resulting run in DOM bytes.
+        let next = i + a.len
+        if !space && (tx.transform is .Uppercase | .Lowercase) && (a.c >= 128 || next < end && src.byte(next) >= 128) {
+            let marks = out.len()
+            while next < end {
+                let mark = std.text.decode_char(src, next)
+                if unorm.combining_class(mark.c) == 0 { break }
+                out.push((next.to_u32(), 0))
+                next += mark.len
+            }
+            let mapped = layout.label_case(tx, src[i..next])
+            let after_base = j + c.len
+            for _ in mapped.chars() {
+                if j >= shown.len() { break }
+                j += std.text.decode_char(shown, j).len
+            }
+            // Match each mark's cased output against the cluster suffix.
+            // A Greek subscript iota can become a visible capital, while
+            // a Turkish dot absorbed into the base has no output of its own.
+            let k = out.len()
+            let at = next
+            let pos = j
+            while k > marks {
+                k -= 1
+                let prev = out[k].0.to_u64()
+                if pos > after_base {
+                    let mark = layout.label_case(tx, src[prev..at])
+                    if shown[after_base..pos].ends_with(mark) { pos -= mark.len() }
+                }
+                out[k] = (prev.to_u32(), x.text_from + pos.to_u32())
+                at = prev
+            }
+        } else { j += c.len }
+        i = next
     }
-    out.push((src.len().to_u32(), x.text_from + j.to_u32()))
+    out.push((end.to_u32(), x.text_from + j.to_u32()))
     out
 }
 priv fn shown_at(steps: [(u32, u32)], byte: u32) -> u32 {
@@ -666,6 +703,61 @@ priv fn advance_to(h: Host, f: layout.Frag, at: u32) -> f32 {
 }
 priv fn frag_rtl(h: Host, f: layout.Frag) -> bool { f.run != layout.NONE && f.run < h.view.tree.runs.len() && h.view.tree.runs[f.run].rtl }
 
+/// The rendered parts of a text box as (DOM UTF-16 start, length,
+/// client rect). Collapsed characters consume DOM offsets but no ink.
+/// Use the same byte mapping and glyph advances as Range geometry.
+pub fn text_box_parts(h: Host, b: u32, fragments: [u32]) -> Vec<(u32, u32, base.Rect)> {
+    let out: Vec<(u32, u32, base.Rect)> = []
+    let owner = line_owner(h, b)
+    if owner == NO_BOX || fragments.is_empty() { return out }
+    let steps = text_steps(h, b)
+    if steps.len() < 2 { return out }
+    let src: view str = h.doc.at(h.view.tree.boxes[b].node).text
+    // Replace DOM byte positions with UTF-16 offsets once. Fragments
+    // can visit them in either direction in bidirectional text.
+    let offset = units(src[..steps[0].0])
+    for i in 0..steps.len() - 1 {
+        let byte = steps[i].0
+        steps[i] = (offset, steps[i].1)
+        offset += units(src[byte..steps[i + 1].0])
+    }
+    let end = steps.len() - 1
+    steps[end] = (offset, steps[end].1)
+    let m = fragment_matrix(h, owner)
+    for k in fragments {
+        let f = h.view.tree.frags[k]
+        let i: u64 = 0
+        let hi = end
+        while i < hi {
+            let mid = (i + hi) / 2
+            // A break can fall inside an expansion. Both fragments then
+            // describe the same source character.
+            if steps[mid + 1].1 <= f.text_from { i = mid + 1 } else { hi = mid }
+        }
+        while i < end && steps[i].1 < f.text_to {
+            if steps[i].1 == steps[i + 1].1 { i += 1; continue }
+            let start = steps[i]
+            while i < end && steps[i].1 < f.text_to && steps[i].1 != steps[i + 1].1 { i += 1 }
+            let p = advance_to(h, f, start.1)
+            let q = advance_to(h, f, steps[i].1)
+            let r = base.Rect { x: f.x + std.f32.min(p, q), y: f.y, w: (q - p).abs(), h: f.h }
+            // Font fallback can split one inline text box into adjacent
+            // runs. Never join across a line break or a gap in the DOM.
+            if !out.is_empty() {
+                let last = out.len() - 1
+                let prev = out[last]
+                if prev.0 + prev.1 == start.0 && prev.2.y == r.y && prev.2.h == r.h && (prev.2.right() - r.x).abs() < 0.01 {
+                    out[last] = (prev.0, steps[i].0 - prev.0, prev.2.union(r))
+                    continue
+                }
+            }
+            out.push((start.0, steps[i].0 - start.0, r))
+        }
+    }
+    for part in mut out { part.2 = map_bounds(m, part.2) }
+    out
+}
+
 /// Rectangles of the characters `from..to` (UTF-16 units) of a text node, in client coordinates.
 pub fn text_rects(mut h: Host, n: base.NodeId, from: u32, to: u32) -> Vec<base.Rect> {
     let b = fresh_box(mut h, n)
@@ -681,14 +773,28 @@ pub fn text_rects(mut h: Host, n: base.NodeId, from: u32, to: u32) -> Vec<base.R
         }
         return []
     }
-    let owner = line_owner(h, b)
-    if owner == NO_BOX { return [] }
-    let steps = text_steps(h, b)
     let src: view str = h.doc.at(n).text
-    let a = shown_at(steps, unit_to_byte(src, from).to_u32())
-    let z = shown_at(steps, unit_to_byte(src, to).to_u32())
-    let m = fragment_matrix(h,owner)
     let out: Vec<base.Rect> = []
+    text_piece_rects(h, b, unit_to_byte(src, from).to_u32(), unit_to_byte(src, to).to_u32(), mut out)
+    out
+}
+
+/// Visit the leading spaces, first letter and tail in source order.
+/// A floated first letter can have its own lines and coordinate system.
+priv fn text_piece_rects(h: Host, b: u32, from: u32, to: u32, mut out: Vec<base.Rect>) {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    if x.previous_piece != NO_BOX && from <= x.source_from {
+        text_piece_rects(h, x.previous_piece, from, to, mut out)
+    }
+    if from == to {
+        if from < x.source_from || from > x.source_to || !out.is_empty() { return }
+    } else if to <= x.source_from || from >= x.source_to { return }
+    let owner = line_owner(h, b)
+    if owner == NO_BOX { return }
+    let steps = text_steps(h, b)
+    let a = shown_at(steps, std.num.max(from, x.source_from))
+    let z = shown_at(steps, std.num.min(to, x.source_to))
+    let m = fragment_matrix(h,owner)
     let cursor = fragments(h,b,owner)
     while next_fragment(mut cursor,h) is .Some(k) {
         let f = h.view.tree.frags[k]
@@ -702,7 +808,6 @@ pub fn text_rects(mut h: Host, n: base.NodeId, from: u32, to: u32) -> Vec<base.R
         let q = advance_to(h, f, z)
         out.push(map_bounds(m, base.Rect { x: f.x + std.f32.min(p, q), y: f.y, w: (q - p).abs(), h: f.h }))
     }
-    out
 }
 
 // -- Range ----------------------------------------------------------------------------------------------------

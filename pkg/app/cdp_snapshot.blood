@@ -1,0 +1,417 @@
+/// DOMSnapshot.captureSnapshot. Rows in the DOM, layout and text tables
+/// have separate indices. All frames share one string table.
+namespace app
+
+priv struct SnapshotOptions {
+    styles: Vec<u16> = []
+    paint: bool
+    rects: bool
+    backgrounds: bool
+    opacities: bool
+}
+
+priv fn snapshot_flag(v: std.json.Value, key: str) -> bool fails { CdpError } {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? fail cdp_params("Expected boolean for $key")
+}
+
+priv fn snapshot_options(v: std.json.Value) -> SnapshotOptions fails { CdpError } {
+    let list = j_at(v, "computedStyles")
+    if !list.is_array() { fail cdp_params("Expected computedStyles array") }
+    let o = SnapshotOptions {
+        paint: snapshot_flag(v, "includePaintOrder")?, rects: snapshot_flag(v, "includeDOMRects")?
+        backgrounds: snapshot_flag(v, "includeBlendedBackgroundColors")?, opacities: snapshot_flag(v, "includeTextColorOpacities")?
+    }
+    for i in 0..list.len() {
+        let item = list.at_view(i) ?? fail cdp_params("Invalid computedStyles entry")
+        let property = item.as_str() ?? fail cdp_params("Expected strings in computedStyles")
+        let id = css.prop_find(property)
+        if id == 0 { fail cdp_params("Invalid CSS property in computedStyles") }
+        o.styles.push(id)
+    }
+    o
+}
+
+/// Chrome uses -1 for an empty string, including absent node values.
+priv fn snap_string(mut names: HeapNames, s: str) -> i64 {
+    if s.is_empty() { return -1 }
+    heap_name(mut names, s).to_i64()
+}
+
+/// Append directly to each JSON column so there is no allocation per index.
+priv fn snap_number(mut col: str, i: i64) {
+    if !col.is_empty() { col.push(",") }
+    col.push_i64(i)
+}
+priv fn snap_item(mut col: str, item: str) {
+    if !col.is_empty() { col.push(",") }
+    col.push(item)
+}
+priv struct SnapRare { index: str = "", value: str = "" }
+priv fn SnapRare.add(mut r: SnapRare, row: i64, value: i64) {
+    snap_number(mut r.index, row)
+    snap_number(mut r.value, value)
+}
+priv fn SnapRare.json(r: SnapRare) -> str { "{\"index\":[${r.index}],\"value\":[${r.value}]}" }
+
+priv struct SnapNodes {
+    parent: str = "", kind: str = "", name: str = "", value: str = "", backend: str = "", attrs: str = ""
+    shadow: SnapRare = SnapRare {}, input: SnapRare = SnapRare {}, textarea: SnapRare = SnapRare {}
+    document: SnapRare = SnapRare {}, source: SnapRare = SnapRare {}
+    checked: str = "", selected: str = "", clickable: str = ""
+}
+
+priv fn SnapNodes.json(t: SnapNodes) -> str {
+    let empty = SnapRare {}.json()
+    let s = "{\"parentIndex\":[${t.parent}],\"nodeType\":[${t.kind}],\"nodeName\":[${t.name}],\"nodeValue\":[${t.value}],\"backendNodeId\":[${t.backend}],\"attributes\":[${t.attrs}]"
+    s.push(",\"shadowRootType\":${t.shadow.json()},\"textValue\":${t.textarea.json()},\"inputValue\":${t.input.json()},\"contentDocumentIndex\":${t.document.json()}")
+    s.push(",\"inputChecked\":{\"index\":[${t.checked}]},\"optionSelected\":{\"index\":[${t.selected}]},\"isClickable\":{\"index\":[${t.clickable}]}")
+    s.push(",\"currentSourceURL\":${t.source.json()},\"pseudoType\":$empty,\"pseudoIdentifier\":$empty,\"originURL\":$empty}")
+    s
+}
+
+priv fn snapshot_node(mut t: SnapNodes, mut names: HeapNames, mut rt: js.Runtime, n: base.NodeId, row: i64, parent: i64, shadow: i64) {
+    let name = web.Node_node_name(mut rt, n)
+    snap_number(mut t.name, snap_string(mut names, rt.to_utf8(name)))
+    let d: view dom.Document = rt.host.doc
+    snap_number(mut t.parent, parent)
+    snap_number(mut t.kind, web.Node_node_type(d, n).to_i64())
+    snap_number(mut t.value, snap_string(mut names, web.Node_node_value(d, n) ?? ""))
+    snap_number(mut t.backend, node_number(rt.host.at, n).to_i64())
+    if shadow >= 0 { t.shadow.add(row, shadow) }
+    let attrs = ""
+    for a in d.at(n).attrs {
+        snap_number(mut attrs, snap_string(mut names, web.qualified(d, a.prefix, a.name)))
+        snap_number(mut attrs, snap_string(mut names, a.value))
+    }
+    snap_item(mut t.attrs, "[$attrs]")
+    let tag = tag_of(d, n)
+    let control = tag is "button" | "input" | "select" | "textarea"
+    let link = tag is "a" | "area" && d.has_attr(n, base.atom.HREF)
+    if !(control && web.is_off(d, n)) && (control || link || tag == "summary" || ax_clicked(rt.host, n)
+        || web.ElementContentEditable_is_content_editable(d, n)) {
+        snap_number(mut t.clickable, row)
+    }
+    match tag {
+        "input" => {
+            t.input.add(row, snap_string(mut names, web.HTMLInputElement_value(rt, n)))
+            if attr_text(d, n, "type").ascii_lower_str() is "checkbox" | "radio" && web.HTMLInputElement_checked(d, n) { snap_number(mut t.checked, row) }
+        }
+        "textarea" => t.textarea.add(row, snap_string(mut names, web.HTMLTextAreaElement_value(rt, n)))
+        "option" => if web.HTMLOptionElement_selected(d, n) { snap_number(mut t.selected, row) }
+        "img" => {
+            let src = web.HTMLImageElement_current_src(rt, n)
+            t.source.add(row, snap_string(mut names, src))
+        }
+        _ => {}
+    }
+}
+
+priv struct SnapLayout {
+    rows: i64 = 0
+    nodes: str = "", styles: str = "", bounds: str = "", text: str = "", contexts: str = ""
+    offset: str = "", scroll: str = "", client: str = "", backgrounds: str = "", opacities: str = ""
+    boxes: str = "", rects: str = "", starts: str = "", lengths: str = ""
+}
+
+priv fn SnapLayout.json(t: SnapLayout, o: SnapshotOptions) -> str {
+    let s = "\"textBoxes\":{\"layoutIndex\":[${t.boxes}],\"bounds\":[${t.rects}],\"start\":[${t.starts}],\"length\":[${t.lengths}]}"
+    s.push(",\"layout\":{\"nodeIndex\":[${t.nodes}],\"styles\":[${t.styles}],\"bounds\":[${t.bounds}],\"text\":[${t.text}],\"stackingContexts\":{\"index\":[${t.contexts}]}")
+    if o.rects { s.push(",\"offsetRects\":[${t.offset}],\"clientRects\":[${t.client}],\"scrollRects\":[${t.scroll}]") }
+    if o.backgrounds { s.push(",\"blendedBackgroundColors\":[${t.backgrounds}]") }
+    if o.opacities { s.push(",\"textColorOpacities\":[${t.opacities}]") }
+    s
+}
+
+priv fn snapshot_rect(r: base.Rect) -> str {
+    "[${num(r.x.to_f64())},${num(r.y.to_f64())},${num(r.w.to_f64())},${num(r.h.to_f64())}]"
+}
+
+priv fn snapshot_dom_rects(mut t: SnapLayout, mut rt: js.Runtime, n: base.NodeId) {
+    if !(rt.host.doc.at(n).kind is .Element) {
+        snap_item(mut t.offset, "[]"); snap_item(mut t.client, "[]"); snap_item(mut t.scroll, "[]")
+        return
+    }
+    snap_item(mut t.offset, "[${web.HTMLElement_offset_left(mut rt, n)},${web.HTMLElement_offset_top(mut rt, n)},${web.HTMLElement_offset_width(mut rt, n)},${web.HTMLElement_offset_height(mut rt, n)}]")
+    snap_item(mut t.client, "[${web.Element_client_left(mut rt, n)},${web.Element_client_top(mut rt, n)},${web.Element_client_width(mut rt, n)},${web.Element_client_height(mut rt, n)}]")
+    snap_item(mut t.scroll, "[${num(web.Element_scroll_left(mut rt, n))},${num(web.Element_scroll_top(mut rt, n))},${web.Element_scroll_width(mut rt, n)},${web.Element_scroll_height(mut rt, n)}]")
+}
+
+/// Keep only the fragments of live lines. A reflow can leave old runs in
+/// the arena, and bidi text need not occur in increasing byte order.
+priv fn snapshot_fragments(tree: layout.Tree, mut split: Map<u32, Vec<u32>>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for b in tree.boxes {
+        if b.source_to != layout.NONE { split.push_entry(b.node.ix, out.len().to_u32()) }
+        out.push([])
+    }
+    for b in tree.boxes {
+        for j in b.lines_from..b.lines_to {
+            let line = tree.lines[j]
+            for k in line.from..line.to { out[tree.frags[k].box].push(k) }
+        }
+    }
+    out
+}
+
+priv fn snapshot_text(mut t: SnapLayout, h: web.Host, b: u32, fragments: [u32]) -> str {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let scroll = h.view.scroll
+    for (start, length, r) in web.text_box_parts(h, b, fragments) {
+        snap_number(mut t.boxes, t.rows)
+        snap_item(mut t.rects, snapshot_rect(r.offset(scroll.x, scroll.y)))
+        snap_number(mut t.starts, start.to_i64())
+        snap_number(mut t.lengths, length.to_i64())
+    }
+    // LayoutText retains white space even when only part of it paints.
+    let st: view css.Styles = h.view.styles
+    let src: view str = h.doc.at(x.node).text
+    let tx: view css.TextStyle = st.texts[st.pool[x.style].text]
+    let end = std.num.min(x.source_to.to_u64(), src.len())
+    layout.label_case(tx, src[x.source_from..end], x.starts_in_word)
+}
+
+/// Solid backgrounds and group opacity along the containing box chain.
+/// Other overlapping paint layers, images and filters aren't sampled.
+priv fn snapshot_colors(mut t: SnapLayout, mut names: HeapNames, h: web.Host, b: u32, o: SnapshotOptions) {
+    let at = b
+    let opacity: f32 = 1.0
+    let alpha: f32 = 0.0
+    let red: f32 = 0.0
+    let green: f32 = 0.0
+    let blue: f32 = 0.0
+    while at != layout.NONE && at != 0 {
+        let x: view layout.LBox = h.view.tree.boxes[at]
+        if x.node.is_some() && !(x.kind is .Text) {
+            let s: view css.ComputedStyle = h.view.styles.pool[x.style]
+            let bg = s.background
+            let weight = (1.0 - alpha) * bg.a.to_f32() / 255.0
+            red = (red + weight * bg.r.to_f32()) * s.opacity
+            green = (green + weight * bg.g.to_f32()) * s.opacity
+            blue = (blue + weight * bg.b.to_f32()) * s.opacity
+            alpha = (alpha + weight) * s.opacity
+            opacity *= s.opacity
+        }
+        at = x.parent
+    }
+    if o.opacities { snap_item(mut t.opacities, num(opacity.to_f64())) }
+    if o.backgrounds {
+        let white = 255.0 * (1.0 - alpha) + 0.5
+        let color = ""
+        if b != 0 && !(h.view.tree.boxes[b].kind is .Text) {
+            css.push_color(mut color, base.Color { r: (red + white).to_u8(), g: (green + white).to_u8(), b: (blue + white).to_u8(), a: 255 })
+        }
+        snap_number(mut t.backgrounds, snap_string(mut names, color))
+    }
+}
+
+/// Use the same transform as getClientRects, without rescanning every
+/// line of the containing block for each text or inline box.
+priv fn snapshot_rects(h: web.Host, b: u32, fragments: [u32]) -> Vec<base.Rect> {
+    if b == 0 { return [] }
+    let tree: view layout.Tree = h.view.tree
+    if !(tree.boxes[b].kind is .Inline | .Text | .Break) { return web.box_rects(h, b) }
+    let owner = tree.boxes[b].parent
+    while owner != layout.NONE && tree.boxes[owner].kind is .Inline { owner = tree.boxes[owner].parent }
+    if owner == layout.NONE { return [] }
+    let block: view layout.LBox = tree.boxes[owner]
+    let m = web.box_matrix(h, owner, layout.NONE)
+    let out: Vec<base.Rect> = []
+    for k in fragments {
+        let f = tree.frags[k]
+        out.push(web.map_bounds(m, base.Rect { x: f.x - block.scroll_x, y: f.y - block.scroll_y, w: f.w, h: f.h }))
+    }
+    out
+}
+
+priv fn snapshot_layout(mut t: SnapLayout, mut names: HeapNames, mut rt: js.Runtime, n: base.NodeId, row: i64, b: u32, context: bool, fragments: [Vec<u32>], split: Map<u32, Vec<u32>>, page: base.Size, o: SnapshotOptions) {
+    // The initial containing block has no element style or client rect.
+    let scroll = rt.host.view.scroll
+    let text = ""
+    let r = base.Rect { x: 0.0, y: 0.0, w: page.w, h: page.h }
+    if b != 0 {
+        r = web.bounds_of(snapshot_rects(rt.host, b, fragments[b]))
+        if rt.host.view.tree.boxes[b].kind is .Text {
+            // A single DOM row owns both the first letter and its tail.
+            if split.lookup(n.ix) is .Some(pieces) {
+                for k in pieces {
+                    if k != b { r = r.union(web.bounds_of(snapshot_rects(rt.host, k, fragments[k]))) }
+                    text.push(snapshot_text(mut t, rt.host, k, fragments[k]))
+                }
+            } else { text = snapshot_text(mut t, rt.host, b, fragments[b]) }
+        }
+        r = r.offset(scroll.x, scroll.y)
+    }
+    snap_number(mut t.nodes, row)
+    snap_item(mut t.bounds, snapshot_rect(r))
+    let styles = ""
+    let element = rt.host.doc.at(n).kind is .Element
+    let owner = if element { n } else { web.shown_parent(rt.host, n) }
+    if owner.is_some() {
+        for key in o.styles {
+            snap_number(mut styles, snap_string(mut names, web.resolved(mut rt.host, owner, .None, key)))
+        }
+    }
+    snap_item(mut t.styles, "[$styles]")
+    snap_number(mut t.text, snap_string(mut names, text))
+    if context || n == web.root_element(rt.host.doc) { snap_number(mut t.contexts, t.rows) }
+    if o.backgrounds || o.opacities { snapshot_colors(mut t, mut names, rt.host, b, o) }
+    if o.rects { snapshot_dom_rects(mut t, mut rt, n) }
+    t.rows += 1
+}
+
+priv fn snapshot_header(mut names: HeapNames, h: web.Host, frame: str, page: base.Size) -> str {
+    let d: view dom.Document = h.doc
+    let dt = web.Document_doctype(d, d.root)
+    let lang = if h.view.head is .Some(head) { base.own(web.header(head, "content-language")) } else { "" }
+    let meta = d.find(d.root, base.atom.META)
+    while meta.is_some() {
+        if d.is_element(meta, base.atom.META) && std.text.eq_ignore_ascii_case(web.attr_or_empty(d, meta, base.atom.HTTP_EQUIV), "content-language") {
+            lang = base.own(web.attr_or_empty(d, meta, base.atom.CONTENT))
+        }
+        meta = d.next_in(meta, d.root)
+    }
+    let public_id = if dt.is_some() { web.DocumentType_public_id(d, dt) } else { "" }
+    let system_id = if dt.is_some() { web.DocumentType_system_id(d, dt) } else { "" }
+    let s = "{\"documentURL\":${snap_string(mut names, d.url)},\"title\":${snap_string(mut names, web.Document_title(d, d.root))},\"baseURL\":${snap_string(mut names, web.Node_base_uri(d, d.root))}"
+    s.push(",\"contentLanguage\":${snap_string(mut names, lang)},\"encodingName\":${snap_string(mut names, d.encoding)},\"publicId\":${snap_string(mut names, public_id)},\"systemId\":${snap_string(mut names, system_id)},\"frameId\":${snap_string(mut names, frame)}")
+    s.push(",\"scrollOffsetX\":${num(h.view.scroll.x.to_f64())},\"scrollOffsetY\":${num(h.view.scroll.y.to_f64())},\"contentWidth\":${num(page.w.to_f64())},\"contentHeight\":${num(page.h.to_f64())}")
+    s
+}
+
+priv struct SnapDocument {
+    json: str
+    /// Local order for each layout row, and child documents by owner layer.
+    orders: Vec<u32> = []
+    children: Vec<(u32, u32)> = []
+    ranks: Vec<u32> = []
+}
+
+priv fn snapshot_document(c: Cdp, mut rt: js.Runtime, frame: u32, indices: Map<u32, u32>, rendered: bool, mut names: HeapNames, o: SnapshotOptions) -> SnapDocument {
+    rt.host.ensure_style()
+    rt.host.ensure_layout()
+    if !rt.host.view.frames.is_empty() { rt.host.size_frames(true) }
+    // An owner outside the flat tree supplies no viewport. Report the
+    // live DOM, with just the zero-sized document row in the layout.
+    let page = if rendered {
+        base.Size { w: std.f32.max(rt.host.inner_size().w, rt.host.view.tree.page.w), h: std.f32.max(rt.host.inner_size().h, rt.host.view.tree.page.h) }
+    } else { base.Size { w: 0.0, h: 0.0 } }
+    let doc = SnapDocument { json: snapshot_header(mut names, rt.host, c.frames[frame].id, page) }
+    let nodes = SnapNodes {}
+    let boxes = SnapLayout {}
+    let order: Vec<(u32, bool)> = if rendered { paint.paint_order(rt.host.view.tree, rt.host.doc, rt.host.view.styles) } else { [(0u32, true)] }
+    let split: Map<u32, Vec<u32>> = Map.new()
+    let fragments: Vec<Vec<u32>> = if !rendered { [[]] } else if order.is_empty() { [] } else { snapshot_fragments(rt.host.view.tree, mut split) }
+    let todo: Vec<(base.NodeId, i64, i64)> = [(rt.host.doc.root, -1, -1)]
+    let row: i64 = 0
+    while (try todo.pop()).ok() is .Some(item) {
+        let n = item.0
+        snapshot_node(mut nodes, mut names, mut rt, n, row, item.1, item.2)
+        let b = if row == 0 { 0u32 } else if n.ix < rt.host.view.tree.of_node.len() { rt.host.view.tree.of_node[n.ix] } else { layout.NONE }
+        // The principal box can be a whitespace tail that layout drops
+        // before a block. The first letter still owns a live fragment.
+        if (b >= order.len() || order[b].0 == layout.NONE) && split.get_view(n.ix) is .Some(pieces) {
+            for i in 0..pieces.len() {
+                let k = pieces[i]
+                if order[k].0 != layout.NONE && !fragments[k].is_empty() { b = k; break }
+            }
+        }
+        let laid_out = b < order.len() && order[b].0 != layout.NONE
+        if laid_out {
+            snapshot_layout(mut boxes, mut names, mut rt, n, row, b, order[b].1, fragments, split, page, o)
+            let layer = order[b].0
+            if o.paint {
+                doc.orders.push(layer)
+                while doc.ranks.len() <= layer { doc.ranks.push(0) }
+            }
+        }
+        if rt.host.view.frames.lookup(n.ix) is .Some(child) && indices.lookup(child) is .Some(index) {
+            nodes.document.add(row, index.to_i64())
+            if laid_out { doc.children.push((order[b].0, index)) }
+        }
+        // Flatten the shadow tree as the renderer does. Assigned light
+        // children retain their original tree's shadow mode.
+        let x: view dom.Node = rt.host.doc.at(n)
+        let mode = item.2
+        if x.shadow.is_some() {
+            mode = snap_string(mut names, if rt.host.doc.at(x.shadow).flags & dom.F_SHADOW_CLOSED != 0 { "closed" } else { "open" })
+        }
+        if x.content.is_some() { todo.push((x.content, row, -1)) }
+        let kids = web.flat_children(rt.host, n)
+        kids.reverse()
+        for k in kids {
+            let child_mode = mode
+            if x.name == base.atom.SLOT && rt.host.doc.at(k).parent != n {
+                let root = rt.host.doc.root_of(k)
+                let flags = rt.host.doc.at(root).flags
+                child_mode = if flags & dom.F_SHADOW_ROOT == 0 { -1 } else { snap_string(mut names, if flags & dom.F_SHADOW_CLOSED != 0 { "closed" } else { "open" }) }
+            }
+            todo.push((k, row, child_mode))
+        }
+        row += 1
+    }
+    doc.json.push(",\"nodes\":${nodes.json()},${boxes.json(o)}")
+    doc
+}
+
+/// Insert each embedded document immediately after the layer of its
+/// owner, before the following layers of the enclosing document.
+priv fn snapshot_orders(mut docs: Vec<SnapDocument>) {
+    for d in mut docs {
+        d.children.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    }
+    let todo: Vec<(u32, u32)> = [(0, 0)]
+    let next: u32 = 0
+    while (try todo.pop()).ok() is .Some(step) {
+        let i = step.0
+        let rank = step.1
+        if rank >= docs[i].ranks.len() { continue }
+        docs[i].ranks[rank] = next
+        next += 1
+        todo.push((i, rank + 1))
+        while !docs[i].children.is_empty() {
+            let k = docs[i].children.len() - 1
+            if docs[i].children[k].0 != rank { break }
+            let child = docs[i].children.pop() ?? break
+            todo.push((child.1, 0))
+        }
+    }
+    for d in mut docs {
+        let col = ""
+        for rank in d.orders { snap_number(mut col, d.ranks[rank].to_i64()) }
+        d.json.push(",\"paintOrders\":[$col]")
+    }
+}
+
+priv fn capture_snapshot(c: Cdp, mut p: web.Page, v: std.json.Value) -> str needs { jsjit.RunGenerated } fails { CdpError } {
+    let o = snapshot_options(v)?
+    let names = HeapNames { at: Map.new() }
+    // Frame records are created parent first. Even an owner omitted by
+    // slot assignment can have a live document with its own descendants.
+    let frames: Vec<u32> = [c.home]
+    let indices: Map<u32, u32> = Map.new()
+    indices.insert(c.frames[c.home].doc, 0)
+    for i in 1..c.frames.len() {
+        let f: view FrameRec = c.frames[i]
+        if !f.live || f.worker != 0 || f.parent == NONE_IX || !c.reaches(c.home_of(i.to_u32())) { continue }
+        if !indices.contains(c.frames[f.parent].doc) || indices.contains(f.doc) { continue }
+        indices.insert(f.doc, frames.len().to_u32())
+        frames.push(i.to_u32())
+    }
+    let docs: Vec<SnapDocument> = []
+    let rendered: Vec<bool> = Vec.filled(frames.len(), false)
+    rendered[0] = true
+    for frame in frames {
+        let heap = p.open_heap(c.frames[frame].doc) ?? fail cdp_fail("No document for snapshot")
+        let doc = snapshot_document(c, mut p.runtimes[heap.ix], frame, indices, rendered[docs.len()], mut names, o)
+        p.close_heap(heap)
+        for child in doc.children { rendered[child.1] = true }
+        docs.push(move doc)
+    }
+    if o.paint { snapshot_orders(mut docs) }
+    let documents = ""
+    for d in docs { snap_item(mut documents, d.json); documents.push("}}") }
+    let strings = ""
+    for s in names.list { snap_item(mut strings, q(s)) }
+    "{\"documents\":[$documents],\"strings\":[$strings]}"
+}

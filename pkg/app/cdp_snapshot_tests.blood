@@ -1,0 +1,256 @@
+namespace app
+
+test "DOMSnapshot interns strings across columns and reserves -1 for empty values" {
+    let names = HeapNames { at: Map.new() }
+    assert snap_string(mut names, "") == -1
+    assert snap_string(mut names, "text") == 0
+    assert snap_string(mut names, "a\"b") == 1
+    assert snap_string(mut names, "text") == 0
+    assert names.list.len() == 2 && names.list[1] == "a\"b"
+}
+
+test "DOMSnapshot rejects missing or malformed parameters with -32602" {
+    for bad in ["{}", r#"{"computedStyles":null}"#, r#"{"computedStyles":"color"}"#,
+                r#"{"computedStyles":["color",1]}"#, r#"{"computedStyles":["not-a-property"]}"#, r#"{"computedStyles":[],"includeDOMRects":0}"#,
+                r#"{"computedStyles":[],"includePaintOrder":null}"#] {
+        let params = std.json.Value.parse(bad)?
+        assert (try snapshot_options(params)) is .Err(e) && e.code == -32602
+    }
+}
+
+priv fn snap_test_at(v: std.json.Value, i: u64) -> u64 { j_item(v, i).as_u64() ?? std.u64.MAX }
+priv fn snap_test_text(strings: std.json.Value, col: std.json.Value, i: u64) -> str {
+    j_item(strings, snap_test_at(col, i)).as_str() ?? ""
+}
+
+test "DOMSnapshot layout has fresh bounds, computed styles, z order, DOM rects and UTF-16 text boxes" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><style>div{position:absolute;left:30px;top:70px;height:40px;width:100px}</style>
+            <div id=high style="z-index:5">A😀B</div><div style="z-index:2"></div>
+            """, "https://example.test/")
+        let _ = p.evaluate("document.getElementById('high').style.width='120px'")?
+        let c = runtime_test_cdp()
+        let opts = std.json.Value.parse(r#"{"computedStyles":["position","z-index"],"includeDOMRects":true,"includePaintOrder":true}"#)?
+        let result = std.json.Value.parse(capture_snapshot(c, mut p, opts)?)?
+        let strings = j_at(result, "strings")
+        let doc = j_item(j_at(result, "documents"), 0)
+        let tree = j_at(doc, "layout")
+        let names = j_at(j_at(doc, "nodes"), "nodeName")
+        let rows = j_at(tree, "nodeIndex")
+        let divs: Vec<u64> = []
+        for i in 0..rows.len() {
+            if snap_test_text(strings, names, snap_test_at(rows, i)) == "DIV" { divs.push(i) }
+        }
+        assert divs.len() == 2
+        let high = divs[0]
+        let orders = j_at(tree, "paintOrders")
+        assert snap_test_at(orders, high) > snap_test_at(orders, divs[1])
+        let style = j_item(j_at(tree, "styles"), high)
+        assert snap_test_text(strings, style, 0) == "absolute" && snap_test_text(strings, style, 1) == "5"
+        for key in ["bounds", "offsetRects", "clientRects", "scrollRects"] {
+            let rect = j_item(j_at(tree, key), high)
+            assert snap_test_at(rect, 2) == 120 && snap_test_at(rect, 3) == 40
+            if key == "bounds" { assert snap_test_at(rect, 0) == 30 && snap_test_at(rect, 1) == 70 }
+        }
+        let text = j_at(doc, "textBoxes")
+        let lengths = j_at(text, "length")
+        let count: u64 = 0
+        for i in 0..lengths.len() {
+            let ix = snap_test_at(j_at(text, "layoutIndex"), i)
+            assert snap_test_text(strings, j_at(tree, "text"), ix) == "A😀B"
+            assert snap_test_at(j_at(text, "start"), i) == count
+            count += snap_test_at(lengths, i)
+        }
+        assert count == 4
+    }
+}
+
+test "DOMSnapshot flattens open and closed roots, links frames and reads live form state" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><div></div><section></section><input value=old><input type=checkbox>
+            <textarea>before</textarea><select><option>one</option><option>two</option></select>
+            <iframe srcdoc='<title>child</title>'></iframe>
+            """, "https://example.test/")
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("""
+            document.querySelector('div').attachShadow({mode:'open'}).innerHTML='<i></i>';
+            document.querySelector('section').attachShadow({mode:'closed'}).innerHTML='<b></b>';
+            document.querySelector('input').value='new';
+            document.querySelector('[type=checkbox]').checked=true;
+            document.querySelector('textarea').value='after';
+            document.querySelector('select').selectedIndex=1; true
+            """)?
+        let c = runtime_test_cdp()
+        sync_frames(mut c, mut p)
+        let opts = std.json.Value.parse(r#"{"computedStyles":[]}"#)?
+        let result = std.json.Value.parse(capture_snapshot(c, mut p, opts)?)?
+        let strings = j_at(result, "strings")
+        let docs = j_at(result, "documents")
+        assert docs.len() == 2
+        assert j_item(strings, j_at(j_item(docs, 1), "title").as_u64() ?? std.u64.MAX).as_str() == .Some("child")
+        let nodes = j_at(j_item(docs, 0), "nodes")
+        let shadow = j_at(nodes, "shadowRootType")
+        let kinds = j_at(shadow, "value")
+        assert snap_test_text(strings, kinds, 0) == "open" && snap_test_text(strings, kinds, 1) == "closed"
+        let names = j_at(nodes, "nodeName")
+        assert snap_test_text(strings, names, snap_test_at(j_at(shadow, "index"), 1)) == "B"
+        let link = j_at(nodes, "contentDocumentIndex")
+        assert snap_test_text(strings, names, snap_test_at(j_at(link, "index"), 0)) == "IFRAME"
+        assert snap_test_at(j_at(link, "value"), 0) == 1
+        assert snap_test_text(strings, j_at(j_at(nodes, "inputValue"), "value"), 0) == "new"
+        assert snap_test_text(strings, j_at(j_at(nodes, "textValue"), "value"), 0) == "after"
+        let checked = j_at(j_at(nodes, "inputChecked"), "index")
+        assert checked.len() == 1 && snap_test_at(checked, 0) == snap_test_at(j_at(j_at(nodes, "inputValue"), "index"), 1)
+        let selected = j_at(j_at(nodes, "optionSelected"), "index")
+        assert selected.len() == 1 && snap_test_text(strings, j_at(nodes, "nodeValue"), snap_test_at(selected, 0) + 1) == "two"
+    }
+}
+
+test "DOMSnapshot resolves used sizes and splits text ranges at collapsed DOM spaces" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><html lang=it><body><main style="width:400px">
+            <article style="width:50%;margin:auto;transform:translateX(25%)"><div style="height:20px"></div></article>
+            <p>   A😀B   C</p></main>
+            """, "https://example.test/")
+        let c = runtime_test_cdp()
+        let opts = std.json.Value.parse(r#"{"computedStyles":["width","height","margin-left","transform"]}"#)?
+        let result = std.json.Value.parse(capture_snapshot(c, mut p, opts)?)?
+        let doc = j_item(j_at(result, "documents"), 0)
+        let strings = j_at(result, "strings")
+        let names = j_at(j_at(doc, "nodes"), "nodeName")
+        let tree = j_at(doc, "layout")
+        let rows = j_at(tree, "nodeIndex")
+        assert j_num(doc, "contentLanguage", 0.0) == -1.0
+        let found = false
+        for i in 0..rows.len() {
+            if snap_test_text(strings, names, snap_test_at(rows, i)) != "ARTICLE" { continue }
+            let style = j_item(j_at(tree, "styles"), i)
+            assert snap_test_text(strings, style, 0) == "200px"
+            assert snap_test_text(strings, style, 1) == "20px"
+            assert snap_test_text(strings, style, 2) == "100px"
+            assert snap_test_text(strings, style, 3) == "matrix(1, 0, 0, 1, 50, 0)"
+            found = true
+        }
+        assert found
+        let boxes = j_at(doc, "textBoxes")
+        let starts = j_at(boxes, "start")
+        let lengths = j_at(boxes, "length")
+        let seen = ""
+        for i in 0..starts.len() {
+            let start = snap_test_at(starts, i)
+            let length = snap_test_at(lengths, i)
+            assert start >= 3 && (start + length <= 8 || start == 10 && length == 1)
+            seen.push(web.units_slice("   A😀B   C", start.to_u32(), (start + length).to_u32()))
+        }
+        assert seen == "A😀B C"
+    }
+}
+
+test "DOMSnapshot maps expanded capitals across collapsed spaces and wrapped lines" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><style>p{text-transform:uppercase;font:16px monospace}</style>
+            <p>ß  A</p><p style="width:23px">ß  A</p>
+            """, "https://example.test/")
+        let c = runtime_test_cdp()
+        let opts = std.json.Value.parse(r#"{"computedStyles":[]}"#)?
+        let result = std.json.Value.parse(capture_snapshot(c, mut p, opts)?)?
+        let doc = j_item(j_at(result, "documents"), 0)
+        let boxes = j_at(doc, "textBoxes")
+        let rows = j_at(boxes, "layoutIndex")
+        let bounds = j_at(boxes, "bounds")
+        assert rows.len() == 4
+        for i in 0..rows.len() {
+            let row = snap_test_at(rows, i)
+            assert snap_test_text(j_at(result, "strings"), j_at(j_at(doc, "layout"), "text"), row) == "SS  A"
+            assert snap_test_at(j_at(boxes, "start"), i) == (if i % 2 == 0 { 0 } else { 3 })
+            assert snap_test_at(j_at(boxes, "length"), i) == (if i == 0 { 2 } else { 1 })
+            assert (j_item(j_item(bounds, i), 2).as_f64() ?? 0.0) > 0.0
+        }
+        assert j_item(j_item(bounds, 0), 1).as_f64() == j_item(j_item(bounds, 1), 1).as_f64()
+        assert (j_item(j_item(bounds, 2), 1).as_f64() ?? 0.0) < (j_item(j_item(bounds, 3), 1).as_f64() ?? 0.0)
+    }
+}
+
+test "DOMSnapshot includes the first letter and tail with their original DOM offsets" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><style>div::first-letter{font-size:32px}</style>
+            <div>Abc</div><div>  😀bc</div><div style="text-transform:capitalize">abc</div>
+            """, "https://example.test/")
+        let c = runtime_test_cdp()
+        let opts = std.json.Value.parse(r#"{"computedStyles":[]}"#)?
+        let result = std.json.Value.parse(capture_snapshot(c, mut p, opts)?)?
+        let doc = j_item(j_at(result, "documents"), 0)
+        let boxes = j_at(doc, "textBoxes")
+        let rows = j_at(boxes, "layoutIndex")
+        let starts = j_at(boxes, "start")
+        let lengths = j_at(boxes, "length")
+        assert rows.len() == 6
+        for i in 0..rows.len() {
+            let row = snap_test_at(rows, i)
+            let text = snap_test_text(j_at(result, "strings"), j_at(j_at(doc, "layout"), "text"), row)
+            assert text == (if i == 2 || i == 3 { "  😀bc" } else { "Abc" })
+            assert row == snap_test_at(rows, i - i % 2)
+            assert snap_test_at(starts, i) == [0u64, 1, 2, 4, 0, 1][i]
+            assert snap_test_at(lengths, i) == [1u64, 2, 2, 2, 1, 2][i]
+        }
+    }
+}
+
+test "DOMSnapshot keeps a first letter before a discarded whitespace tail" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><style>div::first-letter{font-size:32px}</style>
+            <div>A <section>B</section></div>
+            """, "https://example.test/")
+        let c = runtime_test_cdp()
+        let opts = std.json.Value.parse(r#"{"computedStyles":[],"includePaintOrder":true}"#)?
+        let result = std.json.Value.parse(capture_snapshot(c, mut p, opts)?)?
+        let doc = j_item(j_at(result, "documents"), 0)
+        let tree = j_at(doc, "layout")
+        let boxes = j_at(doc, "textBoxes")
+        let rows = j_at(boxes, "layoutIndex")
+        assert rows.len() == 2
+        let row = snap_test_at(rows, 0)
+        let node = snap_test_at(j_at(tree, "nodeIndex"), row)
+        assert snap_test_text(j_at(result, "strings"), j_at(j_at(doc, "nodes"), "nodeValue"), node) == "A "
+        assert snap_test_text(j_at(result, "strings"), j_at(tree, "text"), row) == "A "
+        assert snap_test_at(j_at(boxes, "start"), 0) == 0 && snap_test_at(j_at(boxes, "length"), 0) == 1
+        assert (j_item(j_item(j_at(tree, "bounds"), row), 2).as_f64() ?? 0.0) > 0.0
+        assert snap_test_at(j_at(tree, "paintOrders"), row) == 1
+    }
+}
+
+test "DOMSnapshot capitalizes at word boundaries across inline boxes" {
+    provide { jsjit.RunGenerated.Off } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><p style="text-transform:capitalize">hel<span>lo</span> <i>world</i></p>
+            """, "https://example.test/")
+        let c = runtime_test_cdp()
+        let opts = std.json.Value.parse(r#"{"computedStyles":[]}"#)?
+        let result = std.json.Value.parse(capture_snapshot(c, mut p, opts)?)?
+        let doc = j_item(j_at(result, "documents"), 0)
+        let text = j_at(j_at(doc, "layout"), "text")
+        let joined = ""
+        for i in 0..text.len() { joined.push(snap_test_text(j_at(result, "strings"), text, i)) }
+        assert joined == "Hello World"
+    }
+}

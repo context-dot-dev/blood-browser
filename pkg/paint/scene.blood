@@ -133,7 +133,7 @@ priv fn clips(v: View, b: u32) -> bool {
     clips_x(style(v, b)) || clips_y(style(v, b))
 }
 
-priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Scene {
+priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles, snapshot: bool = false) -> Scene {
     let n = tree.boxes.len()
     let sc = Scene {
         overrides: Map.new(), inherited: Map.new()
@@ -159,10 +159,10 @@ priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Scene {
     if n == 0 { return sc }
     place_boxes(tree, mut sc)
     find_canvas(tree, doc, st, mut sc)
-    stack_items(tree, doc, st, mut sc)
-    index_inline_items(tree, mut sc)
+    stack_items(tree, doc, st, mut sc, snapshot)
+    if !snapshot { index_inline_items(tree, mut sc) }
     plan_depth(mut sc,tree,st)
-    measure_ink(tree, doc, st, mut sc)
+    if !snapshot { measure_ink(tree, doc, st, mut sc) }
     sc
 }
 
@@ -221,7 +221,7 @@ priv fn has_background(s: css.ComputedStyle) -> bool {
 }
 
 /// Walk the tree once, giving every box its item and sorting items into their contexts.
-priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc: Scene) {
+priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc: Scene, snapshot: bool) {
     let overlays: Vec<(u64,u32)> = []
     sc.items.push(Item { box: 0, z: 0, context: true, changes_canvas: false, kids: [], frags: [], reach: EMPTY })
     // (box, item that paints it unless it starts its own, context its items belong to)
@@ -239,8 +239,13 @@ priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
             let top = if tree.boxes[b].parent == 0 && !doc.top_layer.is_empty() {
                 doc.top_layer.lookup(tree.boxes[b].node.ix) ?? 0
             } else { 0 }
-            let own = top != 0 || makes_context(tree, s, b) || preserve_depth(st,tree.boxes[b].style,s) || hides_back(st,tree.boxes[b].style)
-            if own || !(s.position is .Static) {
+            let root = snapshot && tree.boxes[b].pseudo is .None && tree.boxes[b].node.is_some() && doc.is_element(tree.boxes[b].node, base.atom.HTML)
+            let own = root || top != 0 || makes_context(tree, s, b) || preserve_depth(st,tree.boxes[b].style,s) || hides_back(st,tree.boxes[b].style)
+            // DevTools numbers the root element, frames and scrolling layers
+            // separately even when they need no separate paint surface.
+            let separate = snapshot && (s.overflow_x is .Scroll | .Auto || s.overflow_y is .Scroll | .Auto
+                || tree.boxes[b].node.is_some() && doc.is_element(tree.boxes[b].node, base.atom.IFRAME))
+            if own || separate || !(s.position is .Static) {
                 let ix = sc.items.len().to_u32()
                 let z = if s.z_index is .Some(z) && (!(s.position is .Static) || is_flex_item(tree,b)) { z } else { 0 }
                 let blends = s.blend != 0
@@ -468,7 +473,7 @@ priv fn op_matrix(st: css.Styles, op: css.TransformOp, w: f32, h: f32) -> base.A
 
 /// Check arena links before the four paint passes. Layout may leave detached
 /// boxes and unused fragments after a reflow; only live ranges need runs.
-priv fn valid_links(t: layout.Tree, d: dom.Document, st: css.Styles) -> bool {
+priv fn valid_links(t: layout.Tree, d: dom.Document, st: css.Styles, snapshot: bool = false) -> bool {
     if d.root.ix >= d.nodes.len() { return false }
     let n = t.boxes.len()
     let edges: u64 = 0
@@ -477,11 +482,15 @@ priv fn valid_links(t: layout.Tree, d: dom.Document, st: css.Styles) -> bool {
         let b: view layout.LBox = t.boxes[i]
         if b.origin != NONE && b.origin >= n || b.parent != NONE && b.parent >= n { return false }
         if b.node.is_some() && b.node.ix >= d.nodes.len() { return false }
+        // Incremental layout clears removed boxes in place (splice.bury).
+        // They have no style and cannot participate in the layer walk.
+        if snapshot && i != 0 && b.style == NONE && b.parent == NONE && b.node.is_none() && b.first == NONE && b.lines_to == 0 { continue }
         if i != 0 && (b.style >= st.pool.len() || st.pool[b.style].text >= st.texts.len()) { return false }
         let child = b.first
         while child != NONE {
             edges += 1
             if edges >= n || child == 0 || child >= n || child == i || linked[child] { return false }
+            if snapshot && t.boxes[child].style == NONE { return false }
             linked[child] = true
             child = t.boxes[child].next
         }
@@ -496,4 +505,42 @@ priv fn valid_links(t: layout.Tree, d: dom.Document, st: css.Styles) -> bool {
         }
     }
     true
+}
+
+/// For each box, the order of the item painting it and whether it starts
+/// a stacking context. Use the renderer's sorted items, including the top
+/// layer and depth groups. Offscreen items still count in a whole-page walk.
+pub fn paint_order(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Vec<(u32, bool)> {
+    if !valid_links(tree, doc, st, true) { return [] }
+    let sc = build(tree, doc, st, true)
+    if sc.items.is_empty() { return [] }
+    let ranks: Vec<u32> = [0u32 for _item in sc.items]
+    let todo: Vec<u32> = [0]
+    let next: u32 = 0
+    while (try todo.pop()).ok() is .Some(ix) {
+        // CDP numbers a layer on entry, before even its negative-z
+        // children. Preserve the renderer's sibling and depth ordering.
+        ranks[ix] = next
+        next += 1
+        let kids: [u32] = sc.items[ix].kids
+        let flat = kids.len()
+        let before = flat
+        if sc.spatial.lookup(ix) is .Some(group) && group.preserve {
+            flat = group.flat
+            before = group.before
+        }
+        let k = kids.len()
+        while k > before { k -= 1; todo.push(kids[k]) }
+        k = flat
+        while k > 0 { k -= 1; todo.push(kids[k]) }
+        k = before
+        while k > flat { k -= 1; todo.push(kids[k]) }
+    }
+    let out: Vec<(u32, bool)> = []
+    for i in 0..sc.layer.len() {
+        let ix = sc.layer[i]
+        if ix == NONE { out.push((NONE, false)); continue }
+        out.push((ranks[ix], sc.items[ix].context && sc.items[ix].box == i))
+    }
+    out
 }
