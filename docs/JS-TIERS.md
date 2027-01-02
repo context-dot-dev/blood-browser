@@ -106,25 +106,44 @@ Merely having other realms or a CDP session is not a veto.
 For a requested warm-up longer than an entire VM fuel quantum, the
 browser also offers the numeric worker under the same platform, worker
 capacity and process permission checks as usual. This is a choice at job
-creation; the port is not disconnected under live bytecode. The initial phase
-runs the ordinary loops without per-function observation. Its budget
-is floor(heat / 8) polls at low fuel, capped at eight plus four times
-the requested heat in fuel quanta. This works even if no numeric
-worker is available. The static ObserveHeat layer controls only
-observation, not the permission to execute code. A poll can exhaust
-the budget but does not transfer control in the middle of an operation:
-the next fast-loop entry publishes its live PC and hands off. After
-warm-up, use the regular entry/backedge events. Neither off mode has
-a dynamic meter or an enabled check.
+creation; the port is not disconnected under live bytecode. The static
+ObserveHeat layer controls only observation, not the permission to
+execute code. Neither off mode has a dynamic meter or an enabled check.
 
 Policy is in jsjit.Tuning, which BLOOD_JS_TIER overrides for experiments
-("heat=64 exit=448 saves=48 window=1024 trials=2 cooldown=65536"). Normally a function compiles
-after `heat` calls and backedges in the interpreter, including OSR at a loop
-latch, when its inline caches are warm. At first use, if a full set of counters and
-descriptors for the functions already present would take more than half a code
-chunk, use the square of that initial heat (capped at 2³¹−1). This gives a
-broad working set more time to distinguish frequently called functions.
-Immediate mode (heat=1) is unchanged.
+("heat=64 exit=448 saves=48 window=1024 trials=2 cooldown=65536").
+Heat below 8 is an explicit short trial: skip sampling and the work
+budget. Immediate mode (heat=1) is unchanged.
+
+At ordinary heat the interpreter starts without observing each entry,
+backedge or call site. A low-fuel poll samples the script activation,
+excluding generators and async functions. The window is at least half
+the requested heat in samples, capped at 128 + heat/32. Start detailed
+observation when a function has a quarter of those samples and more
+than one per 64 words of its body and per 16 KiB of potential metadata,
+or when one function has independently accumulated 16 windows' worth.
+Hand off at a fast-loop instruction boundary, never mid-operation.
+An already filled site won't necessarily miss again: prepare lookup
+storage and top-level keys at publication, not just on a cold miss.
+
+Calls and loop turns now count separately until compilation. Their sum
+must first reach heat. Where all possible counters and descriptors
+would take over half a code chunk use its square (capped at 2³¹−1).
+Estimate one more interval of work: per entry up to 256 words of the
+body, per turn up to half the body or 64 words. Compare to the price
+in words (body plus eight for setup). Require 36 units of work per
+word, rising to 256 once a chunk of code has been published: measured
+cycle payback is longer than instruction payback. These are estimates,
+not a promise to recover an investment in any given call.
+
+Growth is also limited across functions, including direct refreshes.
+Each low-fuel sample with a script frame earns eight words, banked up
+to 4,096. Charge the price before a compile attempt. Leave existing
+code in place for an unaffordable refresh. Deferring initial admission
+rechecks after 64 more events; statistics reads don't replenish credit.
+Like heat, the two saturating counts and sample count live on Func,
+not in a second table of identities. Credit and warmup stay with the
+heap, not the current realm.
 
 Publication charges the size of the function's machine code to allocation
 debt and growth once. It is not live JS heap. Once per chunk of published
