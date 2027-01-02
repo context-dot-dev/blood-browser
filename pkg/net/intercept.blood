@@ -9,6 +9,8 @@ pub struct Paused {
     pub done: bool = false
     pub fulfilled: bool = false
     pub stream: bool
+    /// Zero or one terminal event, kept out of line while the controller decides.
+    priv failure: Vec<Event> = []
 }
 
 pub struct Gate {
@@ -51,12 +53,14 @@ pub fn Handle.take_fulfilled(mut h: Handle, id: ReqId) -> Option<Vec<u8>> {
 /// Let the original answer reach its consumer, optionally changing its head.
 pub fn Handle.resume_response(mut h: Handle, id: ReqId, change: Option<Head>) {
     let .Some(r) = h.tap.gate.paused.remove(id.raw) else { return }
-    let Paused { head, body, stream, done, .. } = move r
+    let Paused { head, body, stream, done, failure, .. } = move r
     h.tap.gate.buffered -= body.len()
     let answer = if change is .Some(c) { c.clone() } else { move head }
     if !answer.hop.is_empty() { h.follow_hop(id, move answer); return }
     h.tap.gate.ready.push(.Head { id, head: move answer })
-    if stream {
+    if !failure.is_empty() {
+        h.tap.gate.ready.append_move(move failure)
+    } else if stream {
         if !body.is_empty() { h.tap.gate.ready.push(.Data { id, bytes: move body }) }
         if done { h.tap.gate.ready.push(.Done { id, bytes: [] }) }
     } else if done { h.tap.gate.ready.push(.Done { id, bytes: move body }) }
@@ -98,10 +102,7 @@ priv fn gate_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
         return .None
     }
     if ev is .Head { head, .. } {
-        // There is no response to pause or deliver. Keep the headers visible even
-        // when the failure arrives before the controller drains its notes.
-        if head.body_rejected { tapped_event(mut h, ev); return .None }
-        if h.tap.gate.armed.remove(id.raw) is .Some(stream) {
+        if h.tap.gate.armed.remove(id.raw) is .Some(stream) && (!head.body_rejected || head.redirect_location() != "") {
             h.tap.gate.paused.insert(id.raw, Paused { head: head.clone(), stream, done: !head.hop.is_empty() })
             h.tap.notes.push(.Pause(id))
             return .None
@@ -112,9 +113,19 @@ priv fn gate_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
         h.tap.notes.push(.ProxyPrompt { id, challenge: message.clone() })
         return .None
     }
-    if ev is .Failed {
+    if ev is .Failed { kind, .. } {
         let _ = h.tap.gate.armed.remove(id.raw)
-        if h.tap.gate.paused.remove(id.raw) is .Some(r) { h.tap.gate.buffered -= r.body.len() }
+        if move h.tap.gate.paused.remove(id.raw) is .Some(r) {
+            // The wire can finish before Fetch even sees the redirect pause.
+            if r.head.body_rejected && kind == .TooLarge {
+                r.done = true
+                r.failure.push(move ev)
+                h.tap.gate.paused.insert(id.raw, move r)
+                h.tap.notes.push(.Buffered(id))
+                return .None
+            }
+            h.tap.gate.buffered -= r.body.len()
+        }
         return .Some(move ev)
     }
     let .Some(i) = h.tap.gate.paused.index_of_opt(id.raw) else { return .Some(move ev) }
