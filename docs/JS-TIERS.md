@@ -154,23 +154,16 @@ having other realms or a CDP session is not a veto.
 For a requested warm-up longer than an entire VM fuel quantum, the
 browser also offers the numeric worker under the same platform, worker
 capacity and process permission checks as usual. This is a choice at job
-creation; the port is not disconnected under live bytecode. Before the
-first baseline launcher, when that port is available, cold continuations
-can run the fast loop under the actual Interpreted permission. Host
-entries start normally; a handoff above the floor can go straight to
-the slow loop. The slow loop has an independent, statically provided
-EntryMeter. On an exhausted-fuel handoff (one tick left) it attributes
-a quantum to the live function. On reaching the threshold, yield EMPTY
-at the original PC before the polling instruction. The outer driver
-still checks the real activation, coverage, realm and publication.
-Throws return the actual exception. No second stack of continuations.
-
-This is sampled heat, not exact per-function tracing. A callback wholly
-inside the unmetered interval can miss a sample. The permission is
-restored on return to the owner, not inside the interpreter-only
-subtree. Once a launcher exists use the regular entry/backedge events
-so active compiled callees can run. Default heat uses that path from
-the start. Neither off mode has a dynamic meter or an enabled check.
+creation; the port is not disconnected under live bytecode. The initial phase
+runs the ordinary loops without per-function observation. Its budget
+is floor(heat / 8) polls at low fuel, capped at eight plus four times
+the requested heat in fuel quanta. This works even if no numeric
+worker is available. The static ObserveHeat layer controls only
+observation, not the permission to execute code. A poll can exhaust
+the budget but does not transfer control in the middle of an operation:
+the next fast-loop entry publishes its live PC and hands off. After
+warm-up, use the regular entry/backedge events. Neither off mode has
+a dynamic meter or an enabled check.
 
 Policy is in jsjit.Tuning, which BLOOD_JS_TIER overrides for experiments
 ("heat=64 exit=448 saves=48 window=1024 trials=2 cooldown=65536"). Normally a function compiles
