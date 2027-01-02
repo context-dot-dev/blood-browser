@@ -286,3 +286,112 @@ test "an upgrade without record writes still publishes its schema" {
     assert win_eval(mut fresh, "q.result.version===2 && q.result.objectStoreNames.contains('s')")? == js.TRUE
     }
 }
+
+/// For pages without a controller. `peer` starts a worker or a frame that
+/// stores the keys it is sent and answers with all keys it sees.
+priv const IDB_PEERS: str = r#"
+    function dbOpen(version = 1) { return new Promise(r => {
+        const q = indexedDB.open('d', version);
+        q.onupgradeneeded = () => q.result.createObjectStore('s');
+        q.onsuccess = () => r(q.result)
+    }) }
+    function dbPut(db, key) { return new Promise(r => {
+        const t = db.transaction('s', 'readwrite');
+        t.objectStore('s').put(1, key);
+        t.oncomplete = () => r()
+    }) }
+    function dbKeys(db) { return new Promise(r => {
+        db.transaction('s').objectStore('s').getAllKeys().onsuccess = e => r(e.target.result.join())
+    }) }
+    async function peer(kind) {
+        const source = [dbOpen, dbPut, dbKeys].join(';') + `;var db;
+            onmessage = async e => {
+                db ??= await dbOpen();
+                if (e.data) await dbPut(db, e.data);
+                reply(await dbKeys(db))
+            };`;
+        if (kind === 'worker') {
+            const w = new Worker(URL.createObjectURL(new Blob(['function reply(x) { postMessage(x) };' + source])));
+            return key => new Promise(r => { w.onmessage = e => r(e.data); w.postMessage(key) })
+        }
+        const f = document.createElement('iframe');
+        f.srcdoc = '<script>function reply(x) { parent.postMessage(x, "*") };' + source + '</' + 'script>';
+        await new Promise(r => { f.onload = r; document.body.append(f) });
+        return key => new Promise(r => { onmessage = e => r(e.data); f.contentWindow.postMessage(key, '*') })
+    }
+"#
+
+priv fn idb_page(html: str) -> Page needs { jsjit.RunGenerated } fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, settle_ms: 20_000 })
+    let _ = p.set_content("<script>${IDB_PEERS}</script>$html", "https://a.test/p")
+    move p
+}
+
+priv fn idb_run(mut p: Page, script: str) -> str needs { jsjit.RunGenerated } fails { ScriptError } {
+    p.evaluate("(async () => { $script })()")?
+}
+
+test "without a controller a page shares sequential IndexedDB writes with its worker and its frame" {
+    provide { jsjit.RunGenerated.Off } {
+    for kind in ["worker", "frame"] {
+        let p = idb_page("<p>x")?
+        defer p.close()
+        let seen = idb_run(mut p, """
+            const ask = await peer('$kind'), db = await dbOpen(), out = [];
+            await dbPut(db, 'a1');
+            out.push(await ask('b1'), await dbKeys(db));
+            await dbPut(db, 'a2');
+            out.push(await ask(''), await ask('b2'), await dbKeys(db));
+            db.close();
+            out.push(await dbKeys(await dbOpen()));
+            return out.join(' ')
+            """)?
+        assert seen == "\"a1,b1 a1,b1 a1,a2,b1 a1,a2,b1,b2 a1,a2,b1,b2 a1,a2,b1,b2\""
+    }
+    }
+}
+
+test "a page on its own packs no database, and a later worker or frame still gets every commit" {
+    provide { jsjit.RunGenerated.Off } {
+    for kind in ["worker", "frame"] {
+        // A sandboxed frame has an origin of its own and can read nothing.
+        let p = idb_page("<p>x<iframe sandbox='allow-scripts' srcdoc='<p>y'></iframe>")?
+        defer p.close()
+        assert idb_run(mut p, "window.db = await dbOpen(); await dbPut(db, 'a1'); await dbPut(db, 'a2'); return dbKeys(db)")? == "\"a1,a2\""
+        assert p.host.tools.databases.is_empty()
+        assert idb_run(mut p, "window.ask = await peer('$kind'); return ask('b1')")? == "\"a1,a2,b1\""
+        assert p.host.tools.databases.len() == 1 && !p.host.tools.databases[0].dirty
+        assert idb_run(mut p, "return dbKeys(db)")? == "\"a1,a2,b1\""
+        // The heaps, with what they had not stored, go with the document.
+        let _ = p.set_content("<p>z", "https://a.test/q")
+        assert p.host.tools.databases.is_empty()
+    }
+    }
+}
+
+test "a worker that opens a database during an upgrade gets the commits before it" {
+    provide { jsjit.RunGenerated.Off } {
+    let p = idb_page("<p>x")?
+    defer p.close()
+    let seen = idb_run(mut p, """
+        const first = await dbOpen();
+        await dbPut(first, 'a1');
+        first.close();
+        let answer;
+        await new Promise(done => {
+            const q = indexedDB.open('d', 2);
+            q.onerror = e => { e.preventDefault(); done() };
+            q.onupgradeneeded = () => {
+                const t = q.transaction, s = t.objectStore('s');
+                s.put(1, 'draft');
+                peer('worker').then(ask => ask('')).then(x => answer = x);
+                const spin = () => s.get('draft').onsuccess = () => answer === undefined ? spin() : t.abort();
+                spin()
+            }
+        });
+        const again = await dbOpen();
+        return answer + ' ' + again.version + ' ' + await dbKeys(again)
+        """)?
+    assert seen == "\"a1 1 a1\""
+    }
+}
