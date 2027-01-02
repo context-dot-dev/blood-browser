@@ -5,9 +5,8 @@ namespace js
 /// Blood access analysis: rows of words, not new collection types.
 ///
 /// Rows: everything generated code reads (control words, counters and
-/// descriptors of functions, native address per bytecode PC); decoded
-/// instructions, three words each; compile time of the running trial
-/// (profile only).
+/// descriptors, call slots and PC targets), the slot index, profiling
+/// times, shared code and roots, then decoded operands.
 /// The control words, whose byte offsets baseline.blood and the stubs in
 /// bench/js/abi know, are described in docs/JS-TIERS.md.
 pub const TW_TARGETS:u64 = 0
@@ -56,7 +55,7 @@ pub const TW_OUTER_HANDLER:u64 = 42
 pub const TW_OUTER_ENV:u64 = 43
 /// The counters of TW_FUNCS functions follow, four words each. At
 /// TW_FUNCS_AT are their descriptors, eight words each, and at TW_TARGETS_AT
-/// the native address of each of TW_TARGETS bytecode positions.
+/// the target directory for TW_TARGETS bytecode positions.
 pub const TW_FUNCTIONS:u64 = 44
 pub const TF_WORDS:u64 = 4
 pub const TF_ATTEMPTS:u64 = 0
@@ -118,9 +117,49 @@ pub fn init_tier(mut rt:Runtime) {
     for _ in 0..4 { rt.tier.push([]) }
 }
 
-/// Room for function `n` and all bytecode there is. Counters stay where the
-/// compiled code finds them; descriptors and targets move behind them, and
-/// their beginnings are control words for that.
+// Native and return stubs read this directory too. Each page contains
+// 64 addresses; uncompiled pages share a read-only page of zeroes.
+// Store a bias, not a pointer: adding the absolute PC yields an index in
+// this control row. grow_sites rebases the directory between entries.
+priv const TARGET_SHIFT:u32 = 6
+priv const TARGET_PAGE:u64 = 64
+priv const TARGET_PAGES:u64 = SITE_LIMIT/TARGET_PAGE
+// Keep the cheap single access until the target table would take
+// more than two code chunks. Change format only between entries,
+// invalidating the old stubs first.
+priv const FLAT_LIMIT:u64 = jsjit.ARENA_CHUNK/4
+
+@inline(always)
+@overflow(wrap)
+priv fn target_index(c:[u64],pc:u32) -> u64 {
+    if c[TW_TARGETS] <= FLAT_LIMIT { return c[TW_TARGETS_AT]+pc.to_u64() }
+    c[c[TW_TARGETS_AT]+(pc>>TARGET_SHIFT).to_u64()]+pc.to_u64()
+}
+
+@overflow(wrap)
+priv fn target_room(mut c:Vec<u64>,start:u32,end:u32,limit:u64) {
+    let dir = c[TW_TARGETS_AT]
+    if limit <= FLAT_LIMIT {
+        while c.len() < dir+limit { c.push(0) }
+        c[TW_TARGETS] = limit
+        return
+    }
+    let zero = dir+TARGET_PAGES
+    if c[TW_TARGETS] == 0 {
+        while c.len() < zero+TARGET_PAGE { c.push(0) }
+    }
+    for i in (c[TW_TARGETS]+63)/64..(limit+63)/64 {
+        c[dir+i] = zero-i*TARGET_PAGE
+    }
+    c[TW_TARGETS] = limit
+    for i in (start.to_u64()/64)..(end.to_u64()+63)/64 {
+        if c[dir+i]+i*TARGET_PAGE == zero {
+            c[dir+i] = c.len()-i*TARGET_PAGE
+            for _ in 0..64 { c.push(0) }
+        }
+    }
+}
+
 @overflow(wrap)
 priv fn tier_room(mut rt:Runtime,n:u32) {
     let old = rt.tier[ROW_CONTROL][TW_FUNCS]
@@ -128,9 +167,7 @@ priv fn tier_room(mut rt:Runtime,n:u32) {
         let count = std.num.max(std.num.max(old*2,256),n.to_u64()+1)
         grow_sites(mut rt,count,0)
     }
-    let end = rt.tier[ROW_CONTROL][TW_TARGETS_AT]+rt.code.len()
-    while rt.tier[ROW_CONTROL].len() < end { rt.tier[ROW_CONTROL].push(0) }
-    rt.tier[ROW_CONTROL][TW_TARGETS] = rt.code.len()
+    target_room(mut rt.tier[ROW_CONTROL],rt.funcs[n].start,rt.funcs[n].end,rt.code.len())
     let row = ROW_DECODED+n.to_u64()
     while rt.tier.len() <= row { rt.tier.push([]) }
     let start = rt.funcs[n].start
@@ -141,8 +178,10 @@ priv fn tier_room(mut rt:Runtime,n:u32) {
 /// Take back the addresses of one function.
 priv fn unpublish(mut rt:Runtime,n:u32) {
     rt.tier[ROW_DECODED+n.to_u64()] = []
-    let targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
-    for pc in rt.funcs[n].start..rt.funcs[n].end { rt.tier[ROW_CONTROL][targets+pc.to_u64()] = 0 }
+    for pc in rt.funcs[n].start..rt.funcs[n].end {
+        let ix = target_index(rt.tier[ROW_CONTROL],pc)
+        rt.tier[ROW_CONTROL][ix] = 0
+    }
     let at = rt.tier[ROW_CONTROL][TW_FUNCS_AT]+n.to_u64()*TD_WORDS
     for i in 0..TD_WORDS { rt.tier[ROW_CONTROL][at+i] = 0 }
 }
@@ -160,7 +199,7 @@ priv fn publish_stubs(mut rt:Runtime) -> bool needs { jsjit.RunGenerated } {
     // Every call and return runs through these: each begins a cache line.
     while m.bytes.len()%64 != 0 { m.bytes.push(0xcc) }
     let call_at = m.bytes.len()
-    m.native_stub()
+    if rt.code.len() <= FLAT_LIMIT { m.native_stub() } else { m.paged_native_stub() }
     if profile {
         // Both template failure exits end with a single RET.
         m.bytes.truncate(m.bytes.len()-1)
@@ -169,7 +208,7 @@ priv fn publish_stubs(mut rt:Runtime) -> bool needs { jsjit.RunGenerated } {
     }
     while m.bytes.len()%64 != 0 { m.bytes.push(0xcc) }
     let ret_at = m.bytes.len()
-    m.return_stub()
+    if rt.code.len() <= FLAT_LIMIT { m.return_stub() } else { m.paged_return_stub() }
     if profile {
         m.bytes.truncate(m.bytes.len()-1)
         m.stamp((TW_LEFT_AT*8).to_u32())
@@ -302,7 +341,8 @@ priv fn forget_addresses(mut rt:Runtime) {
     let at = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
     let last = at-1-site_words(rt.tier[ROW_CONTROL])
     for i in TW_FUNCTIONS..last { rt.tier[ROW_CONTROL][i] = 0 }
-    for i in at..rt.tier[ROW_CONTROL].len() { rt.tier[ROW_CONTROL][i] = 0 }
+    rt.tier[ROW_CONTROL].truncate(at)
+    rt.tier[ROW_CONTROL][TW_TARGETS] = 0
     for i in 0..rt.tier[ROW_TRIAL_NS].len() { rt.tier[ROW_TRIAL_NS][i] = 0 }
     rt.tier[ROW_CONTROL][TW_LAUNCHER] = 0
     rt.tier.truncate(ROW_DECODED)
@@ -354,6 +394,10 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
         if trace { refuse_trial(mut rt,n,5) }
         return
     }
+    let prior = rt.tier[ROW_CONTROL][TW_TARGETS]
+    if prior <= FLAT_LIMIT && rt.code.len() > FLAT_LIMIT && (prior != 0 || rt.tier[ROW_CONTROL][TW_CALL_STUB] != 0) {
+        forget_addresses(mut rt)
+    }
     let start = rt.tier[ROW_CONTROL][TW_COMPILE_NS]
     // Reserve stable displacements before lowering even a blind call.
     let pc = f.start
@@ -384,7 +428,6 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
     }
     if trace { rt.tier[ROW_TRIAL_NS][n] = elapsed+16 }
     tier_room(mut rt,n)
-    let targets = rt.tier[ROW_CONTROL][TW_TARGETS_AT]
     rt.tier[ROW_CONTROL][TW_COMPILED] += 1
     rt.tier[ROW_CONTROL][TW_BYTES] += plan.asm64.bytes.len()
     rt.tier[ROW_CONTROL][TW_OPS] += plan.instructions.to_u64()
@@ -398,7 +441,8 @@ priv fn tier_up(mut rt:Runtime, n:u32) needs { jsjit.RunGenerated } {
         rt.tier[row][idx] = ins | (d.a.to_u64()<<32)
         rt.tier[row][idx+1] = d.b.to_u64() | (d.c.to_u64()<<32)
         rt.tier[row][idx+2] = (ins&127) | (d.next.to_u64()<<32)
-        rt.tier[ROW_CONTROL][targets+i.to_u64()] = p+off.to_u64()
+        let ix = target_index(rt.tier[ROW_CONTROL],i)
+        rt.tier[ROW_CONTROL][ix] = p+off.to_u64()
     }
     for v in plan.built { if !rt.tier[ROW_BUILT].contains(v) { rt.tier[ROW_BUILT].push(v) } }
     for pc in plan.blind { rt.tier[row][(pc-f.start).to_u64()*3+3] |= STEP_BLIND }
@@ -533,7 +577,7 @@ priv fn tier_target(rt:Runtime,pc:u32) -> u64 { target_word(rt.tier[ROW_CONTROL]
 @overflow(wrap)
 priv fn target_word(c:[u64],pc:u32) -> u64 {
     if c.len() < TW_FUNCTIONS || pc >= c[TW_TARGETS] { return 0 }
-    c[c[TW_TARGETS_AT]+pc.to_u64()]
+    c[target_index(c,pc)]
 }
 
 /// Run generated code until the activation at `entry` returns or the
@@ -733,7 +777,7 @@ priv fn write_entry(mut c:[u64],pc:u32,depth:u64,base:u32,w:EntryWords) -> u64 {
     // The target table and launcher have to agree. enter compares
     // this generation to the live one as part of the ownership gate.
     if c.len() < TW_FUNCTIONS || c[TW_GENERATION] != c[TW_LAUNCHER] || pc >= c[TW_TARGETS] { return 0 }
-    let target = c[c[TW_TARGETS_AT]+pc.to_u64()]
+    let target = c[target_index(c,pc)]
     if target == 0 { return 0 }
     c[TW_DEPTH] = depth
     c[TW_TOP] = w.top
