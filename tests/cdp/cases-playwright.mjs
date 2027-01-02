@@ -385,10 +385,19 @@ for (const capture of [false, true]) {
       window.ran = 2;
     `);
     if (capture) await session.send('Page.captureScreenshot');
-    await page.waitForFunction(() => window.recovered === true);
+    // Ask from outside. waitForFunction polls from a frame callback of its own, and a callback that waits for the
+    // same frame as the one that is stopped is not run, so that poll can be lost.
+    const end = Date.now() + 15000;
+    let recovered = false;
+    while (!recovered && Date.now() < end) {
+      recovered = await page.evaluate(() => window.recovered === true);
+      if (!recovered) await new Promise(r => setTimeout(r, 50));
+    }
+    eq(recovered, true);
     eq(await page.evaluate(() => window.ran), 1);
     eq(await page.evaluate(() => new Promise(r => setTimeout(() => r(42), 0))), 42);
-  });
+  // The watchdog alone takes five seconds, which leaves too little of the usual limit on a busy machine.
+  }, { timeout: 20000 });
 }
 
 t('capture turn: a repeating frame does not starve readback', async ({ page, ok }) => {

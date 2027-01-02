@@ -64,6 +64,8 @@ async function worker(lib, queue) {
   while (queue.length) {
     const c = queue.shift();
     const at = Date.now();
+    // A case that has to sit out a watchdog says how long it needs.
+    const ms = Math.max(limit, c.timeout ?? 0);
     let error = null, context;
     try {
       session ??= await within(open(lib), 10000, 'starting');
@@ -77,10 +79,10 @@ async function worker(lib, queue) {
         }
         context = lib === 'puppeteer' ? await session.b.createBrowserContext() : await session.b.newContext();
         const page = await context.newPage();
-        page.setDefaultTimeout?.(limit - 1000);
+        page.setDefaultTimeout?.(ms - 1000);
         await c.fn({ browser: session.b, context, page, base: server.base, other: server.other, server, eq, ok });
       })();
-      await within(run, limit, 'the script');
+      await within(run, ms, 'the script');
     } catch (e) { error = String(e?.message ?? e).split('\n').slice(0, 6).join(' | ').slice(0, 400); }
     try { if (context) await within(context.close(), 2000, 'closing'); } catch (e) { error ??= `closing: ${e.message}`; await session?.end().catch(() => {}); session = undefined; }
     results.push({ lib, name: c.name, ok: !error, ms: Date.now() - at, error });
