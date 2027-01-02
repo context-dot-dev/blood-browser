@@ -498,12 +498,35 @@ priv fn completion_target(ins: u32, pc: u32, target: u32) -> u32 {
     if ins & 127 == RET { pc - (if ins & 128 == 0 { 1 } else { 4 }) } else { target }
 }
 
+/// The first few fuel slices establish whether this runtime has any
+/// sustained script work. Keep observation out of both interpreter loops
+/// while it is still cold, including call-site feedback and internal text.
+/// This choice specializes just the loops; it grants no permission.
+priv shareable service ObserveHeat {
+    fn active() -> bool
+}
+
+priv layer Counting: ObserveHeat {
+    fn active() -> bool { true }
+}
+
+priv layer Warming: ObserveHeat {
+    fn active() -> bool { false }
+}
+
 /// The two loops are peers: neither keeps its machine frame on the
 /// stack while the other can call back into script. Without permission
 /// enabled() is constant false and only the interpreter remains.
 @overflow(wrap)
 priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated } fails { Throw } {
     if jsjit.RunGenerated.enabled() {
+        if rt.warmup != 0 {
+            provide { Warming } {
+                let v = interpret(mut rt, entry)?
+                if !v.is_empty() { return v }
+            }
+            return dispatch_turns(mut rt, entry, std.u64.MAX, 1)?
+        }
         let fi = rt.frames.len() - 1
         let n = rt.frames[fi].func
         // Decide cold entries before the borrow. Neither function
@@ -512,8 +535,10 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerate
             if rt.frames[fi].flags & FRAME_RESUMED == 0 && heat_event(mut rt.funcs[n], true) {
                 return dispatch_turns(mut rt, entry, std.u64.MAX, 0)?
             }
-            let v = interpret(mut rt, entry)?
-            if !v.is_empty() { return v }
+            provide { Counting } {
+                let v = interpret(mut rt, entry)?
+                if !v.is_empty() { return v }
+            }
             return dispatch_turns(mut rt, entry, std.u64.MAX, 1)?
         }
         let pc = rt.frames[fi].pc
@@ -565,7 +590,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerate
         }
         return dispatch_turns(mut rt, entry, packet, 0)?
     }
-    interpret(mut rt, entry)?
+    provide { Warming } { interpret(mut rt, entry)? }
 }
 
 /// Keep the interpreter continuation out of the launcher's live set.
@@ -583,8 +608,10 @@ priv fn dispatch_turns(mut rt: Runtime, entry: u64, first: u64, source: u64) -> 
             let v = tier_dispatch(mut rt, entry, packet, origin)?
             if !v.is_empty() { return v }
         }
-        let v = interpret(mut rt, entry)?
-        if !v.is_empty() { return v }
+        provide { Counting } {
+            let v = interpret(mut rt, entry)?
+            if !v.is_empty() { return v }
+        }
         fi = rt.frames.len() - 1
         pc = rt.frames[fi].pc
         packet = std.u64.MAX
@@ -605,8 +632,8 @@ priv const COUNT_FETCHES: bool = false
 /// address arithmetic. JS integer calculations below widen before use.
 @inline(never)
 @overflow(wrap)
-priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated, EntryMeter } fails { Throw } {
-    let cold = jsjit.RunGenerated.enabled()
+priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGenerated, ObserveHeat } fails { Throw } {
+    let cold = jsjit.RunGenerated.enabled() && ObserveHeat.active()
     let fi = rt.frames.len() - 1
     let frame = rt.frames[fi]
     let base = frame.base
@@ -1430,7 +1457,6 @@ priv fn interpret_all(mut rt: Runtime, entry: u64) -> Value needs { jsjit.RunGen
                 return result
             }
             if cold && pc == HOT_CODE { return EMPTY }
-            if EntryMeter.sampled() && rt.fuel == 1 && sample_heat(mut rt,pc) { return EMPTY }
             fi = rt.frames.len() - 1
             frame = rt.frames[fi]
             base = frame.base
@@ -2114,40 +2140,4 @@ priv fn switch_target(rt:Runtime,x:Value,table:u32,otherwise:u32,mask:u32) -> u3
         i = (i+1) & mask
     }
     otherwise
-}
-
-/// Select the polling variant statically, independently of the
-/// permission that hot_run and its helpers use.
-pub service EntryMeter {
-    fn sampled() -> bool
-    fn threshold() -> u32
-}
-pub layer EntryMeter.Ordinary: EntryMeter {
-    fn sampled() -> bool { false }
-    fn threshold() -> u32 { 0 }
-}
-
-pub fn warm_interpreter(mut rt:Runtime,entry:u64) -> Result<Value,Value> needs { jsjit.RunGenerated, EntryMeter } {
-    match try interpret_all(mut rt,entry) {
-        .Ok(v) => .Ok(v)
-        .Err(e) => .Err(e.v)
-    }
-}
-
-/// Attribute a poll's work to the observed activation. A sample is
-/// just a heat hint; hand off the actual live PC, never a guess.
-@cold
-priv fn sample_heat(mut rt:Runtime,pc:u32) -> bool needs { EntryMeter } {
-    let fi = rt.frames.len()-1
-    let n = rt.frames[fi].func
-    let left = rt.funcs[n].heat
-    if left >= HEAT_NEVER { return false }
-    if left == 0 {
-        if rt.funcs[n].generator || rt.funcs[n].async_fn { rt.funcs[n].heat = HEAT_NEVER; return false }
-        left = EntryMeter.threshold()
-    }
-    if left > FUEL_QUANTUM { rt.funcs[n].heat = left-FUEL_QUANTUM; return false }
-    rt.funcs[n].heat = 1
-    rt.frames[fi].pc = pc
-    true
 }
