@@ -558,6 +558,59 @@ t('route cookie changes do not override the jar', async ({ page, base, eq }) => 
   eq([seen,result],['key=value','key=value']);
 });
 
+t('continueRequest sends the Referer a client sets, also after a redirect', async ({ context, page, base, eq }) => {
+  await page.goto(base + '/');
+  const s = await cdp(context, page, [{urlPattern:'*'}]);
+  let referer, first;
+  s.on('Fetch.requestPaused', ({requestId, request}) => {
+    if (!first) return s.send('Fetch.continueRequest', {requestId});
+    first = false;
+    const headers = Object.entries(request.headers).filter(([name]) => name.toLowerCase() !== 'referer').map(([name, value]) => ({name, value}));
+    if (referer !== undefined) headers.push({name:'Referer', value:referer});
+    return s.send('Fetch.continueRequest', {requestId, headers});
+  });
+  const sent = async (value, url = '/api/echo', init = {}) => {
+    referer = value;
+    first = true;
+    return page.evaluate(([url, init]) => fetch(url, init).then(r => r.json()).then(j => j.headers.referer ?? null), [url, init]);
+  };
+  eq(await sent(base + '/custom?a'), base + '/custom?a');
+  eq(await sent('https://u:p@other.example/path?a=1#part'), 'https://other.example/path?a=1');
+  eq(await sent('https://other.example/path', '/api/echo', {referrerPolicy:'no-referrer'}), 'https://other.example/path');
+  eq(await sent('https://other.example/path', '/redirect-echo'), 'https://other.example/path');
+  eq(await sent(''), null);
+  eq(await sent('not an address'), null);
+  eq(await sent(undefined), base + '/');
+  eq(await sent(base + '/'), base + '/');
+  await s.send('Network.enable');
+  await s.send('Network.setExtraHTTPHeaders', {headers:{Referer:'https://extra.example/'}});
+  eq(await sent(undefined), 'https://extra.example/');
+  eq(await sent('https://extra.example/'), 'https://extra.example/');
+  eq(await sent(base + '/'), base + '/');
+  eq(await sent('https://other.example/path', '/redirect-echo'), 'https://other.example/path');
+  eq(await sent(''), null);
+});
+
+t('a Referer set on a navigation outlives its redirect and leaves document.referrer alone', async ({ context, page, base, eq }) => {
+  const s = await cdp(context, page, [{urlPattern:'*', resourceType:'Document'}]);
+  let override = false;
+  s.on('Fetch.requestPaused', ({requestId, request}) => {
+    if (!override) return s.send('Fetch.continueRequest', {requestId});
+    override = false;
+    const headers = Object.entries(request.headers).filter(([name]) => name.toLowerCase() !== 'referer').map(([name, value]) => ({name, value}));
+    return s.send('Fetch.continueRequest', {requestId, headers:[...headers, {name:'Referer', value:'https://other.example/path?a=1'}]});
+  });
+  const refererSentTo = async path => {
+    await page.goto(base + '/');
+    override = true;
+    await Promise.all([page.waitForURL('**/api/echo*'), page.evaluate(to => { location.href = to; }, path)]);
+    return JSON.parse(await page.evaluate(() => document.body.innerText)).headers.referer;
+  };
+  eq(await refererSentTo('/redirect-echo'), 'https://other.example/path?a=1');
+  eq(await refererSentTo('/api/echo'), 'https://other.example/path?a=1');
+  eq(await page.evaluate(() => document.referrer), base + '/');
+});
+
 t('route skips non-network data URLs', async ({page,base,eq}) => {
   await page.goto(base+'/');
   const urls = [];
