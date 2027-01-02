@@ -1,0 +1,366 @@
+/// Permissions Policy: what features a document and its nested frames may use.
+/// Spec: https://w3c.github.io/webappsec-permissions-policy/
+namespace web
+
+/// One allowlist from a `Permissions-Policy` header or an `<iframe allow>` attribute.
+pub struct PolicyAllow {
+    /// `*`: matches every origin, including opaque origins.
+    pub all: bool = false
+    /// `self`: matches the declaring document's origin (or parent's origin in container policy).
+    pub own: bool = false
+    /// Serialized non-opaque origins (`scheme://host[:port]`).
+    pub origins: Vec<str> = []
+}
+
+/// One parsed feature directive (`feature=allowlist`).
+pub struct PolicyDirective {
+    pub feature: str
+    pub allow: PolicyAllow
+}
+
+/// Map a Permissions API `PermissionName` to its policy-controlled feature identifier.
+/// Returns `""` for permission names that are not controlled by Permissions Policy.
+priv fn permission_policy_feature(name: str) -> str {
+    match name {
+        "geolocation" | "camera" | "microphone" | "midi" | "display-capture"
+            | "clipboard-read" | "clipboard-write" | "accelerometer" | "gyroscope"
+            | "magnetometer" | "screen-wake-lock" | "idle-detection" | "keyboard-lock"
+            | "fullscreen" | "storage-access" | "window-management" | "local-fonts"
+            | "captured-surface-control" | "ambient-light-sensor" | "speaker-selection" => base.own(name)
+        _ => ""
+    }
+}
+
+/// Policy-controlled features whose W3C default allowlist is `*` instead of `'self'`.
+priv fn feature_default_all(feature: str) -> bool {
+    match feature {
+        "storage-access" | "picture-in-picture" | "gamepad" | "sync-xhr" => true
+        _ => false
+    }
+}
+
+priv fn policy_parse_origin(text: str) -> str {
+    if (try std.url.parse(text)) is .Ok(u) {
+        let o = u.origin()
+        if o != "null" { return o }
+    }
+    ""
+}
+
+priv fn is_sf_ows(b: u8) -> bool { b == ' ' || b == '\t' }
+priv fn is_sf_key_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || b == '*' }
+priv fn is_sf_key_char(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '*' }
+priv fn is_sf_token_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '*' }
+priv fn is_sf_token_char(b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { return true }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' | ':' | '/' => true
+        _ => false
+    }
+}
+
+priv fn sf_skip_ows(s: str, mut i: u64) {
+    while i < s.len() && is_sf_ows(s.byte(i)) { i += 1 }
+}
+
+priv fn sf_read_key(s: str, mut i: u64) -> Option<str> {
+    if i >= s.len() || !is_sf_key_start(s.byte(i)) { return .None }
+    let start = i
+    i += 1
+    while i < s.len() && is_sf_key_char(s.byte(i)) { i += 1 }
+    .Some(base.own(s[start..i]))
+}
+
+priv fn sf_read_string(s: str, mut i: u64) -> Option<str> {
+    if i >= s.len() || s.byte(i) != '"' { return .None }
+    i += 1
+    let out = std.bytes.Bytes.new()
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { i += 1; return .Some(std.text.from_utf8_lossy(out.view_of())) }
+        if b == '\\' {
+            i += 1
+            if i >= s.len() { return .None }
+            let esc = s.byte(i)
+            if esc != '"' && esc != '\\' { return .None }
+            out.push_byte(esc)
+            i += 1
+            continue
+        }
+        if b < 0x20 || b > 0x7E { return .None }
+        out.push_byte(b)
+        i += 1
+    }
+    .None
+}
+
+priv fn sf_read_token(s: str, mut i: u64) -> Option<str> {
+    if i >= s.len() || !is_sf_token_start(s.byte(i)) { return .None }
+    let start = i
+    i += 1
+    while i < s.len() && is_sf_token_char(s.byte(i)) { i += 1 }
+    .Some(base.own(s[start..i]))
+}
+
+/// Skip any valid RFC 8941 bare item (string, token, boolean, number, byte sequence).
+priv fn sf_skip_bare_item(s: str, mut i: u64) -> bool {
+    if i >= s.len() { return false }
+    let b = s.byte(i)
+    if b == '"' { return sf_read_string(s, mut i).is_some() }
+    if is_sf_token_start(b) { return sf_read_token(s, mut i).is_some() }
+    if b == '?' {
+        if i + 1 >= s.len() { return false }
+        let v = s.byte(i + 1)
+        if v != '0' && v != '1' { return false }
+        i += 2
+        return true
+    }
+    if b == ':' {
+        i += 1
+        while i < s.len() && s.byte(i) != ':' { i += 1 }
+        if i >= s.len() { return false }
+        i += 1
+        return true
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        if b == '-' { i += 1 }
+        if i >= s.len() || s.byte(i) < '0' || s.byte(i) > '9' { return false }
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i < s.len() && s.byte(i) == '.' {
+            i += 1
+            if i >= s.len() || s.byte(i) < '0' || s.byte(i) > '9' { return false }
+            while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        }
+        return true
+    }
+    false
+}
+
+/// Skip optional RFC 8941 parameters (`;key[=bare-item]`).
+priv fn sf_skip_params(s: str, mut i: u64) -> bool {
+    while i < s.len() && s.byte(i) == ';' {
+        i += 1
+        sf_skip_ows(s, mut i)
+        if sf_read_key(s, mut i).is_none() { return false }
+        if i < s.len() && s.byte(i) == '=' {
+            i += 1
+            if !sf_skip_bare_item(s, mut i) { return false }
+        }
+    }
+    true
+}
+
+priv fn policy_upsert(mut out: Vec<PolicyDirective>, feature: str, move allow: PolicyAllow) {
+    for idx in 0..out.len() {
+        if out[idx].feature == feature {
+            out[idx].allow = move allow
+            return
+        }
+    }
+    out.push(PolicyDirective { feature: feature.clone(), allow })
+}
+
+priv fn policy_remove(mut out: Vec<PolicyDirective>, feature: str) {
+    out.retain { d => d.feature != feature }
+}
+
+priv fn policy_add_origin(mut allow: PolicyAllow, origin: str) {
+    if origin != "" && !allow.origins.contains(origin) { allow.origins.push(origin.clone()) }
+}
+
+/// Parse one or more `Permissions-Policy` HTTP response header values as an RFC 8941 Dictionary.
+/// Spec: https://w3c.github.io/webappsec-permissions-policy/#permissions-policy-http-header-field
+pub fn parse_permissions_policy_headers(values: Vec<str>) -> Vec<PolicyDirective> {
+    let parts: Vec<str> = []
+    for v in values {
+        let trimmed = v.trim_view()
+        if !trimmed.is_empty() { parts.push(base.own(trimmed)) }
+    }
+    if parts.is_empty() { return [] }
+    let s = std.text.join(parts, ", ")
+    let out: Vec<PolicyDirective> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        sf_skip_ows(s, mut i)
+        if i >= n { break }
+        let .Some(key) = sf_read_key(s, mut i) else { return [] }
+        if i < n && s.byte(i) == '=' {
+            i += 1
+            if i >= n { return [] }
+            if s.byte(i) == '(' {
+                i += 1
+                let allow = PolicyAllow {}
+                while true {
+                    sf_skip_ows(s, mut i)
+                    if i >= n { return [] }
+                    if s.byte(i) == ')' { i += 1; break }
+                    let b = s.byte(i)
+                    if b == '"' {
+                        let .Some(raw) = sf_read_string(s, mut i) else { return [] }
+                        policy_add_origin(mut allow, policy_parse_origin(raw))
+                    } else if is_sf_token_start(b) {
+                        let .Some(tok) = sf_read_token(s, mut i) else { return [] }
+                        if tok == "*" { allow.all = true }
+                        else if tok == "self" { allow.own = true }
+                    } else if !sf_skip_bare_item(s, mut i) {
+                        return []
+                    }
+                    if !sf_skip_params(s, mut i) { return [] }
+                    if i >= n { return [] }
+                    let sep = s.byte(i)
+                    if sep != ' ' && sep != '\t' && sep != ')' { return [] }
+                }
+                if !sf_skip_params(s, mut i) { return [] }
+                policy_upsert(mut out, key, move allow)
+            } else {
+                let b = s.byte(i)
+                let valid_allow = false
+                let allow = PolicyAllow {}
+                if b == '"' {
+                    let .Some(raw) = sf_read_string(s, mut i) else { return [] }
+                    policy_add_origin(mut allow, policy_parse_origin(raw))
+                    valid_allow = true
+                } else if is_sf_token_start(b) {
+                    let .Some(tok) = sf_read_token(s, mut i) else { return [] }
+                    if tok == "*" { allow.all = true; valid_allow = true }
+                    else if tok == "self" { allow.own = true; valid_allow = true }
+                } else if !sf_skip_bare_item(s, mut i) {
+                    return []
+                }
+                if !sf_skip_params(s, mut i) { return [] }
+                if valid_allow { policy_upsert(mut out, key, move allow) }
+                else { policy_remove(mut out, key) }
+            }
+        } else {
+            // Bare boolean dictionary member: not an allowlist; overwrite any prior entry.
+            if !sf_skip_params(s, mut i) { return [] }
+            policy_remove(mut out, key)
+        }
+        sf_skip_ows(s, mut i)
+        if i >= n { break }
+        if s.byte(i) != ',' { return [] }
+        i += 1
+        sf_skip_ows(s, mut i)
+        if i >= n { return [] }
+    }
+    out
+}
+
+/// Parse an `<iframe allow="...">` attribute (and optional `allowfullscreen`) into a container policy.
+/// `src_origin` is `"self"` when the frame has no external `src` (e.g. `srcdoc` / `about:blank`),
+/// or the serialized origin of the frame's `src` URL.
+/// Spec: https://w3c.github.io/webappsec-permissions-policy/#algo-process-policy-attributes
+pub fn parse_iframe_allow(allow_attr: str, has_allowfullscreen: bool, src_origin: str) -> Vec<PolicyDirective> {
+    let out: Vec<PolicyDirective> = []
+    let target_src: str = if src_origin == "null" || src_origin == "self" { "" } else { src_origin.clone() }
+    for item in allow_attr.split(";") {
+        let tokens: Vec<str> = []
+        for w in item.split_whitespace() { tokens.push(base.own(w)) }
+        if tokens.is_empty() { continue }
+        let feature = tokens[0].ascii_lower_str()
+        if out.any({ d => d.feature == feature }) { continue }
+        let allow = PolicyAllow {}
+        if tokens.len() == 1 {
+            if src_origin == "self" { allow.own = true }
+            else { policy_add_origin(mut allow, target_src) }
+        } else {
+            for idx in 1..tokens.len() {
+                let tok = tokens[idx]
+                if tok == "*" { allow.all = true }
+                else if std.text.eq_ignore_ascii_case(tok, "'none'") { }
+                else if std.text.eq_ignore_ascii_case(tok, "'self'") { allow.own = true }
+                else if std.text.eq_ignore_ascii_case(tok, "'src'") {
+                    if src_origin == "self" { allow.own = true }
+                    else { policy_add_origin(mut allow, target_src) }
+                } else {
+                    policy_add_origin(mut allow, policy_parse_origin(tok))
+                }
+            }
+        }
+        out.push(PolicyDirective { feature, allow })
+    }
+    if has_allowfullscreen && !out.any({ d => d.feature == "fullscreen" }) {
+        out.push(PolicyDirective { feature: "fullscreen", allow: PolicyAllow { all: true } })
+    }
+    out
+}
+
+/// Extract declared `Permissions-Policy` directives from a document's HTTP response head.
+priv fn document_permissions_policy(h: Host, doc: u32) -> Vec<PolicyDirective> {
+    if frame_view(h, doc).head is .Some(head) {
+        let values = header_values(head, "permissions-policy")
+        if !values.is_empty() { return parse_permissions_policy_headers(values) }
+    }
+    []
+}
+
+/// Extract container policy from the owning `<iframe>`'s `allow` and `allowfullscreen` attributes.
+priv fn owner_container_policy(h: Host, doc: u32, parent: u32) -> Vec<PolicyDirective> {
+    let owner = frame_view(h, doc).owner
+    if owner.is_none() { return [] }
+    let parent_doc = frame_tree(h, parent)
+    let allow_attr = ha(parent_doc, owner, "allow")
+    let has_fs = has_html(parent_doc, owner, "allowfullscreen")
+    if allow_attr.is_empty() && !has_fs { return [] }
+    let src_attr = ha(parent_doc, owner, "src")
+    let url: str = if !src_attr.is_empty() { base.own(src_attr) } else { frame_tree(h, doc).url.clone() }
+    let src_origin = if url.is_empty() || url == "about:blank" || url == "about:srcdoc"
+        || url.starts_with("about:blank#") || url.starts_with("about:srcdoc#") {
+        "self"
+    } else {
+        let resolved = policy_parse_origin(url)
+        if resolved != "" { resolved } else { frame_origin(h, parent) }
+    }
+    parse_iframe_allow(allow_attr, has_fs, src_origin)
+}
+
+priv fn policy_matches(allow: PolicyAllow, doc_origin: str, target_origin: str, same_principal: bool) -> bool {
+    if allow.all { return true }
+    if allow.own {
+        if same_principal { return true }
+        if doc_origin != "null" && target_origin != "null" && doc_origin == target_origin { return true }
+    }
+    if target_origin != "null" && allow.origins.contains(target_origin) { return true }
+    false
+}
+
+priv fn policy_find(directives: Vec<PolicyDirective>, feature: str) -> Option<PolicyAllow> {
+    for d in directives {
+        if d.feature == feature { return .Some(d.allow.clone()) }
+    }
+    .None
+}
+
+/// Whether `feature` is enabled in `doc`'s inherited permissions policy.
+/// Spec: https://w3c.github.io/webappsec-permissions-policy/#algo-define-inherited-policy-in-container
+priv fn inherited_policy_allows(h: Host, doc: u32, feature: str, depth: u32) -> bool {
+    if depth > MAX_FRAME_DEPTH + 4 { return false }
+    let v = frame_view(h, doc)
+    if v.parent == NO_SLOT || v.parent == doc { return true }
+    let parent = v.parent
+    if !inherited_policy_allows(h, parent, feature, depth + 1) { return false }
+    let parent_origin = frame_origin(h, parent)
+    let child_origin = frame_origin(h, doc)
+    let same_principal = frame_principal(h, doc) == frame_principal(h, parent)
+    if policy_find(document_permissions_policy(h, parent), feature) is .Some(parent_allow) {
+        if !policy_matches(parent_allow, parent_origin, child_origin, same_principal) { return false }
+    }
+    if policy_find(owner_container_policy(h, doc, parent), feature) is .Some(container_allow) {
+        return policy_matches(container_allow, parent_origin, child_origin, same_principal)
+    }
+    if feature_default_all(feature) { return true }
+    same_principal || (parent_origin != "null" && child_origin != "null" && parent_origin == child_origin)
+}
+
+/// Whether `doc` is allowed to use policy-controlled `feature`.
+/// Spec: https://w3c.github.io/webappsec-permissions-policy/#algo-is-feature-enabled
+pub fn permissions_policy_allows(h: Host, doc: u32, feature: str) -> bool {
+    if feature.is_empty() { return true }
+    if !inherited_policy_allows(h, doc, feature, 0) { return false }
+    if policy_find(document_permissions_policy(h, doc), feature) is .Some(own_allow) {
+        let own_origin = frame_origin(h, doc)
+        return policy_matches(own_allow, own_origin, own_origin, true)
+    }
+    true
+}
