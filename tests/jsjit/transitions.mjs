@@ -100,6 +100,7 @@ function mappedArguments() {
     return [arguments, () => [x,y], (v) => { x=v; y=v+1; }, arguments.callee];
   `);
   const zero = Function('return arguments');
+  function get(a,k) { return a[k]; }
   let sum = 0;
   for (let i=0;i<800;i++) {
     const [args, read, change, fn] = i%5 ? make(i,2,3,4) : make(i);
@@ -112,7 +113,10 @@ function mappedArguments() {
     Object.defineProperty(args,2,{value:12,writable:false});
     change(20);
     if (args[1]!==undefined || args[2]!==12) throw Error('severed mapping');
+    Object.defineProperty(args,1,{get(){return 31;}});
+    if (get(args,1)!==31 || get(args,2)!==12) throw Error('redefined argument');
     const a=zero(i,1,2);
+    for (let k=0;k<3;k++) sum += get(a,k);
     sum += a[0]+a[2]+a.length+args.length;
   }
   return sum;
